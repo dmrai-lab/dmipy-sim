@@ -1289,12 +1289,14 @@ def _layout_of(recs, grid, sub, state):
     return plan, events, spec, flat
 
 
-def _open_columns(out_dir, plan, events, spec, flat, cap_bytes, create=False):
-    cols = {k: PartedColumn(out_dir, k, dt, shape, plan.voxel_start, cap_bytes, create=create) for k, (dt, shape) in spec.items()}
+def _open_columns(out_dir, voxel_start, n_events, spec, flat, cap_bytes, create=False):
+    """The layout's columns: the per-row ``spec`` in parts on ``voxel_start``, the events records ``flat`` of stream ``c``
+    as ``n_events[c]`` items each."""
+    cols = {k: PartedColumn(out_dir, k, dt, shape, voxel_start, cap_bytes, create=create) for k, (dt, shape) in spec.items()}
     streams = {}
     for c, recs in _stream_of(flat).items():
         for r in recs:
-            streams[r] = FlatColumn(out_dir, r, flat[r][0], int(events[c]["final_off"][-1]), flat[r][1], create=create)
+            streams[r] = FlatColumn(out_dir, r, flat[r][0], int(n_events[c]), flat[r][1], create=create)
     return cols, streams
 
 
@@ -1305,10 +1307,19 @@ def _stream_of(flat):
     return out
 
 
-def _pass2(state, rec, path, plan, events, cols, streams, scale_names):
+def _shard_job(plan, events, s):
+    """What pass 2 needs of the plan for shard ``s`` alone (so a worker holds its shard's rows, not the set's): the STAGE
+    row of each of its walkers, and per events stream their counts and the FINAL place of each walker's first record."""
+    src = np.arange(plan.first[s], plan.first[s + 1])
+    return dict(rows=plan.stage_row[src],
+                events={c: (e["counts"][src], e["final_off"][plan.final_row[src]]) for c, e in events.items()})
+
+
+def _pass2(state, rec, path, job, cols, streams, scale_names):
     """Shard ``rec['place']``'s tensors written into the layout at their STAGE rows (its events at their FINAL place),
-    bytes as stored; refused when the file is not the one pass 1 read. Records the sha256 of every kept tensor, the
-    shard's scale slabs and its band and mode sums."""
+    bytes as stored (``job``: :func:`_shard_job`); refused when the file is not the one pass 1 read. Records the sha256 of
+    every kept tensor, the shard's scale slabs and its band and mode sums. Shards write disjoint bytes, so any number of
+    shards may run this at once (``jobs=``)."""
     s = rec["place"]
     done = state.path("pass2", f"s{s:05d}.json")
     if os.path.exists(done):
@@ -1320,8 +1331,7 @@ def _pass2(state, rec, path, plan, events, cols, streams, scale_names):
                          "the set's shards changed while it was being written")
     pk = read_rpk(path)
     arrays = pk.arrays
-    n = plan.n[s]; src = np.arange(plan.first[s], plan.first[s + 1])
-    rows = plan.stage_row[src]
+    rows = job["rows"]; n = len(rows)
     order = np.argsort(rows, kind="stable"); rows_o = rows[order]
     cut = np.flatnonzero(np.r_[True, np.diff(rows_o) != 1, True])            # the runs of consecutive rows: one per voxel
     digests = {}
@@ -1335,11 +1345,12 @@ def _pass2(state, rec, path, plan, events, cols, streams, scale_names):
     put(ROW_SOURCE, np.stack([np.full(n, s, np.uint32), np.arange(n, dtype=np.uint32)], 1))
     for c, recs in rec["streams"].items():
         off = np.asarray(arrays[f"{c}_events_offsets"], np.int64); cnt = np.diff(off)
-        if not np.array_equal(cnt, events[c]["counts"][src]):
+        want_cnt, first_at = job["events"][c]
+        if not np.array_equal(cnt, want_cnt):
             raise ValueError(f"shard {s} ({rec['file']}): the counts of {c}_events_offsets are not pass 1's")
         put(c + EVENT_COUNT_SUFFIX, cnt.astype(np.uint32))
         digests[f"{c}_events_offsets"] = _sha(arrays[f"{c}_events_offsets"])
-        dest = np.repeat(events[c]["final_off"][plan.final_row[src]] - off[:-1], cnt) + np.arange(int(off[-1]))
+        dest = np.repeat(first_at - off[:-1], cnt) + np.arange(int(off[-1]))
         runs = np.flatnonzero(np.r_[True, np.diff(dest) != 1, True])
         for r in recs:
             a_ = np.asarray(arrays[r]); digests[r] = _sha(a_)
@@ -1362,6 +1373,71 @@ def _pass2(state, rec, path, plan, events, cols, streams, scale_names):
     out = dict(place=s, tensors=digests)
     _atomic_json(done, out)
     return out
+
+
+# pass 2 in worker processes: each opens the columns once (spawned, never forked: the parent may hold JAX's threads)
+_WORKER = {}
+
+
+def _pass2_init(state_root, out_dir, voxel_start, n_events, spec, flat, cap_bytes, scale_names):
+    cols, streams = _open_columns(out_dir, voxel_start, n_events, spec, flat, cap_bytes)
+    _WORKER.update(state=_State(state_root), cols=cols, streams=streams, scale_names=scale_names)
+
+
+def _pass2_task(rec, path, job):
+    w = _WORKER
+    try:
+        return _pass2(w["state"], rec, path, job, w["cols"], w["streams"], w["scale_names"])
+    finally:
+        for c in list(w["cols"].values()) + list(w["streams"].values()):
+            c.close()                                                  # fsynced by _pass2; a shard's fds released after it
+
+
+def _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, *, jobs, init):
+    """Pass 2 over every shard: in this process (``jobs=1``) or in ``jobs`` spawned workers, a shard per task, the
+    records then read back here. The bytes written and the records left are the same either way: each shard writes its
+    own rows, its own events places and its own records."""
+    todo = [r["place"] for r in recs if not os.path.exists(state.path("pass2", f"s{r['place']:05d}.json"))]
+    if jobs > 1 and len(todo) > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=min(jobs, len(todo)), mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_pass2_init, initargs=init) as ex:
+            for f in [ex.submit(_pass2_task, recs[i], shards[i], _shard_job(plan, events, i)) for i in todo]:
+                f.result()
+    return [_pass2(state, r, p, _shard_job(plan, events, r["place"]), cols, streams, scale_names) for r, p in zip(recs, shards)]
+
+
+def _fidelity_of(recs, grid, n_v, stated):
+    """The layout's ``fidelity``: ``stated`` (the caller's statement over the union, recorded with ``source: "stated"``),
+    else the largest ``err_max`` / ``floor_max`` over the shards (``source: "largest_per_shard"``) with the per-voxel
+    block a columnar reader opens on (``per_voxel.grid``, ``n_v`` and ``floor_median``: there the largest shard
+    ``floor_max`` too, a stand-in that measures nothing per voxel)."""
+    gm = json.loads(json.dumps(grid.to_meta()))
+    if stated is not None:
+        fid = json.loads(json.dumps(dict(stated)))
+        missing = [k for k in ("err_max", "floor_max") if fid.get(k) is None]
+        pv = fid.get("per_voxel")
+        if not isinstance(pv, dict) or pv.get("floor_median") is None:
+            missing.append("per_voxel.floor_median")
+        elif _canonical(pv.get("grid")) != _canonical(gm):
+            raise ValueError(f"fidelity=: per_voxel.grid {pv.get('grid')!r} is not the layout's grid {gm!r}")
+        if missing:
+            raise ValueError(f"fidelity=: the stated fidelity has no {', '.join(missing)}; it replaces the default whole")
+        if fid.get("source", "stated") != "stated":
+            raise ValueError(f"fidelity=: source {fid['source']!r}; a stated fidelity is recorded with source 'stated'")
+        fid["source"] = "stated"
+        return fid
+    fid = {}
+    for k in ("err_max", "floor_max"):
+        vals = [r["fidelity"].get(k) for r in recs]
+        if all(v is not None for v in vals):
+            fid[k] = float(max(vals))
+    fid["source"] = "largest_per_shard"
+    fid["per_voxel"] = dict(grid=gm, n_v=[int(x) for x in n_v])
+    if "floor_max" in fid:
+        fid["per_voxel"]["floor_median"] = fid["floor_max"]
+    return fid
 
 
 def _variance_sums(arrays, meta):
@@ -1424,7 +1500,8 @@ def _save_table(out_dir, name, arr, columns, **extra):
                      "parts": [{"file": rel, "rows": None, "data_offset": 8 + hn, "nbytes": int(arr.nbytes)}]}
 
 
-def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes=1e9, channels=None, state_dir=None):
+def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes=1e9, channels=None, state_dir=None,
+                          fidelity=None, jobs=1):
     """The shard set ``shards`` (paths of ``.rpk`` packs of ONE walk, in the set's order: a shard's place is its position)
     consolidated into one columnar layout under ``out_dir``. Returns ``(manifest, index)``.
 
@@ -1451,16 +1528,31 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     cells, the events counts and the file's sha256; pass 2: the shard's rows written in the stage order, its digests) and
     per voxel (pass 3: the stage order to the final order through a journal). A call on the same arguments after a stop at
     any point skips what is recorded and leaves the layout byte for byte as an uninterrupted call does; a shard whose file
-    changed after pass 1 read it is refused by name, as are other arguments than the state was begun with."""
+    changed after pass 1 read it is refused by name, as are other arguments than the state was begun with.
+
+    **Fidelity.** The manifest's ``fidelity`` is the largest ``err_max`` / ``floor_max`` over the shards (``source:
+    "largest_per_shard"``; ``per_voxel.floor_median`` that same ``floor_max``, a stand-in that measures nothing per
+    voxel), unless ``fidelity=`` states one for the union (a mapping with ``err_max``, ``floor_max`` and ``per_voxel``
+    holding ``floor_median`` and the layout's ``grid``), which replaces it whole and is recorded with ``source:
+    "stated"``.
+
+    **Jobs.** ``jobs`` > 1 runs pass 2 in that many spawned worker processes, a shard per task; the layout is byte for
+    byte the ``jobs=1`` one (each shard writes its own rows and records)."""
     from dmipy_replay import read_rpk
     shards = [os.fspath(p) for p in shards]
     if not shards:
         raise ValueError("an empty shard set")
     s3 = _sub_of(sub)
     moved = None if channels is None else [str(c) for c in channels]
+    jobs = int(jobs)
+    if jobs < 1:
+        raise ValueError(f"jobs={jobs}: at least one")
+    if fidelity is not None:
+        _fidelity_of((), grid, (), fidelity)                          # a stated fidelity refused before any work, not after
     state = _State(state_dir or os.path.join(out_dir, "state"))
     os.makedirs(os.path.join(out_dir, "columns"), exist_ok=True)
-    args = dict(files=[os.path.basename(p) for p in shards], grid=grid.to_meta(), sub=list(s3), cap_bytes=float(cap_bytes), channels=moved, id=id)
+    args = dict(files=[os.path.basename(p) for p in shards], grid=grid.to_meta(), sub=list(s3), cap_bytes=float(cap_bytes), channels=moved, id=id,
+                fidelity=None if fidelity is None else json.loads(json.dumps(dict(fidelity))))
     a_path = state.path("arguments.json")
     if os.path.exists(a_path):
         before = json.load(open(a_path))
@@ -1473,11 +1565,13 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     recs = [_pass1(state, i, p, grid, s3, moved) for i, p in enumerate(shards)]
     log.info("shard set: pass 1 of %d shards", len(recs))
     plan, events, spec, flat = _layout_of(recs, grid, s3, state)
-    cols, streams = _open_columns(out_dir, plan, events, spec, flat, cap_bytes, create=True)
+    n_events = {c: int(e["final_off"][-1]) for c, e in events.items()}
+    cols, streams = _open_columns(out_dir, plan.voxel_start, n_events, spec, flat, cap_bytes, create=True)
     scale_names = sorted(k for k, kind in recs[0]["kinds"].items() if kind == "scale")
     try:
         # pass 2: per shard, its rows at their stage place (pass 3 begins only once every shard is recorded)
-        p2 = [_pass2(state, r, p, plan, events, cols, streams, scale_names) for r, p in zip(recs, shards)]
+        init = (state.root, out_dir, plan.voxel_start, n_events, spec, flat, cap_bytes, scale_names)
+        p2 = _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, jobs=jobs, init=init)
         log.info("shard set: pass 2, %d rows", plan.N)
         # pass 3: per voxel, the stage order to the final order
         for v in range(plan.G):
@@ -1508,13 +1602,7 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     N = int(plan.N)
     meta["id"] = id
     meta["walk_params"] = dict(meta["walk_params"], n_walkers=N, seed=[r["seed"] for r in recs])
-    fid = {}
-    for k in ("err_max", "floor_max"):
-        vals = [r["fidelity"].get(k) for r in recs]
-        if all(v is not None for v in vals):
-            fid[k] = float(max(vals))
-    fid["combined"] = "largest_over_shards"
-    fid["per_voxel"] = dict(grid=grid.to_meta(), n_v=[int(x) for x in np.diff(plan.voxel_start)])
+    fid = _fidelity_of(recs, grid, np.diff(plan.voxel_start), fidelity)
     meta["fidelity"] = fid
     meta.setdefault("compression", {})["precision_tiers"] = dict(walkers_shuffled=False)
     K = int(meta["compression"]["K"])

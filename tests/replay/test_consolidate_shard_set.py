@@ -3,12 +3,18 @@
 cylinders with MT binding (an events stream, ``bound_events_*``) on a 2 x 2 grid, each shard covering every voxel. The
 layout holds every walker once, in the order (voxel, sub-cell, shard, index); every stored byte of every kept tensor is
 the shard's; a stop at any point and a call again leave the layout byte for byte as an uninterrupted call does; a
-one-byte corruption is refused by name, in the layout and in a shard that changed between the passes."""
+one-byte corruption is refused by name, in the layout and in a shard that changed between the passes. The layout's
+fidelity is the largest per-shard one or the caller's statement; dmipy-replay's columnar reader opens it; pass 2 in
+worker processes writes the same bytes; a process killed in pass 2 is finished by a call again, byte for byte."""
 from __future__ import annotations
 
 import json
 import os
 import shutil
+import signal
+import subprocess
+import sys
+import time
 
 import numpy as np
 import pytest
@@ -262,3 +268,126 @@ def test_the_channels_moved_are_the_callers(shard_set, tmp_path):
     assert con.verify_shard_set(str(tmp_path / "out"))["rows"] == sum(WALKERS)
     assert json.dumps(man["shards"][0]["tensors"], sort_keys=True) == json.dumps(
         {k: con._sha(np.asarray(v)) for k, v in read_rpk(shard_set[0]).arrays.items()}, sort_keys=True)
+
+
+def _shard_fidelity(paths, key):
+    return max(float(read_rpk(p).meta["fidelity"][key]) for p in paths)
+
+
+def test_the_default_fidelity_is_the_largest_per_shard(shard_set, layout):
+    out, manifest, index = layout
+    fid = manifest["meta"]["fidelity"]
+    assert fid["source"] == "largest_per_shard" and "combined" not in fid
+    assert fid["err_max"] == _shard_fidelity(shard_set, "err_max") and fid["floor_max"] == _shard_fidelity(shard_set, "floor_max")
+    assert fid["per_voxel"]["grid"] == GRID.to_meta() and fid["per_voxel"]["floor_median"] == fid["floor_max"]
+    assert fid["per_voxel"]["n_v"] == [r["end"] - r["start"] for r in index["rows"]]
+
+
+def _stated():
+    return {"err_max": 1.5e-3, "floor_max": 4.0e-3, "measured_by": "the union, whole and per voxel",
+            "per_voxel": {"grid": GRID.to_meta(), "floor_median": 9.0e-3, "floor_p95": 1.2e-2}}
+
+
+def test_a_stated_fidelity_replaces_the_default(shard_set, layout, tmp_path):
+    out, manifest, index = layout
+    man, _ = con.consolidate_shard_set(shard_set, str(tmp_path / "stated"), grid=GRID, id="t/set", sub=SUB, cap_bytes=600,
+                                       fidelity=_stated())
+    assert man["meta"]["fidelity"] == dict(_stated(), source="stated")             # whole: nothing of the default kept
+    want, got = _files(out), _files(str(tmp_path / "stated"))
+    assert sorted(got) == sorted(want) and all(got[k] == want[k] for k in want if k != "manifest.json")
+    for bad, match in (({k: v for k, v in _stated().items() if k != "per_voxel"}, "has no per_voxel.floor_median"),
+                       (dict(_stated(), err_max=None), "has no err_max"),
+                       (dict(_stated(), per_voxel=dict(_stated()["per_voxel"], grid=dict(GRID.to_meta(), shape=[1, 1, 1]))),
+                        "per_voxel.grid .* is not the layout's grid"),
+                       (dict(_stated(), source="largest_per_shard"), "recorded with source 'stated'")):
+        with pytest.raises(ValueError, match=match):
+            con.consolidate_shard_set(shard_set, str(tmp_path / "bad"), grid=GRID, id="t/set", sub=SUB, cap_bytes=600,
+                                      fidelity=bad)
+    assert not os.path.exists(tmp_path / "bad" / "state" / "pass1" / "s00000.json")       # refused before any work
+
+
+def test_the_public_columnar_reader_opens_the_layout(shard_set, layout, tmp_path):
+    """dmipy-replay's ``open_columnar`` reads the layout as written: one voxel's view holds that voxel's rows, their
+    positions (starts and decoded bands) the shards' own walkers'. What it does not read yet (part 2): the events streams
+    (``<c>_events_count`` per row and the records, ``count`` / ``offsets_dtype`` on the record columns, ``events`` in the
+    index rows -- a view carries the records of every voxel and no offsets) and index rows without ``pool``."""
+    from dmipy_replay.replay.columnar import open_columnar
+    from dmipy_replay.replay.compression import read_position_coeffs
+    out, manifest, index = layout
+    shards = [read_rpk(p) for p in shard_set]
+    cp = open_columnar(out)
+    assert cp.n_rows == sum(WALKERS) and cp.grid.to_meta() == GRID.to_meta()
+    assert cp.floor == manifest["meta"]["fidelity"]["per_voxel"]["floor_median"]
+    for r in index["rows"]:
+        v = cp.view(voxels=[tuple(r["ijk"])])
+        rs = v.arrays[con.ROW_SOURCE].astype(np.int64)
+        assert v.n_walkers == r["end"] - r["start"] and (rs[:, 0] == v.arrays["band_block"]).all()
+        assert [tuple(x) for x in rs] == [tuple(x) for x in _column(out, manifest, con.ROW_SOURCE)[r["start"]:r["end"]]]
+        np.testing.assert_array_equal(v.r0, np.stack([shards[s].r0[i] for s, i in rs]))
+        got = read_position_coeffs(v.arrays, dtype=np.float64)
+        want = np.stack([read_position_coeffs(shards[s].arrays, dtype=np.float64)[i] for s, i in rs])
+        assert got.tobytes() == want.tobytes()
+    stated = str(tmp_path / "stated")
+    con.consolidate_shard_set(shard_set, stated, grid=GRID, id="t/set", sub=SUB, cap_bytes=600, fidelity=_stated())
+    assert open_columnar(stated).floor == _stated()["per_voxel"]["floor_median"]
+
+
+def test_pass_2_in_three_workers_writes_the_same_files(shard_set, layout, tmp_path):
+    out, manifest, index = layout
+    con.consolidate_shard_set(shard_set, str(tmp_path / "jobs3"), grid=GRID, id="t/set", sub=SUB, cap_bytes=600, jobs=3)
+    want, got = _files(out), _files(str(tmp_path / "jobs3"))
+    assert sorted(got) == sorted(want)
+    for rel in want:
+        assert got[rel] == want[rel], rel
+    assert sorted(os.listdir(tmp_path / "jobs3" / "state" / "pass2")) == sorted(os.listdir(os.path.join(out, "state", "pass2")))
+
+
+_KILLED_CHILD = r"""
+import os, sys, time
+os.environ["JAX_PLATFORMS"] = "cpu"
+root, out, ready, shards = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+sys.path.insert(0, root)
+import numpy as np
+from tests.replay import test_consolidate_shard_set as T
+con = T.con
+real = con.PartedColumn.pwrite
+
+def pwrite(self, row, rows):                    # in shard 1's pass 2: half a write on disk, then wait to be killed
+    if os.path.exists(os.path.join(out, "state", "pass2", "s00000.json")) and len(rows) > 1:
+        real(self, row, np.asarray(rows)[: len(rows) // 2])
+        open(ready, "w").close()
+        time.sleep(600)
+    real(self, row, rows)
+
+con.PartedColumn.pwrite = pwrite
+con.consolidate_shard_set(shards, out, grid=T.GRID, id="t/set", sub=T.SUB, cap_bytes=600)
+"""
+
+
+def test_a_process_killed_in_pass_2_is_finished_byte_identical(shard_set, layout, tmp_path):
+    """A real SIGKILL: a child process stopped mid-write in pass 2 (half a write of shard 1 on disk), then the same call
+    in this process finishes the layout byte for byte as the uninterrupted one."""
+    out, manifest, index = layout
+    target, ready = str(tmp_path / "killed"), str(tmp_path / "ready")
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    child = subprocess.Popen([sys.executable, "-c", _KILLED_CHILD, root, target, ready, *shard_set], cwd=root,
+                             env=dict(os.environ, JAX_PLATFORMS="cpu"))
+    try:
+        t0 = time.monotonic()
+        while not os.path.exists(ready):
+            assert child.poll() is None, f"the child ended ({child.returncode}) before it reached pass 2"
+            assert time.monotonic() - t0 < 300, "the child did not reach pass 2"
+            time.sleep(0.05)
+        os.kill(child.pid, signal.SIGKILL)
+        assert child.wait(timeout=60) == -signal.SIGKILL
+    finally:
+        if child.poll() is None:
+            child.kill(); child.wait()
+    p2 = os.path.join(target, "state", "pass2")
+    assert os.path.exists(os.path.join(p2, "s00000.json")) and not os.path.exists(os.path.join(p2, "s00001.json"))
+    assert not os.path.exists(os.path.join(target, "manifest.json"))
+    con.consolidate_shard_set(shard_set, target, grid=GRID, id="t/set", sub=SUB, cap_bytes=600)
+    want, got = _files(out), _files(target)
+    assert sorted(got) == sorted(want)
+    for rel in want:
+        assert got[rel] == want[rel], rel
