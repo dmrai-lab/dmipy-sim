@@ -1408,11 +1408,18 @@ def _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, *,
     return [_pass2(state, r, p, _shard_job(plan, events, r["place"]), cols, streams, scale_names) for r, p in zip(recs, shards)]
 
 
+#: The entry of the default fidelity's ``absent`` list: the per-voxel floor it does not write, and why.
+ABSENT_FLOOR_MEDIAN = {
+    "key": "per_voxel.floor_median",
+    "reason": "the default measures no voxel, and a voxel holds fewer walkers than a shard, so its floor is larger than "
+              "any shard's and a shard figure would understate it"}
+
+
 def _fidelity_of(recs, grid, n_v, stated):
     """The layout's ``fidelity``: ``stated`` (the caller's statement over the union, recorded with ``source: "stated"``),
     else the largest ``err_max`` / ``floor_max`` over the shards (``source: "largest_per_shard"``) with the per-voxel
-    block a columnar reader opens on (``per_voxel.grid``, ``n_v`` and ``floor_median``: there the largest shard
-    ``floor_max`` too, a stand-in that measures nothing per voxel)."""
+    block's ``grid`` and ``n_v``. The default measures no voxel, so it writes no ``per_voxel.floor_median`` and lists
+    it under ``absent`` with the reason (``ABSENT_FLOOR_MEDIAN``)."""
     gm = json.loads(json.dumps(grid.to_meta()))
     if stated is not None:
         fid = json.loads(json.dumps(dict(stated)))
@@ -1435,8 +1442,7 @@ def _fidelity_of(recs, grid, n_v, stated):
             fid[k] = float(max(vals))
     fid["source"] = "largest_per_shard"
     fid["per_voxel"] = dict(grid=gm, n_v=[int(x) for x in n_v])
-    if "floor_max" in fid:
-        fid["per_voxel"]["floor_median"] = fid["floor_max"]
+    fid["absent"] = [dict(ABSENT_FLOOR_MEDIAN)]
     return fid
 
 
@@ -1531,8 +1537,8 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     changed after pass 1 read it is refused by name, as are other arguments than the state was begun with.
 
     **Fidelity.** The manifest's ``fidelity`` is the largest ``err_max`` / ``floor_max`` over the shards (``source:
-    "largest_per_shard"``; ``per_voxel.floor_median`` that same ``floor_max``, a stand-in that measures nothing per
-    voxel), unless ``fidelity=`` states one for the union (a mapping with ``err_max``, ``floor_max`` and ``per_voxel``
+    "largest_per_shard"``; no ``per_voxel.floor_median``, listed under ``fidelity.absent`` with its reason: the default
+    measures no voxel), unless ``fidelity=`` states one for the union (a mapping with ``err_max``, ``floor_max`` and ``per_voxel``
     holding ``floor_median`` and the layout's ``grid``), which replaces it whole and is recorded with ``source:
     "stated"``.
 

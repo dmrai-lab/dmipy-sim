@@ -279,8 +279,17 @@ def test_the_default_fidelity_is_the_largest_per_shard(shard_set, layout):
     fid = manifest["meta"]["fidelity"]
     assert fid["source"] == "largest_per_shard" and "combined" not in fid
     assert fid["err_max"] == _shard_fidelity(shard_set, "err_max") and fid["floor_max"] == _shard_fidelity(shard_set, "floor_max")
-    assert fid["per_voxel"]["grid"] == GRID.to_meta() and fid["per_voxel"]["floor_median"] == fid["floor_max"]
+    assert fid["per_voxel"]["grid"] == GRID.to_meta()
     assert fid["per_voxel"]["n_v"] == [r["end"] - r["start"] for r in index["rows"]]
+
+
+def test_the_default_fidelity_writes_no_per_voxel_floor_and_says_why(layout):
+    """The default measures no voxel: ``per_voxel.floor_median`` is not written and ``fidelity.absent`` names it."""
+    out, manifest, index = layout
+    fid = manifest["meta"]["fidelity"]
+    assert "floor_median" not in fid["per_voxel"]
+    assert fid["absent"] == [con.ABSENT_FLOOR_MEDIAN]
+    assert fid["absent"][0]["key"] == "per_voxel.floor_median" and "understate" in fid["absent"][0]["reason"]
 
 
 def _stated():
@@ -313,11 +322,14 @@ def test_the_public_columnar_reader_opens_the_layout(shard_set, layout, tmp_path
     index rows -- a view carries the records of every voxel and no offsets) and index rows without ``pool``."""
     from dmipy_replay.replay.columnar import open_columnar
     from dmipy_replay.replay.compression import read_position_coeffs
-    out, manifest, index = layout
+    _, _, index = layout
+    out = str(tmp_path / "stated")         # a stated fidelity: the reader learns the default's absent floor in part 2
+    manifest, _ = con.consolidate_shard_set(shard_set, out, grid=GRID, id="t/set", sub=SUB, cap_bytes=600,
+                                            fidelity=_stated())
     shards = [read_rpk(p) for p in shard_set]
     cp = open_columnar(out)
     assert cp.n_rows == sum(WALKERS) and cp.grid.to_meta() == GRID.to_meta()
-    assert cp.floor == manifest["meta"]["fidelity"]["per_voxel"]["floor_median"]
+    assert cp.floor == _stated()["per_voxel"]["floor_median"]
     for r in index["rows"]:
         v = cp.view(voxels=[tuple(r["ijk"])])
         rs = v.arrays[con.ROW_SOURCE].astype(np.int64)
@@ -327,9 +339,6 @@ def test_the_public_columnar_reader_opens_the_layout(shard_set, layout, tmp_path
         got = read_position_coeffs(v.arrays, dtype=np.float64)
         want = np.stack([read_position_coeffs(shards[s].arrays, dtype=np.float64)[i] for s, i in rs])
         assert got.tobytes() == want.tobytes()
-    stated = str(tmp_path / "stated")
-    con.consolidate_shard_set(shard_set, stated, grid=GRID, id="t/set", sub=SUB, cap_bytes=600, fidelity=_stated())
-    assert open_columnar(stated).floor == _stated()["per_voxel"]["floor_median"]
 
 
 def test_pass_2_in_three_workers_writes_the_same_files(shard_set, layout, tmp_path):
