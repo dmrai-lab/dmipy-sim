@@ -21,6 +21,13 @@ layout read the field at the intervals of their own rounds; the layout records t
     python -m dmipy_sim.replay.consolidate --repo OWNER/NAME --out DIR --upload disco --append DIR_OF_SHARDS --pass 3
     consolidate(shards, out_dir, blocks=..., grid=...)          # from Python, a directory of shards, nothing uploaded
 
+A SHARD SET -- the shards of one walk, each covering any part of the domain -- is consolidated into one layout by
+:func:`consolidate_shard_set`: its rows sorted by a caller's voxel grid, then by the Z-order of a finer refinement of each
+voxel, then by (shard, index), with a ``row_source`` column (shard place, walker index), the sha256 of every kept tensor
+of every shard in the manifest (:func:`verify_shard_set` recomputes them from the layout alone), parts cut at voxel edges
+within a byte cap, and its work recorded per shard and per voxel so that a call again after a stop finishes it byte for
+byte. It moves the tensors the caller names, by their structure (walker-leading, scale table, events stream) alone.
+
 The layout: ``manifest.json`` (the merged meta as :func:`~dmipy_sim.replay.bank.merge_packs` writes it, plus
 ``columnar`` -- the band and mode groups, the per-band variance tables the read predicates use -- and the column
 table: every column a list of parts ``{file, rows, data_offset, nbytes}``), ``index.json`` (the row range of every
@@ -44,7 +51,7 @@ BAND_GROUPS = (16, 32, 64, 128, 192, 256)                  # cumulative band cou
 PATH_GROUPS = (8, 16, 32)                                  # cumulative mode counts of the field path groups
 POOL_KEY = "comp_static"
 HEADER_PAD = 256
-ST_DTYPE = {"float16": "F16", "float32": "F32", "float64": "F64", "int8": "I8", "int16": "I16", "int32": "I32", "int64": "I64", "uint8": "U8", "uint16": "U16", "bool": "BOOL"}
+ST_DTYPE = {"float16": "F16", "float32": "F32", "float64": "F64", "int8": "I8", "int16": "I16", "int32": "I32", "int64": "I64", "uint8": "U8", "uint16": "U16", "uint32": "U32", "uint64": "U64", "bool": "BOOL"}
 log = logging.getLogger("dmipy_sim.replay.consolidate")
 
 
@@ -892,6 +899,817 @@ def _read_weights(con, manifest, ranges, repo, upload):
                     fh.seek(p["data_offset"] + 4 * (lo - ps)); vals.append(np.frombuffer(fh.read(4 * (hi - lo)), np.float32))
         out[(s, e)] = np.concatenate(vals) if vals else np.zeros(0, np.float32)
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# a shard set: the shards of ONE walk, each covering any part of the domain, consolidated into one layout whose rows
+# are sorted by a caller's voxel grid, then by a finer order within each voxel, then by (shard, index)
+# ---------------------------------------------------------------------------------------------------------------------
+
+SHARD_SET_FORMAT = "shard_set/1"
+ROW_SOURCE = "row_source"                  #: (n, 2) uint32 per row: the shard's place in the set, the walker's index in it
+EVENT_COUNT_SUFFIX = "_events_count"       #: (n,) uint32 per row: a walker's records in the events stream ``<c>_events_*``
+_DERIVED = ("band_block", ROW_SOURCE)      # per-row columns the writer derives (with one ``<c>_events_count`` per stream)
+
+
+def _sha(x):
+    """sha256 of an array's bytes as stored, C order."""
+    import hashlib
+    return hashlib.sha256(memoryview(np.ascontiguousarray(x)).cast("B")).hexdigest()
+
+
+def _file_sha(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 24), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_json(path, obj):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(obj, fh, sort_keys=True); fh.flush(); os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _atomic_npz(path, **arrays):
+    tmp = f"{path}.tmp.npz"
+    with open(tmp, "wb") as fh:
+        np.savez(fh, **arrays); fh.flush(); os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _sub_of(sub):
+    """``sub`` as three powers of two (one int: that refinement on x and y, none on z)."""
+    s = (int(sub), int(sub), 1) if np.ndim(sub) == 0 else tuple(int(x) for x in sub)
+    if len(s) != 3 or any(x < 1 or x & (x - 1) for x in s):
+        raise ValueError(f"sub={sub!r}: three powers of two, the refinement of a voxel per axis")
+    return s
+
+
+def _morton(cells, bits):
+    """The Z-order key of integer cells ``(n, 3)``, axis ``a`` refined by ``2 ** bits[a]``: the bits interleaved from the
+    lowest, x before y before z at each level, an axis that has run out of bits skipped."""
+    key = np.zeros(len(cells), np.int64); at = 0
+    for b in range(max(bits)):
+        for a in range(3):
+            if b < bits[a]:
+                key |= ((cells[:, a].astype(np.int64) >> b) & 1) << at; at += 1
+    return key
+
+
+def wrapped_starts(r0, domain):
+    """The starts ``r0`` wrapped into the domain's box on its periodic axes (``domain``: a spec's ``box_min``, ``box_max``
+    and per-axis ``boundary``); the other axes as they are."""
+    r = np.array(r0, np.float64).reshape(-1, 3)
+    lo, hi = np.asarray(domain["box_min"], np.float64), np.asarray(domain["box_max"], np.float64)
+    for a, kind in enumerate(domain.get("boundary") or ()):
+        if kind == "periodic":
+            r[:, a] = lo[a] + np.mod(r[:, a] - lo[a], hi[a] - lo[a])
+    return r
+
+
+def start_cells(r0, domain, grid, sub):
+    """``(voxel, sub_key, clamped)`` of the starts ``r0``: ``voxel`` the flat index on ``grid`` of the start wrapped on the
+    domain's periodic axes (:func:`wrapped_starts`, then :meth:`Grid.bin`), ``-1`` for a start in no voxel; ``sub_key`` the
+    Z-order key (:func:`_morton`) of its cell on the ``sub`` refinement of its voxel; ``clamped`` the count of starts whose
+    fine cell rounds into a neighbouring voxel and is held at the voxel's edge (the voxel is :meth:`Grid.bin`'s, always)."""
+    s = np.asarray(_sub_of(sub), np.int64)
+    r = wrapped_starts(r0, domain)
+    ijk, inside = grid.bin(r)
+    vox = np.where(inside, np.ravel_multi_index(tuple(np.where(inside[:, None], ijk, 0).T), tuple(grid.shape)), -1)
+    u = (r - np.asarray(grid.corner_m, np.float64)) / np.asarray(grid.step_m, np.float64)
+    fine = np.floor(u * s).astype(np.int64)
+    held = np.clip(fine, ijk * s, ijk * s + s - 1)
+    clamped = int(np.sum(inside & (held != fine).any(axis=1)))
+    key = _morton(held - ijk * s, [int(x).bit_length() - 1 for x in s])
+    return vox.astype(np.int64), np.where(inside, key, 0), clamped
+
+
+class ShardSetPlan:
+    """Where every walker of a shard set goes, from the shards' cells alone (``add`` per shard in the set's order, then
+    ``close``). Two row orders over the same voxel ranges:
+
+    * the STAGE order (voxel, shard, index): each shard's rows of a voxel one contiguous run, written a shard at a time;
+    * the FINAL order (voxel, sub_key, shard, index): the layout's, reached from the stage order one voxel at a time.
+
+    ``stage_row`` / ``final_row`` ``(N,)`` are the rows of source walker ``first[s] + i``; ``final_source`` the source walker
+    of each final row; ``voxel_start`` ``(G + 1,)``; ``sub_start`` ``(G, S + 1)`` the rows of each sub-cell from its voxel's
+    first, ``S`` the sub-cells of a voxel."""
+
+    def __init__(self, n_voxels, n_sub):
+        self.G, self.S = int(n_voxels), int(n_sub)
+        self._vox, self._key, self.n = [], [], []
+
+    def add(self, voxel, sub_key, place=None):
+        voxel = np.asarray(voxel, np.int64)
+        if voxel.size and (voxel.min() < 0 or voxel.max() >= self.G):
+            raise ValueError(f"shard {len(self.n) if place is None else place}: {int(np.sum((voxel < 0) | (voxel >= self.G)))} "
+                             "walkers start in no voxel of the grid (the starts are wrapped on the domain's periodic axes)")
+        self._vox.append(voxel); self._key.append(np.asarray(sub_key, np.int64)); self.n.append(len(voxel))
+
+    def close(self):
+        vox, key = np.concatenate(self._vox), np.concatenate(self._key)
+        self.N = len(vox); self.first = np.r_[0, np.cumsum(self.n)].astype(np.int64)
+        stage_source = np.argsort(vox, kind="stable")                    # the source order is (shard, index): stable keeps it
+        self.final_source = np.argsort(vox * self.S + key, kind="stable")
+        self.stage_row = np.empty(self.N, np.int64); self.stage_row[stage_source] = np.arange(self.N)
+        self.final_row = np.empty(self.N, np.int64); self.final_row[self.final_source] = np.arange(self.N)
+        self.voxel_start = np.r_[0, np.cumsum(np.bincount(vox, minlength=self.G))].astype(np.int64)
+        cnt = np.bincount(vox * self.S + key, minlength=self.G * self.S).reshape(self.G, self.S)
+        self.sub_start = np.concatenate([np.zeros((self.G, 1), np.int64), np.cumsum(cnt, 1)], 1)
+        del self._vox, self._key
+        return self
+
+    def stage_to_final(self, v):
+        """``perm`` of voxel ``v``: final row ``a + j`` holds stage row ``a + perm[j]`` (``a`` the voxel's first row)."""
+        a, b = int(self.voxel_start[v]), int(self.voxel_start[v + 1])
+        return self.stage_row[self.final_source[a:b]] - a
+
+
+def part_cuts(voxel_start, rowbytes, cap_bytes):
+    """The voxel ranges ``[(v0, v1), ...]`` of a column's parts: consecutive voxels while the part stays within
+    ``cap_bytes`` (a voxel larger than the cap is a part of its own), so no voxel's rows lie in two files."""
+    G, cuts, v0 = len(voxel_start) - 1, [], 0
+    for v in range(1, G + 1):
+        if v == G or (voxel_start[v + 1] - voxel_start[v0]) * rowbytes > cap_bytes:
+            cuts.append((v0, v)); v0 = v
+    return cuts
+
+
+def _blank_safetensors(path, name, dtype, shape):
+    """A safetensors file of one tensor at its full length (its header padded to :data:`HEADER_PAD`, the data zero),
+    made only when no file of that length is there."""
+    nbytes = int(np.prod(shape, dtype=np.int64)) * np.dtype(dtype).itemsize
+    size = 8 + HEADER_PAD + nbytes
+    if os.path.exists(path) and os.path.getsize(path) == size:
+        return
+    h = json.dumps({name: {"dtype": ST_DTYPE[np.dtype(dtype).name], "shape": [int(x) for x in shape], "data_offsets": [0, nbytes]}}).encode()
+    if len(h) > HEADER_PAD:
+        raise ValueError(f"column {name!r}: its header is {len(h)} bytes, beyond the {HEADER_PAD} a part reserves")
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<Q", HEADER_PAD) + h + b" " * (HEADER_PAD - len(h))); fh.truncate(size)
+
+
+def _pwrite_all(fd, buf, off):
+    b = memoryview(buf).cast("B"); done = 0
+    while done < len(b):
+        done += os.pwrite(fd, b[done:], off + done)
+
+
+def _pread_all(fd, nbytes, off, what):
+    buf = bytearray(nbytes); mv = memoryview(buf); done = 0
+    while done < nbytes:
+        k = os.preadv(fd, [mv[done:]], off + done)
+        if k == 0:
+            raise IOError(f"{what}: short read at byte {off + done}")
+        done += k
+    return buf
+
+
+class PartedColumn:
+    """A per-row column in parts cut at voxel edges (:func:`part_cuts`), each a safetensors file of the rows it holds,
+    created at its full length and read and written by row position. ``pwrite(row, rows)`` / ``pread(row, n)`` of rows
+    within one voxel stay within one part; a write is idempotent, so a pass started again writes the same bytes."""
+
+    def __init__(self, out, name, dtype, row_shape, voxel_start, cap_bytes, create=False):
+        self.out, self.name, self.dtype, self.row_shape = out, name, np.dtype(dtype), tuple(int(x) for x in row_shape)
+        self.rowbytes = int(np.prod(self.row_shape, dtype=np.int64)) * self.dtype.itemsize
+        self.parts, self._fd = [], {}
+        for i, (v0, v1) in enumerate(part_cuts(voxel_start, self.rowbytes, cap_bytes)):
+            r0, r1 = int(voxel_start[v0]), int(voxel_start[v1])
+            self.parts.append({"file": f"columns/{name}.p{i:03d}.safetensors", "rows": [r0, r1], "data_offset": 8 + HEADER_PAD,
+                               "nbytes": (r1 - r0) * self.rowbytes})
+        self.starts = np.array([p["rows"][0] for p in self.parts], np.int64)
+        if create:
+            for p in self.parts:
+                _blank_safetensors(os.path.join(out, p["file"]), name, self.dtype, (p["rows"][1] - p["rows"][0], *self.row_shape))
+
+    def _at(self, row, n):
+        i = int(np.searchsorted(self.starts, row, side="right")) - 1
+        lo, hi = self.parts[i]["rows"]
+        if not (lo <= row and row + n <= hi):
+            raise ValueError(f"column {self.name}: rows [{row}, {row + n}) cross the part of rows [{lo}, {hi})")
+        if i not in self._fd:
+            self._fd[i] = os.open(os.path.join(self.out, self.parts[i]["file"]), os.O_RDWR)
+        return self._fd[i], 8 + HEADER_PAD + (int(row) - lo) * self.rowbytes
+
+    def pwrite(self, row, rows):
+        rows = np.ascontiguousarray(rows, self.dtype)
+        if rows.shape[1:] != self.row_shape:
+            raise ValueError(f"column {self.name}: rows of shape {rows.shape[1:]}, the column's {self.row_shape}")
+        fd, off = self._at(int(row), len(rows))
+        _pwrite_all(fd, rows, off)
+
+    def pread(self, row, n):
+        fd, off = self._at(int(row), int(n))
+        return np.frombuffer(_pread_all(fd, int(n) * self.rowbytes, off, self.name), self.dtype).reshape((int(n),) + self.row_shape)
+
+    def read_all(self):
+        return np.concatenate([self.pread(p["rows"][0], p["rows"][1] - p["rows"][0]) for p in self.parts]) if self.parts else \
+            np.zeros((0, *self.row_shape), self.dtype)
+
+    def fsync(self):
+        for fd in self._fd.values():
+            os.fsync(fd)
+
+    def close(self):
+        for fd in self._fd.values():
+            os.close(fd)
+        self._fd = {}
+
+    def manifest(self, n_rows):
+        return {"dtype": self.dtype.name, "shape": [int(n_rows), *self.row_shape], "per_row": True, "parts": self.parts}
+
+
+class FlatColumn:
+    """A column that is not per-row (an events stream's records, in the final row order) as one safetensors file of ``n``
+    items, created at its full length and written by item position."""
+
+    def __init__(self, out, name, dtype, n, row_shape=(), create=False):
+        self.out, self.name, self.dtype, self.n, self.row_shape = out, name, np.dtype(dtype), int(n), tuple(row_shape)
+        self.rowbytes = int(np.prod(self.row_shape, dtype=np.int64)) * self.dtype.itemsize
+        self.rel = f"columns/{name}.safetensors"; self.path = os.path.join(out, self.rel); self._fd = None
+        self.nbytes = self.n * self.rowbytes
+        if create:
+            _blank_safetensors(self.path, name, self.dtype, (self.n, *self.row_shape))
+
+    def _open(self):
+        if self._fd is None:
+            self._fd = os.open(self.path, os.O_RDWR)
+        return self._fd
+
+    def pwrite(self, at, items):
+        _pwrite_all(self._open(), np.ascontiguousarray(items, self.dtype), 8 + HEADER_PAD + int(at) * self.rowbytes)
+
+    def read_all(self):
+        return np.frombuffer(_pread_all(self._open(), self.nbytes, 8 + HEADER_PAD, self.name), self.dtype).reshape((self.n, *self.row_shape))
+
+    def fsync(self):
+        if self._fd is not None:
+            os.fsync(self._fd)
+
+    def close(self):
+        if self._fd is not None:
+            os.close(self._fd); self._fd = None
+
+    def manifest(self, **extra):
+        return {"dtype": self.dtype.name, "shape": [self.n, *self.row_shape], "per_row": False, **extra,
+                "parts": [{"file": self.rel, "rows": None, "data_offset": 8 + HEADER_PAD, "nbytes": self.nbytes}]}
+
+
+def _is_scale_table(k):
+    return k.endswith("_band_scale") or k.split("/")[-1] == "susc_path_scale"
+
+
+def _scale_slab(k, v):
+    """A shard's scale table with its block axis (a single-depth field scale ``(n_c3, M)`` gains one)."""
+    v = np.asarray(v)
+    return v[None] if (k.split("/")[-1] == "susc_path_scale" and v.ndim == 2) else v
+
+
+def _events_streams(names):
+    """``{stream: [record tensors]}`` of the events streams ``<c>_events_offsets`` among ``names``."""
+    out = {}
+    for k in names:
+        if k.endswith("_events_offsets"):
+            c = k[: -len("_events_offsets")]
+            out[c] = sorted(j for j in names if j.startswith(c + "_events_") and j != k)
+    return out
+
+
+def _channel_kinds(name, tensors, n, moved):
+    """Every tensor of a shard (``{name: (dtype, shape)}``, ``n`` walkers) as what the layout does with it: ``row`` (a
+    per-row column), ``scale`` (a scale table, one slab per shard), ``events`` (an events stream: offsets and records),
+    ``left`` (not moved: outside ``moved``). Refused by name: a moved tensor that is none of the three."""
+    import fnmatch
+    names = sorted(tensors)
+    take = (lambda k: True) if moved is None else (lambda k: any(fnmatch.fnmatchcase(k, p) for p in moved))
+    streams = {c: recs for c, recs in _events_streams(names).items() if take(c + "_events_offsets")}
+    in_stream = {f"{c}_events_offsets" for c in streams} | {r for recs in streams.values() for r in recs}
+    kinds = {}
+    for k in names:
+        dt, shape = tensors[k]
+        if not take(k) and k not in in_stream:
+            kinds[k] = "left"
+        elif k in in_stream:
+            kinds[k] = "events"
+        elif _is_scale_table(k):
+            kinds[k] = "scale"
+        elif list(shape[:1]) == [n]:
+            kinds[k] = "row"
+        else:
+            raise ValueError(f"shard {name}: tensor {k!r} {list(shape)} is neither walker-leading, a scale table nor an events "
+                             f"stream; name the channels to move (channels=) to leave it out")
+    for c, recs in streams.items():
+        if list(tensors[f"{c}_events_offsets"][1]) != [n + 1]:
+            raise ValueError(f"shard {name}: {c}_events_offsets is {tensors[f'{c}_events_offsets'][1]}, not ({n + 1},)")
+    return kinds, streams
+
+
+class _State:
+    """The shard set's state directory: one record per shard of each pass and per voxel of the reorder, each written whole
+    (atomically) after the work it records, so a pass started again skips what is recorded and redoes what is not."""
+
+    def __init__(self, root):
+        self.root = root
+        for d in ("pass1", "pass2", "pass3"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+
+    def path(self, *parts):
+        return os.path.join(self.root, *parts)
+
+
+def _pass1(state, place, path, grid, sub, moved):
+    """Shard ``place`` (file ``path``) read for the plan: its file's sha256, its identity, its tensors' kinds, dtypes and
+    shapes, the cell of every start, the events counts of every stream."""
+    rec_json = state.path("pass1", f"s{place:05d}.json")
+    if os.path.exists(rec_json):
+        return json.load(open(rec_json))
+    from dmipy_replay import read_rpk
+    sha = _file_sha(path)
+    pk = read_rpk(path)
+    n = int(pk.meta["walk_params"]["n_walkers"])
+    tensors = {k: (str(np.asarray(v).dtype), list(np.shape(v))) for k, v in pk.arrays.items()}
+    kinds, streams = _channel_kinds(os.path.basename(path), tensors, n, moved)
+    vox, key, clamped = start_cells(pk.r0, pk.meta["substrate"]["domain"], grid, sub)
+    ident = {k: v for k, v in shard_identity(pk).items() if k not in ("grid", "names")}
+    counts = {c: np.diff(np.asarray(pk.arrays[f"{c}_events_offsets"], np.int64)).astype(np.int64) for c in streams}
+    seed = pk.meta["walk_params"].get("seed")
+    rec = dict(place=place, file=os.path.basename(path), sha256=sha, bytes=os.path.getsize(path), n_walkers=n, id=pk.meta.get("id"),
+               seed=seed, identity=_canonical(ident), kinds=kinds, streams=streams,
+               tensors={k: [dt, shape[1:] if kinds[k] == "row" else shape] for k, (dt, shape) in tensors.items()},
+               clamped=clamped, fidelity={k: (pk.meta.get("fidelity") or {}).get(k) for k in ("err_max", "floor_max")})
+    _atomic_npz(state.path("pass1", f"s{place:05d}.npz"), voxel=vox, key=key, **{f"events/{c}": v for c, v in counts.items()})
+    _atomic_json(rec_json, rec)
+    del pk
+    return rec
+
+
+def _layout_of(recs, grid, sub, state):
+    """The plan and the column table of the set from pass 1's records: refused unless every shard is the first's walk
+    (identity), holds the first's tensors with the first's kinds, dtypes and row shapes, and starts in a voxel."""
+    r0 = recs[0]
+    for r in recs[1:]:
+        if r["identity"] != r0["identity"]:
+            a, b = json.loads(r0["identity"]), json.loads(r["identity"])
+            where = ", ".join(k for k in a if _canonical(a.get(k)) != _canonical(b.get(k))) or "identity"
+            raise ValueError(f"shard {r['place']} ({r['file']}) differs from shard 0 in {where}: the shards of one set are one walk's")
+        if r["kinds"] != r0["kinds"]:
+            diff = sorted(set(r["kinds"].items()) ^ set(r0["kinds"].items()))
+            raise ValueError(f"shard {r['place']} ({r['file']}) holds other tensors than shard 0: {diff[:4]}")
+        for k, kind in r0["kinds"].items():
+            if kind in ("row", "scale") and r["tensors"][k] != r0["tensors"][k]:
+                raise ValueError(f"shard {r['place']} ({r['file']}): tensor {k!r} is {r['tensors'][k]}, shard 0's {r0['tensors'][k]}")
+            if kind == "events" and r["tensors"][k][0] != r0["tensors"][k][0]:
+                raise ValueError(f"shard {r['place']} ({r['file']}): tensor {k!r} is {r['tensors'][k][0]}, shard 0's {r0['tensors'][k][0]}")
+    s = _sub_of(sub)
+    plan = ShardSetPlan(int(np.prod(grid.shape)), int(np.prod(s)))
+    counts = {c: [] for c in r0["streams"]}
+    for r in recs:
+        with np.load(state.path("pass1", f"s{r['place']:05d}.npz")) as z:
+            plan.add(z["voxel"], z["key"], place=r["place"])
+            for c in counts:
+                counts[c].append(z[f"events/{c}"])
+    plan.close()
+    events = {}
+    for c, parts in counts.items():
+        cnt = np.concatenate(parts).astype(np.int64)
+        events[c] = dict(counts=cnt, final_off=np.r_[0, np.cumsum(cnt[plan.final_source])].astype(np.int64))
+    spec = {"band_block": ("uint16", []), ROW_SOURCE: ("uint32", [2])}
+    spec.update({c + EVENT_COUNT_SUFFIX: ("uint32", []) for c in r0["streams"]})
+    for k, kind in sorted(r0["kinds"].items()):
+        if kind == "row":
+            if k in spec:
+                raise ValueError(f"shard 0: tensor {k!r} has the name of a column the layout derives")
+            spec[k] = tuple(r0["tensors"][k])
+    flat = {r: (r0["tensors"][r][0], r0["tensors"][r][1][1:]) for recs_ in r0["streams"].values() for r in recs_}
+    return plan, events, spec, flat
+
+
+def _open_columns(out_dir, voxel_start, n_events, spec, flat, cap_bytes, create=False):
+    """The layout's columns: the per-row ``spec`` in parts on ``voxel_start``, the events records ``flat`` of stream ``c``
+    as ``n_events[c]`` items each."""
+    cols = {k: PartedColumn(out_dir, k, dt, shape, voxel_start, cap_bytes, create=create) for k, (dt, shape) in spec.items()}
+    streams = {}
+    for c, recs in _stream_of(flat).items():
+        for r in recs:
+            streams[r] = FlatColumn(out_dir, r, flat[r][0], int(n_events[c]), flat[r][1], create=create)
+    return cols, streams
+
+
+def _stream_of(flat):
+    out = {}
+    for r in sorted(flat):
+        out.setdefault(r.rsplit("_events_", 1)[0], []).append(r)
+    return out
+
+
+def _shard_job(plan, events, s):
+    """What pass 2 needs of the plan for shard ``s`` alone (so a worker holds its shard's rows, not the set's): the STAGE
+    row of each of its walkers, and per events stream their counts and the FINAL place of each walker's first record."""
+    src = np.arange(plan.first[s], plan.first[s + 1])
+    return dict(rows=plan.stage_row[src],
+                events={c: (e["counts"][src], e["final_off"][plan.final_row[src]]) for c, e in events.items()})
+
+
+def _pass2(state, rec, path, job, cols, streams, scale_names):
+    """Shard ``rec['place']``'s tensors written into the layout at their STAGE rows (its events at their FINAL place),
+    bytes as stored (``job``: :func:`_shard_job`); refused when the file is not the one pass 1 read. Records the sha256 of
+    every kept tensor, the shard's scale slabs and its band and mode sums. Shards write disjoint bytes, so any number of
+    shards may run this at once (``jobs=``)."""
+    s = rec["place"]
+    done = state.path("pass2", f"s{s:05d}.json")
+    if os.path.exists(done):
+        return json.load(open(done))
+    from dmipy_replay import read_rpk
+    got = _file_sha(path)
+    if got != rec["sha256"]:
+        raise ValueError(f"shard {s} ({rec['file']}): its sha256 {got[:16]}... is not the {rec['sha256'][:16]}... pass 1 read; "
+                         "the set's shards changed while it was being written")
+    pk = read_rpk(path)
+    arrays = pk.arrays
+    rows = job["rows"]; n = len(rows)
+    order = np.argsort(rows, kind="stable"); rows_o = rows[order]
+    cut = np.flatnonzero(np.r_[True, np.diff(rows_o) != 1, True])            # the runs of consecutive rows: one per voxel
+    digests = {}
+
+    def put(name, arr):
+        data = np.ascontiguousarray(np.asarray(arr)[order])
+        for a, b in zip(cut[:-1], cut[1:]):
+            cols[name].pwrite(int(rows_o[a]), data[a:b])
+
+    put("band_block", np.full(n, s, np.uint16))
+    put(ROW_SOURCE, np.stack([np.full(n, s, np.uint32), np.arange(n, dtype=np.uint32)], 1))
+    for c, recs in rec["streams"].items():
+        off = np.asarray(arrays[f"{c}_events_offsets"], np.int64); cnt = np.diff(off)
+        want_cnt, first_at = job["events"][c]
+        if not np.array_equal(cnt, want_cnt):
+            raise ValueError(f"shard {s} ({rec['file']}): the counts of {c}_events_offsets are not pass 1's")
+        put(c + EVENT_COUNT_SUFFIX, cnt.astype(np.uint32))
+        digests[f"{c}_events_offsets"] = _sha(arrays[f"{c}_events_offsets"])
+        dest = np.repeat(first_at - off[:-1], cnt) + np.arange(int(off[-1]))
+        runs = np.flatnonzero(np.r_[True, np.diff(dest) != 1, True])
+        for r in recs:
+            a_ = np.asarray(arrays[r]); digests[r] = _sha(a_)
+            for a, b in zip(runs[:-1], runs[1:]):
+                streams[r].pwrite(int(dest[a]), a_[a:b])
+    slabs = {}
+    for k in scale_names:
+        slab = _scale_slab(k, arrays[k])
+        if slab.shape[0] != 1:
+            raise ValueError(f"shard {s} ({rec['file']}): {k} holds {slab.shape[0]} blocks; a shard of a set holds one")
+        slabs[k] = slab; digests[k] = _sha(arrays[k])
+    for k, kind in rec["kinds"].items():
+        if kind == "row":
+            put(k, arrays[k]); digests[k] = _sha(arrays[k])
+    sums = _variance_sums({k: v for k, v in arrays.items() if rec["kinds"][k] != "left"}, pk.meta)
+    _atomic_npz(state.path("pass2", f"s{s:05d}.npz"), **{"slab/" + k: v for k, v in slabs.items()},
+                **{k: v for k, v in sums.items() if v is not None})
+    for c in list(cols.values()) + list(streams.values()):
+        c.fsync()
+    out = dict(place=s, tensors=digests)
+    _atomic_json(done, out)
+    return out
+
+
+# pass 2 in worker processes: each opens the columns once (spawned, never forked: the parent may hold JAX's threads)
+_WORKER = {}
+
+
+def _pass2_init(state_root, out_dir, voxel_start, n_events, spec, flat, cap_bytes, scale_names):
+    cols, streams = _open_columns(out_dir, voxel_start, n_events, spec, flat, cap_bytes)
+    _WORKER.update(state=_State(state_root), cols=cols, streams=streams, scale_names=scale_names)
+
+
+def _pass2_task(rec, path, job):
+    w = _WORKER
+    try:
+        return _pass2(w["state"], rec, path, job, w["cols"], w["streams"], w["scale_names"])
+    finally:
+        for c in list(w["cols"].values()) + list(w["streams"].values()):
+            c.close()                                                  # fsynced by _pass2; a shard's fds released after it
+
+
+def _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, *, jobs, init):
+    """Pass 2 over every shard: in this process (``jobs=1``) or in ``jobs`` spawned workers, a shard per task, the
+    records then read back here. The bytes written and the records left are the same either way: each shard writes its
+    own rows, its own events places and its own records."""
+    todo = [r["place"] for r in recs if not os.path.exists(state.path("pass2", f"s{r['place']:05d}.json"))]
+    if jobs > 1 and len(todo) > 1:
+        import multiprocessing
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=min(jobs, len(todo)), mp_context=multiprocessing.get_context("spawn"),
+                                 initializer=_pass2_init, initargs=init) as ex:
+            for f in [ex.submit(_pass2_task, recs[i], shards[i], _shard_job(plan, events, i)) for i in todo]:
+                f.result()
+    return [_pass2(state, r, p, _shard_job(plan, events, r["place"]), cols, streams, scale_names) for r, p in zip(recs, shards)]
+
+
+#: The entry of the default fidelity's ``absent`` list: the per-voxel floor it does not write, and why.
+ABSENT_FLOOR_MEDIAN = {
+    "key": "per_voxel.floor_median",
+    "reason": "the default measures no voxel, and a voxel holds fewer walkers than a shard, so its floor is larger than "
+              "any shard's and a shard figure would understate it"}
+
+
+def _fidelity_of(recs, grid, n_v, stated):
+    """The layout's ``fidelity``: ``stated`` (the caller's statement over the union, recorded with ``source: "stated"``),
+    else the largest ``err_max`` / ``floor_max`` over the shards (``source: "largest_per_shard"``) with the per-voxel
+    block's ``grid`` and ``n_v``. The default measures no voxel, so it writes no ``per_voxel.floor_median`` and lists
+    it under ``absent`` with the reason (``ABSENT_FLOOR_MEDIAN``)."""
+    gm = json.loads(json.dumps(grid.to_meta()))
+    if stated is not None:
+        fid = json.loads(json.dumps(dict(stated)))
+        missing = [k for k in ("err_max", "floor_max") if fid.get(k) is None]
+        pv = fid.get("per_voxel")
+        if not isinstance(pv, dict) or pv.get("floor_median") is None:
+            missing.append("per_voxel.floor_median")
+        elif _canonical(pv.get("grid")) != _canonical(gm):
+            raise ValueError(f"fidelity=: per_voxel.grid {pv.get('grid')!r} is not the layout's grid {gm!r}")
+        if missing:
+            raise ValueError(f"fidelity=: the stated fidelity has no {', '.join(missing)}; it replaces the default whole")
+        if fid.get("source", "stated") != "stated":
+            raise ValueError(f"fidelity=: source {fid['source']!r}; a stated fidelity is recorded with source 'stated'")
+        fid["source"] = "stated"
+        return fid
+    fid = {}
+    for k in ("err_max", "floor_max"):
+        vals = [r["fidelity"].get(k) for r in recs]
+        if all(v is not None for v in vals):
+            fid[k] = float(max(vals))
+    fid["source"] = "largest_per_shard"
+    fid["per_voxel"] = dict(grid=gm, n_v=[int(x) for x in n_v])
+    fid["absent"] = [dict(ABSENT_FLOOR_MEDIAN)]
+    return fid
+
+
+def _variance_sums(arrays, meta):
+    """The sums over a shard's walkers of its squared position bands ``(K, 3)`` and field modes, from its moved tensors
+    ``arrays``, read a walker range at a time."""
+    from .compression import slice_walkers
+    from dmipy_replay.replay.compression import read_position_coeffs, walker_rows
+    from dmipy_replay.replay.field import has_susc_path
+    n = int(meta["walk_params"]["n_walkers"]); step = slice_walkers(arrays)
+    band_sq = path_sq = None
+    for a in range(0, n, step):
+        C2 = (read_position_coeffs(walker_rows(arrays, a, a + step), dtype=np.float64)[:, 2:, :] ** 2).sum(axis=0)
+        band_sq = C2 if band_sq is None else band_sq + C2
+    if has_susc_path(arrays):
+        from dmipy_replay.replay.field import susc_path_coeffs
+        pm = meta["compression"]["channels"]["susc_field_basis"]
+        for a in range(0, n, step):
+            x = (np.asarray(susc_path_coeffs(walker_rows(arrays, a, a + step), pm)[0], np.float64) ** 2).sum(axis=0)
+            path_sq = x if path_sq is None else path_sq + x
+    return dict(band_sq=band_sq, path_sq=path_sq)
+
+
+def _pass3(state, v, plan, cols):
+    """Voxel ``v``'s rows brought from the stage order to the final order, in place, through a journal: the reordered rows
+    of every column written whole and fsynced before any row is replaced, so a reorder stopped at any point is finished
+    from its journal."""
+    done = state.path("pass3", f"v{v:06d}.done")
+    if os.path.exists(done):
+        return
+    a, b = int(plan.voxel_start[v]), int(plan.voxel_start[v + 1])
+    perm = plan.stage_to_final(v)
+    if b > a and not np.array_equal(perm, np.arange(b - a)):
+        names = sorted(cols)
+        journal, ok = state.path("pass3", f"v{v:06d}.journal"), state.path("pass3", f"v{v:06d}.journal.ok")
+        if not os.path.exists(ok):                     # the rows are still in the stage order
+            with open(journal, "wb") as fh:
+                for k in names:
+                    fh.write(np.ascontiguousarray(cols[k].pread(a, b - a)[perm]).tobytes())
+                fh.flush(); os.fsync(fh.fileno())
+            _atomic_json(ok, dict(voxel=v, rows=[a, b], bytes=os.path.getsize(journal)))
+        with open(journal, "rb") as fh:                # the journal is whole: the rows replaced from it (again, if begun)
+            for k in names:
+                c = cols[k]
+                c.pwrite(a, np.frombuffer(fh.read((b - a) * c.rowbytes), c.dtype).reshape((b - a,) + c.row_shape))
+        for k in names:
+            cols[k].fsync()
+        _atomic_json(done, dict(voxel=v, rows=[a, b]))
+        os.remove(journal); os.remove(ok)
+        return
+    _atomic_json(done, dict(voxel=v, rows=[a, b]))
+
+
+def _save_table(out_dir, name, arr, columns, **extra):
+    from safetensors.numpy import save_file
+    rel = f"columns/{name}.safetensors"; f = os.path.join(out_dir, rel)
+    save_file({name: np.ascontiguousarray(arr)}, f + ".tmp"); os.replace(f + ".tmp", f)
+    with open(f, "rb") as fh:
+        hn = struct.unpack("<Q", fh.read(8))[0]
+    columns[name] = {"dtype": arr.dtype.name, "shape": list(arr.shape), "per_row": False, **extra,
+                     "parts": [{"file": rel, "rows": None, "data_offset": 8 + hn, "nbytes": int(arr.nbytes)}]}
+
+
+def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes=1e9, channels=None, state_dir=None,
+                          fidelity=None, jobs=1):
+    """The shard set ``shards`` (paths of ``.rpk`` packs of ONE walk, in the set's order: a shard's place is its position)
+    consolidated into one columnar layout under ``out_dir``. Returns ``(manifest, index)``.
+
+    **Rows.** Every walker of every shard is one row, sorted by the voxel of its start on ``grid`` (the start wrapped on the
+    domain's periodic axes, then :meth:`Grid.bin`; a start in no voxel is refused), then by the Z-order of its cell on the
+    ``sub`` refinement of that voxel (three powers of two, one per axis; :func:`start_cells`), then by (shard, index). The
+    per-row column :data:`ROW_SOURCE` ``(n, 2)`` uint32 is each row's (shard place, walker index), ``band_block`` its
+    shard's place (the row of the shard's slab in every scale table).
+
+    **Columns.** Every tensor of a shard whose name matches a pattern of ``channels`` (``fnmatch``; ``None``: every
+    tensor) is moved, by its structure alone: a walker-leading tensor becomes a per-row column, its rows' bytes as the
+    shard stores them; a scale table (``*_band_scale``, ``susc_path_scale``) a table of one slab per shard; an events
+    stream ``<c>_events_offsets`` (with its records ``<c>_events_*``) the per-row ``<c>_events_count`` and its records in
+    the final row order. A tensor outside ``channels`` is left out and listed (``columnar.left_out``); a moved tensor of
+    no such structure is refused by name. Nothing is decoded or requantised.
+
+    **Parts.** A per-row column is cut into parts at voxel edges, each within ``cap_bytes`` unless one voxel is larger
+    (:func:`part_cuts`): no voxel's rows lie in two files.
+
+    **Custody.** The manifest lists every shard (place, file, sha256, bytes, walkers, id, seed) with the sha256 of every
+    tensor of it the layout keeps, the bytes as stored; :func:`verify_shard_set` recomputes them from the layout alone.
+
+    **Resumable.** The work is recorded under ``state_dir`` (default ``<out_dir>/state``): per shard (pass 1: the starts'
+    cells, the events counts and the file's sha256; pass 2: the shard's rows written in the stage order, its digests) and
+    per voxel (pass 3: the stage order to the final order through a journal). A call on the same arguments after a stop at
+    any point skips what is recorded and leaves the layout byte for byte as an uninterrupted call does; a shard whose file
+    changed after pass 1 read it is refused by name, as are other arguments than the state was begun with.
+
+    **Fidelity.** The manifest's ``fidelity`` is the largest ``err_max`` / ``floor_max`` over the shards (``source:
+    "largest_per_shard"``; no ``per_voxel.floor_median``, listed under ``fidelity.absent`` with its reason: the default
+    measures no voxel), unless ``fidelity=`` states one for the union (a mapping with ``err_max``, ``floor_max`` and ``per_voxel``
+    holding ``floor_median`` and the layout's ``grid``), which replaces it whole and is recorded with ``source:
+    "stated"``.
+
+    **Jobs.** ``jobs`` > 1 runs pass 2 in that many spawned worker processes, a shard per task; the layout is byte for
+    byte the ``jobs=1`` one (each shard writes its own rows and records)."""
+    from dmipy_replay import read_rpk
+    shards = [os.fspath(p) for p in shards]
+    if not shards:
+        raise ValueError("an empty shard set")
+    s3 = _sub_of(sub)
+    moved = None if channels is None else [str(c) for c in channels]
+    jobs = int(jobs)
+    if jobs < 1:
+        raise ValueError(f"jobs={jobs}: at least one")
+    if fidelity is not None:
+        _fidelity_of((), grid, (), fidelity)                          # a stated fidelity refused before any work, not after
+    state = _State(state_dir or os.path.join(out_dir, "state"))
+    os.makedirs(os.path.join(out_dir, "columns"), exist_ok=True)
+    args = dict(files=[os.path.basename(p) for p in shards], grid=grid.to_meta(), sub=list(s3), cap_bytes=float(cap_bytes), channels=moved, id=id,
+                fidelity=None if fidelity is None else json.loads(json.dumps(dict(fidelity))))
+    a_path = state.path("arguments.json")
+    if os.path.exists(a_path):
+        before = json.load(open(a_path))
+        if _canonical(before) != _canonical(json.loads(json.dumps(args))):
+            diff = sorted(k for k in args if _canonical(before.get(k)) != _canonical(json.loads(json.dumps(args[k]))))
+            raise ValueError(f"the state under {state.root} was begun with other {', '.join(diff)}; a set is resumed on its own arguments")
+    else:
+        _atomic_json(a_path, args)
+    # pass 1: per shard, the cells of its starts
+    recs = [_pass1(state, i, p, grid, s3, moved) for i, p in enumerate(shards)]
+    log.info("shard set: pass 1 of %d shards", len(recs))
+    plan, events, spec, flat = _layout_of(recs, grid, s3, state)
+    n_events = {c: int(e["final_off"][-1]) for c, e in events.items()}
+    cols, streams = _open_columns(out_dir, plan.voxel_start, n_events, spec, flat, cap_bytes, create=True)
+    scale_names = sorted(k for k, kind in recs[0]["kinds"].items() if kind == "scale")
+    try:
+        # pass 2: per shard, its rows at their stage place (pass 3 begins only once every shard is recorded)
+        init = (state.root, out_dir, plan.voxel_start, n_events, spec, flat, cap_bytes, scale_names)
+        p2 = _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, jobs=jobs, init=init)
+        log.info("shard set: pass 2, %d rows", plan.N)
+        # pass 3: per voxel, the stage order to the final order
+        for v in range(plan.G):
+            _pass3(state, v, plan, cols)
+        log.info("shard set: pass 3, %d voxels", plan.G)
+        columns = {k: c.manifest(plan.N) for k, c in cols.items()}
+        for r, c in streams.items():
+            stream = r.rsplit("_events_", 1)[0]
+            columns[r] = c.manifest(count=stream + EVENT_COUNT_SUFFIX, offsets_dtype=recs[0]["tensors"][stream + "_events_offsets"][0])
+    finally:
+        for c in list(cols.values()) + list(streams.values()):
+            c.close()
+    # the tables, the sums
+    band_sq = path_sq = None
+    slabs = {k: [] for k in scale_names}
+    for r in recs:
+        with np.load(state.path("pass2", f"s{r['place']:05d}.npz")) as z:
+            for k in slabs:
+                slabs[k].append(z["slab/" + k])
+            if "band_sq" in z.files:
+                band_sq = z["band_sq"] if band_sq is None else band_sq + z["band_sq"]
+            if "path_sq" in z.files:
+                path_sq = z["path_sq"] if path_sq is None else path_sq + z["path_sq"]
+    for k, v in slabs.items():                 # slab_axis: the shard's table gained the block axis (a single-depth field scale)
+        _save_table(out_dir, k, np.concatenate(v), columns, slab_axis=len(recs[0]["tensors"][k][1]) < v[0].ndim)
+    # the meta: the first shard's, the set's walkers, seeds and fidelity bound
+    meta = json.loads(json.dumps(read_rpk(shards[0]).meta))
+    N = int(plan.N)
+    meta["id"] = id
+    meta["walk_params"] = dict(meta["walk_params"], n_walkers=N, seed=[r["seed"] for r in recs])
+    fid = _fidelity_of(recs, grid, np.diff(plan.voxel_start), fidelity)
+    meta["fidelity"] = fid
+    meta.setdefault("compression", {})["precision_tiers"] = dict(walkers_shuffled=False)
+    K = int(meta["compression"]["K"])
+    pm = (meta["compression"].get("channels") or {}).get("susc_field_basis")
+    band_groups = list(band_groups_of(K, meta["compression"].get("container") or []))
+    path_groups = list(path_groups_of(int(pm["K"]), pm.get("container"))) if pm else []
+    order = ["voxel", "sub-cell (Z-order of the sub refinement of the voxel)", "shard", "index in shard"]
+    meta["columnar"] = {"format": SHARD_SET_FORMAT, "band_groups": band_groups, "path_groups": path_groups, "sorted_by": order,
+                        "sub": list(s3), "sub_cells_clamped": int(sum(r["clamped"] for r in recs)), "part_cap_bytes": float(cap_bytes),
+                        "band_variance": None if band_sq is None else (band_sq / max(N, 1)).T.tolist(),
+                        "path_mode_variance": None if path_sq is None else (path_sq / max(N, 1)).tolist(),
+                        "left_out": sorted(k for k, kind in recs[0]["kinds"].items() if kind == "left")}
+    shard_rows = [dict(place=r["place"], file=r["file"], sha256=r["sha256"], bytes=r["bytes"], n_walkers=r["n_walkers"], id=r["id"],
+                       seed=r["seed"], tensors=p["tensors"]) for r, p in zip(recs, p2)]
+    manifest = {"format": SHARD_SET_FORMAT, "meta": meta, "columns": columns, "shards": shard_rows}
+    rows = []
+    for v in range(plan.G):
+        a = int(plan.voxel_start[v])
+        r = {"ijk": [int(x) for x in np.unravel_index(v, tuple(grid.shape))], "start": a, "end": int(plan.voxel_start[v + 1]),
+             "sub": [a + int(x) for x in plan.sub_start[v]]}
+        if events:
+            r["events"] = {c: [int(e["final_off"][x]) for x in r["sub"]] for c, e in events.items()}
+        rows.append(r)
+    index = {"format": SHARD_SET_FORMAT, "grid": grid.to_meta(), "n_rows": N, "sub": list(s3), "band_groups": band_groups,
+             "path_groups": path_groups, "rows": rows}
+    _atomic_json(os.path.join(out_dir, "index.json"), index)
+    _atomic_json(os.path.join(out_dir, "manifest.json"), manifest)
+    log.info("shard set: %d rows of %d shards, %d columns, %d parts", N, len(recs), len(columns), sum(len(c["parts"]) for c in columns.values()))
+    return json.load(open(os.path.join(out_dir, "manifest.json"))), json.load(open(os.path.join(out_dir, "index.json")))
+
+
+def _read_column(out_dir, col):
+    """A column of a layout read whole from its parts (each part's header held to the column's dtype and shape)."""
+    out = []
+    for p in col["parts"]:
+        with open(os.path.join(out_dir, p["file"]), "rb") as fh:
+            fh.seek(p["data_offset"]); buf = fh.read(p["nbytes"])
+        if len(buf) != p["nbytes"]:
+            raise ValueError(f"part {p['file']}: {len(buf)} bytes, the manifest's {p['nbytes']}")
+        out.append(np.frombuffer(buf, np.dtype(col["dtype"])))
+    return np.concatenate(out).reshape(col["shape"]) if out else np.zeros(col["shape"], np.dtype(col["dtype"]))
+
+
+def verify_shard_set(out_dir):
+    """The layout under ``out_dir`` held to its manifest's custody: from the layout alone, :data:`ROW_SOURCE` is a
+    permutation of every (shard, index) the manifest lists and every shard's rows of each column -- gathered through it in
+    the shard's index order, its events streams rebuilt from the counts and records, its scale slabs -- hash to the sha256
+    the manifest states for that shard's tensor. Refused by name (the column and the shard place) on the first mismatch;
+    returns ``{"rows", "shards", "tensors"}`` checked."""
+    man = json.load(open(os.path.join(out_dir, "manifest.json")))
+    if man.get("format") != SHARD_SET_FORMAT:
+        raise ValueError(f"{out_dir}: format {man.get('format')!r}, not {SHARD_SET_FORMAT!r}")
+    cols, shards = man["columns"], man["shards"]
+    first = np.r_[0, np.cumsum([s["n_walkers"] for s in shards])].astype(np.int64)
+    rs = _read_column(out_dir, cols[ROW_SOURCE]).astype(np.int64)
+    if len(rs) != first[-1] or (rs[:, 0] >= len(shards)).any() or (rs[:, 1] >= np.asarray([s["n_walkers"] for s in shards])[np.minimum(rs[:, 0], len(shards) - 1)]).any():
+        raise ValueError(f"{ROW_SOURCE}: names rows outside the manifest's shards")
+    src = first[rs[:, 0]] + rs[:, 1]
+    if not np.array_equal(np.sort(src), np.arange(first[-1])):
+        raise ValueError(f"{ROW_SOURCE}: a walker is held twice or not at all")
+    row_of = np.empty(len(src), np.int64); row_of[src] = np.arange(len(src))
+    bb = _read_column(out_dir, cols["band_block"])
+    if not np.array_equal(bb.astype(np.int64), rs[:, 0]):
+        raise ValueError("band_block: not each row's shard place")
+    checked = 0
+
+    def hold(name, place, x):
+        nonlocal checked
+        want = shards[place]["tensors"].get(name)
+        if want is None:
+            raise ValueError(f"column {name}: shard {place} ({shards[place]['file']}) states no digest of it")
+        if _sha(x) != want:
+            raise ValueError(f"column {name}: the rows of shard {place} ({shards[place]['file']}) are not the shard's tensor (sha256)")
+        checked += 1
+
+    counts = {k[: -len(EVENT_COUNT_SUFFIX)]: _read_column(out_dir, c).astype(np.int64) for k, c in cols.items()
+              if c.get("per_row") and k.endswith(EVENT_COUNT_SUFFIX)}
+    for k, c in cols.items():
+        if k in _DERIVED or k.endswith(EVENT_COUNT_SUFFIX):
+            continue
+        if c.get("per_row"):
+            data = _read_column(out_dir, c)
+            for p in range(len(shards)):
+                hold(k, p, data[row_of[first[p]:first[p + 1]]])
+        elif "count" not in c:                                                  # a scale table: one slab per shard
+            data = _read_column(out_dir, c)
+            for p in range(len(shards)):
+                hold(k, p, data[p] if c.get("slab_axis") else data[p:p + 1])
+    for c_name, cnt in counts.items():
+        off_final = np.r_[0, np.cumsum(cnt)]
+        of = {k: c for k, c in cols.items() if c.get("count") == c_name + EVENT_COUNT_SUFFIX}
+        recs = {k: _read_column(out_dir, c) for k, c in of.items()}
+        off_dtype = np.dtype(next(iter(of.values()))["offsets_dtype"]) if of else np.dtype(np.int64)
+        for p in range(len(shards)):
+            rows = row_of[first[p]:first[p + 1]]
+            cs = cnt[rows]; o = np.r_[0, np.cumsum(cs)].astype(off_dtype)
+            hold(f"{c_name}_events_offsets", p, o)
+            idx = np.repeat(off_final[rows] - o[:-1], cs) + np.arange(int(o[-1]))
+            for k, data in recs.items():
+                hold(k, p, data[idx])
+    return dict(rows=int(first[-1]), shards=len(shards), tensors=checked)
 
 
 def main():
