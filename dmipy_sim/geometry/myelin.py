@@ -12,7 +12,7 @@ import numpy as np
 from ._boundary import (vdot, keep_side_radial, specular, off_wall, ray_sphere_t, transmit_probability, trial_granted,
                         BounceLoop, TrialLog, wall_push, bounce_budget)
 
-from .base import Geometry, LengthScales, acquisition_rotation, placement_seed
+from .base import Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
 from ..compartments import Compartments, Pool
 
 _TINY = 1e-30
@@ -91,8 +91,13 @@ def _pin_seeds(xy, centers, L, R_in, R_out, pool, nudge):
 
     A seeder accepts a point by a float64 test and casts it to float32; a draw within half a float32 ulp of a wall
     can round onto or past it, where the first step reads it as the neighbouring pool for good. ``centers``,
-    ``R_in``, ``R_out`` and ``pool`` are per point; ``L`` is the periodic cell edge (``None`` when there is none)."""
+    ``R_in``, ``R_out`` and ``pool`` are per point; ``L`` is the periodic cell edge (``None`` when there is none).
+
+    The points are padded to :func:`~dmipy_sim.geometry.base.seed_rows` rows (pool ``-1``: no wall pins them), so
+    every call of a placement runs the same shapes and its eager primitives compile once."""
     f32 = jnp.float32
+    n = len(xy)
+    rows = seed_rows(n)
 
     def _one(p, c, ri, ro, pl):
         q = p - c
@@ -100,8 +105,10 @@ def _pin_seeds(xy, centers, L, R_in, R_out, pool, nudge):
             q = q - f32(L) * jnp.floor(q / f32(L) + f32(0.5))
         return pin_to_pool(p, q, ri, ro, pl, f32(nudge))
 
-    return np.asarray(jax.vmap(_one)(jnp.asarray(xy, f32), jnp.asarray(centers, f32), jnp.asarray(R_in, f32),
-                                     jnp.asarray(R_out, f32), jnp.asarray(pool, jnp.int32)))
+    out = jax.vmap(_one)(jnp.asarray(pad_rows(xy, rows, 0), f32), jnp.asarray(pad_rows(centers, rows, 0), f32),
+                         jnp.asarray(pad_rows(R_in, rows, 1), f32), jnp.asarray(pad_rows(R_out, rows, 1), f32),
+                         jnp.asarray(pad_rows(pool, rows, -1), jnp.int32))
+    return np.asarray(out)[:n]
 
 
 #: The byte cap of a wall-search grid's cell table (int32 entries): a layout priced above it is not built.
