@@ -3,6 +3,10 @@
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 the project follows [Semantic Versioning](https://semver.org/).
 
+## [3.0.1] - 2026-12-05
+
+A dependency release, no code change. dmipy-sim 3.0.0 accepted only dmipy-replay below 0.3, so it could not be installed beside dmipy-replay 0.3.0, the current reader. 3.0.1 accepts `dmipy-replay>=0.2,<0.4` (the `torch` extra likewise); the engine is byte for byte the 3.0.0 release.
+
 ## [3.0.0] - 2026-11-02
 
 dmipy-sim is the Monte-Carlo replay engine of the dmipy ecosystem. It walks a declared tissue substrate once and keeps
