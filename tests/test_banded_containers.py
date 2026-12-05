@@ -7,6 +7,7 @@ coefficient-space replay of #242 and the dense oracles read either container ali
 """
 from __future__ import annotations
 
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import dmipy_replay.replay.compression as _r_compression
 import dmipy_replay.replay.field as _r_field
@@ -94,7 +95,7 @@ def test_a_pack_in_the_integer_containers_replays_every_knob_like_the_float_one(
     for kw in (dict(), dict(tissue=Tissue(T2={"extra": 0.08, "intra": 0.03}, T1={"extra": 1.0, "intra": 1.2})), dict(tissue=Tissue(rho2=1e-5, D=D0))):
         np.testing.assert_allclose(b.replay(seq, **kw), f.replay(seq, **kw), rtol=2e-3)
     from dmipy_replay import read_rpk
-    back = read_rpk(str(tmp / "bands.rpk"))
+    back = read_rpk(str(tmp / "bands.rpk"), **OPT_IN)
     np.testing.assert_allclose(back.replay(seq), b.replay(seq), rtol=1e-12)
     assert back.arrays["pos_x_b1"].dtype == np.int8
     m = merge_packs([b, back], id="t/merged")                                              # two blocks, each with its scales
@@ -163,7 +164,7 @@ def test_a_pack_with_a_five_bit_range_reads_back_and_replays(tmp_path):
     cont = p.meta["compression"]["container"]
     assert any(r["bits"] == 5 for r in cont) and any(k.endswith("u5") for k in p.arrays)
     from dmipy_sim.replay.bank import read_rpk
-    back = read_rpk(str(tmp_path / "p.rpk"))
+    back = read_rpk(str(tmp_path / "p.rpk"), **OPT_IN)
     np.testing.assert_array_equal(_r_compression.read_position_coeffs(back.arrays), _r_compression.read_position_coeffs(p.arrays))
     seq = _seqmod.pgse([[1, 0, 0], [0, 0, 1]], 2e-3, 6e-3, bvalues=[1e9, 1e9], TE=9.5e-3, n_t=4 * p.n_t + 1, slew_rate=np.inf)
     np.testing.assert_allclose(back.replay(seq), f.replay(seq), rtol=5e-3)
@@ -190,7 +191,7 @@ def test_the_contact_channel_takes_a_curve_and_replays(tmp_path):
     cont = p.meta["compression"]["channels"]["boundary_local_time"]["container"]
     assert cont == c and any(k.startswith("blt_b") and "u" in k for k in p.arrays)
     from dmipy_sim.replay.bank import read_rpk
-    back = read_rpk(str(tmp_path / "c.rpk"))
+    back = read_rpk(str(tmp_path / "c.rpk"), **OPT_IN)
     np.testing.assert_array_equal(_r_compression.bridge_bands(back.arrays, cont and p.meta["compression"]["channels"]["boundary_local_time"]),
                                   _r_compression.bridge_bands(p.arrays, p.meta["compression"]["channels"]["boundary_local_time"]))
     seq = _seqmod.pgse([[1, 0, 0]], 2e-3, 6e-3, bvalues=[1e9], TE=9.5e-3, n_t=4 * p.n_t + 1, slew_rate=np.inf)
@@ -235,7 +236,7 @@ def test_a_pack_with_a_field_stores_the_path_channel_in_a_container_and_replays(
     assert pm["container"] == cont and "susc_path_dct" not in pk.arrays and "susc_path_dct_b1u6" in pk.arrays
     assert np.isfinite(pk.meta["fidelity"]["terms"]["field_read"])
     from dmipy_sim.replay.bank import read_rpk
-    back = read_rpk(str(tmp_path / "pc.rpk"))
+    back = read_rpk(str(tmp_path / "pc.rpk"), **OPT_IN)
     seq = dr.gre(4e-4, gradient_directions=[[1, 0, 0]], bvalues=[0.0], delta=1e-4, Delta=2e-4, n_t=pk.n_t, slew_rate=np.inf)
     seq_x, R = field_along(seq, (1, 0, 0))
     ten = Tissue(chi_iso=-0.1e-6, chi_aniso=-0.1e-6)
@@ -360,7 +361,7 @@ def test_the_default_field_container_is_derived_and_the_quantisation_term_carrie
     assert f["err_quantisation"] >= f["err_quantisation_field"] > 0.0 and f["err_quantisation"] > f0["err_quantisation"]
     # the Bloch route certifies the stored container within its floor
     assert f["err_susc_bloch"] <= f["floor_susc_bloch"]
-    back = read_rpk(str(tmp_path / "pd.rpk"))
+    back = read_rpk(str(tmp_path / "pd.rpk"), **OPT_IN)
     np.testing.assert_array_equal(back.arrays["susc_path_scale"], pk.arrays["susc_path_scale"])
 
 

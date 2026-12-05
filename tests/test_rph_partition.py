@@ -1,6 +1,7 @@
 """``Phantom.partition``: one walk cut into voxels by where each walker started (RPH.md partition addressing,
 dmipy-sim#76, #186). Membership is derived from the stored ``r0``, fractions are emergent from the weights, the
 grid is free, and the anatomy rotates as a block."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import dmipy_replay.replay.so3 as _r_so3
 import numpy as np
@@ -69,10 +70,10 @@ def _rows(ph, vol):
 
 # ------------------------------------------------------------------ membership
 def test_membership_is_derived_from_r0_and_independent_of_K(pack_paths):
-    p2, p6 = read_rpk(pack_paths[2]), read_rpk(pack_paths[8])
+    p2, p6 = read_rpk(pack_paths[2], **OPT_IN), read_rpk(pack_paths[8], **OPT_IN)
     grid = _grid(p2)
-    a = Phantom.partition(PackSubstrate(p2, m0=1.0), grid)
-    b = Phantom.partition(PackSubstrate(p6, m0=1.0), grid)
+    a = Phantom.partition(PackSubstrate(p2, m0=1.0, **OPT_IN), grid)
+    b = Phantom.partition(PackSubstrate(p6, m0=1.0, **OPT_IN), grid)
     assert isinstance(a, PartitionPhantom) and a.mode == "rigid"
     ijk_a, in_a = a.membership(a.packs[0].name); ijk_b, in_b = b.membership(b.packs[0].name)
     np.testing.assert_array_equal(ijk_a, ijk_b); assert in_a.all() and in_b.all()      # the bit, at any K
@@ -83,15 +84,15 @@ def test_membership_is_derived_from_r0_and_independent_of_K(pack_paths):
 
 
 def test_a_voxel_without_walkers_is_absent_or_is_the_outside_substrate(pack_paths):
-    pk = read_rpk(pack_paths[8])
+    pk = read_rpk(pack_paths[8], **OPT_IN)
     big = Grid.covering(pk.r0, voxel_size_m=(2.5e-6, 2.5e-6, float(np.ptp(pk.r0[:, 2])) + 1e-6), margin_voxels=1)
-    bare = Phantom.partition(PackSubstrate(pk, m0=0.7), big)
+    bare = Phantom.partition(PackSubstrate(pk, m0=0.7, **OPT_IN), big)
     assert bare.n_voxels < big.n_voxels                                              # the margin is not in the phantom
     assert np.isnan(bare.replay(_acq(pk, [[1, 0, 0]], [1e9]))[0, 0, 0, 0])
     with pytest.raises(ValueError, match="outside="):                                # a declared slot alone cannot fill a voxel
-        Phantom.partition(PackSubstrate(pk, m0=0.7), big, declared={Inert(name="myelin"): np.full(big.shape, 0.3)}).fraction("myelin")
+        Phantom.partition(PackSubstrate(pk, m0=0.7, **OPT_IN), big, declared={Inert(name="myelin"): np.full(big.shape, 0.3)}).fraction("myelin")
     csf = FreeWater(m0=1.0, tissue=Tissue(D=3e-9))
-    ph = Phantom.partition(PackSubstrate(pk, m0=0.7), big, outside=csf)
+    ph = Phantom.partition(PackSubstrate(pk, m0=0.7, **OPT_IN), big, outside=csf)
     f_csf, f_pk = ph.fraction(csf.name), ph.fraction(ph.packs[0].name)
     assert ph.n_voxels == big.n_voxels and f_csf[0, 0, 0] == 1.0 and f_pk[0, 0, 0] == 0.0
     np.testing.assert_allclose(f_csf + f_pk, 1.0)
@@ -102,10 +103,10 @@ def test_a_voxel_without_walkers_is_absent_or_is_the_outside_substrate(pack_path
 
 # ------------------------------------------------------------------ fractions
 def test_fractions_are_emergent_from_the_weights_and_declared_only_where_nothing_weighs_them(pack_paths):
-    intra, extra = read_rpk(pack_paths["intra"]), read_rpk(pack_paths["extra"])
+    intra, extra = read_rpk(pack_paths["intra"], **OPT_IN), read_rpk(pack_paths["extra"], **OPT_IN)
     comp = pack_paths["comp"]
     grid = _grid(intra)
-    wm_in, wm_ex = PackSubstrate(intra, m0=1.0, name="intra"), PackSubstrate(extra, m0=1.0, name="extra")
+    wm_in, wm_ex = PackSubstrate(intra, m0=1.0, name="intra", **OPT_IN), PackSubstrate(extra, m0=1.0, name="extra", **OPT_IN)
     ph = Phantom.partition([wm_in, wm_ex], grid)
     f_in, f_ex = ph.fraction(wm_in.name), ph.fraction(wm_ex.name)
     np.testing.assert_allclose(_rows(ph, f_in + f_ex), 1.0)
@@ -125,11 +126,11 @@ def test_fractions_are_emergent_from_the_weights_and_declared_only_where_nothing
 
 # ------------------------------------------------------------------ the free grid
 def test_regrid_is_an_exact_rebin(pack_paths):
-    pk = read_rpk(pack_paths[8])
+    pk = read_rpk(pack_paths[8], **OPT_IN)
     fine = _grid(pk, 2.5e-6)
-    ph = Phantom.partition(PackSubstrate(pk, m0=1.0), fine)
+    ph = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), fine)
     coarse = ph.regrid(voxel_size_m=(5e-6, 5e-6, fine.voxel_size_m[2]))
-    direct = Phantom.partition(PackSubstrate(pk, m0=1.0), coarse.grid)
+    direct = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), coarse.grid)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [1e9, 2e9])
     Sc, Sd = coarse.replay(seq, complex_signal=True), direct.replay(seq, complex_signal=True)
     np.testing.assert_array_equal(coarse.voxel_index, direct.voxel_index)
@@ -146,15 +147,15 @@ def test_regrid_is_an_exact_rebin(pack_paths):
 
 
 def test_the_scanner_decides_the_voxels_when_the_partition_declares_no_grid(pack_paths):
-    pk = read_rpk(pack_paths[8])
-    free = Phantom.partition(PackSubstrate(pk, m0=1.0), outside=Inert())
+    pk = read_rpk(pack_paths[8], **OPT_IN)
+    free = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), outside=Inert())
     seq = _acq(pk, [[1, 0, 0]], [1e9])
     with pytest.raises(ValueError, match="Prescription"):
         free.replay(seq)
     grid = _grid(pk)
     p = Prescription(isocenter_m=grid.isocenter_m, voxel_size_m=grid.voxel_size_m, matrix=grid.shape, origin_m=grid.origin_m)
     S = free.replay(seq.with_prescription(p))
-    bound = Phantom.partition(PackSubstrate(pk, m0=1.0), Grid.from_prescription(p), outside=Inert())
+    bound = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), Grid.from_prescription(p), outside=Inert())
     np.testing.assert_allclose(np.nan_to_num(S), np.nan_to_num(bound.replay(seq)))
     assert Grid.from_prescription(p).attach == "lab"
 
@@ -162,10 +163,10 @@ def test_the_scanner_decides_the_voxels_when_the_partition_declares_no_grid(pack
 # ------------------------------------------------------------------ the pose
 def test_a_pose_on_a_tissue_attached_grid_is_the_rotated_acquisition_with_membership_unchanged(pack_paths):
     from dmipy_replay.replay import so3
-    pk = read_rpk(pack_paths[8])
+    pk = read_rpk(pack_paths[8], **OPT_IN)
     grid = _grid(pk, attach="substrate")
     R = _r_so3.rotation_of((0.3, 0.5, 0.81))
-    ph = Phantom.partition(PackSubstrate(pk, m0=1.0), grid)
+    ph = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), grid)
     posed = ph.with_pose(Pose(R))
     np.testing.assert_array_equal(posed.voxel_index, ph.voxel_index)
     np.testing.assert_array_equal(posed.membership(posed.packs[0].name)[0], ph.membership(ph.packs[0].name)[0])
@@ -178,23 +179,23 @@ def test_a_pose_on_a_tissue_attached_grid_is_the_rotated_acquisition_with_member
 
 def test_a_pose_on_a_bore_attached_grid_rebins_the_walkers(pack_paths):
     from dmipy_replay.replay import so3
-    pk = read_rpk(pack_paths[8])
+    pk = read_rpk(pack_paths[8], **OPT_IN)
     R = _r_so3.rotation_of((0.0, 1.0, 0.0))                                # tip the cylinder axis into the plane
     lab = Grid.covering(pk.r0 @ R.T, voxel_size_m=(2.5e-6, 2.5e-6, 2.5e-6), attach="lab", margin_voxels=1)
-    ph = Phantom.partition(PackSubstrate(pk, m0=1.0), lab, outside=Inert()).with_pose(Pose(R))
+    ph = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), lab, outside=Inert()).with_pose(Pose(R))
     ijk, inside = ph.membership(ph.packs[0].name)
     ref, ref_in = lab.bin(pk.r0 @ R.T)
     np.testing.assert_array_equal(ijk, ref); assert inside.all()
-    same_grid_unposed = Phantom.partition(PackSubstrate(pk, m0=1.0), lab, outside=Inert())
+    same_grid_unposed = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), lab, outside=Inert())
     assert not np.array_equal(ph.walkers_per_voxel(ph.packs[0].name), same_grid_unposed.walkers_per_voxel(same_grid_unposed.packs[0].name))
     np.testing.assert_allclose(_rows(ph, ph.fraction(ph.packs[0].name) + ph.fraction(ph.outside.name)), 1.0)
 
 
 # ------------------------------------------------------------------ maps per walker
 def test_transmit_on_a_partition_is_the_per_walker_scale(pack_paths):
-    pk = read_rpk(pack_paths[8])
+    pk = read_rpk(pack_paths[8], **OPT_IN)
     grid = _grid(pk)
-    ph = Phantom.partition(PackSubstrate(pk, m0=0.8), grid)
+    ph = Phantom.partition(PackSubstrate(pk, m0=0.8, **OPT_IN), grid)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [1e9, 1e9], rf=True)
     kap = np.where(np.arange(grid.shape[0])[:, None, None] * np.ones(grid.shape) < grid.shape[0] // 2, 0.6, 1.0)
     S = ph.replay(seq, transmit=kap, complex_signal=True)
@@ -217,9 +218,9 @@ def test_transmit_on_a_partition_is_the_per_walker_scale(pack_paths):
 
 def test_off_resonance_and_proton_density_on_a_partition(pack_paths):
     from dmipy_analytic.constants import GAMMA
-    pk = read_rpk(pack_paths[8])
+    pk = read_rpk(pack_paths[8], **OPT_IN)
     grid = _grid(pk)
-    ph = Phantom.partition(PackSubstrate(pk, m0=1.0), grid)
+    ph = Phantom.partition(PackSubstrate(pk, m0=1.0, **OPT_IN), grid)
     seq = _acq(pk, [[1, 0, 0]], [1e9])
     S0 = ph.replay(seq, complex_signal=True)
     S = ph.replay(seq, off_resonance=1e-7, complex_signal=True)
@@ -236,15 +237,15 @@ def test_off_resonance_and_proton_density_on_a_partition(pack_paths):
 
 # ------------------------------------------------------------------ the file
 def test_a_partition_writes_and_reads_back(pack_paths, tmp_path):
-    pk = read_rpk(pack_paths[8])
+    pk = read_rpk(pack_paths[8], **OPT_IN)
     grid = _grid(pk, attach="lab")
     myelin = Inert(name="myelin")
-    ph = Phantom.partition(PackSubstrate(pk, m0=0.7, name="wm", tissue=Tissue(T2={"extra": 0.06, "intra": 0.06})), grid,
+    ph = Phantom.partition(PackSubstrate(pk, m0=0.7, name="wm", tissue=Tissue(T2={"extra": 0.06, "intra": 0.06}), **OPT_IN), grid,
                            declared={myelin: np.full(grid.shape, 0.2)}, outside=FreeWater(m0=1.0, tissue=Tissue(D=3e-9, T2=2.0)),   # both relax (#238)
                            pose=Pose(np.eye(3)))
     meta = ph.write(tmp_path / "part.rph", id="t/part", license="x", citation="x", embed=True)
     assert meta["addressing"] == "partition" and meta["substrates"][0]["addressing"] == "partition"
-    back = Phantom.read(tmp_path / "part.rph")
+    back = Phantom.read(tmp_path / "part.rph", **OPT_IN)
     assert isinstance(back, PartitionPhantom) and back.grid == grid and back.outside.name == "csf/free-water"
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [1e9, 1e9])
     np.testing.assert_allclose(np.nan_to_num(back.replay(seq)), np.nan_to_num(ph.replay(seq)), rtol=1e-6)

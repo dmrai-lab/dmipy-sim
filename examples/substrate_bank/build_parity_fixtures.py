@@ -281,7 +281,7 @@ from dmipy_replay import ReplayPack
 from examples.validation.cross_engine_parity import MCDC_N_T, MCDC_TE
 from dmipy_replay import pgse
 
-pk = ReplayPack.load("{uri}")
+pk = ReplayPack.load("{uri}", allow_uncertified=True)    # a pack of one walk states no per-voxel certificate
 # the ActiveAx shell this fixture's number is read at, as a single PGSE row
 seq = pgse([[1.0, 0.0, 0.0]], 0.01015, 0.03578, bvalues=[1.319e10], TE=MCDC_TE, n_t=MCDC_N_T, slew_rate=np.inf)
 print("S = %.6f" % float(np.abs(np.asarray(pk.replay(seq))).ravel()[-1]))

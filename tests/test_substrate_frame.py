@@ -1,6 +1,7 @@
 """A pack's intrinsic frame (RPK.md 4.2, ``walk_params.substrate_frame``) is honoured by every posed replay: a
 walk stored with its bundle along x composes exactly like the same walk stored along z, once the pack says so
 (dmipy-sim#193: the CACTUS packs' bundles run along x while nothing declared it)."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import dmipy_replay.replay.so3 as _r_so3
 import copy
@@ -28,7 +29,7 @@ def packs(tmp_path_factory):
     walk = _walk_geometry(600, 2e-9, g, 10e-3, 5e-4, seed=0, require_gpu=False)
     p = tmp_path_factory.mktemp("pk") / "z.rpk"
     build_replay_pack(walk, id="t/z", license="x", citation="x", K=8, out_path=str(p), **stated(of=walk))
-    z = read_rpk(str(p))
+    z = read_rpk(str(p), **OPT_IN)
     Q = _r_so3.rotation_of((1.0, 0.0, 0.0))                                  # z -> x
     C = read_position_coeffs(z.arrays, dtype=np.float64) @ Q.T           # every coefficient vector rotated
     arrays = dict(z.arrays); arrays.update(pack_position_arrays(C, np.float32))
@@ -63,7 +64,7 @@ def test_a_declared_frame_makes_the_rotated_walk_replay_like_the_original(packs)
     c = np.zeros((1, 1, 1, 45)); c[0, 0, 0] = FOD.watson(20.0, mu=n[0, 0, 0], lmax=8).coeffs
     out = {}
     for name, pk in (("z", z), ("x", x), ("silent", x_silent)):
-        wm = PackSubstrate(pk, m0=1.0, name=name)
+        wm = PackSubstrate(pk, m0=1.0, name=name, **OPT_IN)
         out[name] = (Phantom.compose(grid, fractions={wm: np.ones((1, 1, 1))}, orientation=Peaks(n)).replay(seq)[0, 0, 0],
                      Phantom.compose(grid, fractions={wm: np.ones((1, 1, 1))}, orientation=ODF(c, basis="mrtrix3")).replay(seq)[0, 0, 0])
     for k in range(2):

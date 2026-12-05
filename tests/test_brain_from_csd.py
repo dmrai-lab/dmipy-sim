@@ -1,6 +1,7 @@
 """The brain-from-CSD example (#193) on the bundled BATMAN crop: the MRtrix inputs become a phantom on the image's
 own grid, the oblique prescription is carried by a rotation rather than a resampling, and the replayed signal has
 its minimum along each voxel's FOD peak."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import importlib.util
 from pathlib import Path
@@ -91,7 +92,7 @@ def test_csd_on_the_synthetic_dwi_recovers_the_fod_that_built_it(example, wm_pac
     S = ph.replay(seq, pose=Pose(R))
     f_wm = ph.fraction(ph.substrates[0].name)
     voxels = np.argwhere((fod.data[..., 0] > 0.15) & (f_wm > 0.5))
-    c_out = check.fit_fods(read_rpk(wm_pack), seq, S, voxels)
+    c_out = check.fit_fods(read_rpk(wm_pack, **OPT_IN), seq, S, voxels)
     c_in = rotate_sh(fod.data, R.T)[tuple(voxels.T)]
     angle, acc = check.compare(c_in, c_out, check.fibonacci_sphere())
     assert angle.size >= 20 and np.median(angle) < 8.0 and np.mean(angle < 15.0) > 0.75 and np.median(acc) > 0.9

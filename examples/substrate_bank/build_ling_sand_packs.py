@@ -221,7 +221,7 @@ def snippet(uri):
 from dmipy_replay import ReplayPack
 from examples.validation.talabi_micro_ct_rocks import t2_distribution, log_mean_T2
 
-pk = ReplayPack.load("{uri}")
+pk = ReplayPack.load("{uri}", allow_uncertified=True)    # a pack of one walk states no per-voxel certificate
 ell = pk.contact()                                        # the stored wall-contact channel, per block
 L = np.cumsum(np.asarray(ell, np.float64), axis=1)        # the boundary local time
 t = np.arange(pk.n_t) * pk.dt

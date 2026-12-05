@@ -1,6 +1,7 @@
 """Replay-pack forward: the compiled-scheme replay reproduces the direct phase integral exactly, the
 .rpk round-trips, the JAX twin matches and is differentiable in the waveform, and the surface knob
 attenuates. Uses a synthetic pack (no simulator walk needed), so it is self-contained."""
+from tests._certificate import OPT_IN
 import numpy as np
 import numpy.testing as npt
 from dmipy_replay.replay.compression import read_position_coeffs
@@ -68,7 +69,7 @@ def test_rpk_roundtrip(tmp_path):
     arrays, meta, _ = _synth_pack()
     p = tmp_path / "synth.rpk"
     write_rpk(p, arrays, meta)
-    pk = read_rpk(p)
+    pk = read_rpk(p, **OPT_IN)
     assert pk.n_t == N_T and pk.K == K and pk.n_walkers == N_W
     npt.assert_allclose(pk.dt, DT)
     from dmipy_replay.replay.compression import read_position_coeffs

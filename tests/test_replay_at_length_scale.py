@@ -7,6 +7,7 @@ walk of the substrate at ``s`` times the size at ``s^2 D``. The checks are exact
 walk of the scaled substrate from the same seed -- every float32 step and wall halved exactly at ``s = 1/2`` --
 replays as the view does.
 """
+from tests._certificate import OPT_IN
 import dmipy_replay.replay.compression as _r_compression
 import numpy as np
 import pytest
@@ -29,7 +30,7 @@ def _pack(tmp, geometry, D, T_, dt, name, seed=3, sub_steps=None):
     out = tmp / f"{name}.rpk"
     _float_pack(walk, id=f"test/{name}", license="x", citation="x", K=12, out_path=str(out),
                 envelope=walk_envelope(G_max=TEST_G_MAX, of=walk))                 # the test's ideal lobes
-    return read_rpk(str(out))
+    return read_rpk(str(out), **OPT_IN)
 
 
 def _cyl(r, kappa):

@@ -243,7 +243,7 @@ def snippet(uri):
 from dmipy_replay import pgse
 from dmipy_replay import ReplayPack
 
-pk = ReplayPack.load("{uri}")
+pk = ReplayPack.load("{uri}", allow_uncertified=True)    # a pack of one walk states no per-voxel certificate
 seq = pgse([{g["direction"]!r}], {g["delta_s"]!r}, {g["Delta_s"]!r}, bvalues=[{g["b_s_per_m2"]!r}],
            n_t={g["n_t"]!r}, slew_rate=np.inf)
 print("S = %.6f" % float(np.abs(np.asarray(pk.replay(seq))).ravel()[0]))

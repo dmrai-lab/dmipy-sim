@@ -6,6 +6,7 @@ shorter), and every channel follows in its own space. A walk at ``2 D`` from the
 same walk to the bit, its ends identical and its bands those of the walk at ``D`` over ``sqrt(2)`` to the float32 they
 are stored in, so the view of the pack walked at ``D`` must replay as the pack walked at ``2 D`` does to that rounding.
 """
+from tests._certificate import OPT_IN
 import dmipy_replay.replay.compression as _r_compression
 import numpy as np
 import pytest
@@ -37,7 +38,7 @@ def _pack(tmp, geometry, D, T_, dt, name, seed=3, K=12, **kw):
     walk = _walk_geometry(N_WALK, D, geometry, T_, dt, seed=seed, require_gpu=False, K=K)
     out = tmp / f"{name}.rpk"
     _float_pack(walk, id=f"test/{name}", license="x", citation="x", K=K, out_path=str(out), **kw)
-    return read_rpk(str(out))
+    return read_rpk(str(out), **OPT_IN)
 
 
 @pytest.fixture(scope="module")
@@ -235,7 +236,7 @@ def sheathed(tmp_path_factory):
         path = tmp / f"{name}.rpk"
         _float_pack(walk, id=f"test/{name}", license="x", citation="x", K=8,
                           susc_path_K=16, out_path=str(path))
-        out.append(read_rpk(str(path)))
+        out.append(read_rpk(str(path), **OPT_IN))
     return out
 
 
