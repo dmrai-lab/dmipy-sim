@@ -36,7 +36,7 @@ from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_
 
 from . import compression as _cx
 from dmipy_replay.acquisition.rf import RFEvent
-from .container import write_rpk
+from .container import read_pack, write_rpk
 from .reencode import stated_envelope
 from dmipy_replay import ReplayPack, read_rpk
 from dmipy_replay.replay.field import CHANNEL_NAMES as _PATH_CHANNELS, ISO_CHANNEL_NAMES as _ISO_PATH_CHANNELS
@@ -1065,7 +1065,7 @@ def _agree(a, b, rtol=1e-9, atol=1e-12):
     return a == b
 
 
-def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, device="auto"):
+def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, device="auto", allow_uncertified=False):
     """One pack from the shards of one walk: the packs of voxel blocks of the same substrate, walked with the
     same parameters and codec (a distributed fill: each device seeds and walks its block and packs it with
     ``voxel_grid=``). Every walker-indexed array is concatenated shard after shard. The per-voxel certificate:
@@ -1085,12 +1085,17 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     or paths. The merged walk is never decoded whole: the floors are read a walker range at a time from the shards'
     own tensors. With ``out_path`` the merged tensors are streamed from the shards' to the file
     (:func:`write_rpk`) and the pack returned is mapped from it (:func:`read_rpk`); without, they are concatenated in
-    memory."""
+    memory.
+
+    ``allow_uncertified`` is passed to the reader of each shard given as a PATH (:func:`~.container.read_pack`): a
+    reader from dmipy-replay 0.3 refuses a shard whose header states no per-voxel certificate unless it is True. Pass
+    True only for shards you built yourself (a walker's shards state none); dmipy-replay 0.2 reads them either way.
+    The merged file at ``out_path`` is this function's own and is always read back with the opt-in."""
     with Run("merge_packs", params=dict(id=id, n_packs=len(packs), overlap=overlap, out_path=out_path)) as run:
         from dmipy_replay.phantom.grid import Grid
         if overlap not in ("refuse", "recertify"):
             raise ValueError("overlap is 'refuse' (disjoint voxel blocks) or 'recertify' (shards may share voxels; the floors are re-read)")
-        pks = [pk if isinstance(pk, ReplayPack) else read_rpk(pk) for pk in packs]
+        pks = [pk if isinstance(pk, ReplayPack) else read_pack(pk, allow_uncertified=allow_uncertified) for pk in packs]
         for pk in pks:
             pk.susceptibility_field                                      # every shard holds the equivalence
         if len(pks) < 2:
@@ -1240,7 +1245,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             return ReplayPack({k: np.concatenate(v) if isinstance(v, list) else v for k, v in arrays.items()}, meta)
         write_rpk(out_path, arrays, meta)
         run.artifact(out_path)
-        return read_rpk(out_path)
+        return read_pack(out_path, allow_uncertified=True)               # the pack just written here
 
 
 WINDOW_T = 0.1          #: the storage rule's window (s): a pack stores its walk in windows of this duration (RPK.md 4.3)

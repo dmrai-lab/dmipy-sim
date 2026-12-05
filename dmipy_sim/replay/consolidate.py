@@ -747,14 +747,16 @@ def _block_name(b, names, pass_):
     return shard_name(b, {"pass": pass_} if f".p{pass_}." in names[0] else {}) + ".rpk"
 
 
-def _fetch_block(b, names, sh, scratch, pass_, read_rpk):
+def _fetch_block(b, names, sh, scratch, pass_):
     """``(pack, paths)`` of block ``b``: its one shard, or its shards merged into the block's pack (held in memory;
-    the fetched files are the caller's to delete)."""
+    the fetched files are the caller's to delete). A walker's shard states no per-voxel certificate -- measuring
+    one is what consolidation is for -- so the shards are read with the opt-in (:func:`~.container.read_pack`)."""
+    from .container import read_pack
     paths = [sh.fetch(n, scratch) for n in names]
     if len(paths) == 1:
-        return read_rpk(paths[0]), paths
+        return read_pack(paths[0], allow_uncertified=True), paths
     from .bank import merge_packs
-    return merge_packs(paths, id=_block_name(b, names, pass_), overlap="recertify"), paths
+    return merge_packs(paths, id=_block_name(b, names, pass_), overlap="recertify", allow_uncertified=True), paths
 
 
 def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None, cap_bytes=1e9, resume=False, grid=None):
@@ -763,7 +765,6 @@ def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None,
     ``repo``) into the layout under ``out_dir``, published under ``upload`` on ``repo`` when given. ``grid`` is the
     recipe's voxel grid (:func:`manifest_grid`): the per-voxel certificate of every shard that
     carries none is measured on it. Returns ``(manifest, index)``."""
-    from dmipy_replay import read_rpk
     sh = Shards(shards, repo); up = Uploader(repo, upload)
     con = Consolidator(out_dir, cap_bytes, up, grid=grid)
     if resume:
@@ -777,7 +778,7 @@ def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None,
         names = names_of[b]; name = _block_name(b, names, pass_)
         if name in con.done:
             continue
-        t1 = time.time(); pk, paths = _fetch_block(b, names, sh, con.scratch, pass_, read_rpk)
+        t1 = time.time(); pk, paths = _fetch_block(b, names, sh, con.scratch, pass_)
         con.add(name, pk); del pk
         if sh.remote:
             for path in paths:
@@ -794,7 +795,6 @@ def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=
     ``block-NNNN.p<pass>.<pool>.r<r>.rpk``, merged) appended to the layout under
     ``out_dir`` (its checkpoint resumed): the union weights on both sides, the old rows patched in their weights
     part, the repaired pools' certificate rows the union's. Returns ``(manifest, index)``."""
-    from dmipy_replay import read_rpk
     up = Uploader(repo, upload); con = Consolidator(out_dir, cap_bytes, up); con.resume()
     n_before = len(con.done); boundary = con.n_rows
     old_ranges = {}
@@ -805,7 +805,7 @@ def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=
     union = {}; repaired = set()
     for b in blocks:
         names = _shard_names(b, sh, pass_); name = _block_name(b, names, pass_)
-        pk, _ = _fetch_block(b, names, sh, con.scratch, pass_, read_rpk); n = pk.n_walkers
+        pk, _ = _fetch_block(b, names, sh, con.scratch, pass_); n = pk.n_walkers
         ijk, _ = con.grid.bin(pk.r0); vox = np.ravel_multi_index(ijk.T, con.grid.shape)
         pool = np.asarray(pk.arrays[POOL_KEY]).astype(np.int64) if POOL_KEY in pk.arrays else np.zeros(n, np.int64)
         w = np.asarray(pk.arrays["spin_weights"], np.float64).copy()

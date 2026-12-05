@@ -13,8 +13,8 @@ from dmipy_sim.replay.consolidate import consolidate
 from dmipy_sim.replay.consolidate import manifest_grid
 from dmipy_replay.phantom import Grid
 from dmipy_sim.replay.bank import build_replay_pack, merge_packs, voxel_certificate
-from dmipy_replay import ReplayPack, read_rpk
-from dmipy_sim.replay.container import write_rpk
+from dmipy_replay import ReplayPack
+from dmipy_sim.replay.container import read_pack, write_rpk
 from dmipy_sim.spec import StratifiedByVoxel
 from dmipy_sim import walk
 from tests.conftest import spec_without_source
@@ -29,7 +29,7 @@ def as_written_by_a_walker(pack, path):
     arrays["voxel_ijk"] = ijk.astype(np.int32)
     meta = json.loads(json.dumps(pack.meta)); del meta["fidelity"]["per_voxel"]
     write_rpk(path, arrays, meta)
-    return read_rpk(path)
+    return read_pack(path, allow_uncertified=True)                   # a walker's shard: no certificate
 
 
 def certified_table(out):

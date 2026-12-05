@@ -5,7 +5,16 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [3.0.1] - 2026-12-05
 
-A dependency release, no code change. dmipy-sim 3.0.0 accepted only dmipy-replay below 0.3, so it could not be installed beside dmipy-replay 0.3.0, the current reader. 3.0.1 accepts `dmipy-replay>=0.2,<0.4` (the `torch` extra likewise); the engine is byte for byte the 3.0.0 release.
+A compatibility release for dmipy-replay 0.3. dmipy-sim 3.0.0 accepted only dmipy-replay below 0.3, so it could not be installed beside dmipy-replay 0.3.0, the current reader. 3.0.1 accepts `dmipy-replay>=0.2,<0.4` (the `torch` extra likewise).
+
+dmipy-replay 0.3 refuses to read a pack whose header states no per-voxel certificate (`columnar_fidelity_absent`) unless the reader is given `allow_uncertified=True`, and most packs dmipy-sim writes state none (a pack built from one walk, a walker's shard). 3.0.1 therefore:
+
+- reads back with that opt-in the packs it has just built itself: the file `merge_packs(..., out_path=)` writes, the shards `consolidate` and `append` merge and certify, and a recorded walk's pack in the reference-pack protocol;
+- adds `allow_uncertified=False` to `merge_packs`, for shards given as paths: a pack you supply stays refused by default, and you opt in for shards you built yourself;
+- adds `dmipy_sim.replay.container.read_pack(path, *, allow_uncertified=False)`, which passes the keyword on only to a reader that takes it;
+- shows `allow_uncertified=True` in the load line of a published dataset card and of the organisation page.
+
+With dmipy-replay 0.2, which has no such check, every read behaves as in 3.0.0. The walk, the pack builder and the replay are unchanged.
 
 ## [3.0.0] - 2026-11-02
 

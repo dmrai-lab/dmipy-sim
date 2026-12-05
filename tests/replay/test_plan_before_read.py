@@ -186,8 +186,8 @@ def test_the_planned_error_bounds_the_signal_it_costs(pack):
 
 @pytest.mark.skipif(not (PORES and os.path.exists(PORES)), reason="the canonical-pores pack is not on this machine")
 def test_the_planned_error_bounds_the_signal_on_a_pores_pack_including_ogse_400():
-    from dmipy_replay import read_rpk
-    pk = read_rpk(PORES)
+    from dmipy_sim.replay.container import read_pack
+    pk = read_pack(PORES, allow_uncertified=True)              # a walk's pack: it states no per-voxel certificate
     n_t, T = 1001, 0.1
     axis = [[1.0, 0.0, 0.0]]
     rows = {"pgse 10/40": pgse(axis, 0.01, 0.04, bvalues=[3e9], TE=T, n_t=n_t, slew_rate=200.0)}

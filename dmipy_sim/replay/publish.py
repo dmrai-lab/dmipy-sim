@@ -259,7 +259,9 @@ def render_readme(manifest, repo):
         lines.append("license:"); lines += [f"  - {l}" for l in tags]
     lines += [f"pretty_name: {repo.split('/')[-1]}", "---", "", f"# {repo}", "",
               "Replay packs (`.rpk`) built with `dmipy_sim`: one converged Monte-Carlo walk each, stored so any acquisition "
-              "can be replayed on it. Load one with `ReplayPack.load(\"hf://" + repo + "/<path>\")`; the manifest "
+              "can be replayed on it. Load one with `ReplayPack.load(\"hf://" + repo + "/<path>\", allow_uncertified=True)` "
+              "(dmipy-replay 0.3 or later refuses, unless you opt in, a pack whose header states no per-voxel "
+              "certificate; a pack built from one walk states none); the manifest "
               "(`manifest.json`) holds the sha256 every load is checked against. This file is rendered from the "
               "manifest by `dmipy_sim.replay.publish`.", ""]
     sub = manifest.get("substrate")
