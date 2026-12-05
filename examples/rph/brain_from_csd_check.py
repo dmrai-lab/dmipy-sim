@@ -22,6 +22,7 @@ from brain_from_csd import acquisition  # noqa: E402
 
 from dmipy_sim.io.mrtrix import read_mif
 from dmipy_replay.phantom import Grid, PackSubstrate
+from dmipy_sim.replay.container import _certificate_kw
 from dmipy_analytic.harmonics import real_sh
 from dmipy_replay.replay.so3 import rotate_sh
 
@@ -61,6 +62,7 @@ def main(argv=None):
     ap.add_argument("batman"); ap.add_argument("out"); ap.add_argument("wm_pack")
     ap.add_argument("--TE", type=float, default=0.100); ap.add_argument("--delta", type=float, default=0.025)
     ap.add_argument("--Delta", type=float, default=0.055); ap.add_argument("--afd", type=float, default=0.15)
+    ap.add_argument("--allow-uncertified", action="store_true", help="read the pack(s) with allow_uncertified=True: a pack you built yourself states no per-voxel certificate, and dmipy-replay 0.3 reads it only with this flag (dmipy-replay 0.2 has no such check)")
     a = ap.parse_args(argv)
     import nibabel as nib
     from dmipy_replay.replay.phantom import read_rph
@@ -69,10 +71,10 @@ def main(argv=None):
     seq, g = acquisition(a.batman, grid, TE=a.TE, delta=a.delta, Delta=a.Delta)
     seq = rotate_waveform(seq, R.T)                                   # the acquisition in the image frame, as the phantom replayed it (pose=Pose(R))
     S = nib.load(os.path.join(a.out, "synthetic_dwi.nii.gz")).get_fdata()
-    ph = read_rph(os.path.join(a.out, "batman_brain.rph"))
+    ph = read_rph(os.path.join(a.out, "batman_brain.rph"), **_certificate_kw(read_rph, a.allow_uncertified))
     f_wm = ph.to_volume(ph.fraction(ph.substrates[0].name), fill=0.0)
     voxels = np.argwhere((fod.data[..., 0] > a.afd) & (f_wm > 0.5) & (S[..., 0] > 0))
-    c_out = fit_fods(PackSubstrate(a.wm_pack, m0=1.0).pack, seq, S, voxels)
+    c_out = fit_fods(PackSubstrate(a.wm_pack, m0=1.0, **_certificate_kw(PackSubstrate, a.allow_uncertified)).pack, seq, S, voxels)
     c_in = rotate_sh(fod.data, R.T)[tuple(voxels.T)]
     angle, acc = compare(c_in, c_out, fibonacci_sphere())
     print(f"CSD round trip (dmipy-fit) on {len(voxels)} WM voxels (AFD > {a.afd}, f_wm > 0.5): peak angle median "

@@ -20,7 +20,7 @@ import numpy as np
 from dmipy_replay import sequences
 from dmipy_replay.phantom import Fan, FreeWater, Grid, Inert, PackSubstrate, Phantom
 from dmipy_replay.acquisition.waveforms import rotate_waveform
-from dmipy_replay import read_rpk
+from dmipy_sim.replay.container import _certificate_kw, read_pack
 from dmipy_replay.replay import so3
 from dmipy_replay.spec.tissue import Tissue
 from dmipy_replay.phantom import Pose
@@ -76,11 +76,13 @@ def fan_density(kappa, dirs):
     return np.exp(-k1 * dirs[:, 0] ** 2 - k2 * dirs[:, 1] ** 2)
 
 
-def build(pack_path, out, n=N):
-    """Three substrates and two volumes -- the phantom derives the sparse file (RPH.md 3)."""
+def build(pack_path, out, n=N, *, allow_uncertified=False):
+    """Three substrates and two volumes -- the phantom derives the sparse file (RPH.md 3). ``allow_uncertified``:
+    read the pack with the opt-in (a pack you built yourself states no per-voxel certificate)."""
     f_wm, f_csf = annulus(n)
     R, kappa = frames(n)
-    wm = PackSubstrate(pack_path, m0=0.75, name="cactus/bundle", tissue=Tissue(chi_iso=CHI_ISO, chi_aniso=CHI_ANISO))
+    wm = PackSubstrate(pack_path, m0=0.75, name="cactus/bundle", tissue=Tissue(chi_iso=CHI_ISO, chi_aniso=CHI_ANISO),
+                       **_certificate_kw(PackSubstrate, allow_uncertified))
     ph = Phantom.compose(Grid(shape=(n, n, 1), voxel_size_m=(1.5e-3, 1.5e-3, 1.5e-3)),
                          fractions={wm: f_wm, FreeWater(m0=1.0, tissue=Tissue(D=3.0e-9)): f_csf},
                          remainder=Inert(),
@@ -103,7 +105,7 @@ def pgse(pack, dirs, b=B_VALUE, delta=6.0e-3, Delta=1.5e-2, refocus=True):
     return sequences.gre(TE, gradient_directions=dirs, bvalues=bvals, delta=delta, Delta=Delta)
 
 
-def sweeps(ph, pack_path, n_frames=36):
+def sweeps(ph, pack_path, n_frames=36, *, allow_uncertified=False):
     """The two sweeps of the animation.
 
     * **g turns, B0 fixed north.** The classic diffusion weighting: a voxel is dark where the gradient runs
@@ -123,7 +125,7 @@ def sweeps(ph, pack_path, n_frames=36):
     """
     ang = np.linspace(0.0, 2 * np.pi, n_frames, endpoint=False)
     dirs = np.stack([np.cos(ang), np.sin(ang), np.zeros_like(ang)], axis=1)
-    pack = read_rpk(pack_path)
+    pack = read_pack(pack_path, allow_uncertified=allow_uncertified)
     def posed(seq, d):
         """The field along ``d`` of the phantom's frame: the specimen posed with R (R^T z = d) under the acquisition
         turned into the lab (G R^T), which the pose turns back into ``seq`` in the phantom's frame."""
@@ -144,7 +146,7 @@ def _pools(pack):
     return np.asarray(decode_occupancy(pack.arrays, ch["compartment"])["comp"])[:, 0]
 
 
-def figure(ph, pack_path, ang, dirs, S_g, S_b, out_gif, fps=10, slab_um=1.2):
+def figure(ph, pack_path, ang, dirs, S_g, S_b, out_gif, fps=10, slab_um=1.2, *, allow_uncertified=False):
     """Substrate, FODs, the signal map, and the signal of two voxels as each sweep advances.
 
     The gradient sweep is a factor-of-twenty contrast and is drawn as ``|S|``. The field sweep is a two percent
@@ -158,7 +160,7 @@ def figure(ph, pack_path, ang, dirs, S_g, S_b, out_gif, fps=10, slab_um=1.2):
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation, PillowWriter
 
-    pack = read_rpk(pack_path)
+    pack = read_pack(pack_path, allow_uncertified=allow_uncertified)
     n = ph.grid.shape[0]
     fig = plt.figure(figsize=(11.0, 4.4), facecolor="white")
     gs = fig.add_gridspec(2, 3, width_ratios=[0.85, 1.25, 1.15], wspace=0.45, hspace=0.45,
@@ -280,12 +282,17 @@ def figure(ph, pack_path, ang, dirs, S_g, S_b, out_gif, fps=10, slab_um=1.2):
 
 if __name__ == "__main__":
     import os, time
-    pack_path = sys.argv[1]
-    out_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(os.path.abspath(__file__))
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("pack_path"); ap.add_argument("out_dir", nargs="?", default=os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument("--allow-uncertified", action="store_true", help="read the pack(s) with allow_uncertified=True: a pack you built yourself states no per-voxel certificate, and dmipy-replay 0.3 reads it only with this flag (dmipy-replay 0.2 has no such check)")
+    a = ap.parse_args()
+    pack_path, out_dir, allow = a.pack_path, a.out_dir, a.allow_uncertified
     rph = os.path.join(out_dir, "circular_wm.rph")
     t0 = time.time()
-    build(pack_path, rph)
-    ph = Phantom.read(rph)
+    build(pack_path, rph, allow_uncertified=allow)
+    # the file cites the pack by its path: a cited pack is admitted by handing the reader the pack, read here
+    ph = Phantom.read(rph, packs={"cactus/bundle": read_pack(pack_path, allow_uncertified=allow)})
     print(f"{ph!r}\n  {os.path.getsize(rph) / 1e3:.0f} kB citing a "
           f"{os.path.getsize(pack_path) / 1e6:.0f} MB pack  [{time.time() - t0:.0f}s]", flush=True)
     cache = os.path.join(out_dir, "circular_wm_sweeps.npz")
@@ -294,7 +301,7 @@ if __name__ == "__main__":
         ang, dirs, S_g, S_b = z["ang"], z["dirs"], z["S_g"], z["S_b"]
         print(f"  sweeps read from {os.path.basename(cache)}", flush=True)
     else:
-        ang, dirs, S_g, S_b = sweeps(ph, pack_path)
+        ang, dirs, S_g, S_b = sweeps(ph, pack_path, allow_uncertified=allow)
         np.savez_compressed(cache, ang=ang, dirs=dirs, S_g=S_g, S_b=S_b)
     live = ph.sparse(ph.fraction("cactus/bundle"))[1] > 0.5
     def modulation(S):                                                  # peak-to-peak over the sweep, per voxel
@@ -303,5 +310,5 @@ if __name__ == "__main__":
     print(f"  g sweep: |S| in [{np.abs(S_g).min():.3f}, {np.abs(S_g).max():.3f}], modulation "
           f"{np.median(modulation(S_g)):.0f}% median; B0 sweep modulation {np.median(modulation(S_b)):.1f}% "
           f"median, {modulation(S_b).max():.1f}% max  [{time.time() - t0:.0f}s]", flush=True)
-    gif = figure(ph, pack_path, ang, dirs, S_g, S_b, os.path.join(out_dir, "circular_wm.gif"))
+    gif = figure(ph, pack_path, ang, dirs, S_g, S_b, os.path.join(out_dir, "circular_wm.gif"), allow_uncertified=allow)
     print(f"  wrote {gif} ({os.path.getsize(gif) / 1e6:.1f} MB)  [{time.time() - t0:.0f}s]", flush=True)
