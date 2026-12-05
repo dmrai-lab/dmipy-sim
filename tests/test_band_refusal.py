@@ -6,6 +6,9 @@ predicate is walk-free: the free bridge's band variances at the walk's diffusivi
 bands carry, so a pack of walkers that never move (every band zero) judges a waveform by its band alone.
 """
 from tests._envelope import stated
+import json
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -103,7 +106,7 @@ def test_a_waveform_is_refused_when_its_truncation_exceeds_the_cap_less_the_othe
 def test_a_cap_already_spent_by_the_other_terms_admits_only_what_costs_nothing():
     pk = _with_cap(_static_pack(K=20), 1e-3, err_quantisation=2e-3)
     assert pk.truncation_budget["budget"] == 0.0
-    with pytest.raises(ValueError, match="temporal band"):
+    with pytest.raises(ValueError, match="is spent by"):
         pk._check_band(_ogse(750.0, 4e-3))
 
 
@@ -136,6 +139,14 @@ def _layout(K, *, cap, floor=0.02, other=None):
                     replay_envelope=dict(acquisition=env.header_acquisition()),
                     columnar=dict(band_variance=var.T.tolist(), band_variance_max=var.T.tolist()))
     lay.K, lay.floor, lay.band_groups = K, floor, [K // 4, K // 2, K]
+    if cap is not None:
+        # a capped layout reads its truncation term from the certificate bound to its object (the certificate's
+        # object_manifest_sha256 is the object's): certified at its cap, all of it truncation, so the other terms
+        # are nothing and the whole cap is the waveform's budget
+        fid["err_max"] = cap
+        lay.uri, lay._manifest_sha256 = "mem://layout", "0" * 64
+        certificate = json.dumps(dict(object_manifest_sha256=lay._manifest_sha256, figures=dict(err_truncation=cap)))
+        lay.src = SimpleNamespace(text=lambda name: {"certificate.json": certificate}[name])
     return lay
 
 
@@ -144,13 +155,13 @@ def test_a_columnar_layout_refuses_a_waveform_whose_tail_beyond_its_stored_bands
     where it used to return ``(K, 0)`` for any waveform."""
     wf = _ogse(750.0, 4e-3)
     lay = _layout(20, cap=1e-3)
-    with pytest.raises(ValueError, match="temporal band.*fidelity.target_floor"):
+    with pytest.raises(ValueError, match=r"replay_band_beyond_stored: .*the layout stores 20 bands.*from fidelity\.target_floor"):
         lay.bands_for(wf)
     tail = _static_pack(K=20).waveform_band(wf, tol=1e9)[2]
     admits = _layout(20, cap=tail * 1.001)
     Kp, err = admits.bands_for(wf)
     assert Kp == 20 and err == pytest.approx(tail, rel=1e-6)
-    with pytest.raises(ValueError, match="temporal band"):
+    with pytest.raises(ValueError, match="replay_band_beyond_stored"):
         _layout(20, cap=tail * 0.999).bands_for(wf)
     assert _layout(20, cap=None, floor=tail * 1.5).bands_for(wf)[0] == 20          # no cap stated: held to the median floor
     with pytest.raises(ValueError, match="per_voxel.floor_median"):
