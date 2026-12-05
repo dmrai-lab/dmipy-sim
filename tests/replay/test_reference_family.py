@@ -19,6 +19,7 @@ import dmipy_sim as d
 import dmipy_replay as dr
 from dmipy_sim.engine.core import _walk_geometry
 from dmipy_sim.replay import reference as R
+from dmipy_sim.replay.container import _certificate_kw
 from dmipy_replay import Envelope
 
 REAL_CODE_COMMIT = R.code_commit        # the module fixture patches R.code_commit; its own test needs the real one
@@ -82,10 +83,14 @@ def _served(pack):
     return abs(a - float(abs(_per_walker(pack)[:, -1].sum())))
 
 
+#: the family's packs state no per-voxel certificate: a snippet run on dmipy-replay 0.3 opts in (0.2 takes no keyword)
+_OPT_IN = ", allow_uncertified=True" if _certificate_kw(dr.ReplayPack.load, True) else ""
+
+
 def _snippet(uri):
     return (f"import numpy as np\n"
             f"import dmipy_replay as dr\n"
-            f"pk = dr.ReplayPack.load({uri!r})\n"
+            f"pk = dr.ReplayPack.load({uri!r}{_OPT_IN})\n"
             f"seq = dr.pgse([[1, 0, 0]], {DELTA!r}, {BIGDELTA!r}, bvalues=[{B!r}], n_t=64, slew_rate=np.inf)\n"
             f"print('S = %.5f' % float(np.asarray(pk.replay(seq)).ravel()[-1]))\n")
 

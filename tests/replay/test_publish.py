@@ -17,7 +17,17 @@ from dmipy_replay.replay.hub import sha256_of
 from dmipy_replay import ReplayPack
 from dmipy_sim.replay.bank import build_replay_pack
 from dmipy_sim.replay import publish as pub
-from dmipy_sim.replay.container import save_pack
+from dmipy_sim.replay.bank import merge_packs
+from dmipy_sim.replay.container import _certificate_kw, read_pack, save_pack
+
+#: a pack built here states no per-voxel certificate: the reader from dmipy-replay 0.3 is told to admit it
+OPT_IN = _certificate_kw(ReplayPack.load, True)
+
+
+def _digest(pk):
+    """``pk.digest`` without the advisory (``meta.uncertified``) dmipy-replay 0.3 attaches to a pack read with the
+    opt-in: the bytes a load returns are compared with the pack that was saved, not the reader's note on them."""
+    return ReplayPack(pk.arrays, {k: v for k, v in pk.meta.items() if k != "uncertified"}).digest
 
 ENV = dict(bvals=[0.0, 1e9], dirs=[[1, 0, 0]], ogse_periods=[2], shortd_b=1e9, shortd_deltas_frac=[0.05],
            B0_list=[], theta_deg=[0], delta_frac=0.2, Delta_frac=0.5, rho2_list=[1e-5])
@@ -203,22 +213,43 @@ def test_publish_verifies_what_the_hub_holds(pack, tmp_path):
 def test_load_from_the_hub_checks_the_manifest_sha256(pack, hub, monkeypatch):
     uri = pub.publish(pack, REPO, hub=hub)
     cache = _serve_from(hub, monkeypatch)
-    same = ReplayPack.load(uri)
-    assert same.n_walkers == pack.n_walkers and same.id == "test/cyl" and same.digest == pack.digest
+    same = ReplayPack.load(uri, **OPT_IN)
+    assert same.n_walkers == pack.n_walkers and same.id == "test/cyl" and _digest(same) == pack.digest
     stored = os.path.join(hub.root, "packs/test-cyl.rpk")
     b = bytearray(open(stored, "rb").read()); b[-1] ^= 0xFF; open(stored, "wb").write(b)
     shutil.rmtree(cache)                                          # a cache holds a commit's files: the read is afresh
     with pytest.raises(ValueError, match="sha256"):
-        ReplayPack.load(uri)
+        ReplayPack.load(uri, **OPT_IN)
 
 
 def test_load_from_a_hub_without_a_manifest_and_of_a_non_pack(pack, hub, monkeypatch):
     pub.publish(pack, REPO, hub=hub)
     os.remove(os.path.join(hub.root, "manifest.json"))
     _serve_from(hub, monkeypatch)
-    assert ReplayPack.load(f"hf://{REPO}/packs/test-cyl.rpk").n_walkers == 200
+    assert ReplayPack.load(f"hf://{REPO}/packs/test-cyl.rpk", **OPT_IN).n_walkers == 200
     with pytest.raises(ValueError, match="a pack is a .rpk file"):
-        ReplayPack.load(f"hf://{REPO}/README.md")
+        ReplayPack.load(f"hf://{REPO}/README.md", **OPT_IN)
+
+
+@pytest.mark.skipif(not OPT_IN, reason="dmipy-replay 0.2 has no certificate check: its reader reads a pack that "
+                                        "states none, so there is no refusal to see")
+def test_a_pack_without_a_certificate_is_refused_by_a_public_reader_by_default(pack, tmp_path):
+    """A pack built from one walk states no per-voxel certificate; dmipy-replay 0.3 refuses it unless the reader
+    opts in, and dmipy-sim's public readers keep that default: strict."""
+    assert not isinstance((pack.meta.get("fidelity") or {}).get("per_voxel"), dict)
+    p = str(tmp_path / "cyl.rpk")
+    save_pack(pack, p)
+    with pytest.raises(ValueError, match="columnar_fidelity_absent"):
+        read_pack(p)
+    with pytest.raises(ValueError, match="columnar_fidelity_absent"):
+        merge_packs([p, p], id="t/merged")
+
+
+def test_the_opt_in_reads_a_pack_without_a_certificate(pack, tmp_path):
+    p = str(tmp_path / "cyl.rpk")
+    save_pack(pack, p)
+    back = read_pack(p, allow_uncertified=True)
+    assert _digest(back) == pack.digest and back.n_walkers == pack.n_walkers
 
 
 def test_parse_uri():
@@ -236,7 +267,7 @@ def test_a_local_load_never_touches_the_hub(pack, tmp_path, monkeypatch):
         monkeypatch.setattr(rhub, name, lambda *a, **k: pytest.fail("the hub was asked for a local file"))
     p = tmp_path / "cyl.rpk"
     save_pack(pack, str(p))
-    assert ReplayPack.load(str(p)).digest == pack.digest and ReplayPack.load(p).source == str(p)
+    assert _digest(ReplayPack.load(str(p), **OPT_IN)) == pack.digest and ReplayPack.load(p, **OPT_IN).source == str(p)
 
 
 def test_the_cli_prints_the_uri(pack, hub, tmp_path, capsys, monkeypatch):
@@ -253,7 +284,7 @@ def test_a_phantom_substrate_cites_a_published_pack_by_its_uri(monkeypatch):
     seen = {}
     fake = ReplayPack({"pos_x": np.zeros((2, 4), np.float32)}, {"id": "o/p", "walk_params": {"block": {"h": 5e-4, "m": 0, "n_blocks": 2}, "windows": {"n": 1, "T": 1e-3, "walks": []}}})
     monkeypatch.setattr("dmipy_replay.replay.replay.ReplayPack.load",            # the class PackSubstrate loads
-                        classmethod(lambda cls, uri: seen.setdefault("uri", uri) and fake))
+                        classmethod(lambda cls, uri, **kw: seen.setdefault("uri", uri) and fake))
     sub = PackSubstrate("hf://SubstrateCommons/gm-spheres/packs/100ms_K48.rpk", m0=1.0)
     assert sub.uri.startswith("hf://") and sub.name == "100ms_K48"
     assert sub.pack is fake and seen["uri"] == "hf://SubstrateCommons/gm-spheres/packs/100ms_K48.rpk"

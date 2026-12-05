@@ -431,7 +431,10 @@ class Publication:
     """The dataset a family publishes to, and the snippet its card teaches.
 
     ``snippet(uri)`` returns the source of the "Use me" snippet reading the pack at ``uri``; the card renders
-    it at the hub URI and EXECUTES it at the local path of the same bytes, recording both.
+    it at the hub URI and EXECUTES it at the local path of the same bytes, recording both. A pack this protocol
+    builds states no per-voxel certificate, and dmipy-replay 0.3 refuses to read such a pack unless the reader
+    passes ``allow_uncertified=True`` -- so the snippet passes it (a reader from dmipy-replay 0.2 takes no such
+    keyword), or the card is not written.
 
     ``hold`` is ``{substrate: why}`` -- a DECLARED reservation about a pack the gate passed, written into that
     pack's manifest row beside the verdict and onto the card. It is not a verdict and cannot become one: the
@@ -1636,13 +1639,15 @@ class ReferenceFamily:
         held = self.records.reuse("pack", inputs, prev_sha)
         if held is not None:                                  # unchanged inputs: nothing is re-measured
             return held
-        from dmipy_replay import ReplayPack
+        from .container import read_pack
         out = {}
         for name in sorted(wlk["substrates"]):
             w = wlk["substrates"][name]
             if w["from_pack"]:
+                # the pack a recorded dmipy-sim walk produced; it states no per-voxel certificate, and this stage
+                # is what measures its certificate per tier, so it is read with the opt-in
                 local = w["pack_path"] if os.path.isabs(w["pack_path"]) else os.path.join(self.dir, w["pack_path"])
-                pack = ReplayPack.load(local)
+                pack = read_pack(local, allow_uncertified=True)
             else:
                 local, pack = self._build_pack(name, w, des)
             out[name] = self._certify(name, pack, local, des, ref)
@@ -2215,9 +2220,11 @@ def organisation_card(rows, *, example=None):
            "family's own records.\n",
            "## Use a pack\n",
            "```python\n"
-           "# pip install dmipy-replay\n"
+           "# pip install 'dmipy-replay>=0.3'\n"
            "import dmipy_replay as dr\n"
-           f"pack = dr.ReplayPack.load('hf://{example or ORGANISATION + '/<family>/packs/<pack>.rpk'}')\n"
+           "# a pack built from one walk states no per-voxel certificate; the reader refuses it unless you opt in\n"
+           f"pack = dr.ReplayPack.load('hf://{example or ORGANISATION + '/<family>/packs/<pack>.rpk'}', "
+           "allow_uncertified=True)\n"
            "seq = dr.pgse([[1, 0, 0]], 0.04, 0.08, bvalues=[1e9], TE=0.15)\n"
            "S = pack.replay(seq)                                              # the bare diffusion signal\n"
            "S = pack.replay(seq, tissue=pack.nominal)                         # the paper's replay\n"

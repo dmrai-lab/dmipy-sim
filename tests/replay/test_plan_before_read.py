@@ -108,7 +108,11 @@ def test_the_plan_is_the_columnar_planners_on_a_shared_case(pack):
         assert plan.band_variance.startswith("stored: header columnar.band_variance")
         col.band_groups = list(range(pack.K + 1))                         # every count a candidate
         K_c, err_c = col.bands_for(seq, tol=PLAN_TOL)
-        assert (plan.K, plan.band_error) == (K_c, err_c)
+        # the band count is one rule: exactly equal. The error estimate is a float computed on two numerical
+        # routes (both call the reader's one band-need function, with different arguments), so it may differ in
+        # its last bits: it compares at a stated rtol of 1e-12, far below any tolerance a plan is held to
+        assert plan.K == K_c
+        npt.assert_allclose(plan.band_error, err_c, rtol=1e-12, atol=0)
         col.band_groups = [0, 8, 16, 24, 32, 40]                            # groups: the first group at or beyond the fewest
         K_g, err_g = col.bands_for(seq, tol=PLAN_TOL)
         assert K_g == next(g for g in col.band_groups if g >= plan.K) and err_g <= plan.limit
@@ -186,8 +190,8 @@ def test_the_planned_error_bounds_the_signal_it_costs(pack):
 
 @pytest.mark.skipif(not (PORES and os.path.exists(PORES)), reason="the canonical-pores pack is not on this machine")
 def test_the_planned_error_bounds_the_signal_on_a_pores_pack_including_ogse_400():
-    from dmipy_replay import read_rpk
-    pk = read_rpk(PORES)
+    from dmipy_sim.replay.container import read_pack
+    pk = read_pack(PORES, allow_uncertified=True)              # a walk's pack: it states no per-voxel certificate
     n_t, T = 1001, 0.1
     axis = [[1.0, 0.0, 0.0]]
     rows = {"pgse 10/40": pgse(axis, 0.01, 0.04, bvalues=[3e9], TE=T, n_t=n_t, slew_rate=200.0)}

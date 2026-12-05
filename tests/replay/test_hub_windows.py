@@ -28,7 +28,10 @@ from dmipy_replay import ReplayPack, read_rpk
 from dmipy_sim.replay import publish as pub
 from dmipy_replay.spec.substrate import Domain, PoolSpec, Seeding, SubstrateSpec, Validity
 from tests.test_bank import _lean_env, D0, L
-from dmipy_sim.replay.container import save_pack
+from dmipy_sim.replay.container import _certificate_kw, save_pack
+
+#: a pack built here states no per-voxel certificate: the reader from dmipy-replay 0.3 is told to admit it
+OPT_IN = _certificate_kw(read_rpk, True)
 
 
 N_T, DT, N_W = 61, 5e-4, 300          # 30 ms of walk, three windows of 10 ms each
@@ -135,7 +138,7 @@ def test_a_one_window_read_fetches_only_its_bytes_and_matches_the_whole_file(pac
     url, data = served
     assert pack.n_windows == 3
     local1 = _r_hub.fetch_windows(URI, range(1), url=url, revision="rev0")
-    p1 = read_rpk(local1)
+    p1 = read_rpk(local1, **OPT_IN)
     assert p1.meta["windows_present"] == 1
     assert p1.meta["provenance"]["hub_window_read"]["revision"] == "rev0"
     fetched1 = p1.meta["provenance"]["hub_window_read"]["bytes_fetched"]
@@ -152,7 +155,7 @@ def test_a_one_window_read_fetches_only_its_bytes_and_matches_the_whole_file(pac
     # a larger k fetches only the missing windows and rewrites the same local file
     local2 = _r_hub.fetch_windows(URI, range(2), url=url, revision="rev0")
     assert local2 == local1
-    p2 = read_rpk(local2)
+    p2 = read_rpk(local2, **OPT_IN)
     assert p2.meta["windows_present"] == 2
     fetched2 = p2.meta["provenance"]["hub_window_read"]["bytes_fetched"]
     assert fetched2 < fetched1                                            # window 1 alone, not window 0 again
@@ -161,14 +164,14 @@ def test_a_one_window_read_fetches_only_its_bytes_and_matches_the_whole_file(pac
 
     # a second range(1) call, already satisfied, fetches nothing new
     local3 = _r_hub.fetch_windows(URI, range(1), url=url, revision="rev0")
-    p3 = read_rpk(local3)
+    p3 = read_rpk(local3, **OPT_IN)
     assert p3.meta["windows_present"] == 2                                 # the file already holds more
 
 
 def test_an_acquisition_beyond_the_loaded_windows_is_refused_by_name(pack, served, tmp_path, monkeypatch):
     url, _ = served
     local = _r_hub.fetch_windows(URI, range(1), url=url, revision="rev0")
-    p1 = read_rpk(local)
+    p1 = read_rpk(local, **OPT_IN)
     assert p1.windows_present == 1 and p1.n_windows == 3
     with pytest.raises(ValueError, match=r"load windows=range\(2\)"):
         p1.replay(_seq(0.015), complex_signal=True)                        # reaches into window 1
@@ -184,8 +187,8 @@ def test_window_prefix_refuses_a_non_prefix_selection():
 
 def test_replay_pack_load_takes_windows_through_a_hub_uri_only(pack, served, tmp_path, monkeypatch):
     url, _ = served
-    p1 = read_rpk(_r_hub.fetch_windows(URI, range(1), url=url, revision="rev0"))
-    reloaded = ReplayPack.load(URI, windows=range(1), url=url, revision="rev0")
+    p1 = read_rpk(_r_hub.fetch_windows(URI, range(1), url=url, revision="rev0"), **OPT_IN)
+    reloaded = ReplayPack.load(URI, windows=range(1), url=url, revision="rev0", **OPT_IN)
     assert reloaded.windows_present == 1
     npt.assert_array_equal(reloaded.replay(_seq(0.01), complex_signal=True), p1.replay(_seq(0.01), complex_signal=True))
     with pytest.raises(ValueError, match="hf://"):
@@ -231,8 +234,8 @@ def test_a_windowed_read_from_the_real_hub(tmp_path, monkeypatch):
         hf.HfApi().file_exists(f"{owner}/{name}", path, repo_type="dataset")
     except Exception as e:                                             # no network, or the Hub is down
         pytest.skip(f"the Hub cannot be reached: {e}")
-    first = ReplayPack.load(FIXTURE_URI, windows=range(1))
-    whole = ReplayPack.load(FIXTURE_URI)
+    first = ReplayPack.load(FIXTURE_URI, windows=range(1), **OPT_IN)
+    whole = ReplayPack.load(FIXTURE_URI, **OPT_IN)
     assert first.windows_present == 1 and first.n_windows == 3 and whole.windows_present == 3
     for k in first.arrays:
         npt.assert_array_equal(first.arrays[k], whole.arrays[k], err_msg=k)
