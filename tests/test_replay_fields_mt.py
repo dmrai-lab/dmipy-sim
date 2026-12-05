@@ -27,7 +27,7 @@ from dmipy_sim import simulate_mt_trajectories, SusceptibilitySources, mt
 from dmipy_sim.engine.core import _walk_geometry
 from dmipy_sim.replay.trajectories import replay, replay_bloch
 from dmipy_replay.replay.bloch_jax import replay_bloch_jax
-from dmipy_replay.replay.bloch import finite_180_longitudinal_dwell
+from dmipy_replay.replay.bloch import _bloch_timeline, finite_180_longitudinal_dwell
 
 
 # ── (a) vector-Bloch replay vs the forward engine: emergent SE refocusing ────────
@@ -130,10 +130,18 @@ def test_mt_replay_zspectrum_matches_oracle():
     Z = np.zeros((1, traj.shape[1], 3))
     flip = 360.0 * w1_hz * t_sat
     rep = np.empty_like(offsets)
+    # the Bloch route reads the bound pool's occupancy averaged over each piece of the walk (the block grid cut at every
+    # RF instant); this walk records the bound state at the block ends only, so a piece's occupancy is the state
+    # interpolated linearly between the block ends at the piece's midpoint (the trapezoidal average over its block)
     for i, off in enumerate(offsets):
         rf = [RFEvent(t_sat / 2, flip, axis_deg=0.0, duration_s=t_sat, offset_hz=float(off))]
+        edges = _bloch_timeline(rf, traj.shape[1], dt_tr)[0]
+        mid = 0.5 * (edges[:-1] + edges[1:]) / dt_tr
+        j = np.clip(np.floor(mid).astype(int), 0, bfrac.shape[1] - 2)
+        w = mid - j
+        f_bound = (1.0 - w) * bfrac[:, j] + w * bfrac[:, j + 1]
         Ml, _ = replay_bloch(traj, dt_tr, Z, dt, rf, T2=T2, T1=T1,
-                                     bound_frac=bfrac, T2_bound=T2b, T1_bound=T1b,
+                                     bound_frac=f_bound, T2_bound=T2b, T1_bound=T1b,
                                      return_walker_signals=True)
         rep[i] = float(np.mean(Ml[2]))
 
