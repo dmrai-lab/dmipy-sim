@@ -8,8 +8,10 @@ from .seeding import StratifiedByVoxel, DrawnSeeds, plan_seeding
 from .producers import (cactus_spec, winther_spec, caterpillar_spec, label_volume_spec, strands_spec,
                         disco_spec, mcdc_axon_spec, wm_pools, packed_request, RSA_LIMIT, DENSIFY_LIMIT)
 from .preview import preview
+from .validation import validate
 
 __all__ = ["StratifiedByVoxel", "DrawnSeeds", "draw_seeds", "WalkContext", "field_grid_of_spec", "field_raster_plan", "check_field_raster", "plan_seeding", "preview", "spec_of", "geometry_from_spec", "as_geometry", "cactus_spec", "winther_spec", "caterpillar_spec", "label_volume_spec", "strands_spec", "disco_spec", "mcdc_axon_spec", "wm_pools", "packed_request", "RSA_LIMIT", "DENSIFY_LIMIT"]
+__all__.append("validate")
 
 
 def __getattr__(name):

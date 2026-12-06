@@ -22,6 +22,7 @@ import jax.numpy as jnp
 
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
 from .build import file_unit_scale, geometry_from_spec
+from .validation import validate
 
 
 def _spec_of_door(substrate):
@@ -284,7 +285,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
                         f"scanner class, or dmipy_replay.Envelope(...); got {type(envelope).__name__}")
     settings = certificate_settings(envelope, battery)
     spec = _spec_of_door(spec)
-    spec.validate()
+    validate(spec)
     _refuse_permeable_bundle(spec)
     if events_capacity is not None:
         if _needs_bundle_walk(spec):
@@ -417,10 +418,10 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             raise SpecError(f"walk cannot walk spec {getattr(spec, 'id', None)!r}: its "
                             f"geometry ({type(g).__name__}) has no persistent walk -- {gap}")
         D = diffusivity
-        if D is None:                                   # the walk's reference diffusivity: the intra pool's when
-            names = {p.name: p for p in spec.pools}     # there is one (multi-pool kernels carry per-pool D), else
-            pool = names.get("intra") if names.get("intra") is not None and names["intra"].D is not None \
-                else spec.pool(spec.seeding.pools[0])   # the seeded pool's
+        if D is None:                         # reference D of the lumens, else of the first seeded pool
+            lumen_names = ("intra", "intra_sealed", "intra_exchanging")
+            pool = next((p for p in spec.pools if p.name in lumen_names and p.D is not None),
+                        spec.pool(spec.seeding.pools[0]))
             D = pool.D
         if D is None:
             raise SpecError("the spec's seeded pool has no D and no diffusivity= was given")

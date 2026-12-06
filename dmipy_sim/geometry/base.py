@@ -538,6 +538,10 @@ class Geometry(ABC):
         c = jnp.asarray(compartment, jnp.int32)
         return jnp.where(c > 0, jnp.int32(1), jnp.int32(0)) if self.classify_returns_object_id else c
 
+    def transport_pool_of(self, compartment):
+        """Transport pool id of a compartment label, normally its spec pool ID."""
+        return self.pool_of(compartment)
+
     def classify_positions_exact(self, pts, chunk=100_000):
         """Exact labels for a batch of host-side points; the default vmaps `classify_position` in chunks of
         ``chunk`` points (a classifier gathers per point, and a 512k-walker start classified at once was 2.8 GB

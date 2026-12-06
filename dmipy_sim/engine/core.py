@@ -721,6 +721,8 @@ def _backend_refusal(backend, name, res, geometry, *, field_pilot=False):
     field read in the walk by one that declares :data:`~dmipy_sim.engine.backends.FIELD_IN_WALK`; the rest are
     refused together, in their order."""
     have = getattr(backend, "capabilities", ())
+    if geometry._is_packed_myelinated and geometry.split_lumens:
+        return f"backend {name!r}: packed cells with split lumen pools require the jax backend"
     jax_only = [what for what in res.jax_only if not (
         (what == "the myelinated substrates" and geometry._is_packed_myelinated and PACKED_MYELINATED in have)
         or (what.startswith("in-walk field sampling of a") and FIELD_IN_WALK in have))]
@@ -1977,7 +1979,7 @@ def _walk_geometry(
         if record and uses_myelin_traj:
             # (Packed or isolated) myelinated cylinder: use the stripped trajectory step fn
             # (geometry + permeability only, rho/D=1 at all walls).  comp_id is the encoded id
-            # (0=extra, 1..N_max=intra, >N_max=myelin); compress to 0/1/2 at save.
+            # (0=extra, 1..N_max=intra, >N_max=myelin); map to the spec's pools at save.
             # The walk steps the in-cell position and records the continuous (unwrapped) one,
             # as every other periodic substrate's trajectory does (the isolated cylinder has no
             # cell to unwrap: the two are the same position).
