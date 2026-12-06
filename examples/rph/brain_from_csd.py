@@ -26,6 +26,7 @@ from dmipy_replay import Prescription
 from dmipy_replay import sequences
 from dmipy_sim.io.mrtrix import read_mif
 from dmipy_replay.phantom import FreeWater, Grid, Inert, ODF, PackSubstrate, Phantom
+from dmipy_sim.replay.container import _certificate_kw, read_pack
 from dmipy_replay.replay.so3 import rotate_sh
 from dmipy_replay.spec.tissue import Tissue
 from dmipy_replay.phantom import Pose
@@ -39,12 +40,11 @@ T2 = {"gm": get_value("T2_grey_matter", 3.0), "csf": get_value("T2_csf", 3.0)}  
 WM_T2 = {"extra": "T2_extra_axonal", "intra": "T2_intra_axonal", "myelin": "T2_myelin"}   # by the pack's pool names
 
 
-def wm_tissue(pack_path):
+def wm_tissue(pack_path, allow_uncertified=False):
     """The white matter's tissue: the pack's nominal values (the CACTUS pack's pools carry their T2), with the
     table's compartment values by the pack's pool names where they carry none -- a phantom is refused when one
     tissue relaxes and another would not."""
-    from dmipy_replay import read_rpk
-    spec = read_rpk(pack_path).substrate
+    spec = read_pack(pack_path, allow_uncertified=allow_uncertified).substrate
     nominal = Tissue.from_spec(spec)
     if all(p.T2 is not None for p in spec.pools):
         return nominal
@@ -52,10 +52,9 @@ def wm_tissue(pack_path):
                                if p.T2 is None})
 
 
-def gm_tissue(pack_path):
+def gm_tissue(pack_path, allow_uncertified=False):
     """The grey matter's tissue: the table's one value for every pool of the spheres pack, by the pack's names."""
-    from dmipy_replay import read_rpk
-    return Tissue(T2={p.name: T2["gm"] for p in read_rpk(pack_path).substrate.pools})
+    return Tissue(T2={p.name: T2["gm"] for p in read_pack(pack_path, allow_uncertified=allow_uncertified).substrate.pools})
 
 
 def fractions_on(grid_img, target_affine, tt_img, sub=3):
@@ -76,7 +75,10 @@ def fractions_on(grid_img, target_affine, tt_img, sub=3):
     return out.reshape(nx, ny, nz, sub ** 3, 5).mean(axis=3)
 
 
-def build(batman, wm_pack, gm_pack=None, slab=None):
+def build(batman, wm_pack, gm_pack=None, slab=None, *, allow_uncertified=False):
+    """``allow_uncertified``: read the packs with the opt-in (a pack you built yourself states no per-voxel
+    certificate, and dmipy-replay 0.3 reads it only so); passed only to a reader that takes it."""
+    kw = _certificate_kw(PackSubstrate, allow_uncertified)
     t0 = time.time()
     fod = read_mif(os.path.join(batman, "wmfod_norm.mif"))
     tt = read_mif(os.path.join(batman, "5tt_coreg.mif"))
@@ -93,8 +95,8 @@ def build(batman, wm_pack, gm_pack=None, slab=None):
     if slab is not None:                                                                   # a few slices, for speed
         keep = np.zeros(grid.shape, bool); keep[:, :, slab[0]:slab[1]] = True
         f_wm, f_gm, f_csf = f_wm * keep, f_gm * keep, f_csf * keep
-    wm = PackSubstrate(wm_pack, m0=M0["wm"], name="wm", tissue=wm_tissue(wm_pack))
-    gm = (PackSubstrate(gm_pack, m0=M0["gm"], name="gm", tissue=gm_tissue(gm_pack)) if gm_pack
+    wm = PackSubstrate(wm_pack, m0=M0["wm"], name="wm", tissue=wm_tissue(wm_pack, allow_uncertified), **kw)
+    gm = (PackSubstrate(gm_pack, m0=M0["gm"], name="gm", tissue=gm_tissue(gm_pack, allow_uncertified), **kw) if gm_pack
           else FreeWater(m0=M0["gm"], name="gm/stand-in", tissue=Tissue(D=0.8e-9, T2=T2["gm"])))
     csf = FreeWater(m0=M0["csf"], tissue=Tissue(D=3.0e-9, T2=T2["csf"]))
     orientation = {wm: ODF(c, basis="mrtrix3")}
@@ -126,9 +128,10 @@ def main(argv=None):
     ap.add_argument("--out", default=None); ap.add_argument("--TE", type=float, default=0.100)
     ap.add_argument("--delta", type=float, default=0.025); ap.add_argument("--Delta", type=float, default=0.055)
     ap.add_argument("--slab", type=int, nargs=2, default=None); ap.add_argument("--snr", type=float, default=None)
+    ap.add_argument("--allow-uncertified", action="store_true", help="read the pack(s) with allow_uncertified=True: a pack you built yourself states no per-voxel certificate, and dmipy-replay 0.3 reads it only with this flag (dmipy-replay 0.2 has no such check)")
     a = ap.parse_args(argv)
     out = a.out or os.path.dirname(os.path.abspath(__file__))
-    ph, fod, R = build(a.batman, a.wm_pack, a.gm_pack, a.slab)
+    ph, fod, R = build(a.batman, a.wm_pack, a.gm_pack, a.slab, allow_uncertified=a.allow_uncertified)
     seq, g = acquisition(a.batman, ph.grid, TE=a.TE, delta=a.delta, Delta=a.Delta)
     t0 = time.time()
     S = ph.replay(seq, pose=Pose(R))                                                             # the image frame in the bore

@@ -4,6 +4,7 @@ every scalar route, within the two packs' certified truncation (the bands per se
 truncation of each window its own); a window is a pack of its own; a prefix of whole windows is a range of the
 file; a partial prefix re-projects the windows it cuts; the producer refuses a walk that is not a whole number of
 windows."""
+from tests._certificate import OPT_IN
 import dataclasses
 
 import numpy as np
@@ -207,7 +208,7 @@ def test_a_pack_with_the_earlier_table_is_refused(packs, tmp_path):
     meta["walk_params"]["segments"] = meta["walk_params"].pop("windows")
     write_rpk(tmp_path / "earlier.rpk", two.arrays, meta)
     with pytest.raises(ValueError, match="walk_params.windows"):
-        read_rpk(tmp_path / "earlier.rpk").n_windows
+        read_rpk(tmp_path / "earlier.rpk", **OPT_IN).n_windows
 
 
 def _crushed_train(n_echoes=8, beta=120.0):

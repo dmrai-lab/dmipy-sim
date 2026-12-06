@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._certificate import OPT_IN
+
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "replay-guide"
 FENCE = re.compile(r"^```python[^\n]*\n(.*?)^```", re.S | re.M)
@@ -29,6 +31,8 @@ def test_the_page_runs(page, tmp_path, monkeypatch):
         first = src.lstrip().splitlines()[0] if src.strip() else ""
         if first.startswith("# docs: skip"):
             continue
+        if not OPT_IN:                                                   # dmipy-replay 0.2 takes no such keyword
+            src = src.replace(", allow_uncertified=True", "")
         exec(compile(src, f"{page.relative_to(ROOT)}:{line}", "exec"), ns)
 
 

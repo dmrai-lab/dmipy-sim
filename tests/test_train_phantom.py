@@ -4,6 +4,7 @@
 is `odf_sh`. Decomposing the train into microscopic gates removes the obstacle: each gate is an ordinary
 phase sum, and the pose expansion has always carried those.
 """
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import numpy as np
 import pytest
@@ -33,10 +34,10 @@ def brain(pack_path):
     c = np.zeros(SH + (45,), np.float32)
     c[..., 0] = 1.0 / np.sqrt(4 * np.pi)
     c[..., 3] = 0.3
-    wm = PackSubstrate(pack_path, m0=0.7, name="wm")
+    wm = PackSubstrate(pack_path, m0=0.7, name="wm", **OPT_IN)
     ph = Phantom.compose(grid, fractions={wm: np.ones(SH, np.float32)},
                          orientation={wm: ODF(c, basis="mrtrix3")}, remainder=Inert(name="bg"))
-    return ph, read_rpk(pack_path), grid
+    return ph, read_rpk(pack_path, **OPT_IN), grid
 
 
 def _train(n_echo=3, beta=150.0):
@@ -235,11 +236,11 @@ def test_a_mixed_phantom_composes_a_pack_and_a_closed_form():
     out = os.path.join(tempfile.mkdtemp(), "wm.rpk")
     walk = _walk_geometry(300, 2e-9, d.FreeDiffusion(), 0.14, 2.5e-4, seed=1, require_gpu=False, K=10, window_T=0.14)
     build_replay_pack(walk, id="test/wm2", license="x", citation="x", out_path=out, window_T=0.14, **stated(of=walk))   # one 140 ms window
-    pack = read_rpk(out)
+    pack = read_rpk(out, **OPT_IN)
     grid = Grid(shape=SH, voxel_size_m=(2.5e-2,) * 3,
                 origin_m=tuple(-0.5 * (n - 1) * 2.5e-2 for n in SH), isocenter_m=(0.0, 0.0, 0.0))
     c = np.zeros(SH + (45,), np.float32); c[..., 0] = 1.0 / np.sqrt(4 * np.pi)
-    wm = PackSubstrate(out, m0=0.7, name="wm"); csf = FreeWater(m0=1.0, name="csf", tissue=Tissue(D=3e-9))
+    wm = PackSubstrate(out, m0=0.7, name="wm", **OPT_IN); csf = FreeWater(m0=1.0, name="csf", tissue=Tissue(D=3e-9))
     f_wm = np.full(SH, 0.6, np.float32); f_csf = np.full(SH, 0.4, np.float32)
     both = Phantom.compose(grid, fractions={wm: f_wm, csf: f_csf}, orientation={wm: ODF(c, basis="mrtrix3")}, remainder=Inert(name="bg"))
     only_wm = Phantom.compose(grid, fractions={wm: f_wm}, orientation={wm: ODF(c, basis="mrtrix3")}, remainder=Inert(name="bg"))
@@ -292,7 +293,7 @@ def test_a_b_zero_train_composes_packs_of_different_bands(brain):
     train = sequences.splice([[1.0, 0, 0]], 15e-3, 25e-3, 3, 10e-3, bvalues=[0.0],
                              TE_prep=80e-3, beta_deg=150.0, n_t_per_echo=40)
     c = np.zeros(SH + (45,), np.float32); c[..., 0] = 1.0 / np.sqrt(4 * np.pi); c[..., 3] = 0.3
-    wm = PackSubstrate(pack, m0=0.7, name="wm"); wm2 = PackSubstrate(pack, m0=0.7, name="wm2")
+    wm = PackSubstrate(pack, m0=0.7, name="wm", **OPT_IN); wm2 = PackSubstrate(pack, m0=0.7, name="wm2", **OPT_IN)
     two = Phantom.compose(grid, fractions={wm: np.full(SH, 0.5, np.float32), wm2: np.full(SH, 0.5, np.float32)},
                           orientation={wm: ODF(c, basis="mrtrix3"), wm2: ODF(c, basis="mrtrix3")}, remainder=Inert(name="bg"))
     S2 = two.replay_train(train, echo=1, packs={"wm": pack, "wm2": pack}, complex_signal=True)
@@ -357,13 +358,13 @@ def test_a_spin_echo_under_a_field_refocuses_on_the_train_route_as_on_the_phase_
     phase-sum route returns for the same sequence, which it did not while the gated copy carried no sign and the
     field went unrefocused (a T2*-like loss of a tenth at 7 T)."""
     from dmipy_replay.spec.tissue import Tissue
-    pack = read_rpk(field_pack)
+    pack = read_rpk(field_pack, **OPT_IN)
     grid = Grid(shape=SH, voxel_size_m=(2.5e-2,) * 3,
                 origin_m=tuple(-0.5 * (n - 1) * 2.5e-2 for n in SH), isocenter_m=(0.0, 0.0, 0.0))
     c = np.zeros(SH + (45,), np.float32); c[..., 0] = 1.0 / np.sqrt(4 * np.pi); c[..., 3] = 0.3
-    wm = PackSubstrate(field_pack, m0=1.0, name="wm", tissue=Tissue(chi_iso=-1e-6, chi_aniso=0.0))   # a large chi: the fixture walk is 6 ms
+    wm = PackSubstrate(field_pack, m0=1.0, name="wm", tissue=Tissue(chi_iso=-1e-6, chi_aniso=0.0), **OPT_IN)   # a large chi: the fixture walk is 6 ms
     ph = Phantom.compose(grid, fractions={wm: np.ones(SH, np.float32)}, orientation={wm: ODF(c, basis="mrtrix3")}, remainder=Inert(name="bg"))
-    wm0 = PackSubstrate(field_pack, m0=1.0, name="wm")                                    # no chi: the field-free tissue
+    wm0 = PackSubstrate(field_pack, m0=1.0, name="wm", **OPT_IN)                                    # no chi: the field-free tissue
     ph0 = Phantom.compose(grid, fractions={wm0: np.ones(SH, np.float32)}, orientation={wm0: ODF(c, basis="mrtrix3")}, remainder=Inert(name="bg"))
     se = sequences.pgse([[0.0, 0.0, 1.0]], 1e-3, 3e-3, bvalues=[0.0], TE=6e-3, n_t=60)
     for phx, B0 in ((ph0, None), (ph, 7.0)):                 # in magnitude: the pathway carries the pulses' phase, the phase sum does not

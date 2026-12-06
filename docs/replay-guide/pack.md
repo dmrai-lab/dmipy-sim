@@ -126,7 +126,7 @@ from dmipy_sim.replay.container import save_pack
 tmp = tempfile.mkdtemp()
 save_pack(pack, os.path.join(tmp, "cylinder.rpk"))
 from dmipy_replay import ReplayPack
-same = ReplayPack.load(os.path.join(tmp, "cylinder.rpk"))
+same = ReplayPack.load(os.path.join(tmp, "cylinder.rpk"), allow_uncertified=True)   # a pack of one walk: no certificate
 assert same.n_walkers == pack.n_walkers
 
 from dmipy_sim.coefficient_walk import CoefficientWalk
@@ -140,6 +140,9 @@ the walk a producer returned or the one loaded.
 A pack whose header carries a time grid of saves (`n_t` / `dt_traj`), a declared `compression.basis` or a
 `walk_params.cell_size` predates the continuous basis and is refused by name on load (RPK.md 9.5.1): its bands are
 another basis's numbers, so its substrate is walked again; a pack is never converted.
+
+A pack built from one walk states no per-voxel certificate (`fidelity.per_voxel`); dmipy-replay 0.3 refuses to read
+such a pack unless the reader passes `allow_uncertified=True`, as above (dmipy-replay 0.2 has no such check).
 
 `ReplayPack.load` reads one `.rpk` file whole, from a local path or from a hub (`hf://owner/name/path.rpk`, checked
 against the dataset's manifest; see [publishing](README.md#publishing-a-pack)). `ReplayPack.open(uri)` opens the columnar layout of a large pack

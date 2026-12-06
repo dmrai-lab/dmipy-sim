@@ -11,6 +11,7 @@ Every spec, pack and layout holds one equivalence (dmipy-sim#597, ``spec.substra
 pool magnetic <=> ``"field"`` in ``validity.tiers`` <=> the field channel (C3) is stored. Each mismatch is refused at
 write and at read, whatever the surface kind; a pack without an embedded spec declares nothing and is refused; an
 analytic or inert phantom substrate has no field by its kind."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated, walk_envelope
 import copy
 import dataclasses
@@ -175,7 +176,7 @@ def test_the_brain_scripts_scanner_none_composition_is_refused(present):
     """The replayable_mc brain script replayed a composition whose white matter carried the catalogue's myelin chi
     with ``scanner=None``, and the myelin field silently left the signal (5.6e-4 of M0, disco-space#36)."""
     pk, seq = present
-    wm = PackSubstrate(pk, m0=0.7, name="wm", tissue=MYELIN)
+    wm = PackSubstrate(pk, m0=0.7, name="wm", tissue=MYELIN, **OPT_IN)
     csf = FreeWater(m0=1.0, tissue=Tissue(D=3e-9))
     axis = np.array([1.0, 0.0, 0.0])
     ph = Phantom.compose(Grid(shape=(1, 1, 1), voxel_size_m=(2e-3,) * 3),
@@ -253,7 +254,7 @@ def test_the_reader_refuses_every_mismatch_on_every_surface_kind(kind, surface_s
         with pytest.raises(SpecError, match=msg):
             pk.replay((present if stored else absent)[1])
         with pytest.raises(SpecError, match=msg):                        # at load
-            save_pack(pk, tmp_path / f"{kind}.rpk"); ReplayPack.load(tmp_path / f"{kind}.rpk")
+            save_pack(pk, tmp_path / f"{kind}.rpk"); ReplayPack.load(tmp_path / f"{kind}.rpk", **OPT_IN)
     assert _pack_with(absent[0], _variant(spec, pool, False, False)).susceptibility_field == "absent"
     assert _pack_with(present[0], _variant(spec, pool, True, True)).susceptibility_field == "present"
 
@@ -337,7 +338,7 @@ def test_a_pack_without_an_embedded_spec_is_refused(absent, tmp_path):
         bare.replay(seq)
     save_pack(bare, tmp_path / "bare.rpk")
     with pytest.raises(ValueError, match="embeds no substrate spec"):
-        ReplayPack.load(tmp_path / "bare.rpk")
+        ReplayPack.load(tmp_path / "bare.rpk", **OPT_IN)
     w = _walk_geometry(50, D0, d.Cylinder(radius=3e-6, orientation=(0, 0, 1)), 1e-3, 2e-4, seed=2, require_gpu=False, K=4)
     with pytest.raises(ValueError, match="walk carries none"):
         build_replay_pack(dataclasses.replace(w, spec=None, geometry=None), id="t", license="x", citation="x", K=4, **stated())

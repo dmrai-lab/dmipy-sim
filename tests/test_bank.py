@@ -6,6 +6,7 @@ tiers, round-trips through .rpk, is consumable by the lean replay-signal forward
 floor-target policy converges. See the end-to-end walk->pack->replay validation in test_replay_parity for the
 physics parity.
 """
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import dmipy_replay.replay.compression as _r_compression
 import dmipy_replay.replay.field as _r_field
@@ -96,7 +97,7 @@ def test_rpk_roundtrip_and_lean_consumption(pack, tmp_path):
     out = tmp_path / "slab.rpk"
     build_replay_pack(_slab_walk(), id="test/slab", **stated(_lean_env(), G_max=1.0), K=16, fidelity="measured",
                       license="CC-BY-4.0", citation="test", out_path=str(out))
-    p2 = read_rpk(out)
+    p2 = read_rpk(out, **OPT_IN)
     npt.assert_allclose(p2.position_coeffs, pack.position_coeffs, rtol=0, atol=0)
     # consume through the lean compiled-scheme forward (the fit/design path)
     nt, dt = p2.n_t, p2.dt
@@ -465,7 +466,7 @@ def test_build_replay_pack_is_byte_reproducible(tmp_path):
         sidecar = json.load(open(sidecar_path))
         assert sidecar["pack_sha256"] == sha(out)
         assert sidecar["pack"]["producer"] == "build_replay_pack"
-        assert "run" not in read_rpk(out).meta.get("provenance", {})     # the run record is not in the file
+        assert "run" not in read_rpk(out, **OPT_IN).meta.get("provenance", {})     # the run record is not in the file
 
 
 def test_certificate_rounding_absorbs_a_last_ulp_difference():
@@ -482,13 +483,13 @@ def test_a_pack_with_the_old_in_file_run_record_still_loads(tmp_path):
     file carries, read as it is, never translated or stripped on load."""
     out = tmp_path / "old.rpk"
     build_replay_pack(_slab_walk(), id="test/old", **stated(_lean_env(), G_max=1.0), K=16, license="CC-BY-4.0", citation="test", out_path=str(out))
-    pk = read_rpk(out)
+    pk = read_rpk(out, **OPT_IN)
     meta = dict(pk.meta)
     meta["provenance"] = dict(meta.get("provenance") or {},
                               run=dict(pack=dict(id="20250101T000000-build_replay_pack-1", host="old-host",
                                                  code=dict(version="0.0.0", commit="0" * 40), record="/old/path")))
     bank.write_rpk(out, pk.arrays, meta)
-    reloaded = read_rpk(out)
+    reloaded = read_rpk(out, **OPT_IN)
     assert reloaded.meta["provenance"]["run"]["pack"]["id"] == "20250101T000000-build_replay_pack-1"
     assert reloaded.fidelity["err_max"] == pk.fidelity["err_max"]        # the rest of the pack is untouched
 

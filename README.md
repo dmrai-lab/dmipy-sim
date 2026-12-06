@@ -104,7 +104,8 @@ pack = build_replay_pack(w, id="wm/canonical", license="CC-BY-4.0", citation="..
 save_pack(pack, "wm.rpk")                         # dmipy_sim.replay.container
 
 # 3. anywhere, later: load it and fire a pulse at it
-pack = ReplayPack.load("wm.rpk")
+pack = ReplayPack.load("wm.rpk", allow_uncertified=True)   # a pack of one walk states no per-voxel certificate:
+                                                            # dmipy-replay 0.3 reads it only when you opt in
 seq  = sequences.pgse([[1, 0, 0]], 0.01, 0.03, bvalues=[1e9])
 E    = pack.replay(seq)                             # the bare diffusion signal: no tissue, no field
 E1   = pack.replay(seq, tissue=pack.nominal, scanner=pack.nominal_field_T)      # the paper's replay: the spec's
@@ -195,7 +196,7 @@ grid = Grid(shape=(n, n, 1), voxel_size_m=(1.5e-3,) * 3)          # centred on t
 f_wm, f_csf = annulus(n)                                            # volume fractions on the grid (examples/rph/circular_wm_phantom.py)
 R, kappa = frames(n)                                                # a rotation per voxel: the fibre axis and the fan plane
 
-wm = PackSubstrate("cactus.rpk", m0=0.75, tissue=Tissue(chi_iso=-1e-7))   # m0 is required: proton density is relative; the tissue is the substrate's
+wm = PackSubstrate("cactus.rpk", m0=0.75, tissue=Tissue(chi_iso=-1e-7), allow_uncertified=True)   # m0 is required: proton density is relative; the tissue is the substrate's
 ph = Phantom.compose(grid,
                      fractions={wm: f_wm, FreeWater(m0=1.0, tissue=Tissue(D=3e-9)): f_csf},
                      remainder=Inert(),                             # a voxel is always full: no unmodelled slack
@@ -237,7 +238,7 @@ into the file. A layer the replay cannot carry raises rather than being dropped.
 from dmipy_replay import Prescription
 from dmipy_replay.phantom import Grid, Inert, FreeWater, PackSubstrate, Phantom, Pose
 
-pack = PackSubstrate("disco.rpk", m0=1.0)                           # ONE walk of a 1 mm^3 anatomy, spin_weights carried
+pack = PackSubstrate("disco.rpk", m0=1.0, allow_uncertified=True)   # ONE walk of a 1 mm^3 anatomy, spin_weights carried
 ph = Phantom.partition(pack, Grid(shape=(40, 40, 40), voxel_size_m=(25e-6,) * 3, attach="substrate"),
                        declared={Inert(name="myelin"): f_myelin},   # the walker-less slot declares its fraction
                        outside=FreeWater(m0=1.0, tissue=Tissue(D=0.6e-9)))    # voxels the walk did not seed

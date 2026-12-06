@@ -1,6 +1,7 @@
 """The README's phantom snippets run (#162, #186): every ```python block under "Replay phantoms" is executed
 against a small pack standing in for the CACTUS / DiSCo ones, with the names the prose defines around it. A
 snippet that stops running fails here, by block."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import dmipy_replay.replay.so3 as _r_so3
 import importlib.util
@@ -46,6 +47,8 @@ def test_the_readme_phantom_snippets_run(stand_in_pack, tmp_path, monkeypatch):
     for src in blocks:
         src = src.replace('"cactus.rpk"', repr(stand_in_pack)).replace('"disco.rpk"', repr(stand_in_pack))
         src = src.replace(", tissue=Tissue(chi_iso=-1e-7)", "").replace(", scanner=7.0", "")   # the stand-in carries no field tier
+        if not OPT_IN:                                                   # dmipy-replay 0.2 takes no such keyword
+            src = src.replace(", allow_uncertified=True", "")
         exec(compile(src, "README.md", "exec"), ns)
     S, S_part = ns["S"], ns["S"]
     ph, scanner = ns["ph"], ns["scanner"]

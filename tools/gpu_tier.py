@@ -80,7 +80,7 @@ if modal is not None:
         # tests finished and which one was running. PER_TEST_S fires when a test returns to Python; a single device call
         # can outlast it, so the function timeout is the hard bound of the run
         p = subprocess.run([sys.executable, "-m", "pytest", "-m", "gpu", "-v", "--tb=short", "-p", "no:cacheprovider",
-                            f"--timeout={PER_TEST_S}", "--durations=0", "tests"], cwd="/repo")
+                            f"--timeout={PER_TEST_S}", "--durations=25", "--durations-min=1.0", "tests"], cwd="/repo")
         return dict(rc=p.returncode, tail="(pytest output streamed above)", seconds=time.time() - t0)
 
 

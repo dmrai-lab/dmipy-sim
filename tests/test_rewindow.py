@@ -3,6 +3,7 @@ on every tier and every route, to the rewindowed pack's certified floor, whateve
 prefix of its windows is a range of it; a pose expansion reads the windows an acquisition reaches and no more.
 Every window is a closed-form re-projection of the parent's stored functions (the bridge and the field modes by
 their window maps, the events sliced), never a decode to saves."""
+from tests._certificate import OPT_IN
 import time
 
 import numpy as np
@@ -38,7 +39,7 @@ def packs(tmp_path_factory):
     parent = _parent()
     p = tmp_path_factory.mktemp("reseg")
     save_pack(parent, p / "parent.rpk")
-    parent = read_rpk(str(p / "parent.rpk"))
+    parent = read_rpk(str(p / "parent.rpk"), **OPT_IN)
     seg = rewindow_pack(parent, T / 4, out_path=p / "seg.rpk", id="t/seg")
     return parent, seg, p
 
@@ -78,7 +79,7 @@ def test_the_windows_and_their_record(packs):
     per_window = {k[3:] for k in seg.arrays if k.startswith("s3/")}
     assert {"pos_x", "blt_bridge_dst", "comp_events_t", "susc_path_dct"} <= per_window
     np.testing.assert_array_equal(seg.spin_weights, parent.spin_weights)
-    back = read_rpk(str(p / "seg.rpk"))
+    back = read_rpk(str(p / "seg.rpk"), **OPT_IN)
     assert set(back.arrays) == set(seg.arrays)
     for k in seg.arrays:
         npt.assert_array_equal(np.asarray(back.arrays[k]), np.asarray(seg.arrays[k]), err_msg=k)
@@ -203,7 +204,7 @@ def _timing_packs(tmp_path):
     env = dict(_lean_env(), ogse_periods=[], shortd_deltas_frac=[], G_max=0.5)    # its waveforms reach 0.32 T/m
     parent = _float_pack(walk, id="t/long", license="x", citation="x", envelope=env, K=1000, window_T=0.1)
     save_pack(parent, tmp_path / "long.rpk")
-    parent = read_rpk(str(tmp_path / "long.rpk"))
+    parent = read_rpk(str(tmp_path / "long.rpk"), **OPT_IN)
     return parent, rewindow_pack(parent, 0.025, out_path=tmp_path / "long_seg.rpk", envelope=env)
 
 
