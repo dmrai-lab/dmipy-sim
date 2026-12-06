@@ -109,7 +109,7 @@ def surface_pack(walk, *, envelope, rate_max, dither_seed, basis_bits=8, battery
     field = _basis_terms(walk, env, rates, np.asarray(pa["susc_path_scale"], np.float64))
     fid = _derived_certificate(None, T=T, h=h, K=int(walk.K), m=int(walk.m), D=float(walk.diffusivity), env=env,
                                floor=floor, qv_pos=np.asarray(walk.qv_positions, np.float64).sum(axis=1).mean(axis=0),
-                               rounding_rel=float(walk.block.get("k0_residual_relative") or 0.0), field=field)
+                               rounding_rel=float(walk.block["k0_residual_relative"]), field=field)
     fid["surface_basis"] = dict(order=order, rate_max=[float(x) for x in rates], terms=field,
                                 read="A + sum_n (a_n cos n phi + b_n sin n phi), n <= order, "
                                      "sqrt(a_n^2 + b_n^2) <= rate_max[n - 1]; A exact")
