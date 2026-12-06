@@ -1295,6 +1295,7 @@ class PackedMyelinatedCylinders(Geometry):
         D_extra_arr   = _bcast(D_extra,  'D_extra')
         kappa_inner_arr = _axolemma(kappa_inner, 'kappa_inner') if plain.any() else _bcast_kappa(kappa_inner, 'kappa_inner')
         kappa_outer_arr = _bcast_kappa(kappa_outer, 'kappa_outer')
+        self._sheathed_walls_open = bool(np.any(kappa_inner_arr[~plain] != 0) or np.any(kappa_outer_arr[~plain] != 0))
         rho_inner_arr   = _axolemma(rho_inner, 'rho_inner') if plain.any() else _bcast_kappa(rho_inner, 'rho_inner')
         rho_outer_arr   = _bcast_kappa(rho_outer,   'rho_outer')
         T2_intra_arr  = _bcast_opt(T2_intra,  'T2_intra')
@@ -1436,6 +1437,33 @@ class PackedMyelinatedCylinders(Geometry):
             kappa_outer=ro(self._kappa_outer_jax, np.float32), plain_mask=ro(self.plain_mask, bool),
             N_actual=int(self.N_actual), N_max=int(self.N_max), eps=float(self._eps), nudge=float(self._nudge),
             min_gap=float(self.min_gap), bounce_budget=(None if self.bounce_budget is None else int(self.bounce_budget)))
+
+    def cylinder_sections(self):
+        """Centres (n, 2), inner radii (n,) and outer radii (n,) in metres, as float64 arrays."""
+        n = self.N_actual
+        return tuple(a[:n].copy() for a in (self._centers_np, self._inner_radii_np, self._outer_radii_np))
+
+    def split_lumen_transport_gap(self):
+        """Reason a transport-only backend cannot distinguish the split lumens, or None."""
+        if self.split_lumens:
+            if "intra_sealed" in self.seeded_pools:
+                return "intra_sealed is seeded"
+            if self._sheathed_walls_open:
+                return "a sheathed cylinder has nonzero inner or outer permeability"
+        return None
+
+    def transport_to_spec_pools(self):
+        """Spec IDs for backend transport labels (extra, lumen, sheath) in a supported split cell.
+
+        A lumen label is impossible in a cell with no plain cylinders and is represented by -1.
+        """
+        gap = self.split_lumen_transport_gap()
+        if gap is not None:
+            raise ValueError(f"split lumen transport labels are ambiguous: {gap}")
+        ids = {p.name: p.id for p in self.spec.pools}
+        lumen = ids["intra_exchanging"] if self.has_plain else -1
+        (sheath,) = set(ids.values()) - {0, lumen} - {p.id for p in self.spec.pools if p.name == "intra_sealed"}
+        return np.array([0, lumen, sheath], dtype=np.int8)
 
     @property
     def has_plain(self):

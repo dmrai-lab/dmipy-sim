@@ -63,7 +63,9 @@ MT_BINDING = "mt_binding"
 #: (:class:`~dmipy_sim.geometry.PackedMyelinatedCylinders`, a periodic cell of myelinated and plain cylinders), the cell
 #: read from the request's geometry through its public description
 #: (:meth:`~dmipy_sim.geometry.PackedMyelinatedCylinders.cell_arrays`, a
-#: :class:`~dmipy_sim.geometry.myelin.MyelinatedCell`). The isolated
+#: :class:`~dmipy_sim.geometry.myelin.MyelinatedCell`). A backend returns transport IDs (0 extra, 1 lumen,
+#: 2 sheath) for start, raw and event labels. The producer maps these to spec pools for supported split
+#: cells, where sheathed lumens are unseeded and both sheathed walls have zero permeability. The isolated
 #: :class:`~dmipy_sim.geometry.MyelinatedCylinder` is not this class and is walked by the JAX kernels alone.
 PACKED_MYELINATED = "packed_myelinated"
 

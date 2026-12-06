@@ -107,11 +107,12 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     wall, the R/6 step of the walker's own nearest tube near one, the same channels accumulated per round; the walk
     records how it stepped (``CoefficientWalk.stepping``).
 
-    ``seeding`` replaces the spec's uniform rule with :class:`~dmipy_sim.spec.seeding.StratifiedByVoxel`: the
-    same number of walkers of every seeded pool in each voxel of a grid the pool occupies, weighted by the
-    pool's measured volume fraction in that voxel over the count -- what a pack meant for ``Phantom.partition``
-    needs, its per-voxel floor set by the certificate rather than by Poisson chance. ``n_walkers`` is then
-    what the grid and the counts give, and is not passed.
+    ``seeding`` sets the number of walkers per seeded pool and voxel with
+    :class:`~dmipy_sim.spec.seeding.StratifiedByVoxel` or its pre-drawn seeds. Each walker's weight is the
+    pool's share of the voxel's volume times its water fraction, divided by its count there. Packed
+    myelinated cells use exact periodic disc and annulus areas. Their grid covers the primary cell
+    in-plane and the open axis in one layer. The walk carries ``start_voxel`` in walker order and records
+    the original draw's positions digest under ``work["seeding"]``. Omit ``n_walkers`` for a stratified walk.
 
     The spec decides whether there is a susceptibility field to walk, through its pools alone
     (:func:`~dmipy_sim.spec.substrate.susceptibility_field_of`: some pool magnetic), whatever its surface kinds;
@@ -347,16 +348,16 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if field_far is not None:
             raise TypeError("the context carries the far grid: give context= or field_far=, not both")
         context.check(spec)
+    bundle = _needs_bundle_walk(spec)
     if seeding is not None:
         from .seeding import DrawnSeeds, StratifiedByVoxel
         if not isinstance(seeding, (StratifiedByVoxel, DrawnSeeds)):
             raise TypeError(f"seeding must be a StratifiedByVoxel or the DrawnSeeds of one, got {type(seeding).__name__}")
         if n_walkers is not None:
             raise TypeError("n_walkers is what a stratified seeding produces: give seeding= or n_walkers=, not both")
-        if not _needs_bundle_walk(spec):
-            raise SpecError("stratified seeding is for the pool-by-pool walk of a multi-surface spec")
-        n_walkers = (int(seeding.n_walkers) if isinstance(seeding, DrawnSeeds)
-                     else int(sum(seeding.count_for(p.name).sum() for p in spec.pools if p.id in spec.seeding.pools)))
+        if bundle:
+            n_walkers = (int(seeding.n_walkers) if isinstance(seeding, DrawnSeeds)
+                         else int(sum(seeding.count_for(p.name).sum() for p in spec.pools if p.id in spec.seeding.pools)))
     elif n_walkers is None:
         raise TypeError("walk needs n_walkers, or a seeding= that sets the count per voxel")
     if diffusivity is not None and _needs_bundle_walk(spec):
@@ -405,7 +406,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
                              "one geometry with the fixed-step walk; a multi-surface bundle and the adaptive walk walk "
                              "every walker at the spec's stated permeability")
         walk_kw["object_nodes"] = object_nodes
-    if not _needs_bundle_walk(spec):
+    if not bundle:
         permeable = bool(_permeable_walls(spec))
         if drop_pool_changes is not None:
             raise SpecError("drop_pool_changes excludes the walkers of a multi-surface bundle walk; this spec walks one "
@@ -413,6 +414,24 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
                                             "the walker's occupancy and excludes no walker" if permeable else
                                             "which refuses a walker that changes pool"))
         g = context.geometry() if context is not None else geometry_from_spec(spec)
+        drawn = None
+        if seeding is not None:
+            from ..geometry.myelin import PackedMyelinatedCylinders
+            from .packed_seeding import draw_packed_seeds
+            if not isinstance(g, PackedMyelinatedCylinders):
+                raise SpecError("stratified seeding requires PackedMyelinatedCylinders or a multi-surface spec")
+            drawn = seeding if isinstance(seeding, DrawnSeeds) else draw_packed_seeds(spec, g, seeding, seed)
+            if drawn.voxel_by_pool is None:
+                raise SpecError("packed stratified DrawnSeeds require start_voxel labels")
+            seeded = {spec.pool(pid).name for pid in spec.seeding.pools}
+            for name in drawn.positions.keys() - seeded:
+                if len(drawn.positions[name]):
+                    raise SpecError(f"pool {name!r} is not in spec.seeding.pools")
+            names = sorted(drawn.positions)
+            n_walkers = drawn.n_walkers
+            if not n_walkers:
+                raise SpecError("the seeding holds no seed of any pool; nothing to walk")
+            walk_kw["r0"] = np.concatenate([drawn.positions[name] for name in names])
         gap = g.trajectory_walk_gap()
         if gap is not None:
             raise SpecError(f"walk cannot walk spec {getattr(spec, 'id', None)!r}: its "
@@ -454,8 +473,12 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             return w
         import dataclasses
         rule = PERMEABLE_POOL_RULE if permeable else IMPERMEABLE_POOL_RULE
-        return dataclasses.replace(w, geometry=g, spec=spec, envelope=envelope,
-                                   work=dict(w.work or {}, pool_rule=rule))
+        work = dict(w.work or {}, pool_rule=rule)
+        if drawn is not None:
+            w = dataclasses.replace(w, weights=np.concatenate([drawn.weights[name] for name in names]),
+                                    start_voxel=drawn.start_voxel)
+            work["seeding"] = drawn.metadata()
+        return dataclasses.replace(w, geometry=g, spec=spec, envelope=envelope, work=work)
     if sub_steps is not None:
         raise SpecError("sub_steps pins one geometry's physics step; a multi-surface bundle steps each pool at its own D")
     return _walk_bundle(spec, int(n_walkers), float(T_max), (None if block_h is None else float(block_h)), seed, n_probe, field_res,
@@ -1021,7 +1044,9 @@ def draw_seeds(spec, seeding, seed, *, context=None, backend="jax"):
     """The stratified seeds of ``spec`` drawn on the CPU: every seeded pool's start positions and weights on
     ``seeding``'s grid, as a :class:`~dmipy_sim.spec.seeding.DrawnSeeds` that :func:`walk` takes in place
     of the :class:`~dmipy_sim.spec.seeding.StratifiedByVoxel` they were drawn from, with the same result to the
-    bit; ``context`` is a :class:`WalkContext` of the spec whose pool tests the draw uses. A pool the seeding
+    bit. The draw includes int32 start-voxel labels and a digest over positions and labels. Packed myelinated
+    cells draw independently in each voxel and use exact periodic cross-sectional volume fractions.
+    ``context`` is a :class:`WalkContext` of the spec whose pool tests the draw uses. A pool the seeding
     wants nowhere is drawn empty, and the walk leaves it out (a round of a pass may hold none of a sparse pool);
     a pool wanted somewhere that no draw lands in is refused. What a producer draws for its next block while the device walks this one (dmipy-sim#258): the draw of
     a DiSCo block is 20 s of CPU the walk otherwise waits for. Pool ``pid`` is drawn from ``seed + 13 pid``.
@@ -1042,7 +1067,16 @@ def draw_seeds(spec, seeding, seed, *, context=None, backend="jax"):
         if backend != context.tests.backend:
             raise ValueError(f"draw_seeds(backend={backend!r}) does not match the context's "
                              f"backend={context.tests.backend!r}")
-    g = context.tests if context is not None else _PoolTests(spec, backend=backend); grid = seeding.grid; positions, weights = {}, {}
+    if not _needs_bundle_walk(spec):
+        from ..geometry.myelin import PackedMyelinatedCylinders
+        from .packed_seeding import draw_packed_seeds
+        geom = context.geometry() if context is not None else geometry_from_spec(spec)
+        if not isinstance(geom, PackedMyelinatedCylinders):
+            raise SpecError("stratified seeding requires PackedMyelinatedCylinders or a multi-surface spec")
+        return draw_packed_seeds(spec, geom, seeding, seed)
+    g = context.tests if context is not None else _PoolTests(spec, backend=backend)
+    grid = seeding.grid
+    positions, weights, labels = {}, {}, {}
     with Run("draw_seeds", params=dict(seed=int(seed), n_voxels=int(grid.n_voxels))) as run:
         for pid in g.seeded:
             name = g.pools[pid].name; s = int(seed) + 13 * pid
@@ -1062,8 +1096,10 @@ def draw_seeds(spec, seeding, seed, *, context=None, backend="jax"):
             log.info("walk: %d seeds in %d voxels from %d draws", len(P), int(np.bincount(v, minlength=grid.n_voxels).astype(bool).sum()), n_drawn)
             n_have = np.bincount(v, minlength=grid.n_voxels)
             positions[name] = P
+            labels[name] = v.astype(np.int32)
             weights[name] = f[v] * g.wf[pid] / np.maximum(n_have[v], 1)  # f_pool,v x water fraction / n_pool,v: volume-correct per voxel
-    return DrawnSeeds(positions=positions, weights=weights, grid=grid, seed=int(seed), drawn_from=seeding)
+    return DrawnSeeds(positions=positions, weights=weights, grid=grid, seed=int(seed), drawn_from=seeding,
+                      voxel_by_pool=labels)
 
 
 def _frozen_channels(field, p0):
@@ -1088,7 +1124,7 @@ def _raw_allocation(counts, n_raw):
     return got
 
 
-def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_counts=None):
+def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_counts=None, voxel_of=None):
     """The pools' coefficient walks of a bundle as one :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`:
     ``parts`` is ``(pool id, walk or seats)`` per pool, a frozen pool (``D = 0``) its seats ``(n, 3)``, held there
     over every window (its displacement and bands zero, no contact, the field at its seat: the ``k = 0`` mode alone,
@@ -1241,6 +1277,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         raw_field=(cat_raw(rf) if sampled else None), qv_positions=cat(qp),
         qv_boundary=(cat(qb) if surface else None), seed=int(seed), diffusivity=D_ref, geometry=None, spec=spec,
         weights=(None if np.allclose(wts, 1.0) else wts), block=block, work=merge_work(works), envelope=envelope,
+        start_voxel=None if voxel_of is None else cat([voxel_of[pid] for pid, _ in parts]),
         stepping=(dict(rule="adaptive", pools=stepping) if stepping else None),
         illegal_crossings=int(sum(w.illegal_crossings for w in walks)))
 
@@ -1253,7 +1290,7 @@ class _PoolCheckpoint:
     of walking it; a file whose key differs, or whose pool was accumulated in another dtype than the walk asks for, is
     refused by name, never reused."""
 
-    def __init__(self, directory, name, spec, seed, n, T_max, drop_bound):
+    def __init__(self, directory, name, spec, seed, n, T_max, drop_bound, positions_sha256=None):
         import hashlib, json, os
         self.dir, self.name = str(directory), str(name)
         self.path = os.path.join(self.dir, f"pool-{self.name}.safetensors")
@@ -1262,6 +1299,8 @@ class _PoolCheckpoint:
         spec_sha = hashlib.sha256(json.dumps(_spec_identity(spec), sort_keys=True, default=str).encode()).hexdigest()
         self.key = dict(spec_sha256=spec_sha, seed=int(seed), n_walkers=int(n), T_max=float(T_max),
                         drop_pool_changes=(None if drop_bound is None else float(drop_bound)))
+        if positions_sha256 is not None:
+            self.key["positions_sha256"] = positions_sha256
 
     def load(self):
         """``(walk, weights, exclusion record)`` of the kept pool, ``None`` when none is kept."""
@@ -1295,6 +1334,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     outside-walls (extra); a shell pool at D = 0 (myelin) is frozen where it was seeded; the field basis is
     rasterised from the same membership tests (or the strands' closed form), and READ by every pool's walk at one
     band and interval (the first walked pool's pilot sets them for the rest)."""
+    import dataclasses
     from ..engine.core import _walk_geometry
     walk_kw = dict(walk_kw or {})
     log = logging.getLogger("dmipy_sim")
@@ -1303,6 +1343,8 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     g = ctx.tests
     pools, inside_w, outside_w, boundary, member, sampler = g.pools, g.inside_w, g.outside_w, g.boundary, g.member, g.sampler
     lo, hi, periodic, reflect, seeded, wf = g.lo, g.hi, g.periodic, g.reflect, g.seeded, g.wf
+    voxel_of = None
+    seeding_record = None
     if seeding is None and spec.seeding.rule == "explicit":
         def seeds(pid, s):                                 # the cited list, read for this pool: n_walkers of it
             return _explicit_seeds(spec, pid, int(n_walkers), member(pid))
@@ -1329,6 +1371,9 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     else:
         from .seeding import DrawnSeeds
         drawn = seeding if isinstance(seeding, DrawnSeeds) else draw_seeds(spec, seeding, seed, context=ctx)
+        seeding_record = drawn.metadata()
+        if drawn.voxel_by_pool is not None:
+            voxel_of = {pid: drawn.voxel_by_pool[pools[pid].name] for pid in seeded}
 
         def seeds(pid, s):
             return drawn.positions[pools[pid].name], drawn.weights[pools[pid].name]
@@ -1386,11 +1431,14 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
         if shell:
             raise SpecError(f"pool {pool.name!r} diffuses between two surfaces; a diffusing shell pool is not "
                             f"implemented (set D = 0 for a stuck pool)")
-        ck = None if pool_checkpoint is None else _PoolCheckpoint(pool_checkpoint, pool.name, spec, seed + 13 * pid, n, T_max,
-                                                                   drop_pool_changes)
+        ck = None if pool_checkpoint is None else _PoolCheckpoint(
+            pool_checkpoint, pool.name, spec, seed + 13 * pid, n, T_max, drop_pool_changes,
+            None if seeding_record is None else seeding_record["positions_sha256"])
         held = None if ck is None else ck.load()
         if held is not None:                                       # this pool was walked by an earlier run of the same walk
             w, weights_of[pid], kept_drop = held
+            if voxel_of is not None:
+                voxel_of[pid] = w.start_voxel
             if w.block.get("precision") != walk_kw["accumulation_dtype"]:
                 raise SpecError(f"pool {pool.name!r}: the checkpoint {ck.path} was accumulated in "
                                 f"{w.block.get('precision')!r}, not this walk's accumulation_dtype="
@@ -1425,9 +1473,13 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
             w = _walk_geometry(n, float(pool.D), geo, T_max=T_max, block_h=block_h, seed=seed + 13 * pid, r0=r0,
                                       field_basis=fg, **({} if fg is None else fixed_kw), **walk_kw,
                                       **({} if drop_pool_changes is None else dict(drop_pool_changes=True)))
+        if voxel_of is not None:
+            w = dataclasses.replace(w, start_voxel=voxel_of[pid])
         if drop_pool_changes is not None:
             w, weights_of[pid], dropped[pool.name] = _drop_pool_changes(w, weights_of[pid], raw_counts[pid], pool.name,
                                                                         float(drop_pool_changes))
+            if voxel_of is not None:
+                voxel_of[pid] = w.start_voxel
         if ck is not None:
             ck.save(w, weights_of[pid], dropped.get(pool.name))
         if w.field_coeffs is not None and field_kw.get("K_c3") is None:
@@ -1441,8 +1493,9 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     if walked is None:
         raise SpecError("no seeded pool diffuses; nothing to walk")
     current().phase("finalize")
-    walk = _join_pool_walks(parts, weights_of, seed, spec, sf if sf is not None else fg, works, envelope, raw_counts)
-    import dataclasses
+    walk = _join_pool_walks(parts, weights_of, seed, spec, sf if sf is not None else fg, works, envelope, raw_counts, voxel_of)
+    if seeding_record is not None:
+        walk = dataclasses.replace(walk, work=dict(walk.work or {}, seeding=seeding_record))
     if drop_pool_changes is not None:
         n_drop = sum(r["n_dropped"] for r in dropped.values()); n_all = sum(r["n_walked"] for r in dropped.values())
         record = dict(rule=DROP_POOL_CHANGE_RULE, max_fraction=float(drop_pool_changes), n_dropped_pool_change=int(n_drop),
