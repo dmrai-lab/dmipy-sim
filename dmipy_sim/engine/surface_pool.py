@@ -1,0 +1,194 @@
+"""The walk of a SURFACE pool: walkers confined to one straight cylinder surface (:mod:`dmipy_sim.spec.surface_pool`).
+
+A cylinder surface is flat (developable): in the arc length ``s`` and the axial coordinate ``z`` it is the plane, ``s``
+periodic on ``2 pi r``. A walker on it is Brownian motion in ``(s, z)``, so every step is an EXACT Gaussian increment
+``N(0, 2 D dt)`` per coordinate, at any step: there is no wall, no wall interaction and no step-size bias. The walk
+carries ``s`` unwrapped and records the walker's LAB position ``c + r cos(phi) e1 + r sin(phi) e2 + z a``, ``phi = s /
+r`` about the instance's centre, through the engine's own accumulation chain (:func:`~dmipy_sim.engine.accumulate.moment_scan`
+and :func:`~dmipy_sim.engine.accumulate.ring_scan`): the bridge's sine bands of the lab position per storage window,
+exactly as every other producer stores them. Beside them the walk reads the pool's own path basis ``{1, cos 2 phi,
+sin 2 phi}`` (about the same centre) every ``n_read`` steps and accumulates the trapezoid of the reads onto the
+window's orthonormal cosine modes, the layout of the field channel (``susc_path_dct``: modes ``(n_w, n_ch, K_c3)``),
+so that a reader with the coefficients ``A``, ``B`` and the field's direction forms the phase
+``int gate (A + B cos 2 (phi - phi_H)) dt`` from three channels. The basis is stored dithered
+(:func:`dmipy_sim.replay.bank.quantise_surface_path`).
+
+Seeding is ``uniform_by_area``: ``phi`` uniform on ``[0, 2 pi)`` and ``z`` uniform on the domain's axial extent.
+The pool is sealed and holds no volume; the walk states so in ``work``.
+
+The random stream is counter-based: walker ``i`` of a seed draws its start from ``fold_in(fold_in(key(seed), i), 0)``
+and step ``j`` (walk-wide) from ``fold_in(fold_in(key(seed), i), j + 1)``, so a walker's path does not depend on the
+batch it was walked in or on the walker count.
+"""
+from __future__ import annotations
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .accumulate import (Kind, moment_scan, ring_scan, coefficient_form, field_mode_form, block_length,
+                         accumulation_dtype, BLOCK_ORDER)
+
+#: The path basis a surface pool declares, in channel order: ``phi`` about the instance's centre.
+SURFACE_BASIS = ("one", "cos2phi", "sin2phi")
+#: Walkers per compiled batch.
+BATCH = 4096
+
+
+def _step_sigma(D, dt):
+    """The standard deviation of one exact step per coordinate, ``sqrt(2 D dt)``."""
+    return math.sqrt(2.0 * float(D) * float(dt))
+
+
+def _surface_step(state, xi, sigma, radius):
+    """One exact step of a surface walker: ``state = (s, z, rho)`` (unwrapped arc length, axial coordinate and distance
+    from the axis, metres), ``s`` and ``z`` moved by ``sigma * xi`` (``xi`` two standard normals). The surface has no
+    wall and the walker never leaves it: ``rho`` stays the instance's ``radius`` exactly (it is carried so that a
+    walker's distance from the axis is what the walk records, not an assumption of the recording)."""
+    s, z, rho = state
+    return (s + sigma * xi[0], z + sigma * xi[1], rho)
+
+
+def _lab(s, z, rho, radius, center, e1, e2, axis):
+    """The lab position (3,) float32 of ``(s, z, rho)``: ``c + rho cos(s / r) e1 + rho sin(s / r) e2 + z a`` (``rho =
+    r`` on the surface)."""
+    phi = s / radius
+    return (center + rho * jnp.cos(phi) * e1 + rho * jnp.sin(phi) * e2 + z * axis).astype(jnp.float32)
+
+
+def _basis(s, radius):
+    """The path basis ``{1, cos 2 phi, sin 2 phi}`` at arc length ``s`` (n_ch = 3), float32."""
+    phi2 = 2.0 * s / radius
+    return jnp.stack([jnp.ones_like(phi2), jnp.cos(phi2), jnp.sin(phi2)]).astype(jnp.float32)
+
+
+def surface_starts(pool, n, seed, first_walker=0):
+    """The starts ``(s0, z0)`` (float32, metres) of walkers ``first_walker .. first_walker + n - 1`` of ``seed``,
+    uniform by area on the surface instance: ``phi`` uniform on ``[0, 2 pi)``, ``z`` uniform on ``[z_min, z_max]``."""
+    base = jax.random.PRNGKey(int(seed))
+    idx = jnp.arange(int(first_walker), int(first_walker) + int(n), dtype=jnp.uint32)
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.fold_in(base, i), 0))(idx)
+    u = jax.vmap(lambda k: jax.random.uniform(k, (2,), jnp.float32))(keys)
+    s0 = (u[:, 0] * (2.0 * np.pi)).astype(jnp.float32) * jnp.float32(pool.radius)
+    z0 = (jnp.float32(pool.z_min) + u[:, 1] * jnp.float32(pool.z_max - pool.z_min)).astype(jnp.float32)
+    return s0, z0, idx
+
+
+def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_steps=8, n_read=1, K_c3=None,
+                      window_T=None, seed=0, first_walker=0, raw_subset=0, accumulation="float32"):
+    """Walk the surface pool ``pool`` of ``spec`` (a spec dict, :func:`~dmipy_sim.spec.surface_pool.surface_pool_of`)
+    with ``n`` walkers for ``T_max`` seconds and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`.
+
+    ``K`` bands per window of ``window_T`` (the whole walk by default), accumulated in blocks of ``block_h`` (the band's
+    own, :func:`~dmipy_sim.engine.accumulate.block_length`, by default) of ``sub_steps`` exact steps each; the path basis
+    read every ``n_read`` steps and accumulated onto ``K_c3`` cosine modes (``K + 1`` by default). ``raw_subset`` keeps
+    the first walkers' block ends: lab positions (``raw_positions``), the basis reads (``raw_field``, at every read
+    instant) and the unwrapped arc length and axial coordinate (``stepping["raw_arc"]``, ``stepping["raw_axial"]``).
+    ``accumulation`` is the accumulators' dtype (float32, or float64 the reference).
+
+    The walk records ``work = {pool_rule: "surface", surface_pool, volume_fraction: 0.0, step_rule, basis, rng}``; its
+    ``spec`` is the dict it was walked from and ``diffusivity`` the pool's ``D``."""
+    from dmipy_replay.replay.compression import cosine_band_scale
+    from ..coefficient_walk import CoefficientWalk, ensemble_block_stats
+    from ..spec.surface_pool import surface_pool_of
+    sp = surface_pool_of(spec, pool)
+    T_max = float(T_max)
+    T_win = T_max if window_T is None else float(window_T)
+    n_win = int(round(T_max / T_win))
+    if n_win < 1 or abs(n_win * T_win - T_max) > 1e-9 * T_max:
+        raise ValueError(f"the walk of {T_max} s is not a whole number of windows of {T_win} s")
+    if K is None:
+        raise ValueError("K (bands per window) is required: the band the pack stores")
+    K, m = int(K), int(BLOCK_ORDER)
+    h = block_length(T_win, K) if block_h is None else float(block_h)
+    n_bw = int(round(T_win / h))
+    if abs(n_bw * h - T_win) > 1e-9 * T_win:
+        raise ValueError(f"block_h {h} s does not divide the window {T_win} s")
+    sub_steps, n_read = int(sub_steps), int(n_read)
+    dt = h / sub_steps
+    K_c3 = K + 1 if K_c3 is None else int(K_c3)
+    _acc = accumulation_dtype(accumulation)
+    n_ch = len(SURFACE_BASIS)
+    n_raw = int(min(max(int(raw_subset), 0), int(n)))
+    sigma = _step_sigma(sp.D, dt)
+    R = jnp.float32(sp.radius)
+    cen, e1, e2, ax = (jnp.asarray(v, jnp.float32) for v in (sp.center, sp.e1, sp.e2, sp.axis))
+    scale = jnp.asarray(cosine_band_scale(K, T_win), _acc)
+    base = jax.random.PRNGKey(int(seed))
+    sig = jnp.float32(sigma)
+
+    def walker(raw):
+        def one(s0, z0, idx):
+            wkey = jax.random.fold_in(base, idx)
+
+            def inner(c, step):
+                xi = jax.random.normal(jax.random.fold_in(wkey, step.astype(jnp.uint32) + jnp.uint32(1)), (2,), jnp.float32)
+                return _surface_step(c, xi, sig, R), None
+
+            kind = Kind(inner=inner, pos_of=lambda c: _lab(c[0], c[1], c[2], R, cen, e1, e2, ax), read_pos_of=lambda c: c[0])
+            read = lambda s: _basis(s, R)
+            phys0 = (s0, z0, R)
+            carry0 = (phys0, read(s0), None, None)
+
+            def interval(c, b):
+                c, mom = moment_scan(kind, c, sub_steps, m, dtype=_acc, read=read, n_ch=n_ch, n_read=n_read,
+                                     dt_f=n_read * dt, step0=b * sub_steps, keep_reads=raw)
+                phys = c[0]
+                ys = (kind.pos_of(phys), phys[0], phys[1], mom[8] if raw else None)
+                return c, ys, mom
+
+            def window(c, w):
+                r_start = kind.pos_of(c[0])
+                c, ap, _ab, af, e, _n, (qp, _qb, qf, qd, _ec), _asg = ring_scan(
+                    interval, c, n_bw, K, m, has_blt=False, dtype=_acc, K_c3=K_c3, n_ch=n_ch,
+                    emit=(lambda ys: ys) if raw else None, offset=w * n_bw)
+                C, resid = coefficient_form(r_start, kind.pos_of(c[0]), ap, scale)
+                return c, (C, resid, field_mode_form(af, T_win), qp, qf, qd, e)
+
+            c, (C, resid, fc, qp, qf, qd, e) = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
+            out = dict(C=C, resid=resid, fc=fc, qp=qp, qf=qf, qd=qd)
+            if raw:
+                flat = lambda a: a.reshape((n_win * n_bw,) + a.shape[2:])
+                out["pos"] = jnp.concatenate([kind.pos_of(phys0)[None], flat(e[0])], axis=0)
+                out["arc"] = jnp.concatenate([s0[None], flat(e[1])])
+                out["axial"] = jnp.concatenate([z0[None], flat(e[2])])
+                out["reads"] = jnp.concatenate([read(s0)[None], flat(e[3]).reshape((-1, n_ch))], axis=0)
+            return out
+        return jax.jit(jax.vmap(one))
+
+    s0_all, z0_all, idx_all = surface_starts(sp, n, seed, first_walker)
+    parts = []
+    fns = {}
+    for a in range(0, int(n), BATCH):
+        b = min(a + BATCH, int(n))
+        raw = a < n_raw
+        if raw not in fns:
+            fns[raw] = walker(raw)
+        got = {k: np.asarray(v) for k, v in fns[raw](s0_all[a:b], z0_all[a:b], idx_all[a:b]).items()}
+        if raw:
+            for k in ("pos", "arc", "axial", "reads"):
+                got[k] = got[k][: max(0, n_raw - a)]
+        parts.append(got)
+    cat = lambda k: np.concatenate([p[k] for p in parts], axis=0)
+    C, resid, fc, qp, qf, qd = (cat(k) for k in ("C", "resid", "fc", "qp", "qf", "qd"))
+    rawcat = (lambda k: np.concatenate([p[k] for p in parts if k in p], axis=0)) if n_raw else (lambda k: None)
+    k0 = float(np.abs(resid).max()) if resid.size else 0.0
+    block = dict(h=float(h), m=m, n_blocks=int(n_bw * n_win), rule=("band" if block_h is None else "given"),
+                 precision=np.dtype(_acc).name, projection_precision=np.dtype(_acc).name,
+                 **ensemble_block_stats(C, qp, None, k0, sp.D, T_max),
+                 field_read=dict(interval_s=float(n_read * dt), reads_per_block=int(math.ceil(sub_steps / n_read)),
+                                 rule="given", qv_increments_mean=[float(x) for x in qd.sum(axis=1).mean(axis=0)]))
+    work = dict(pool_rule="surface", surface_pool=sp.to_dict(), volume_fraction=0.0,
+                step_rule=dict(kind="exact_gaussian_arc_axial", dt_s=float(dt), sigma_m=float(sigma)),
+                basis=dict(channels=list(SURFACE_BASIS), about="instance_centre", phi="s / r"),
+                rng=dict(kind="jax_threefry_fold_in", seed=int(seed), first_walker=int(first_walker),
+                         start="fold_in(fold_in(key(seed), walker), 0)", step="fold_in(fold_in(key(seed), walker), step + 1)"))
+    stepping = None if not n_raw else dict(kind="surface", raw_arc=rawcat("arc"), raw_axial=rawcat("axial"))
+    return CoefficientWalk(
+        position_coeffs=C, T=T_max, K=K, m=m, block=block, n_windows=n_win, dt_sim=float(dt), sub_steps=sub_steps,
+        field_basis=dict(kind="surface_pool_basis", channels=list(SURFACE_BASIS), pool=sp.to_dict()),
+        field_coeffs=fc, K_c3=K_c3, field_read_interval=float(n_read * dt), qv_field=qf, qv_field_increments=qd,
+        raw_positions=rawcat("pos"), raw_field=rawcat("reads"), qv_positions=qp, seed=int(seed),
+        first_walker=int(first_walker), diffusivity=float(sp.D), spec=spec, work=work, stepping=stepping)

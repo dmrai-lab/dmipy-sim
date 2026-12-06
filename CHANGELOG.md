@@ -5,6 +5,22 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **A pool confined to a wall's surface: the CPU reference walk.** A pool may declare `"on_surface": {"wall": <name>,
+  "instance": i}` and be seeded `uniform_by_area` (`dmipy_sim.spec.surface_pool.surface_pool_of`, reading a spec DICT:
+  the substrate spec's dataclasses do not carry either key yet, and a `SubstrateSpec` is refused by name). Only a
+  straight `cylinder` is accepted; any other kind is refused by name (`surface_pool_kind`), as are a missing wall or
+  instance, a `water_fraction` (the pool holds no volume), a wall bounding the pool, a pool seeded with others or by
+  another rule, an axis off the box axes and a reflecting axial boundary. `dmipy_sim.engine.surface_pool.walk_surface_pool`
+  walks it through the engine's own accumulation chain (`moment_scan` / `ring_scan`): exact Gaussian steps in the arc
+  length (unwrapped, periodic on `2 pi r`) and the axial coordinate, no wall and no step bias, the lab position's bridge
+  bands, and the pool's own path basis `{1, cos 2 phi, sin 2 phi}` about the instance's centre read in the walk and
+  accumulated onto cosine modes in the field channel's layout; a counter-based random stream per walker and step.
+  `bank.quantise_surface_path` stores the basis with SUBTRACTIVE dither (a splitmix64 stream of the recorded seed and
+  each value's walker / channel / mode index; error uniform on half a step either side, mean 0, variance `step^2 /
+  12`), not round to nearest; `replay.surface_pack` builds the pack in memory with the walk-free certificate computed
+  on the surface walk itself and reads it (`surface_signal`). Validated against the Bloch-Torrey equation on the circle
+  with the field `A + B cos 2 (phi - phi_H)` and against the closed forms of the motion (`tests/test_surface_pool.py`).
+  No `.rpk` is written and no GPU kernel exists for it yet.
 - **A walk draws a permeability node per (walker, object).** `_walk_geometry(object_nodes=ObjectNodes(factors,
   fractions, seed, walkers))` (and `walk(object_nodes=)` on a spec of one geometry; `dmipy_sim.engine.physics.ObjectNodes`)
   gives each walker under the mask `walkers` a node at every object, drawn near the probabilities `fractions` by a

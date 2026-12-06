@@ -1096,6 +1096,87 @@ def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
     return {"susc_path_dct": q, "susc_path_scale": np.asarray(scale, np.float32)}, meta
 
 
+# ------------------------------------------------------------------- a surface pool's path basis, dithered
+#: The dither a surface pool's path basis is stored with (:func:`quantise_surface_path`).
+SURFACE_DITHER = "subtractive_uniform_splitmix64"
+_SM_GAMMA = np.uint64(0x9E3779B97F4A7C15)
+
+
+def _splitmix64(x):
+    """SplitMix64's finaliser of ``x`` (uint64 array), elementwise: a counter-based stream any reader recomputes."""
+    with np.errstate(over="ignore"):
+        z = x + _SM_GAMMA
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        return z ^ (z >> np.uint64(31))
+
+
+def surface_path_dither(seed, first_walker, n_w, n_ch, K):
+    """The dither ``u`` ``(n_w, n_ch, K)`` float64, uniform on ``[-1/2, 1/2)``, of walkers ``first_walker ..
+    first_walker + n_w - 1``: per stored value at the index ``i = ((walker * n_ch + channel) * K + mode)`` (the
+    walker's index in its seed), ``u = (splitmix64(splitmix64(seed) ^ i) >> 11) 2^-53 - 1/2``. A function of the seed
+    and the index alone, so any walker range (a shard, a slice) is re-derived without the others."""
+    w = np.arange(int(first_walker), int(first_walker) + int(n_w), dtype=np.uint64)[:, None, None]
+    c = np.arange(int(n_ch), dtype=np.uint64)[None, :, None]
+    k = np.arange(int(K), dtype=np.uint64)[None, None, :]
+    with np.errstate(over="ignore"):
+        i = (w * np.uint64(n_ch) + c) * np.uint64(K) + k
+    key = _splitmix64(np.asarray([int(seed) & 0xFFFFFFFFFFFFFFFF], np.uint64))[0]
+    return (_splitmix64(i ^ key) >> np.uint64(11)).astype(np.float64) * 2.0 ** -53 - 0.5
+
+
+def quantise_surface_path(coeffs, names, *, T, bits, dither_seed, first_walker=0):
+    """The integer container of a surface pool's path basis, DITHERED, in the field channel's layout: ``coeffs``
+    ``(n_w, K, n_ch)`` the modes the walk accumulated (``CoefficientWalk.field_coeffs`` of one window), ``names`` the
+    basis' channels. Returns ``(arrays, meta)`` with ``susc_path_dct`` ``(n_w, n_ch, K)`` int8 / int16 (``bits`` 8 /
+    16) and ``susc_path_scale`` ``(n_ch, K)`` float32, the step per channel and mode, and the descriptor.
+
+    Unlike :func:`_quantise_susc_path` (round to nearest), every value is quantised with SUBTRACTIVE dither: ``q =
+    rint(c / step + u)``, decoded ``(q - u) step``, with ``u`` the counter-based stream of
+    :func:`surface_path_dither` at ``dither_seed`` (recorded in ``meta["dither"]`` with the walker index of the first
+    row). Its error is uniform on ``[-step/2, step/2]``, independent of the value (Schuchman's condition holds for a
+    uniform dither of one step): mean 0 and variance ``step^2 / 12`` per value whatever the walkers' spread, so a
+    pool whose walkers sit within a step of one another (a narrowed lamella) carries no coherent offset. A reader that
+    does not subtract the dither still decodes with mean 0, at variance at most ``step^2 / 4``. The step is
+    ``max |c| / (lim - 1/2)`` per channel and mode (``lim = 2^(bits - 1) - 1``), so ``|c / step + u| < lim`` and no
+    value clips; a mode that is zero in every walker has the smallest float32 step."""
+    bits = int(bits)
+    if bits not in (8, 16):
+        raise ValueError(f"the surface path basis is stored at a native depth, 8 or 16 bits; got {bits}")
+    c = np.transpose(np.asarray(coeffs, np.float64), (0, 2, 1))                            # (n_w, n_ch, K)
+    n_w, n_ch, K = c.shape
+    if len(names) != n_ch:
+        raise ValueError(f"{len(names)} channel names for {n_ch} channels")
+    lim = 2 ** (bits - 1) - 1
+    step = np.abs(c).max(axis=0) / (lim - 0.5)
+    step[step == 0] = _ZERO_STEP
+    step = step.astype(np.float32).astype(np.float64)                                     # the stored step is the one used
+    u = surface_path_dither(dither_seed, first_walker, n_w, n_ch, K)
+    q = np.rint(c / step[None] + u).astype(np.int8 if bits == 8 else np.int16)
+    meta = dict(channel="susc_field_basis", basis="surface_pool", K=int(K), T=float(T), n_ch=int(n_ch),
+                channels=list(names), bits=bits, dtype=np.dtype(q.dtype).name, sampling="accumulated_in_walk",
+                dither=dict(kind=SURFACE_DITHER, seed=int(dither_seed), first_walker=int(first_walker),
+                            index="((walker * n_ch + channel) * K + mode)",
+                            stream="(splitmix64(splitmix64(seed) ^ index) >> 11) * 2^-53 - 1/2",
+                            error="uniform on [-step/2, step/2] per value, independent of it: mean 0, variance "
+                                  "step^2 / 12 (step = susc_path_scale[channel, mode]); decoded without the dither "
+                                  "subtracted: mean 0, variance <= step^2 / 4"))
+    return {"susc_path_dct": q, "susc_path_scale": np.asarray(step, np.float32)}, meta
+
+
+def dequantise_surface_path(arrays, meta, *, subtract_dither=True):
+    """The modes ``(n_w, n_ch, K)`` float64 of a surface pool's dithered path container (:func:`quantise_surface_path`):
+    ``(q - u) step`` with the recorded dither re-derived (``q step`` with ``subtract_dither=False``)."""
+    q = np.asarray(arrays["susc_path_dct"], np.float64)
+    step = np.asarray(arrays["susc_path_scale"], np.float64)
+    d = meta.get("dither") or {}
+    if d.get("kind") != SURFACE_DITHER:
+        raise ValueError(f"the container states no {SURFACE_DITHER} dither (dither {d!r})")
+    if subtract_dither:
+        q = q - surface_path_dither(d["seed"], d["first_walker"], *q.shape)
+    return q * step[None]
+
+
 def _depth(K, declared):
     """The refocusing depth a path channel of ``K`` bands serves: the declared train when there is one, never more than
     the ``K / 2`` pulses the band can gate; ``K / 2`` itself when none is declared."""

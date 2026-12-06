@@ -59,6 +59,7 @@ SECONDS = {
     "geometry/test_mesh_tie_band.py": 55,
     "test_coil_oracle.py": 54,
     "test_strand_field.py": 53,
+    "test_surface_pool.py": 52,          # measured on a 2-thread CPU, this file's tests over 5 s
     "test_compile_cache.py": 52,
     "replay/test_envelope_stated.py": 51,
     "test_pose_closed_form.py": 50,
