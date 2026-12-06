@@ -3,9 +3,9 @@
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 the project follows [Semantic Versioning](https://semver.org/).
 
-## [3.0.1] - 2026-12-05
+## [3.0.1] - 2026-12-06
 
-A compatibility release for dmipy-replay 0.3. dmipy-sim 3.0.0 accepted only dmipy-replay below 0.3, so it could not be installed beside dmipy-replay 0.3.0, the current reader. 3.0.1 accepts `dmipy-replay>=0.2,<0.4` (the `torch` extra likewise).
+A compatibility release for dmipy-replay 0.3. dmipy-sim 3.0.0 accepted only dmipy-replay below 0.3, so it could not be installed beside the current reader. 3.0.1 requires `dmipy-replay>=0.3.1,<0.4` (the `torch` extra likewise): 0.3.1 is the first 0.3 reader whose b-target solve the tests rely on.
 
 dmipy-replay 0.3 refuses to read a pack whose header states no per-voxel certificate (`columnar_fidelity_absent`) unless the reader is given `allow_uncertified=True`, and most packs dmipy-sim writes state none (a pack built from one walk, a walker's shard). 3.0.1 therefore:
 
@@ -14,7 +14,7 @@ dmipy-replay 0.3 refuses to read a pack whose header states no per-voxel certifi
 - adds `dmipy_sim.replay.container.read_pack(path, *, allow_uncertified=False)`, which passes the keyword on only to a reader that takes it;
 - shows `allow_uncertified=True` where a page loads a pack built from one walk: a published dataset card, the organisation page, the README and the replay guide; the example family builders' card snippets and the lab tools that read the packs they built or published opt in likewise.
 
-With dmipy-replay 0.2, which has no such check, every read behaves as in 3.0.0. The walk, the pack builder and the replay are unchanged.
+The tests follow the 0.3 reader: a replay's occupancy per piece of the walk, the time view's moved envelope at a slower diffusivity, band refusal against the certificate-bound truncation term, and sequences played at the reader's built timings. The walk, the pack builder and the replay are unchanged.
 
 ## [3.0.0] - 2026-11-02
 
