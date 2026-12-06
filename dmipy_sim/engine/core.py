@@ -1814,7 +1814,9 @@ def _walk_geometry(
 
         # the cost: what this walk costs and which rule sized it, in the run's record before the walk starts
         cost_walkers = n_walkers if _measure_pilot_walkers is None else _measure_pilot_walkers
-        _announce_cost(run, _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name, n_ch=_n_ch,
+        # a group map holds G more sets of the field's accumulators per walker: priced as G more fields (an upper bound:
+        # the groups keep no quadratic variation)
+        _announce_cost(run, _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name, n_ch=_n_ch * (1 + _n_grp),
                                      itemsize=_acc.itemsize,
                                      trial_bytes=_trial_record_bytes(record_trials, _trial_dtype)))
 
