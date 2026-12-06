@@ -246,10 +246,15 @@ def test_the_pack_can_be_embedded_so_the_phantom_is_standalone(tmp_path, pack_pa
     assert back.file.tiers() >= {"gradient"}
     # a referenced file resolves its recorded path by itself, and an in-memory pack cannot be referenced
     ph.write(tmp_path / "ref.rph", id="t", license="x", citation="x", embed=False)
-    # a cited pack is admitted by handing it over: dmipy-replay 0.3's opt-in on read covers embedded packs only
-    cited = {"wm/tiny": pk} if OPT_IN else None
-    ref = Phantom.read(tmp_path / "ref.rph", packs=cited, **OPT_IN)
-    assert ref.substrates[0].uri == pack_path and ref.substrates[0].pack.n_walkers == 400
+    ref = Phantom.read(tmp_path / "ref.rph", **OPT_IN)
+    assert ref.file.substrates[0]["uri"] == pack_path and ref.substrates[0].uri == pack_path   # the path is recorded
+    if OPT_IN:
+        # dmipy-replay 0.3: the opt-in on read covers embedded packs only, so a cited self-built pack is refused by
+        # itself and admitted by handing it over -- and a handed-over pack is in memory, so it carries no uri
+        with pytest.raises(ValueError, match="columnar_fidelity_absent"):
+            ref.substrates[0].pack
+        ref = Phantom.read(tmp_path / "ref.rph", packs={"wm/tiny": pk}, **OPT_IN)
+    assert ref.substrates[0].pack.n_walkers == 400
     mem = PackSubstrate(pk, m0=0.7, **OPT_IN)
     ph2 = Phantom.compose(GRID8, fractions={mem: np.ones((8, 8, 1))}, orientation=Watson(mu=_tangential(), kappa=12.0))
     with pytest.raises(ValueError, match="embed=True"):
