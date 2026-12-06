@@ -1461,9 +1461,10 @@ class PackedMyelinatedCylinders(Geometry):
         if gap is not None:
             raise ValueError(f"split lumen transport labels are ambiguous: {gap}")
         ids = {p.name: p.id for p in self.spec.pools}
+        extra = ids["extra"]
         lumen = ids["intra_exchanging"] if self.has_plain else -1
-        (sheath,) = set(ids.values()) - {0, lumen} - {p.id for p in self.spec.pools if p.name == "intra_sealed"}
-        return np.array([0, lumen, sheath], dtype=np.int8)
+        (sheath,) = set(ids.values()) - {extra, lumen} - {p.id for p in self.spec.pools if p.name == "intra_sealed"}
+        return np.array([extra, lumen, sheath], dtype=np.int8)
 
     @property
     def has_plain(self):
