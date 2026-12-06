@@ -38,8 +38,11 @@ def own_n2_max(chi_eff_sin2, B0, chi_ratio=1.0, g_range=(0.4, 1.0), n_r=64, n_g=
     ``chi_eff sin^2 = chi_eff_sin2`` split as ``chi_A = chi_ratio chi_I``; max over ``g`` in ``g_range`` and over
     ``r`` in ``[a, b)``. Returns ``(B_max, g_at, r_over_a_at)``."""
     from dmipy_analytic.fields import hollow_cylinder_basis
-    chi_I = chi_eff_sin2 / (1.0 + chi_ratio / 6.0)
-    chi_A = chi_ratio * chi_I
+    if np.isinf(chi_ratio):                     # chi_I = 0: the whole chi_eff in chi_A (the bound's corner)
+        chi_I, chi_A = 0.0, 6.0 * chi_eff_sin2
+    else:
+        chi_I = chi_eff_sin2 / (1.0 + chi_ratio / 6.0)
+        chi_A = chi_ratio * chi_I
     phi = np.linspace(0, 2 * np.pi, 64, endpoint=False)
     best = (0.0, None, None)
     b = 1e-6
@@ -83,7 +86,7 @@ def main(argv=None):
                                                              "(Delta 10.97 ms, delta 6.14 ms), the test module's")
     p.add_argument("--chi-eff-sin2", type=float, default=2.5e-7)
     p.add_argument("--B0", type=float, default=7.0)
-    p.add_argument("--chi-ratio", type=float, default=1.0, help="chi_A / chi_I")
+    p.add_argument("--chi-ratio", type=float, default=1.0, help="chi_A / chi_I (inf: chi_I = 0)")
     p.add_argument("--g-range", type=float, nargs=2, default=[0.4, 1.0])
     p.add_argument("--no-own", action="store_true", help="do not add the own n = 2 term")
     p.add_argument("--own-only", action="store_true", help="print the own n = 2 term and stop")
