@@ -1362,6 +1362,7 @@ def _walk_geometry(
     _trial_device=None,
     field_calibration=None,
     walker_rule=None,
+    field_groups=None,
     _measure_read=False,
     _measure_pilot_walkers=None,
     _calibration_spec=None,
@@ -1464,6 +1465,13 @@ def _walk_geometry(
         trapezoid of consecutive reads accumulated onto ``K_c3 + 1`` cosine modes per window
         (``CoefficientWalk.field_coeffs``), what the pack's field channel stores. A strand basis is read by
         :func:`~dmipy_sim.engine.adaptive.simulate_trajectories_adaptive`.
+    field_groups : FieldGroups, optional
+        A group map of the field's sources (:class:`~dmipy_sim.fields.groups.FieldGroups`: one label in ``[0, G)``
+        per source cylinder of a ``HollowCylinderField`` read exactly). The walk then also accumulates the field per
+        group, read at the same instants and projected on the same modes in the same pass
+        (``CoefficientWalk.group_field_coeffs``, ``(n, n_windows, G, K_c3, n_ch)``), and checks that the groups sum
+        to the total (:func:`~dmipy_sim.replay.group_field.check_group_sum`). Everything else the walk returns is
+        what it returns without a map, bit for bit. JAX backend only; refused by name otherwise.
     K_c3 : int, optional
         The field's band (modes per window). None derives it on a pilot of
         :data:`~dmipy_sim.engine.accumulate.PILOT_WALKERS` walkers that keeps its block means
@@ -1734,6 +1742,24 @@ def _walk_geometry(
             if K_c3 is not None or field_read_interval is not None:
                 raise ValueError("K_c3 and field_read_interval are the field channel's band and read interval: they go with field_basis=")
             _f_arrays, _f_read, _f_key, _n_ch = (), None, None, 0
+        # ── The field per source group (optional): its own read of the same position, accumulated beside the total
+        _grouped = field_groups is not None
+        if _grouped:
+            from ..fields.groups import FieldGroups, group_device_read
+            if not isinstance(field_groups, FieldGroups):
+                raise TypeError(f"field_groups is a FieldGroups (dmipy_sim.fields.groups), got {type(field_groups).__name__}")
+            if not _sampling:
+                raise ValueError("field_groups splits the field the walk reads: it goes with field_basis=")
+            if _backend is not None:
+                raise ValueError(f"field_groups is accumulated by the JAX kernels; backend {_backend_name!r} does not "
+                                 f"accumulate the field per source group")
+            if _pilot_only is not None or _measure_read:
+                raise ValueError("field_groups goes with a production walk, not a pilot or a read measurement")
+            _g_arrays, _g_read, _g_key = group_device_read(field_basis, field_groups)
+            _n_grp = int(field_groups.G)
+        else:
+            _g_arrays, _g_read, _g_key, _n_grp = None, None, None, 0
+        _walk_arrays = (_f_arrays, _g_arrays) if _grouped else _f_arrays
 
         calibration_scope = None
         if _measure_read or field_calibration is not None:
@@ -2422,11 +2448,14 @@ def _walk_geometry(
                 fac_w = None if _fac_all is None else rest.pop(0)
                 node_w = None if _nodes is None else (rest.pop(0), rest.pop(0))
                 (f_arrays,) = rest
+                if _grouped:
+                    f_arrays, g_arrays = f_arrays
                 if fac_w is None and node_w is None:
                     kind_w = kind
                 else:
                     kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w, node_w)))
                 read = _reader(f_arrays)
+                group_read = ((lambda r: _g_read(g_arrays, r)) if (_grouped and K_c3 is not None) else None)
                 if kind_name == "gen":
                     phys0 = (r0_w, key_w, side_w, jnp.int32(0), _work0())
                     lab0 = jnp.int8(0)
@@ -2453,13 +2482,15 @@ def _walk_geometry(
                 ev_c0 = events_init(lab0, cap) if ev_comp_on else None
                 ev_b0 = events_init(bnd0, cap) if ev_bound_on else None
                 carry0 = (phys0, b_prev0, ev_c0, ev_b0)
+                if group_read is not None:
+                    carry0 = carry0 + (group_read(kind.read_pos_of(phys0)),)
 
                 def interval(c, b):
                     phys_a = c[0]
                     blt_a = kind.blt_of(phys_a) if has_blt else None
                     c, mom = _moment_scan(kind_w, c, sub_steps, m, dtype=_acc, read=read, n_ch=_n_ch, n_read=_n_read, dt_f=_dt_f,
                                           step0=b * sub_steps, checks=_checks, keep_reads=(raw and _keep_reads),
-                                          exact_constant_checks=exact_constant_checks)
+                                          exact_constant_checks=exact_constant_checks, group_read=group_read)
                     phys = c[0]
                     ys = (kind.pos_of(phys), (kind.blt_of(phys) - blt_a) if has_blt else None,
                           kind.label_of(phys) if has_lab else None, kind.bound_of(phys) if kind.bound_of is not None else None,
@@ -2471,17 +2502,23 @@ def _walk_geometry(
 
                 def window(c, w):
                     r_start = kind.pos_of(c[0])
-                    c, ap, ab, af, e, n, (qp, qb, qf, qd, ec), asg = ring_scan(interval, c, n_bw, K, m, has_blt=has_blt, dtype=_acc, K_c3=K_c3,
-                                                                               n_ch=_n_ch, emit=emit, count=count, offset=w * n_bw,
-                                                                               n_checks=len(_checks), segments=_seg)
+                    rs = ring_scan(interval, c, n_bw, K, m, has_blt=has_blt, dtype=_acc, K_c3=K_c3,
+                                   n_ch=_n_ch, emit=emit, count=count, offset=w * n_bw,
+                                   n_checks=len(_checks), segments=_seg, n_groups=(_n_grp if group_read is not None else 0))
+                    c, ap, ab, af, e, n, (qp, qb, qf, qd, ec), asg = rs[:8]
                     C, resid = coefficient_form(r_start, kind.pos_of(c[0]), ap, scale)
                     blt = (jnp.zeros((0,), _acc), jnp.zeros((), _acc)) if not has_blt else (scale * ab[1:], ab[0])
                     fc = jnp.zeros((0, 0), _acc) if af is None else field_mode_form(af, T_win)
-                    return c, (C, resid, blt, qp, (jnp.zeros((), _acc) if qb is None else qb), fc,
-                               (jnp.zeros((0,), _acc) if qf is None else qf), (jnp.zeros((0,), _acc) if qd is None else qd),
-                               (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg)
+                    out_w = (C, resid, blt, qp, (jnp.zeros((), _acc) if qb is None else qb), fc,
+                             (jnp.zeros((0,), _acc) if qf is None else qf), (jnp.zeros((0,), _acc) if qd is None else qd),
+                             (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg)
+                    if group_read is not None:                 # (G, K_c3, n_ch): each group's modes, the total's scale
+                        out_w = out_w + (jnp.transpose(field_mode_form(rs[8].reshape((rs[8].shape[0], -1)), T_win)
+                                                       .reshape(rs[8].shape), (1, 0, 2)),)
+                    return c, out_w
 
-                c, (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg) = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
+                c, outs = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
+                (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg), grp_out = outs[:12], outs[12:]
                 seg_out = ()
                 if _seg is not None:                       # the windows' rows in window order, then the block length
                     acc_s = asg[0]
@@ -2497,7 +2534,7 @@ def _walk_geometry(
                 bnd = jnp.concatenate([bnd0[None], e[3]]) if (raw and e[3] is not None) else jnp.zeros((0,), jnp.int8)
                 fs = (jnp.concatenate([b_prev0[None], e[4].reshape((-1, _n_ch))], axis=0) if (raw and e[4] is not None)
                       else jnp.zeros((0, 0), jnp.float32))         # the reads at their instants, or each block's mean
-                phys, _bp, ev_c, ev_b = c
+                phys, _bp, ev_c, ev_b = c[:4]
                 evz = (jnp.int32(0), jnp.zeros((0,), jnp.int32), jnp.zeros((0,), jnp.int8))
                 ev_c_out = evz if ev_c is None else (ev_c.n, ev_c.steps, ev_c.labels)
                 ev_b_out = evz if ev_b is None else (ev_b.n, ev_b.steps, ev_b.labels)
@@ -2507,7 +2544,7 @@ def _walk_geometry(
                 if _trial is not None:                                         # the record leaves the work as its own arrays
                     trial, work_f = tuple(jax.tree_util.tree_leaves(work_f[3])), work_f[:3]
                 return (C, resid, blt[1], blt[0], lab0, bnd0, fc, qf, qd, ec, occ, bnd, fs, pos, dlog, qp, qb, *seg_out, *trial,
-                        ev_c_out, ev_b_out, n.sum(), bad, work_f)
+                        *grp_out, ev_c_out, ev_b_out, n.sum(), bad, work_f)
             return one
 
         def _batch_fn(raw, cap, K_c3, rd):
@@ -2517,14 +2554,16 @@ def _walk_geometry(
                                 + (() if _seg is None else (("segments", tuple(int(x) for x in _seg[0]), tuple(int(x) for x in _seg[1])),))
                                 + (() if _fac_all is None else (("permeability factor",),))
                                 + (("exact constant checks",) if exact_constant_checks else ())
-                                + (() if _nodes is None else (("object nodes",) + _nodes.table.key,)),
+                                + (() if _nodes is None else (("object nodes",) + _nodes.table.key,))
+                                + (() if not _grouped else (("field groups",) + _g_key,)),
                                 lambda: jax.jit(jax.vmap(_walker(raw, cap, K_c3, rd),
                                                          in_axes=(0, 0, 0, 0, 0) + (() if _fac_all is None else (0,))
                                                          + (() if _nodes is None else (0, 0)) + (None,)),
                                                     compiler_options=walk_compiler_options()))
 
         names = ("C", "resid", "blt_end", "blt_bands", "lab", "bnd", "fc", "qv_f", "qv_d", "chk", "occ", "bound", "fs", "pos", "dlog",
-                 "qv_pos", "qv_blt") + (() if _seg is None else ("seg",)) + (() if _trial is None else _trial_names)
+                 "qv_pos", "qv_blt") + (() if _seg is None else ("seg",)) + (() if _trial is None else _trial_names) \
+            + (("fg",) if _grouped else ())
         dev = [0]
         _rd = [(1, float(dt_sim), (), True)]                # the read the batches take: the step's, then the walk's
 
@@ -2541,7 +2580,7 @@ def _walk_geometry(
             node_b = () if _nodes is None else (pad(jnp.asarray(_nodes.keys[sel])), pad(jnp.asarray(_nodes.mask[sel])))
             out = _batch_fn(raw, cap, K_c3, _rd[0] if rd is None else rd)(pad(r0_b), pad(walker_keys_all[sel]), pad(_side0(r0_b)),
                                                                        pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b,
-                                                                       _f_arrays)
+                                                                       _walk_arrays)
             out = jax.tree_util.tree_map(lambda x: x[:n_b], out)          # the lanes the batch was padded with dropped
             *arrs, ev_c, ev_b, n_dev, bad_f, work_f = out
             got = {k: np.asarray(v) for k, v in zip(names, arrs)}
@@ -2967,6 +3006,10 @@ def _walk_geometry(
             raw_comp = raw_rows["occ"].array() if has_lab else None
             raw_bound = raw_rows["bound"].array() if ev_bound_on else None
             raw_field = raw_rows["fs"].array() if _sampling else None
+        if _grouped:                                  # the split checked against the total before anything encodes it
+            from ..replay.group_field import GROUP_SUM_RTOL, check_group_sum
+            _ratio = check_group_sum(rows["fc"].array(), rows["fg"].array())
+            work = dict(work, field_groups=dict(field_groups.record, sum_check=dict(rtol=GROUP_SUM_RTOL, worst_ratio=_ratio)))
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
@@ -2991,6 +3034,7 @@ def _walk_geometry(
             object_node_index=(None if _nodes is None else
                                np.int64(first_walker) + np.arange(int(n_walkers), dtype=np.int64)),
             segment_rows=(None if _seg is None else rows["seg"].array()),
+            group_field_coeffs=(rows["fg"].array() if _grouped else None),
             segments=(None if _seg is None else dict(
                 edges=[[float(a) * float(dt_actual), float(b) * float(dt_actual)] for a, b in zip(*_seg)],
                 blocks=[[int(a), int(b)] for a, b in zip(*_seg)], h=float(dt_actual), step=float(dt_sim),

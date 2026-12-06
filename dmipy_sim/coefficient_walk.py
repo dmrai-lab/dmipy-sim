@@ -161,6 +161,10 @@ class CoefficientWalk:
     #: (n,) int64 each walker's stable index in the seed (``first_walker + row`` of the walk that walked it), the walker
     #: index the node hash read: with the seed and the realised masses of ``work["object_nodes"]`` it recomputes every
     #: walker's node at every object, through :meth:`take` and :func:`join_walks`; None without object nodes
+    group_field_coeffs: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    #: (n, n_windows, G, K_c3, n_ch) the field modes accumulated per source group in the same pass as
+    #: ``field_coeffs`` (``_walk_geometry(field_groups=)``, :class:`~dmipy_sim.fields.groups.FieldGroups`); None without
+    #: a group map
 
     def __post_init__(self):
         if self.spec is None and self.geometry is not None:
@@ -255,7 +259,7 @@ class CoefficientWalk:
     #: the per-walker arrays, walker first: what :meth:`take` reorders
     _WALKER_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "bound_start", "field_coeffs",
                       "qv_field", "qv_field_increments", "qv_positions", "qv_boundary", "weights", "pool_changed", "segment_rows",
-                      "permeability_factor", "object_node_index")
+                      "permeability_factor", "object_node_index", "group_field_coeffs")
 
     def start_error(self, t, *, per_face_local_time=False):
         """The start's term of a read at time ``t`` (s after the walk's start): ``{"relative_error", "flag"}``
@@ -320,7 +324,7 @@ class CoefficientWalk:
             block=dict(self.block, n_blocks=n_bw, window=dict(index=i, of=n, t0=ts + i * T_w)),
             boundary_endpoint=sl(self.boundary_endpoint), boundary_bands=sl(self.boundary_bands),
             compartment=comp, comp_events=comp_ev, bound_start=bnd, bound_events=bnd_ev,
-            field_coeffs=sl(self.field_coeffs), qv_field=sl(self.qv_field), qv_field_increments=sl(self.qv_field_increments),
+            field_coeffs=sl(self.field_coeffs), group_field_coeffs=sl(self.group_field_coeffs), qv_field=sl(self.qv_field), qv_field_increments=sl(self.qv_field_increments),
             raw_positions=cut(self.raw_positions), raw_boundary=cut(self.raw_boundary),
             raw_compartment=cut(self.raw_compartment), raw_bound=cut(self.raw_bound), raw_field=cut_reads(self.raw_field),
             qv_positions=sl(self.qv_positions), qv_boundary=sl(self.qv_boundary),
@@ -340,7 +344,7 @@ class CoefficientWalk:
     #: the arrays a walk file holds (those present); the events as three tensors each; the rest in the header
     _FILE_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "bound_start", "field_coeffs",
                     "qv_field", "qv_field_increments", "raw_positions", "raw_boundary", "raw_compartment", "raw_bound", "raw_field", "qv_positions",
-                    "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index")
+                    "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index", "group_field_coeffs")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
                      "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping")
 
