@@ -3,6 +3,7 @@
 Three things stand between the prescribed gradient and the delivered one -- the coils' nonlinearity, the
 magnet's background, and the coils' concomitant term. All three were modelled and none reached a signal.
 """
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import numpy as np
 import pytest
@@ -190,7 +191,7 @@ def pack(tmp_path_factory):
     # cancels most of the floor -- but any NUMBER read off such a fixture is a draw, not a measurement.
     walk = _walk_geometry(40_000, 2e-9, d.FreeDiffusion(), 0.05, 1e-3, seed=0, require_gpu=False)
     build_replay_pack(walk, id="t", license="x", citation="x", K=8, out_path=str(out), **stated(of=walk))
-    return read_rpk(str(out))
+    return read_rpk(str(out), **OPT_IN)
 
 
 def _signal(phi):

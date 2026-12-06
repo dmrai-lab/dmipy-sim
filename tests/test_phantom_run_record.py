@@ -1,5 +1,6 @@
 """A phantom replay reports its phases (dmipy-replay's timing record, ``dmipy_replay.replay.phases``) and what each
 response cost (dmrai-lab/dmipy-sim#449); a pose expansion inside it joins the same record with its own phases."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import numpy as np
 import pytest
@@ -18,13 +19,13 @@ def pack(tmp_path_factory):
     walk = _walk_geometry(500, 2e-9, g, 10e-3, 5e-4, seed=2, require_gpu=False)
     p = tmp_path_factory.mktemp("pk") / "c.rpk"
     build_replay_pack(walk, id="t/c", license="x", citation="x", K=8, out_path=str(p), **stated(of=walk))
-    return read_rpk(str(p))
+    return read_rpk(str(p), **OPT_IN)
 
 
 def _phantom(pack):
     grid = Grid(shape=(2, 2, 1), voxel_size_m=(1e-3,) * 3)
     mu = np.zeros((2, 2, 1, 3)); mu[..., 2] = 1.0
-    return Phantom.compose(grid, fractions={PackSubstrate(pack, m0=1.0): np.ones((2, 2, 1))}, orientation=Watson(mu=mu, kappa=8.0))
+    return Phantom.compose(grid, fractions={PackSubstrate(pack, m0=1.0, **OPT_IN): np.ones((2, 2, 1))}, orientation=Watson(mu=mu, kappa=8.0))
 
 
 def test_a_replay_reports_its_phases_and_each_response(pack):

@@ -8,6 +8,7 @@ product of sincs. Exactly 1 for a refocused encoding; for an unbalanced one it i
 waveform and the prescription. Without a prescription it is refused, since the un-crushed substrate signal is a
 different number, not an approximation.
 """
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import numpy as np
 import pytest
@@ -47,7 +48,7 @@ def pack(tmp_path_factory):
     walk = _walk_geometry(3000, 2.0e-9, d.FreeDiffusion(), (n_t - 1) * dt, dt, seed=5, require_gpu=False)
     out = tmp_path_factory.mktemp("pk") / "free.rpk"
     build_replay_pack(walk, id="test/free", license="x", citation="x", K=16, out_path=str(out), **stated(of=walk))
-    return read_rpk(str(out))
+    return read_rpk(str(out), **OPT_IN)
 
 
 def test_the_net_moment_is_the_winding_the_effective_gradient_leaves_at_the_readout():

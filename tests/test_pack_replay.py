@@ -1,6 +1,7 @@
 """One consume path: `ReplayPack.replay(waveform, ...)` applies every tier the pack carries and the
 request asks for, on any waveform, and refuses a tier the pack does not have. `load` / `save` round-trip.
 """
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import numpy as np
 import pytest
@@ -116,7 +117,7 @@ def test_any_waveform_grid_and_a_sequence_are_accepted(packs):
 def test_save_and_load_round_trip(packs, tmp_path):
     full, _ = packs
     path = save_pack(full, tmp_path / "full.rpk")
-    back = ReplayPack.load(path)
+    back = ReplayPack.load(path, **OPT_IN)
     assert back.has_relaxation and back.has_surface and not back.has_field
     wf = _wf(full.n_t, full.dt)
     np.testing.assert_array_equal(back.replay(wf, tissue=Tissue(rho2=1e-5, T2=T2)), full.replay(wf, tissue=Tissue(rho2=1e-5, T2=T2)))
@@ -138,7 +139,7 @@ def test_r0_is_the_stored_start_read_without_decoding(tmp_path):
     for K in (2, 4):
         out = tmp_path / f"k{K}.rpk"
         build_replay_pack(walk, id="t", license="x", citation="x", K=K, out_path=str(out), **stated(of=walk))
-        pk = read_rpk(str(out))
+        pk = read_rpk(str(out), **OPT_IN)
         r0[K] = pk.r0
         assert r0[K].shape == (200, 3) and r0[K].dtype == np.float64
         np.testing.assert_allclose(r0[K], pk.positions()[:, 0, :], atol=1e-12)     # the path starts where r0 says

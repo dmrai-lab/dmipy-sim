@@ -1,6 +1,7 @@
 """The pose expansion cached on disk (#200 item 5): the same pack under the same acquisition and knobs is expanded
 once; anything that changes what the expansion depends on is a different entry; and the Bessel orders come from
 one recurrence that matches scipy."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import numpy as np
 import pytest
@@ -23,7 +24,7 @@ def pack(tmp_path_factory):
     walk = _walk_geometry(300, 2e-9, g, 10e-3, 5e-4, seed=5, require_gpu=False)
     p = tmp_path_factory.mktemp("pk") / "c.rpk"
     build_replay_pack(walk, id="t/c", license="x", citation="x", K=8, out_path=str(p), **stated(of=walk))
-    return read_rpk(str(p))
+    return read_rpk(str(p), **OPT_IN)
 
 
 def test_every_bessel_order_from_one_recurrence_matches_scipy():
@@ -64,7 +65,7 @@ def test_the_cache_is_hit_only_by_the_same_expansion(pack, tmp_path, monkeypatch
 def test_a_phantom_replayed_twice_pays_the_expansion_once(pack, tmp_path):
     grid = Grid(shape=(2, 2, 1), voxel_size_m=(1e-3,) * 3)
     mu = np.zeros((2, 2, 1, 3)); mu[..., 2] = 1.0
-    wm = PackSubstrate(pack, m0=1.0)
+    wm = PackSubstrate(pack, m0=1.0, **OPT_IN)
     ph = Phantom.compose(grid, fractions={wm: np.ones((2, 2, 1))}, orientation=Watson(mu=mu, kappa=8.0))
     seq = sequences.pgse([[1, 0, 0], [0, 0, 1]], 2e-3, 5e-3, gradient_strengths=[0.3, 0.3], TE=10e-3)
     S1 = ph.replay(seq, cache=tmp_path / "c")

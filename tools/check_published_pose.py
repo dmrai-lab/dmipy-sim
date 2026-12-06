@@ -64,8 +64,11 @@ def check_pack(uri, machines, kinds, device):
     from dmipy_replay import ReplayPack
     from dmipy_replay.acquisition.scanners import ScannerLimits
     from dmipy_replay.replay.hub import is_hub_uri
+    from dmipy_sim.replay.container import _certificate_kw
     from tests.test_pose_series import _series_vs_direct_replay, _torch_route_vs_closed_form
-    pack = ReplayPack.load(uri, windows=range(1)) if is_hub_uri(uri) else ReplayPack.load(uri)   # the echo is within window 0
+    opt_in = _certificate_kw(ReplayPack.load, True)                 # a published family pack states no per-voxel certificate
+    pack = (ReplayPack.load(uri, windows=range(1), **opt_in) if is_hub_uri(uri)
+            else ReplayPack.load(uri, **opt_in))                    # the echo is within window 0
     field = pack.susceptibility_field == "present"
     keep = (8, 0) if field else (0, 0)                              # the ODF band the page composes with
     print(f"{uri}: {pack.n_walkers} walkers, window {pack.T_window * 1e3:g} ms, field {'present' if field else 'absent'}")

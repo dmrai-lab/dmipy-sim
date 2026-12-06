@@ -12,7 +12,7 @@ dmipy-replay 0.3 refuses to read a pack whose header states no per-voxel certifi
 - reads back with that opt-in the packs it has just built itself: the file `merge_packs(..., out_path=)` writes, the shards `consolidate` and `append` merge and certify, and a recorded walk's pack in the reference-pack protocol;
 - adds `allow_uncertified=False` to `merge_packs`, for shards given as paths: a pack you supply stays refused by default, and you opt in for shards you built yourself;
 - adds `dmipy_sim.replay.container.read_pack(path, *, allow_uncertified=False)`, which passes the keyword on only to a reader that takes it;
-- shows `allow_uncertified=True` in the load line of a published dataset card and of the organisation page.
+- shows `allow_uncertified=True` where a page loads a pack built from one walk: a published dataset card, the organisation page, the README and the replay guide; the example family builders' card snippets and the lab tools that read the packs they built or published opt in likewise.
 
 With dmipy-replay 0.2, which has no such check, every read behaves as in 3.0.0. The walk, the pack builder and the replay are unchanged.
 

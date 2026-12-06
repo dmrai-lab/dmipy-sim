@@ -1,5 +1,6 @@
 """``ReplayPack.prefix`` (#199): a walk re-encoded to a shorter echo time at the same bands per second, with its own
 certificate; and the pack's temporal band as a frequency."""
+from tests._certificate import OPT_IN
 import numpy as np
 import pytest
 
@@ -19,7 +20,7 @@ def parent(tmp_path_factory):
     walk = _walk_geometry(600, 2e-9, g, 20e-3, 2.5e-4, seed=7, require_gpu=False)      # 81 saves, 20 ms
     p = tmp_path_factory.mktemp("pk") / "parent.rpk"
     _float_pack(walk, id="test/parent", license="x", citation="x", K=16, out_path=str(p))
-    return read_rpk(str(p))
+    return read_rpk(str(p), **OPT_IN)
 
 
 def test_the_band_is_a_frequency(parent, tmp_path):
@@ -49,7 +50,7 @@ def test_a_prefix_keeps_the_bands_per_second_and_replays_like_the_parent(parent,
                                atol=3 * half.meta["fidelity"]["err_max"] + 1e-6)
     # the start positions are the parent's, exactly
     np.testing.assert_allclose(half.r0, parent.r0, atol=1e-12)
-    back = read_rpk(str(tmp_path / "half.rpk"))
+    back = read_rpk(str(tmp_path / "half.rpk"), **OPT_IN)
     np.testing.assert_array_equal(back.position_coeffs, half.position_coeffs)
 
 
@@ -140,7 +141,7 @@ def test_a_prefix_is_one_window_whatever_the_parents_save_grid(tmp_path):
     walk = _walk_geometry(200, 2e-9, g, T, T / (n_t - 1), seed=3, require_gpu=False, K=16, window_T=T)
     p = tmp_path / "parent.rpk"
     _float_pack(walk, id="test/one-window", license="x", citation="x", K=16, out_path=str(p), window_T=T)
-    parent = read_rpk(str(p))
+    parent = read_rpk(str(p), **OPT_IN)
     assert parent.n_windows == 1
     pre = prefix_pack(parent, 0.15, out_path=str(tmp_path / "prefix.rpk"))
     assert pre.n_windows == 1 and abs((pre.n_t - 1) * pre.dt - 0.15) < pre.dt
@@ -168,7 +169,7 @@ def test_a_prefix_inside_a_later_window_is_refused_by_name(tmp_path):
     walk = _walk_geometry(300, 2e-9, g, 0.3, 0.1 / 200, seed=9, require_gpu=False, K=16)
     p = tmp_path / "parent.rpk"
     _float_pack(walk, id="t/windows", license="x", citation="x", K=16, out_path=str(p))
-    parent = read_rpk(str(p))
+    parent = read_rpk(str(p), **OPT_IN)
     assert parent.n_windows == 3
     with pytest.raises(ValueError, match="window"):
         prefix_pack(parent, 0.25, out_path=str(tmp_path / "prefix.rpk"))

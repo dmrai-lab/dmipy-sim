@@ -1,6 +1,7 @@
 """The brain-from-CSD example (#193) on the bundled BATMAN crop: the MRtrix inputs become a phantom on the image's
 own grid, the oblique prescription is carried by a rotation rather than a resampling, and the replayed signal has
 its minimum along each voxel's FOD peak."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import importlib.util
 from pathlib import Path
@@ -39,7 +40,7 @@ def wm_pack(tmp_path_factory):
 
 
 def test_the_crop_becomes_a_phantom_on_the_image_grid(example, wm_pack):
-    ph, fod, R = example.build(str(CROP), wm_pack)
+    ph, fod, R = example.build(str(CROP), wm_pack, allow_uncertified=True)
     assert ph.grid.shape == (10, 10, 3) and ph.n_voxels == 300                  # every crop voxel is in the brain
     np.testing.assert_allclose(ph.grid.voxel_size_m, [2.5e-3] * 3, rtol=1e-6)
     assert 2.0 < np.degrees(np.arccos((np.trace(R) - 1) / 2)) < 3.5             # the tutorial's tilt, as measured
@@ -50,7 +51,7 @@ def test_the_crop_becomes_a_phantom_on_the_image_grid(example, wm_pack):
 
 
 def test_the_signal_minimum_lies_along_the_fod_peak(example, wm_pack):
-    ph, fod, R = example.build(str(CROP), wm_pack)
+    ph, fod, R = example.build(str(CROP), wm_pack, allow_uncertified=True)
     seq, g = example.acquisition(str(CROP), ph.grid, TE=0.030, delta=0.006, Delta=0.015)
     assert seq.prescription is not None and seq.prescription.axes == ph.grid.axes
     S = ph.replay(seq, pose=Pose(R))
@@ -86,12 +87,12 @@ def test_csd_on_the_synthetic_dwi_recovers_the_fod_that_built_it(example, wm_pac
     spec = importlib.util.spec_from_file_location("check", ROOT / "examples" / "rph" / "brain_from_csd_check.py")
     check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
     from dmipy_replay import read_rpk
-    ph, fod, R = example.build(str(CROP), wm_pack)
+    ph, fod, R = example.build(str(CROP), wm_pack, allow_uncertified=True)
     seq, g = example.acquisition(str(CROP), ph.grid, TE=0.030, delta=0.006, Delta=0.015)
     S = ph.replay(seq, pose=Pose(R))
     f_wm = ph.fraction(ph.substrates[0].name)
     voxels = np.argwhere((fod.data[..., 0] > 0.15) & (f_wm > 0.5))
-    c_out = check.fit_fods(read_rpk(wm_pack), seq, S, voxels)
+    c_out = check.fit_fods(read_rpk(wm_pack, **OPT_IN), seq, S, voxels)
     c_in = rotate_sh(fod.data, R.T)[tuple(voxels.T)]
     angle, acc = check.compare(c_in, c_out, check.fibonacci_sphere())
     assert angle.size >= 20 and np.median(angle) < 8.0 and np.mean(angle < 15.0) > 0.75 and np.median(acc) > 0.9
@@ -110,7 +111,7 @@ def test_the_field_law_must_be_rendered_through_the_obliquity(example, wm_pack):
     from dmipy_replay.acquisition.scanners import ScannerLimits
     from dmipy_replay.phantom import b0_offset_map
 
-    ph, fod, R = example.build(str(CROP), wm_pack)
+    ph, fod, R = example.build(str(CROP), wm_pack, allow_uncertified=True)
     grid = ph.grid
     swoop = ScannerLimits.of("swoop")
     pos = grid.positions_m(ph.voxel_index)
@@ -154,7 +155,7 @@ def test_a_field_law_is_none_where_the_machine_publishes_none(example, wm_pack):
     means by no field offset -- so a brain at 3 T composes as it always did."""
     from dmipy_replay.acquisition.scanners import ScannerLimits
     from dmipy_replay.phantom import b0_offset_map
-    ph, fod, R = example.build(str(CROP), wm_pack)
+    ph, fod, R = example.build(str(CROP), wm_pack, allow_uncertified=True)
     assert b0_offset_map(ScannerLimits.of("prisma"), ph.grid, to_scanner=R) is None
 
 
@@ -220,7 +221,7 @@ def test_the_catalogued_machine_reaches_the_brain_s_signal(example, wm_pack):
     obliquity, once per distinct delivered gradient."""
     from dmipy_replay import sequences
     from dmipy_replay.acquisition.scanners import ScannerLimits
-    ph, fod, R = example.build(str(CROP), wm_pack)
+    ph, fod, R = example.build(str(CROP), wm_pack, allow_uncertified=True)
     dirs = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [0, 1, 1], [1, 0, 1]], float)
     seq = sequences.pgse(dirs.tolist(), 0.006, 0.015, bvalues=[1e9] * 6, TE=0.030, n_t=61)   # on the grid's own voxels
     rep = {}

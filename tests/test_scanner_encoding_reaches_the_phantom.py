@@ -7,6 +7,7 @@ checks are absolute, not comparative: on free water the voxel's signal is ``exp(
 acquisition actually delivers there, which no replay computes; at isocentre every term vanishes and the
 signal is the ideal magnet's to the bit.
 """
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import numpy as np
 import pytest
@@ -51,10 +52,10 @@ def phantom(pack_path):
     grid = _grid()
     c = np.zeros(SH + (45,), np.float32)
     c[..., 0] = 1.0 / np.sqrt(4 * np.pi)                                # isotropic: free water has no axis
-    wm = PackSubstrate(pack_path, m0=1.0, name="free")
+    wm = PackSubstrate(pack_path, m0=1.0, name="free", **OPT_IN)
     ph = Phantom.compose(grid, fractions={wm: np.ones(SH, np.float32)},
                          orientation={wm: ODF(c, basis="mrtrix3")}, remainder=Inert(name="bg"))
-    return ph, read_rpk(pack_path)
+    return ph, read_rpk(pack_path, **OPT_IN)
 
 
 def _iso(ph):
@@ -149,9 +150,9 @@ def test_the_bloch_route_carries_the_same_classes(pack_path):
     grid = _grid()
     from dmipy_replay.phantom import Frames
     R = np.zeros(SH + (1, 3, 3)); R[..., :, :] = np.eye(3)
-    wm = PackSubstrate(pack_path, m0=1.0, name="free")
+    wm = PackSubstrate(pack_path, m0=1.0, name="free", **OPT_IN)
     ph = Phantom.compose(grid, fractions={wm: np.ones(SH, np.float32)}, orientation=Frames(R), remainder=Inert(name="bg"))
-    pack = read_rpk(pack_path)
+    pack = read_rpk(pack_path, **OPT_IN)
     seq = _seq()
     sw = ScannerLimits.of("swoop")
     rep = {}

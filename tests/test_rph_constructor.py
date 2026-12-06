@@ -1,5 +1,6 @@
 """``Phantom.compose``: a phantom is built from volumes keyed by substrate objects, not hand-rolled arrays (RPH.md,
 issues #151, #162, #186)."""
+from tests._certificate import OPT_IN
 from tests._envelope import stated
 import dmipy_replay.replay.so3 as _r_so3
 import numpy as np
@@ -67,7 +68,7 @@ T2_CSF = 2.0
 
 
 def _subs(pack_path):
-    wm = PackSubstrate(pack_path, m0=0.7, name="wm/tiny", tissue=Tissue(T2={"extra": 0.06, "intra": 0.06}))
+    wm = PackSubstrate(pack_path, m0=0.7, name="wm/tiny", tissue=Tissue(T2={"extra": 0.06, "intra": 0.06}), **OPT_IN)
     return wm, FreeWater(m0=1.0, tissue=Tissue(D=3e-9, T2=T2_CSF)), Inert()     # both relax: a phantom is refused otherwise (#238)
 
 
@@ -133,17 +134,17 @@ def test_a_grid_comes_from_a_nifti_affine_when_it_is_axis_aligned():
 
 
 def test_substrates_are_objects_with_a_required_proton_density(pack_path):
-    wm = PackSubstrate(pack_path, m0=0.7, tissue=Tissue(T2={"intra": 0.06, "extra": 0.08}))
+    wm = PackSubstrate(pack_path, m0=0.7, tissue=Tissue(T2={"intra": 0.06, "extra": 0.08}), **OPT_IN)
     assert wm.name == "tiny" and wm.uri == pack_path and wm.tissue.to_meta() == {"T2": {"intra": 0.06, "extra": 0.08}}
     assert wm.to_meta()["tissue"] == {"T2": [0.08, 0.06]}                   # the file form: by pool id, through the spec
     assert wm.pack.n_walkers == 400                                          # resolved from the path on first use
     with pytest.raises(TypeError):
-        PackSubstrate(pack_path)                                              # m0 has no default
+        PackSubstrate(pack_path, **OPT_IN)                                              # m0 has no default
     with pytest.raises(TypeError):
         FreeWater(tissue=Tissue(D=3e-9))                                      # nor here: 1 is only a reference
     assert Inert().m0 == 0.0 and FreeWater(m0=1.0, tissue=Tissue(D=3e-9)).to_meta()["params"] == {"diffusivity": 3e-9}
     with pytest.raises(FileNotFoundError, match="does not exist"):
-        PackSubstrate("/nowhere/none.rpk", m0=1.0).pack
+        PackSubstrate("/nowhere/none.rpk", m0=1.0, **OPT_IN).pack
 
 
 def test_volumes_become_a_sparse_phantom_with_full_voxels(pack_path):
@@ -235,7 +236,7 @@ def test_an_odf_volume_needs_its_basis_named(pack_path):
 def test_the_pack_can_be_embedded_so_the_phantom_is_standalone(tmp_path, pack_path):
     ph, wm, *_ = _phantom(pack_path)
     meta = ph.write(tmp_path / "p.rph", id="test/annulus", license="CC-BY-4.0", citation="x", embed=True)
-    back = Phantom.read(tmp_path / "p.rph")
+    back = Phantom.read(tmp_path / "p.rph", **OPT_IN)
     assert back.file.is_embedded(0) and meta["substrates"][0]["sha256"] and meta["id"] == "test/annulus"
     pk = back.file.pack(0)
     assert pk.meta["id"] == "test/tiny" and pk.n_walkers > 0
@@ -245,9 +246,16 @@ def test_the_pack_can_be_embedded_so_the_phantom_is_standalone(tmp_path, pack_pa
     assert back.file.tiers() >= {"gradient"}
     # a referenced file resolves its recorded path by itself, and an in-memory pack cannot be referenced
     ph.write(tmp_path / "ref.rph", id="t", license="x", citation="x", embed=False)
-    ref = Phantom.read(tmp_path / "ref.rph")
-    assert ref.substrates[0].uri == pack_path and ref.substrates[0].pack.n_walkers == 400
-    mem = PackSubstrate(pk, m0=0.7)
+    ref = Phantom.read(tmp_path / "ref.rph", **OPT_IN)
+    assert ref.file.substrates[0]["uri"] == pack_path and ref.substrates[0].uri == pack_path   # the path is recorded
+    if OPT_IN:
+        # dmipy-replay 0.3: the opt-in on read covers embedded packs only, so a cited self-built pack is refused by
+        # itself and admitted by handing it over -- and a handed-over pack is in memory, so it carries no uri
+        with pytest.raises(ValueError, match="columnar_fidelity_absent"):
+            ref.substrates[0].pack
+        ref = Phantom.read(tmp_path / "ref.rph", packs={"wm/tiny": pk}, **OPT_IN)
+    assert ref.substrates[0].pack.n_walkers == 400
+    mem = PackSubstrate(pk, m0=0.7, **OPT_IN)
     ph2 = Phantom.compose(GRID8, fractions={mem: np.ones((8, 8, 1))}, orientation=Watson(mu=_tangential(), kappa=12.0))
     with pytest.raises(ValueError, match="embed=True"):
         ph2.write(tmp_path / "mem.rph", id="t", license="x", citation="x")
@@ -259,7 +267,7 @@ def test_the_phantom_replays_every_voxel_from_one_pack_replay(pack_path):
     closed form, inert nothing -- and each is the same number the pack or the closed form gives on its own."""
     from dmipy_replay import read_rpk
     ph, wm, csf, bg = _phantom(pack_path)
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1], [1, 0, 0]], [0.0, 1e9, 1e9])
     vol = ph.replay(seq)
     assert vol.shape == (8, 8, 1, 3) and np.isnan(vol).any()
@@ -286,7 +294,7 @@ def test_the_phantom_replays_every_voxel_from_one_pack_replay(pack_path):
 
 def test_a_layer_is_applied_or_refused_never_dropped(pack_path):
     from dmipy_replay import read_rpk
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [0.0, 1e9])
     base, *_ = _phantom(pack_path)
     ph, *_ = _phantom(pack_path, layers={"m0_scale": np.full((8, 8, 1), 0.5)})
@@ -323,15 +331,16 @@ def test_a_referenced_pack_is_resolved_or_overridden(tmp_path, pack_path):
     from dmipy_replay import read_rpk
     ph, wm, *_ = _phantom(pack_path)
     ph.write(tmp_path / "p.rph", id="t", license="x", citation="x", embed=False)
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0]], [1e9])
-    back = Phantom.read(tmp_path / "p.rph")                     # the recorded uri resolves by itself
+    cited = {"wm/tiny": pk} if OPT_IN else None                     # 0.3: a cited pack is admitted by handing it over
+    back = Phantom.read(tmp_path / "p.rph", packs=cited, **OPT_IN)   # 0.2: the recorded uri resolves by itself
     S = _rows(back, back.replay(seq))
     assert S.shape == (ph.n_voxels, 1) and np.isfinite(S).all()
     S2 = _rows(back, back.replay(seq, packs={"wm/tiny": pk}))   # or an in-memory override, by name
     np.testing.assert_allclose(S2, S)
     with pytest.raises(ValueError, match="does not cite"):
-        Phantom.read(tmp_path / "p.rph", packs={"nope": pk})
+        Phantom.read(tmp_path / "p.rph", packs={"nope": pk}, **OPT_IN)
 
 
 def test_the_transmit_layer_goes_through_the_bloch_route(pack_path):
@@ -344,7 +353,7 @@ def test_the_transmit_layer_goes_through_the_bloch_route(pack_path):
     R = np.zeros((n, n, 1, 3, 3)); R[..., :, :] = np.eye(3)          # a stated pose: what a propagation needs
     grid = Grid(shape=(n, n, 1), voxel_size_m=(1e-3,) * 3, origin_m=(0.0, 0.0, 0.0))
     full = {wm: np.ones((n, n, 1))}
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [1e9, 1e9])
     rf = [RFEvent(0.0, 90.0, axis_deg=0.0), RFEvent((pk.n_t - 1) * pk.dt / 2, 180.0, axis_deg=90.0)]
     phys = replace(seq, G=np.abs(np.asarray(seq.G)), rf=rf, family="pgse")   # the Bloch route takes the PHYSICAL waveform
@@ -393,7 +402,7 @@ def test_a_frame_is_one_pose_and_a_peak_is_that_pose_with_its_azimuth_unstated(p
     full = {wm: np.ones((n, n, 1))}
     frames = Phantom.compose(grid, fractions=full, orientation=Frames(R))
     peaks = Phantom.compose(grid, fractions=full, orientation=Peaks(dirs))
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [1e9, 1e9])
     S_fr, S_pk = _rows(frames, frames.replay(seq)), _rows(peaks, peaks.replay(seq))
     direct = np.abs(0.7 * pk.replay(seq, orientation=R0, tissue=Tissue(T2={"extra": 0.06, "intra": 0.06}), complex_signal=True))
@@ -419,7 +428,7 @@ def test_a_fan_is_a_frame_with_two_concentrations_and_contains_the_watson(pack_p
     assert cone.file.bingham_kappa.shape == (cone.n_voxels, 1, 2)
     Rq = so3.rotations_from_quaternions(cone.file.pose_quat[0, 0])[0]
     np.testing.assert_allclose(Rq[:, 2], (0, 0, 1), atol=1e-6); np.testing.assert_allclose(Rq[:, 0], (1, 0, 0), atol=1e-6)
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     # b = 2e8: the pose response is expanded to the order the b-value needs (12 here, 18 at b = 1e9, where composing the
     # reference Watson cone alone takes more than 4 GB); the identity with the Watson cone is exact at any order, and
     # the fan still differs from the cone by 9e-3, three times the bound below
@@ -444,7 +453,7 @@ def test_peaks_agree_with_a_concentrated_odf(pack_path):
     full = {wm: np.ones((n, n, 1))}
     peaks = Phantom.compose(grid, fractions=full, orientation=Peaks(d))
     sharp = Phantom.compose(grid, fractions=full, orientation=Watson(mu=d, kappa=400.0, lmax=12))
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [1e9, 1e9])
     np.testing.assert_allclose(_rows(peaks, peaks.replay(seq)), _rows(sharp, sharp.replay(seq)), atol=5e-3)
 
@@ -461,7 +470,7 @@ def test_the_same_substrate_cited_twice_is_a_crossing(pack_path):
     ph = Phantom.compose(Grid(shape=(n, n, 1), voxel_size_m=(1e-3,) * 3), fractions={wm: np.ones((n, n, 1))},
                          orientation=Peaks(dirs, weights=w))
     assert (ph.file.substrate_id[:, :2] == 0).all()                  # one substrate, two slots
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [2e8, 2e8])      # b = 2e8: order 12, not 18 (the reference is composed twice); the weighted sum is an identity at any order
     S = _rows(ph, ph.replay(seq))
     pr = pk.pose_response(seq, tissue=Tissue(T2={"extra": 0.06, "intra": 0.06}))
@@ -473,7 +482,7 @@ def test_the_same_substrate_cited_twice_is_a_crossing(pack_path):
 def test_an_analytic_slot_ignores_the_orientation_it_is_given(pack_path):
     """A closed form has no pose, so whatever orientation field covers its voxels makes no difference."""
     from dmipy_replay import read_rpk
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0], [0, 0, 1]], [1e9, 1e9])
     out = []
     for axis in ((0.0, 0.0, 1.0), (0.3, 0.5, 0.81)):
@@ -494,7 +503,7 @@ def test_a_prescribed_acquisition_must_share_the_grid_axes(pack_path):
     from dmipy_replay import Prescription
     from dmipy_replay import read_rpk
     ph, *_ = _phantom(pack_path)
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0]], [1e9])
     p_bad = Prescription(voxel_size_m=(1e-3,) * 3, matrix=(8, 8, 1), axes="LPS")
     with pytest.raises(ValueError, match="axes 'LPS'"):
@@ -548,7 +557,7 @@ def test_a_phantom_refuses_a_layer_on_a_grid_it_only_guessed_the_place_of(pack_p
 def _gre_and_se(pack_path):
     """A gradient echo on the pack's grid and the same waveform refocused at TE/2."""
     from dmipy_replay import read_rpk
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     gre = _acq(pk, [[1, 0, 0]], [0.0])
     se = replace(gre, G=np.abs(np.asarray(gre.G)), family="pgse",
                  rf=[RFEvent(0.0, 90), RFEvent((pk.n_t - 1) * pk.dt / 2, 180)])
@@ -645,7 +654,7 @@ def test_binning_the_transmit_map_moves_the_signal_by_no_more_than_the_tolerance
     wm, *_ = _subs(pack_path)
     R = np.zeros((n, n, 1, 3, 3)); R[..., :, :] = np.eye(3)          # a stated pose: the RF route needs one
     grid = Grid(shape=(n, n, 1), voxel_size_m=(1e-3,) * 3, origin_m=(0.0, 0.0, 0.0))
-    pk = read_rpk(pack_path)
+    pk = read_rpk(pack_path, **OPT_IN)
     seq = _acq(pk, [[1, 0, 0]], [1e9])
     rf = [RFEvent(0.0, 90.0, axis_deg=0.0), RFEvent((pk.n_t - 1) * pk.dt / 2, 180.0, axis_deg=90.0)]
     gre = replace(seq, G=np.abs(np.asarray(seq.G)), rf=rf, family="pgse")

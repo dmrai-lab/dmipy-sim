@@ -969,14 +969,14 @@ def stage_check(args):
     """Every pack under ``DIR``: it loads, states the campaign's envelope (refused when ``--require-stated``), its
     certificate against its floor, and the replay of a PGSE at b = 1000 s/mm^2 across x is a signal in (0, 1]."""
     from dmipy_replay import pgse
-    from dmipy_replay import ReplayPack
+    from dmipy_sim.replay.container import read_pack
     rows, bad = [], []
     for dirpath, _, files in os.walk(os.path.abspath(args.out)):
         for f in sorted(files):
             if not f.endswith(".rpk"):
                 continue
             path = os.path.join(dirpath, f)
-            pk = ReplayPack.load(path)
+            pk = read_pack(path, allow_uncertified=True)              # the pack this run just built
             T = (int(pk.n_t) - 1) * float(pk.dt)
             delta, Delta = 0.1 * T, 0.5 * T
             seq = pgse([[1.0, 0.0, 0.0]], delta, Delta, bvalues=[1e9], n_t=400, slew_rate=np.inf)
