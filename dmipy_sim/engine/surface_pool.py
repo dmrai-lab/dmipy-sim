@@ -6,23 +6,34 @@ periodic on ``2 pi r``. A walker on it is Brownian motion in ``(s, z)``, so ever
 carries ``s`` unwrapped and records the walker's LAB position ``c + r cos(phi) e1 + r sin(phi) e2 + z a``, ``phi = s /
 r`` about the instance's centre, through the engine's own accumulation chain (:func:`~dmipy_sim.engine.accumulate.moment_scan`
 and :func:`~dmipy_sim.engine.accumulate.ring_scan`): the bridge's sine bands of the lab position per storage window,
-exactly as every other producer stores them. Beside them the walk reads the pool's own path basis ``{1, cos 2 phi,
-sin 2 phi}`` (about the same centre) every ``n_read`` steps and accumulates the trapezoid of the reads onto the
-window's orthonormal cosine modes, the layout of the field channel (``susc_path_dct``: modes ``(n_w, n_ch, K_c3)``),
-so that a reader with the coefficients ``A``, ``B`` and the field's direction forms the phase
-``int gate (A + B cos 2 (phi - phi_H)) dt`` from three channels. The basis is stored dithered
+exactly as every other producer stores them. Beside them the walk reads the pool's own path basis ``{cos n phi,
+sin n phi, n = 1 .. N_b}`` (about the same centre; ``N_b`` the pool's declared ``path_basis.order``,
+:func:`~dmipy_sim.spec.surface_pool.basis_channels`) every ``n_read`` steps and accumulates the trapezoid of the reads
+onto the window's orthonormal cosine modes, the layout of the field channel (``susc_path_dct``: modes ``(n_w, 2 N_b,
+K_c3)``), so that a reader with the field's Fourier coefficients on the circle, ``w(phi) = A + sum_n (a_n cos n phi +
+b_n sin n phi)``, forms the phase ``int gate w dt``: the constant exactly (``A int gate dt``, the same for every
+walker, so not a channel) and the orders from the channels. The basis is stored dithered
 (:func:`dmipy_sim.replay.bank.quantise_surface_path`).
 
-Seeding is ``uniform_by_area``: ``phi`` uniform on ``[0, 2 pi)`` and ``z`` uniform on the domain's axial extent.
-The pool is sealed and holds no volume; the walk states so in ``work``.
+A pool may live on ONE instance or on every instance of its wall (``on_surface.instance = "all"``, one walk of many
+lamellae): each walker then carries its instance, whose radius and centre are gathered once, on the host, from the
+instance table (``(n_i,)`` radii, ``(n_i, 3)`` centres) and handed to the compiled walk as the walker's arguments (the
+program embeds no table); nothing per instance is held beyond that table, and the walker's basis is about its own
+instance's centre. The instance of every walker is ``stepping["instance"]``.
+
+Seeding is ``uniform_by_area``: the instance drawn with probability proportional to its radius (its area, the axial
+extent being common), ``phi`` uniform on ``[0, 2 pi)`` and ``z`` uniform on the domain's axial extent. The pool is
+sealed and holds no volume; the walk states so in ``work``.
 
 The random stream is counter-based: walker ``i`` of a seed draws its start from ``fold_in(fold_in(key(seed), i), 0)``
-and step ``j`` (walk-wide) from ``fold_in(fold_in(key(seed), i), j + 1)``, so a walker's path does not depend on the
+(its instance, when there are several, from ``fold_in`` of that key with 1) and step ``j`` (walk-wide) from ``fold_in(fold_in(key(seed), i), j + 1)``, so a walker's path does not depend on the
 batch it was walked in or on the walker count.
 """
 from __future__ import annotations
 
+import logging
 import math
+import time
 
 import jax
 import jax.numpy as jnp
@@ -31,8 +42,8 @@ import numpy as np
 from .accumulate import (Kind, moment_scan, ring_scan, coefficient_form, field_mode_form, block_length,
                          accumulation_dtype, BLOCK_ORDER)
 
-#: The path basis a surface pool declares, in channel order: ``phi`` about the instance's centre.
-SURFACE_BASIS = ("one", "cos2phi", "sin2phi")
+_log = logging.getLogger(__name__)
+
 #: Walkers per compiled batch.
 BATCH = 4096
 
@@ -58,42 +69,63 @@ def _lab(s, z, rho, radius, center, e1, e2, axis):
     return (center + rho * jnp.cos(phi) * e1 + rho * jnp.sin(phi) * e2 + z * axis).astype(jnp.float32)
 
 
-def _basis(s, radius):
-    """The path basis ``{1, cos 2 phi, sin 2 phi}`` at arc length ``s`` (n_ch = 3), float32."""
-    phi2 = 2.0 * s / radius
-    return jnp.stack([jnp.ones_like(phi2), jnp.cos(phi2), jnp.sin(phi2)]).astype(jnp.float32)
+def _basis(s, radius, order):
+    """The path basis ``{cos n phi, sin n phi, n = 1 .. order}`` at arc length ``s``, ``phi = s / radius``, in
+    channel order (``cos 1, sin 1, cos 2, sin 2, ..``; n_ch = 2 order), float32."""
+    nphi = jnp.arange(1, int(order) + 1, dtype=jnp.float32) * (s / radius)
+    return jnp.stack([jnp.cos(nphi), jnp.sin(nphi)], axis=1).reshape(-1).astype(jnp.float32)
+
+
+def _as_instances(pool):
+    """A :class:`~dmipy_sim.spec.surface_pool.SurfaceInstances` of ``pool`` (one, or already one)."""
+    return pool.instances() if hasattr(pool, "instances") else pool
 
 
 def surface_starts(pool, n, seed, first_walker=0):
-    """The starts ``(s0, z0)`` (float32, metres) of walkers ``first_walker .. first_walker + n - 1`` of ``seed``,
-    uniform by area on the surface instance: ``phi`` uniform on ``[0, 2 pi)``, ``z`` uniform on ``[z_min, z_max]``."""
+    """The starts ``(s0, z0, idx, which)`` of walkers ``first_walker .. first_walker + n - 1`` of ``seed``, uniform
+    by area on the pool's surface instances (a ``SurfacePool`` or ``SurfaceInstances``): ``which`` (int32) the
+    instance, drawn with probability proportional to its radius (none drawn for one instance); ``s0 = phi r`` with
+    ``phi`` uniform on ``[0, 2 pi)`` and ``z0`` uniform on ``[z_min, z_max]`` (float32, metres); ``idx`` the walkers'
+    indices in the seed (uint32)."""
+    inst = _as_instances(pool)
     base = jax.random.PRNGKey(int(seed))
     idx = jnp.arange(int(first_walker), int(first_walker) + int(n), dtype=jnp.uint32)
     keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.fold_in(base, i), 0))(idx)
     u = jax.vmap(lambda k: jax.random.uniform(k, (2,), jnp.float32))(keys)
-    s0 = (u[:, 0] * (2.0 * np.pi)).astype(jnp.float32) * jnp.float32(pool.radius)
-    z0 = (jnp.float32(pool.z_min) + u[:, 1] * jnp.float32(pool.z_max - pool.z_min)).astype(jnp.float32)
-    return s0, z0, idx
+    if inst.n == 1:
+        which = np.zeros(int(n), np.int32)
+    else:
+        v = np.asarray(jax.vmap(lambda k: jax.random.uniform(jax.random.fold_in(k, 1), (), jnp.float32))(keys),
+                       np.float64)
+        cdf = np.cumsum(inst.radii) / inst.radii.sum()
+        which = np.minimum(np.searchsorted(cdf, v, side="right"), inst.n - 1).astype(np.int32)
+    R = jnp.asarray(inst.radii[which], jnp.float32)
+    s0 = (u[:, 0] * (2.0 * np.pi)).astype(jnp.float32) * R
+    z0 = (jnp.float32(inst.z_min) + u[:, 1] * jnp.float32(inst.z_max - inst.z_min)).astype(jnp.float32)
+    return s0, z0, idx, which
 
 
 def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_steps=8, n_read=1, K_c3=None,
                       window_T=None, seed=0, first_walker=0, raw_subset=0, accumulation="float32"):
-    """Walk the surface pool ``pool`` of ``spec`` (a spec dict, :func:`~dmipy_sim.spec.surface_pool.surface_pool_of`)
-    with ``n`` walkers for ``T_max`` seconds and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`.
+    """Walk the surface pool ``pool`` of ``spec`` (a spec dict,
+    :func:`~dmipy_sim.spec.surface_pool.surface_instances_of`: one instance, or every instance of its wall) with ``n``
+    walkers for ``T_max`` seconds and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`.
 
     ``K`` bands per window of ``window_T`` (the whole walk by default), accumulated in blocks of ``block_h`` (the band's
     own, :func:`~dmipy_sim.engine.accumulate.block_length`, by default) of ``sub_steps`` exact steps each; the path basis
     read every ``n_read`` steps and accumulated onto ``K_c3`` cosine modes (``K + 1`` by default). ``raw_subset`` keeps
     the first walkers' block ends: lab positions (``raw_positions``), the basis reads (``raw_field``, at every read
-    instant) and the unwrapped arc length and axial coordinate (``stepping["raw_arc"]``, ``stepping["raw_axial"]``).
+    instant) and the unwrapped arc length and axial coordinate (``stepping["raw_arc"]``, ``stepping["raw_axial"]``);
+    ``stepping["instance"]`` (int32, every walker) is each walker's instance.
     ``accumulation`` is the accumulators' dtype (float32, or float64 the reference).
 
     The walk records ``work = {pool_rule: "surface", surface_pool, volume_fraction: 0.0, step_rule, basis, rng}``; its
     ``spec`` is the dict it was walked from and ``diffusivity`` the pool's ``D``."""
     from dmipy_replay.replay.compression import cosine_band_scale
     from ..coefficient_walk import CoefficientWalk, ensemble_block_stats
-    from ..spec.surface_pool import surface_pool_of
-    sp = surface_pool_of(spec, pool)
+    from ..spec.surface_pool import surface_instances_of, basis_channels
+    sp = surface_instances_of(spec, pool)
+    channels = basis_channels(sp.order)
     T_max = float(T_max)
     T_win = T_max if window_T is None else float(window_T)
     n_win = int(round(T_max / T_win))
@@ -110,17 +142,17 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
     dt = h / sub_steps
     K_c3 = K + 1 if K_c3 is None else int(K_c3)
     _acc = accumulation_dtype(accumulation)
-    n_ch = len(SURFACE_BASIS)
+    n_ch = len(channels)
+    order = int(sp.order)
     n_raw = int(min(max(int(raw_subset), 0), int(n)))
     sigma = _step_sigma(sp.D, dt)
-    R = jnp.float32(sp.radius)
-    cen, e1, e2, ax = (jnp.asarray(v, jnp.float32) for v in (sp.center, sp.e1, sp.e2, sp.axis))
+    e1, e2, ax = (jnp.asarray(v, jnp.float32) for v in (sp.e1, sp.e2, sp.axis))
     scale = jnp.asarray(cosine_band_scale(K, T_win), _acc)
     base = jax.random.PRNGKey(int(seed))
     sig = jnp.float32(sigma)
 
     def walker(raw):
-        def one(s0, z0, idx):
+        def one(s0, z0, idx, R, cen):                               # R, cen: the walker's instance, an argument
             wkey = jax.random.fold_in(base, idx)
 
             def inner(c, step):
@@ -128,7 +160,7 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
                 return _surface_step(c, xi, sig, R), None
 
             kind = Kind(inner=inner, pos_of=lambda c: _lab(c[0], c[1], c[2], R, cen, e1, e2, ax), read_pos_of=lambda c: c[0])
-            read = lambda s: _basis(s, R)
+            read = lambda s: _basis(s, R, order)
             phys0 = (s0, z0, R)
             carry0 = (phys0, read(s0), None, None)
 
@@ -158,7 +190,10 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
             return out
         return jax.jit(jax.vmap(one))
 
-    s0_all, z0_all, idx_all = surface_starts(sp, n, seed, first_walker)
+    s0_all, z0_all, idx_all, which_all = surface_starts(sp, n, seed, first_walker)
+    # the instance lookup, once per walker on the host: the program holds no instance table (no constant of n_i rows)
+    R_all = jnp.asarray(np.asarray(sp.radii, np.float32)[which_all])
+    cen_all = jnp.asarray(np.asarray(sp.centers, np.float32)[which_all])
     parts = []
     fns = {}
     for a in range(0, int(n), BATCH):
@@ -166,7 +201,9 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
         raw = a < n_raw
         if raw not in fns:
             fns[raw] = walker(raw)
-        got = {k: np.asarray(v) for k, v in fns[raw](s0_all[a:b], z0_all[a:b], idx_all[a:b]).items()}
+        t0 = time.perf_counter()
+        got = {k: np.asarray(v) for k, v in fns[raw](s0_all[a:b], z0_all[a:b], idx_all[a:b], R_all[a:b], cen_all[a:b]).items()}
+        _log.info("surface walk batch of %d walkers: %.3f s", b - a, time.perf_counter() - t0)
         if raw:
             for k in ("pos", "arc", "axial", "reads"):
                 got[k] = got[k][: max(0, n_raw - a)]
@@ -182,13 +219,15 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
                                  rule="given", qv_increments_mean=[float(x) for x in qd.sum(axis=1).mean(axis=0)]))
     work = dict(pool_rule="surface", surface_pool=sp.to_dict(), volume_fraction=0.0,
                 step_rule=dict(kind="exact_gaussian_arc_axial", dt_s=float(dt), sigma_m=float(sigma)),
-                basis=dict(channels=list(SURFACE_BASIS), about="instance_centre", phi="s / r"),
+                basis=dict(channels=list(channels), order=order, about="instance_centre", phi="s / r"),
                 rng=dict(kind="jax_threefry_fold_in", seed=int(seed), first_walker=int(first_walker),
                          start="fold_in(fold_in(key(seed), walker), 0)", step="fold_in(fold_in(key(seed), walker), step + 1)"))
-    stepping = None if not n_raw else dict(kind="surface", raw_arc=rawcat("arc"), raw_axial=rawcat("axial"))
+    stepping = dict(kind="surface", instance=np.asarray(which_all, np.int32))
+    if n_raw:
+        stepping.update(raw_arc=rawcat("arc"), raw_axial=rawcat("axial"))
     return CoefficientWalk(
         position_coeffs=C, T=T_max, K=K, m=m, block=block, n_windows=n_win, dt_sim=float(dt), sub_steps=sub_steps,
-        field_basis=dict(kind="surface_pool_basis", channels=list(SURFACE_BASIS), pool=sp.to_dict()),
+        field_basis=dict(kind="surface_pool_basis", channels=list(channels), order=order, pool=sp.to_dict()),
         field_coeffs=fc, K_c3=K_c3, field_read_interval=float(n_read * dt), qv_field=qf, qv_field_increments=qd,
         raw_positions=rawcat("pos"), raw_field=rawcat("reads"), qv_positions=qp, seed=int(seed),
         first_walker=int(first_walker), diffusivity=float(sp.D), spec=spec, work=work, stepping=stepping)
