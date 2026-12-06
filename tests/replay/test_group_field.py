@@ -177,6 +177,8 @@ def test_with_a_map_the_ordinary_channels_and_the_total_are_the_bits_without_one
     from dmipy_sim.replay.group_field import coupling_digest
     wa, _, pa = _plain()
     wb, _, pb = _grouped()
+    # the coupling digest first: what a member compares against its host row at write and at read
+    np.testing.assert_array_equal(coupling_digest(pb.arrays), coupling_digest(pa.arrays))
     for k in WALK_ARRAYS:
         a, b = getattr(wa, k), getattr(wb, k)
         assert (a is None) == (b is None), k
@@ -188,7 +190,6 @@ def test_with_a_map_the_ordinary_channels_and_the_total_are_the_bits_without_one
     assert sorted(pa.arrays) == sorted(pb.arrays)
     for k in pa.arrays:                                         # every host tensor, the field channel included
         assert np.asarray(pa.arrays[k]).tobytes() == np.asarray(pb.arrays[k]).tobytes(), k
-    np.testing.assert_array_equal(coupling_digest(pa.arrays), coupling_digest(pb.arrays))
     assert wb.group_field_coeffs.shape == (N, 2, G, K_C3, 12)
     assert wb.work["field_groups"]["sha256"] and wb.work["field_groups"]["counts"][3] == 2
 
