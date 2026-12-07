@@ -170,6 +170,9 @@ class CoefficientWalk:
     weighted_field_sample: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     weighted_field_reference: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     #: The sample in compact form and the independently accumulated host-shape modes used at pack write.
+    weighted_groups: list[dict] = field(default_factory=list, compare=False, repr=False)
+    #: Ordered column selections with (rows, windows, columns, 2, K_c3) coefficients. Dense groups use local row
+    #: numbers for both rows and indices. Sparse groups use local rows and stable indices in the walk's seed.
     start_voxel: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     #: (n,) int32 each walker's C-order tile at seeding, with the grid and original draw in work["seeding"]
 
@@ -255,6 +258,11 @@ class CoefficientWalk:
                                                 self.permeability_factor, self.object_node_index, self.start_voxel,
                                                 self.weighted_field_coeffs, self.weighted_field_rows, self.weighted_field_indices,
                                                 self.weighted_field_sample, self.weighted_field_reference) if a is not None)
+        group_arrays = {id(group[name]): group[name] for group in self.weighted_groups
+                        for name in ("rows", "indices", "keys", "coeffs")}
+        for array in (self.weighted_field_rows, self.weighted_field_indices, self.weighted_field_coeffs):
+            group_arrays.pop(id(array), None)
+        n += sum(array.nbytes for array in group_arrays.values())
         if self.object_nodes is not None:
             n += sum(np.asarray(a).nbytes for a in (self.object_nodes.factors, self.object_nodes.fractions,
                                                     self.object_nodes.walkers))
@@ -287,13 +295,26 @@ class CoefficientWalk:
         import dataclasses
         idx = np.asarray(idx)
         out = {k: (None if getattr(self, k) is None else np.asarray(getattr(self, k))[idx]) for k in self._WALKER_ARRAYS}
-        if self.weighted_field_rows is not None:
-            selected = self.weighted_field_rows
+        if self.weighted_field_rows is not None or self.weighted_groups:
             requested = np.arange(self.n_walkers)[idx]
-            lookup = np.searchsorted(selected, requested)
-            keep = (lookup < len(selected)) & (np.r_[selected, -1][lookup] == requested)
-            out.update(weighted_field_rows=np.flatnonzero(keep), weighted_field_indices=self.weighted_field_indices[lookup[keep]],
-                       weighted_field_coeffs=self.weighted_field_coeffs[lookup[keep]])
+
+            def selected_in_take(selected):
+                lookup = np.searchsorted(selected, requested)
+                keep = (lookup < len(selected)) & (np.r_[selected, -1][lookup] == requested)
+                return np.flatnonzero(keep), lookup[keep]
+
+            if self.weighted_field_rows is not None:
+                taken, lookup = selected_in_take(self.weighted_field_rows)
+                out.update(weighted_field_rows=taken, weighted_field_indices=self.weighted_field_indices[lookup],
+                           weighted_field_coeffs=self.weighted_field_coeffs[lookup])
+            if self.weighted_groups:
+                from .fields.selections import bind_group_rows
+                groups = []
+                for group in self.weighted_groups:
+                    taken, lookup = selected_in_take(group["rows"])
+                    groups.append(bind_group_rows(group, taken, group["indices"][lookup], group["keys"][lookup],
+                                                  group["coeffs"][lookup]))
+                out["weighted_groups"] = groups
         for k in ("comp_events", "bound_events"):
             ev = getattr(self, k)
             out[k] = None if ev is None else ev.take(idx)
@@ -343,6 +364,7 @@ class CoefficientWalk:
             field_coeffs=sl(self.field_coeffs), qv_field=sl(self.qv_field), qv_field_increments=sl(self.qv_field_increments),
             weighted_field_coeffs=sl(self.weighted_field_coeffs), weighted_field_sample=sl(self.weighted_field_sample),
             weighted_field_reference=sl(self.weighted_field_reference),
+            weighted_groups=[dict(group, coeffs=sl(group["coeffs"])) for group in self.weighted_groups],
             raw_positions=cut(self.raw_positions), raw_boundary=cut(self.raw_boundary),
             raw_compartment=cut(self.raw_compartment), raw_bound=cut(self.raw_bound), raw_field=cut_reads(self.raw_field),
             qv_positions=sl(self.qv_positions), qv_boundary=sl(self.qv_boundary),
@@ -401,6 +423,22 @@ class CoefficientWalk:
             header["segments"] = self.segments
         if self.object_nodes is not None:
             header["object_nodes_seed"] = int(self.object_nodes.seed)
+        if self.weighted_groups:
+            array_names = ("rows", "indices", "keys", "coeffs")
+            aliases = {id(getattr(self, name)): name for name in self._FILE_ARRAYS if name in arrays}
+            stored_groups = []
+            for i, group in enumerate(self.weighted_groups):
+                record = {k: v for k, v in group.items() if k not in array_names}
+                for name in array_names:
+                    value = group[name]
+                    alias = aliases.get(id(value))
+                    if alias is None:
+                        alias = f"weighted_group_{i}_{name}"
+                        arrays[alias] = np.ascontiguousarray(value)
+                        aliases[id(value)] = alias
+                    record[name] = alias
+                stored_groups.append(record)
+            header["weighted_groups"] = stored_groups
         save_file(arrays, str(path), metadata={"walk": json.dumps(header, default=float)})
 
     @classmethod
@@ -437,6 +475,17 @@ class CoefficientWalk:
                 events[name] = EventList(arrays[f"{col}_events_offsets"], arrays[f"{col}_events_t"], arrays[f"{col}_events_label"])
         kw = {k: arrays.get(k) for k in cls._FILE_ARRAYS}
         kw.update({k: h.get(k) for k in cls._FILE_SCALARS})
+        if "weighted_groups" in h:
+            from .fields.selections import check_group_rows, check_selections
+            names = ("rows", "indices", "keys", "coeffs")
+            groups = [dict(record, **{name: arrays[record[name]] for name in names})
+                      for record in h["weighted_groups"]]
+            for group in groups:
+                check_group_rows(group, len(arrays["position_coeffs"]))
+            weighted_meta = h["work"]["weighted_field"]
+            if "selections_digest" in weighted_meta:
+                check_selections(weighted_meta, groups)
+            kw["weighted_groups"] = groups
         if h.get("envelope") is not None:
             from dmipy_replay.replay.envelope import Envelope
             kw["envelope"] = Envelope.from_dict(h["envelope"])
@@ -639,14 +688,30 @@ def join_walks(walks):
         return w0
     out = {k: (None if getattr(w0, k) is None else np.concatenate([np.asarray(getattr(w, k)) for w in walks]))
            for k in CoefficientWalk._WALKER_ARRAYS}
-    if w0.weighted_field_rows is not None:
+    if w0.weighted_field_rows is not None or w0.weighted_groups:
         offsets = np.cumsum([0] + [w.n_walkers for w in walks[:-1]])
+    if w0.weighted_field_rows is not None:
         out["weighted_field_rows"] = np.concatenate([w.weighted_field_rows + off for w, off in zip(walks, offsets)])
         for key in ("weighted_field_coeffs", "weighted_field_indices"):
             out[key] = np.concatenate([getattr(w, key) for w in walks])
         from .fields.weighted import MAP_SAMPLE_WALKERS
         for key in ("weighted_field_sample", "weighted_field_reference"):
             out[key] = np.concatenate([getattr(w, key) for w in walks])[:MAP_SAMPLE_WALKERS]
+    if all(w.weighted_groups for w in walks):
+        from .fields.selections import bind_group_rows
+        groups = []
+        for i, descriptor in enumerate(w0.weighted_groups):
+            parts = [w.weighted_groups[i] for w in walks]
+            if any(part["selector"] != descriptor["selector"] for part in parts):
+                # Legacy pieces can use different selection rules and still carry the same columns.
+                descriptor = dict(descriptor, selector="field_mask", dense=False)
+            groups.append(bind_group_rows(descriptor,
+                                         np.concatenate([part["rows"] + off for part, off in zip(parts, offsets)]),
+                                         *(np.concatenate([part[key] for part in parts])
+                                           for key in ("indices", "keys", "coeffs"))))
+        out["weighted_groups"] = groups
+    elif w0.weighted_groups:
+        out["weighted_groups"] = []
     for key in ("comp_events", "bound_events"):
         out[key] = None if getattr(w0, key) is None else EventList.concatenate([getattr(w, key) for w in walks])
     if w0.trial_record is not None:
