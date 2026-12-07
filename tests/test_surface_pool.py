@@ -24,6 +24,7 @@ and the Bloch-Torrey equation on the circle.
    Each is a monkeypatch of this module's tests only (``SURFACE_POOL_PLANT=<name>`` applies one to every test here,
    which is how the failing runs are recorded); the engine carries none.
 """
+import json
 import os
 
 import numpy as np
@@ -245,14 +246,19 @@ def _pack(w, rate_max=200.0, bits=8, dither_seed=7, *, err_share=2.0):
 
 
 @pytest.fixture(scope="module")
-def certificate_rates():
+def neighbour_rates():
+    # Per-order neighbour amplitudes (rad/s) at the upper edge of the first populated radius bin.
+    return np.array([126.54057126178057, 75.46913048273274, 47.74000552971369, 20.695341070755916,
+                     7.781317768931857, 3.4599568050249965, 1.5479442557768, 0.9589724701747836,
+                     0.4201056642769115, 0.16358830114104606, 0.06889874166020216, 0.026874665488456816,
+                     0.01765303645334379, 0.007314840026694461, 0.003060296775232119, 0.0011035944318098004])
+
+
+@pytest.fixture(scope="module")
+def certificate_rates(neighbour_rates):
     from tools.surface_pool_rate_cert import own_n2_max
 
-    # Per-order neighbour amplitudes (rad/s) at the upper edge of the first populated radius bin.
-    rates = np.array([126.54057126178057, 75.46913048273274, 47.74000552971369, 20.695341070755916,
-                      7.781317768931857, 3.4599568050249965, 1.5479442557768, 0.9589724701747836,
-                      0.4201056642769115, 0.16358830114104606, 0.06889874166020216, 0.026874665488456816,
-                      0.01765303645334379, 0.007314840026694461, 0.003060296775232119, 0.0011035944318098004])
+    rates = neighbour_rates.copy()
     rates[1] += own_n2_max(2.5e-7, 7.0, chi_ratio=np.inf)[0]
     return rates
 
@@ -303,6 +309,58 @@ def test_surface_certificate_equal_to_share_is_accepted(monkeypatch, resolved_ce
     monkeypatch.setattr(bank, "_derived_certificate", lambda *args, **kwargs: {"err_max": share, "err_truncation": share})
     _, meta = _pack(resolved_certificate_walk, rate_max=certificate_rates, bits=16, err_share=share)
     assert meta["fidelity"]["err_max"] == meta["fidelity"]["err_share"] == share
+
+
+def test_surface_certificate_matches_pack(monkeypatch, resolved_certificate_walk, certificate_rates):
+    from dmipy_sim.replay import bank
+    from dmipy_sim.replay.surface_pack import surface_certificate, surface_pack
+    from tools.surface_pool_bin_cert import envelope_of
+
+    w = resolved_certificate_walk
+    settings = dict(envelope=envelope_of(w, float(G6)), rate_max=certificate_rates, basis_bits=16, dither_seed=7)
+    arrays, meta = surface_pack(w, **settings, err_share=1e-3)
+    expected = meta["fidelity"].copy()
+    del expected["err_share"]
+
+    # The quantisation bound uses the step sizes, which are independent of the dither seed.
+    # Check the measured encoding against the pack as well as comparing their reported terms.
+    quantise = bank.quantise_surface_path
+    encoded = []
+
+    def record_encoding(*args, **kwargs):
+        path, descriptor = quantise(*args, **kwargs)
+        encoded.append((path, descriptor))
+        return path, descriptor
+
+    monkeypatch.setattr(bank, "quantise_surface_path", record_encoding)
+    actual = surface_certificate(w, **settings)
+    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    [(path, descriptor)] = encoded
+    assert descriptor["dither"] == meta["compression"]["channels"]["susc_field_basis"]["dither"]
+    for key in path:
+        assert path[key].tobytes() == arrays[key].tobytes()
+
+
+def test_surface_bin_certificate_reports_over_share(tmp_path, capsys, neighbour_rates):
+    from tools import surface_pool_bin_cert
+
+    rates_file = tmp_path / "rates.json"
+    rates_file.write_text(json.dumps({"packs": {"example": [
+        dict(lo_um=0.523, hi_um=0.6, n_sheaths=1, rate_g_range=neighbour_rates.tolist()),
+    ]}}))
+    args = [str(rates_file), "cert", "--err-share", "1e-3", "--sub-steps", "96", "256", "--T", "0.135",
+            "--K", "208", "--walkers", "1", "--seed", "1029", "--bins", "0", "--D", "2e-9",
+            "--rate-key", "rate_g_range", "--chi-ratios", "inf", "--drop-below", "0", "--bits", "16"]
+    assert surface_pool_bin_cert.main(args) is None
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    measured = [row for row in rows if "sub_steps" in row]
+    assert [row["sub_steps"] for row in measured] == [96] * 3 + [256] * 3
+    for row in measured:
+        assert row["err_share"] == 1e-3
+        assert row["within_share"] is (row["err_max"] <= 1e-3)
+    full = {row["sub_steps"]: row for row in measured if row.get("variant") == "all"}
+    assert full[96]["within_share"] is False
+    assert full[256]["within_share"] is True
 
 
 # ------------------------------------------------------------------------------------- the checks (plants reuse them)

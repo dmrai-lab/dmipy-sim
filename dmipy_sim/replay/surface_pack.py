@@ -20,9 +20,12 @@ of the gate on the basis' modes); it is not written as an ``.rpk`` file in this 
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from dmipy_analytic.constants import GAMMA
+from ..coefficient_walk import CoefficientWalk
 
 
 class SurfaceBasisError(ValueError):
@@ -80,19 +83,22 @@ def _basis_terms(walk, env, rate_max, step):
     return dict(quadrature=float(quad), field_read=float(read), quantisation_eps=eps)
 
 
-def surface_pack(walk, *, envelope, rate_max, err_share, dither_seed, basis_bits=8, battery=None):
-    """``(arrays, meta)``: the pack of the one-window surface-pool walk ``walk`` (positions float32, the basis dithered
-    at ``basis_bits`` with ``dither_seed``, each walker's instance), certified for ``envelope`` (a
-    ``dmipy_replay.Envelope``: its band and ``G_max``; its field entries are not read) and basis coefficients up to
-    ``rate_max`` (rad/s: one bound for every order, or one per order ``1 .. N_b``). ``meta["fidelity"]`` is the
-    walk-free certificate (``err_max``, its terms, ``floor_max``) and the required keyword ``err_share``, a finite,
-    nonnegative share of absolute complex signal error. Raises ``ValueError`` with
-    ``surface_certificate_exceeds_share`` when ``err_max`` exceeds that share."""
+@dataclass(frozen=True)
+class _SurfaceEncoding:
+    """The encoded inputs shared by surface measurement and pack construction."""
+
+    walk: CoefficientWalk
+    rates: np.ndarray
+    env: dict
+    positions: np.ndarray
+    path: dict
+    path_meta: dict
+
+
+def _encode_surface(walk, *, envelope, rate_max, basis_bits, dither_seed, battery):
     from . import compression as _cx
-    from .bank import quantise_surface_path, _derived_certificate
-    err_share = float(err_share)
-    if not np.isfinite(err_share) or err_share < 0:
-        raise ValueError(f"err_share must be finite and nonnegative; got {err_share!r}")
+    from .bank import quantise_surface_path
+
     if walk.work is None or walk.work.get("pool_rule") != "surface":
         raise ValueError("surface_pack packs the walk of a surface pool (walk_surface_pool)")
     if int(walk.n_windows) != 1:
@@ -101,32 +107,77 @@ def surface_pack(walk, *, envelope, rate_max, err_share, dither_seed, basis_bits
     rates = _rates(rate_max, order)
     env = _cx.certificate_settings(envelope, battery)
     C = np.asarray(walk.position_coeffs, np.float32)[:, 0]                                    # (n_w, K + 2, 3)
-    arrays = _cx.pack_position_arrays(C, np.float32)
     names = list(walk.field_basis["channels"])
     pa, pmeta = quantise_surface_path(np.asarray(walk.field_coeffs)[:, 0], names, T=walk.T_window, bits=basis_bits,
                                       dither_seed=dither_seed, first_walker=walk.first_walker)
     pmeta.update(order=order, coefficients="w(phi) = A + sum_{n=1}^{order} (a_n cos n phi + b_n sin n phi); A exact "
                                            "(A int gate dt), not a channel")
-    arrays.update(pa)
-    arrays["surface_instance"] = np.asarray(walk.stepping["instance"], np.int32)
+    return _SurfaceEncoding(walk, rates, env, C, pa, pmeta)
+
+
+def surface_certificate(walk, *, envelope, rate_max, basis_bits, dither_seed, battery=None) -> dict:
+    """Measure the fidelity of a one-window surface-pool walk at the given encoding settings.
+
+    ``envelope`` supplies the gradient band (Hz) and amplitude (T/m), and ``battery`` can override its
+    acquisition battery. ``rate_max`` is one amplitude bound for all orders or one per order (rad/s).
+    The result includes ``err_max``, its absolute complex signal error terms, and the Monte-Carlo floor,
+    using the basis quantised at ``basis_bits`` (8 or 16) with ``dither_seed``. :func:`surface_pack` enforces
+    the error share when building a pack. This function measures without applying a share.
+    """
+    from . import compression as _cx
+    from .bank import _derived_certificate
+
+    encoded = walk if isinstance(walk, _SurfaceEncoding) else _encode_surface(
+        walk, envelope=envelope, rate_max=rate_max, basis_bits=basis_bits, dither_seed=dither_seed, battery=battery)
+    walk = encoded.walk
+    env = encoded.env
     T, h = float(walk.T_window), float(walk.h)
-    floor = _cx.measure_floor_coded(C.astype(np.float64), h, int(walk.block["n_blocks"]) + 1, env, device="numpy")
-    field = _basis_terms(walk, env, rates, np.asarray(pa["susc_path_scale"], np.float64))
+    floor = _cx.measure_floor_coded(encoded.positions.astype(np.float64), h, int(walk.block["n_blocks"]) + 1,
+                                    env, device="numpy")
+    field = _basis_terms(walk, env, encoded.rates, np.asarray(encoded.path["susc_path_scale"], np.float64))
     fid = _derived_certificate(None, T=T, h=h, K=int(walk.K), m=int(walk.m), D=float(walk.diffusivity), env=env,
                                floor=floor, qv_pos=np.asarray(walk.qv_positions, np.float64).sum(axis=1).mean(axis=0),
                                rounding_rel=float(walk.block["k0_residual_relative"]), field=field)
+    fid["surface_basis"] = dict(order=encoded.path_meta["order"], rate_max=[float(x) for x in encoded.rates], terms=field,
+                                read="A + sum_n (a_n cos n phi + b_n sin n phi), n <= order, "
+                                     "sqrt(a_n^2 + b_n^2) <= rate_max[n - 1]; A exact")
+    return fid
+
+
+def surface_pack(walk, *, envelope, rate_max, err_share, dither_seed, basis_bits=8, battery=None):
+    """Build ``(arrays, meta)`` for a one-window surface-pool walk.
+
+    The pack stores float32 positions, the basis dithered at ``basis_bits`` with ``dither_seed``, and each
+    walker's instance. :func:`surface_certificate` measures fidelity for the gradient ``envelope``,
+    optional acquisition ``battery``, and per-order amplitude bounds ``rate_max`` (rad/s).
+    ``meta["fidelity"]`` also records ``err_share``, a finite, nonnegative share of absolute complex
+    signal error. Raises ``ValueError`` with ``surface_certificate_exceeds_share`` when the measured
+    ``err_max`` exceeds the share.
+    """
+    from . import compression as _cx
+
+    err_share = float(err_share)
+    if not np.isfinite(err_share) or err_share < 0:
+        raise ValueError(f"err_share must be finite and nonnegative; got {err_share!r}")
+    encoded = _encode_surface(walk, envelope=envelope, rate_max=rate_max, basis_bits=basis_bits,
+                              dither_seed=dither_seed, battery=battery)
+    fid = surface_certificate(encoded, envelope=envelope, rate_max=rate_max, basis_bits=basis_bits,
+                              dither_seed=dither_seed, battery=battery)
     err_max = fid["err_max"]
     if err_max > err_share:
         largest_term = max((key for key in fid if key.startswith("err_") and key != "err_max"), key=fid.__getitem__)
         raise ValueError(f"surface_certificate_exceeds_share: err_max={err_max!r} exceeds err_share={err_share!r}; "
                          f"largest term {largest_term}={fid[largest_term]!r}")
-    fid["err_share"] = err_share
-    fid["surface_basis"] = dict(order=order, rate_max=[float(x) for x in rates], terms=field,
-                                read="A + sum_n (a_n cos n phi + b_n sin n phi), n <= order, "
-                                     "sqrt(a_n^2 + b_n^2) <= rate_max[n - 1]; A exact")
+    surface_basis = fid.pop("surface_basis")
+    fid.update(err_share=err_share, surface_basis=surface_basis)
+    arrays = _cx.pack_position_arrays(encoded.positions, np.float32)
+    arrays.update(encoded.path)
+    arrays["surface_instance"] = np.asarray(walk.stepping["instance"], np.int32)
+    T, h = float(walk.T_window), float(walk.h)
+    env = encoded.env
     meta = dict(walk_params=dict(T=T, K=int(walk.K), block=dict(h=h, m=int(walk.m), n_blocks=int(walk.block["n_blocks"])),
                                  diffusivity=float(walk.diffusivity)),
-                compression=dict(positions="float32", channels=dict(susc_field_basis=pmeta)),
+                compression=dict(positions="float32", channels=dict(susc_field_basis=encoded.path_meta)),
                 provenance=dict(walk=dict(walk.work)), fidelity=fid,
                 acquisition=dict(bound="envelope", name=env.get("name"), band_hz=env["band_hz"], G_max=env["G_max"]))
     return arrays, meta

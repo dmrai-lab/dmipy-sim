@@ -10,11 +10,12 @@ bin with no sheaths is skipped. The sheath's OWN order-2 term is added to ``rate
 bin).
 
 ``cert`` mode: for every bin, diffusivity and sub-step count, ONE surface walk at the bin's LOWER edge (the smallest
-lamella: the read term grows as ``r`` falls, so with the upper edge's rates this is the bin's worst corner) is packed
-with every table: per pack x split, all orders (``all``), and the orders below ``--drop-below`` rad/s set to zero
+lamella: the read term grows as ``r`` falls, so with the upper edge's rates this is the bin's worst corner) is measured
+with :func:`dmipy_sim.replay.surface_pack.surface_certificate` for every table: per pack x split, all orders (``all``),
+and the orders below ``--drop-below`` rad/s set to zero
 (``drop``: the pack's basis then ends at the highest kept order, and the reader's bound on the dropped rest is the
-``truncation`` term printed beside it). ``position_only`` is the same walk packed at zero rates: the certificate's
-terms that are not the surface basis'.
+``truncation`` term printed beside it). ``position_only`` measures the same walk at zero rates.
+With ``--err-share``, each measurement reports ``err_share`` and ``within_share`` and the sweep continues.
 
 The truncation bound: a dropped order of amplitude ``c_n`` adds ``delta_n = c_n int g(t) cos n(phi_t - phi_n) dt``
 (``|g| <= 1``) to a walker's phase; ``|E e^{i theta} (e^{i delta} - 1)| <= E|delta| <= sum_n sqrt(E delta_n^2)``, and
@@ -22,7 +23,8 @@ for walkers uniform on the circle diffusing at ``D`` (angular rate ``lambda_n = 
 ``E delta_n^2 <= c_n^2 int int |C_n(t - s)| = c_n^2 (T / lambda_n - (1 - e^{-lambda_n T}) / lambda_n^2)``, with
 ``C_n(tau) = e^{-lambda_n |tau|} / 2``; evaluated at the bin's UPPER edge (the largest ``r``, the slowest decorrelation).
 
-``oracle`` mode: one walk per (bin, D, sub-steps) at ``--walkers``, packed at the bound's table per pack, read by
+``oracle`` mode: one walk per (bin, D, sub-steps) at ``--walkers``, packed with
+:func:`dmipy_sim.replay.surface_pack.surface_pack` at the bound's table per pack and the required ``--err-share``, read by
 :func:`dmipy_sim.replay.surface_pack.surface_signal` under GRE, SE and an in-plane PGSE at the envelope's ``G_max``, for
 ``--draws`` field realisations (every order at its full rate, own and neighbour n = 2 in phase, the other phases
 random; draw 0 with every phase 0), against the matrix-method solution of the same lamella and field (``--mm``: a
@@ -48,7 +50,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from surface_pool_rate_cert import GAMMA, own_n2_max, spec_of  # noqa: E402
+from surface_pool_rate_cert import GAMMA, certificate_columns, own_n2_max, spec_of  # noqa: E402
 
 
 def bins_of(doc, key):
@@ -108,26 +110,24 @@ def walk(r, D, order, a, sub, n):
 
 
 def cert(a, bins, own, G_max):
-    from dmipy_sim.replay.surface_pack import surface_pack
+    """Print certificate measurements for each setting, including settings above the share."""
+    from dmipy_sim.replay.surface_pack import surface_certificate
     for lo, hi, rates in bins:
         tabs = tables_of(rates, own, a.drop_below)
         for D in a.D:
             for sub in a.sub_steps:
                 w0, t_walk = walk(lo, D, len(next(iter(rates.values()))), a, sub, a.walkers)
                 env = envelope_of(w0, G_max)
-                _arr, m0 = surface_pack(w0, envelope=env, rate_max=0.0, err_share=a.err_share, dither_seed=7,
-                                        basis_bits=a.bits)
+                position = surface_certificate(w0, envelope=env, rate_max=0.0, dither_seed=7, basis_bits=a.bits)
                 base = dict(lo=lo, hi=hi, r=lo, D=D, sub_steps=sub, dt=float(w0.h) / sub, walkers=a.walkers)
-                print(json.dumps(dict(base, table="position_only", err_max=float(m0["fidelity"]["err_max"]),
-                                      terms=_jsonable(m0["fidelity"].get("terms")))), flush=True)
+                print(json.dumps(dict(base, table="position_only", **certificate_columns(position, a.err_share),
+                                      terms=_jsonable(position.get("terms")))), flush=True)
                 for (pack, split, var), (rt, order, dropped) in tabs.items():
-                    _arr, meta = surface_pack(w0, envelope=env, rate_max=rt, err_share=a.err_share, dither_seed=7,
-                                              basis_bits=a.bits)
-                    fid = meta["fidelity"]
+                    fid = surface_certificate(w0, envelope=env, rate_max=rt, dither_seed=7, basis_bits=a.bits)
                     trunc = truncation_bound(dropped, hi, D, a.T)
                     print(json.dumps(dict(base, pack=pack, split=split, variant=var, order=order,
-                                          dropped=sorted(dropped), err_max=float(fid["err_max"]),
-                                          surface=float(fid["err_max"]) - float(m0["fidelity"]["err_max"]),
+                                          dropped=sorted(dropped), **certificate_columns(fid, a.err_share),
+                                          surface=float(fid["err_max"]) - float(position["err_max"]),
                                           truncation=trunc, err_with_trunc=float(fid["err_max"]) + trunc,
                                           **{k: float(v) for k, v in fid["surface_basis"]["terms"].items()},
                                           rate_2=float(rt[1]), walk_s=t_walk)), flush=True)
@@ -232,7 +232,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("rates", help="JSON: per radius bin and pack, the per-order rates (rad/s)")
     p.add_argument("mode", choices=["cert", "oracle"])
-    p.add_argument("--err-share", type=float, required=True, help="maximum certified absolute complex signal error")
+    p.add_argument("--err-share", type=float, help="share of absolute complex signal error (required in oracle mode)")
     p.add_argument("--rate-key", default="rate_pack_g")
     p.add_argument("--sub-steps", type=int, nargs="+", default=[8, 16, 32, 64])
     p.add_argument("--D", type=float, nargs="+", default=[2e-9, 0.8e-9])
@@ -254,6 +254,8 @@ def main(argv=None):
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--dt-wf", type=float, default=1e-5)
     a = p.parse_args(argv)
+    if a.mode == "oracle" and a.err_share is None:
+        p.error("--err-share is required in oracle mode")
 
     own = {}
     for cr in a.chi_ratios:
