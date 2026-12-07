@@ -142,7 +142,7 @@ def test_indicators_and_ones():
     indicators = indicator_weights([0, 1, 2], 3)
     fractional = np.array([-.25, .6, -1.3])
     W = np.column_stack((indicators, np.ones(3), fractional))
-    walk, _ = run_walk(field_weights=W, field_mask=MASK, field_partition=[0, 1, 2])
+    walk, _ = run_walk(field_weights=W, field_mask=MASK, field_partition=[0, 1, 2], block_order=3)
     modes = walk.weighted_field_coeffs
     total = walk.field_coeffs[MASK].swapaxes(-2, -1)
     compact_total = np.stack((-2 * total[..., 1, :], 2 * total[..., 3, :]), axis=-2)
@@ -266,6 +266,8 @@ def test_sealed_lumen_signed_neighbours(x64):
     compact = np.einsum("src,sw->rwc", np.asarray(per_source), W)
     sources = np.arange(len(at))
     check_sealed_lumen_field(field, at, sources, W, compact)
+    check_sealed_lumen_field(field, np.tile(at, (12, 1)), np.tile(sources, 12), W,
+                             np.tile(compact, (12, 1, 1)))
     evidence = (at, sources, compact)
     pack = make_pack(walk, env, expected_field_weights=W, sealed_lumen_field=evidence)
     meta = pack.meta["compression"]["channels"]["weighted_field"]["windows"][0]

@@ -8,6 +8,7 @@ import numpy as np
 
 MAP_SAMPLE_WALKERS = 4
 FLOAT_RTOL = 2.0 ** -12
+_PORE_CHECK_ROWS = 32
 
 
 def indicator_weights(labels, channels):
@@ -179,25 +180,31 @@ def check_sealed_lumen_field(field, positions, source_indices, weights, actual):
             or np.any(sources < 0) or np.any(sources >= len(centers)) or not np.isfinite(positions).all()
             or weights.shape[0] != len(centers)):
         raise ValueError("weighted_field_pore: expected one finite position and owning source per sealed lumen")
-    offsets = positions[:, None, :2] - centers
-    if field.L is not None:
-        offsets = ((offsets + field.L / 2) % field.L) - field.L / 2
-    z = offsets[..., 0] + 1j * offsets[..., 1]
-    own = np.arange(len(centers)) == sources[:, None]
-    if np.any(np.abs(z[own]) >= a[sources]) or np.any((np.abs(z) < b) & ~own):
-        raise ValueError("weighted_field_pore: each point must be in its stated lumen and outside all neighbours")
-    near = np.where(own, 0., 1 / np.where(own, 1., z)**2)
-    magnitude = np.abs(near)
-    if field.L is not None:
-        with jax.enable_x64(True), jax.default_device(jax.devices("cpu")[0]):
-            tail = np.asarray(lattice_regular_part(jnp.asarray(z), jnp.float64(field.L)))
-        near += tail
-        # The regular lattice part itself can cancel to zero at a symmetry point.
-        magnitude += np.abs(tail) + field.L ** -2
-    area = b**2 - a**2
-    sums = (near * area) @ weights
-    expected = np.stack((sums.real, sums.imag), axis=-1)
-    scale = (magnitude * area) @ np.abs(weights)
     actual = np.asarray(actual, dtype=np.float64)
-    if actual.shape != expected.shape or not np.all(np.abs(actual - expected) <= FLOAT_RTOL * scale[..., None]):
-        raise ValueError("weighted_field_pore: values exceed the signed neighbour-sum tolerance")
+    if actual.shape != (len(positions), weights.shape[1], 2):
+        raise ValueError("weighted_field_pore: expected compact values of shape (pores, columns, 2)")
+    area = b**2 - a**2
+    weighted_area = area[:, None] * weights
+    magnitudes = np.abs(weighted_area)
+    for start in range(0, len(positions), _PORE_CHECK_ROWS):
+        rows = slice(start, start + _PORE_CHECK_ROWS)
+        offsets = positions[rows, None, :2] - centers
+        if field.L is not None:
+            offsets = ((offsets + field.L / 2) % field.L) - field.L / 2
+        z = offsets[..., 0] + 1j * offsets[..., 1]
+        own = np.arange(len(centers)) == sources[rows, None]
+        if np.any(np.abs(z[own]) >= a[sources[rows]]) or np.any((np.abs(z) < b) & ~own):
+            raise ValueError("weighted_field_pore: each point must be in its stated lumen and outside all neighbours")
+        neighbour = np.where(own, 0., 1 / np.where(own, 1., z)**2)
+        magnitude = np.abs(neighbour)
+        if field.L is not None:
+            with jax.enable_x64(True), jax.default_device(jax.devices("cpu")[0]):
+                tail = np.asarray(lattice_regular_part(jnp.asarray(z), jnp.float64(field.L)))
+            neighbour += tail
+            # The regular lattice part itself can cancel to zero at a symmetry point.
+            magnitude += np.abs(tail) + field.L ** -2
+        sums = neighbour @ weighted_area
+        expected = np.stack((sums.real, sums.imag), axis=-1)
+        scale = magnitude @ magnitudes
+        if not np.all(np.abs(actual[rows] - expected) <= FLOAT_RTOL * scale[..., None]):
+            raise ValueError("weighted_field_pore: values exceed the signed neighbour-sum tolerance")
