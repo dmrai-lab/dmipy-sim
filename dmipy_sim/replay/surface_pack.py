@@ -80,14 +80,19 @@ def _basis_terms(walk, env, rate_max, step):
     return dict(quadrature=float(quad), field_read=float(read), quantisation_eps=eps)
 
 
-def surface_pack(walk, *, envelope, rate_max, dither_seed, basis_bits=8, battery=None):
+def surface_pack(walk, *, envelope, rate_max, err_share, dither_seed, basis_bits=8, battery=None):
     """``(arrays, meta)``: the pack of the one-window surface-pool walk ``walk`` (positions float32, the basis dithered
     at ``basis_bits`` with ``dither_seed``, each walker's instance), certified for ``envelope`` (a
     ``dmipy_replay.Envelope``: its band and ``G_max``; its field entries are not read) and basis coefficients up to
     ``rate_max`` (rad/s: one bound for every order, or one per order ``1 .. N_b``). ``meta["fidelity"]`` is the
-    walk-free certificate (``err_max``, its terms, ``floor_max``)."""
+    walk-free certificate (``err_max``, its terms, ``floor_max``) and the required keyword ``err_share``, a finite,
+    nonnegative share of absolute complex signal error. Raises ``ValueError`` with
+    ``surface_certificate_exceeds_share`` when ``err_max`` exceeds that share."""
     from . import compression as _cx
     from .bank import quantise_surface_path, _derived_certificate
+    err_share = float(err_share)
+    if not np.isfinite(err_share) or err_share < 0:
+        raise ValueError(f"err_share must be finite and nonnegative; got {err_share!r}")
     if walk.work is None or walk.work.get("pool_rule") != "surface":
         raise ValueError("surface_pack packs the walk of a surface pool (walk_surface_pool)")
     if int(walk.n_windows) != 1:
@@ -110,6 +115,12 @@ def surface_pack(walk, *, envelope, rate_max, dither_seed, basis_bits=8, battery
     fid = _derived_certificate(None, T=T, h=h, K=int(walk.K), m=int(walk.m), D=float(walk.diffusivity), env=env,
                                floor=floor, qv_pos=np.asarray(walk.qv_positions, np.float64).sum(axis=1).mean(axis=0),
                                rounding_rel=float(walk.block["k0_residual_relative"]), field=field)
+    err_max = fid["err_max"]
+    if err_max > err_share:
+        largest_term = max((key for key in fid if key.startswith("err_") and key != "err_max"), key=fid.__getitem__)
+        raise ValueError(f"surface_certificate_exceeds_share: err_max={err_max!r} exceeds err_share={err_share!r}; "
+                         f"largest term {largest_term}={fid[largest_term]!r}")
+    fid["err_share"] = err_share
     fid["surface_basis"] = dict(order=order, rate_max=[float(x) for x in rates], terms=field,
                                 read="A + sum_n (a_n cos n phi + b_n sin n phi), n <= order, "
                                      "sqrt(a_n^2 + b_n^2) <= rate_max[n - 1]; A exact")

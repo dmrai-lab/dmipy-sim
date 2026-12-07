@@ -31,8 +31,10 @@ module with ``echo(r, F, pieces, M)`` and module globals ``D``, ``GAMMA``; Fouri
 carries the pack's Monte-Carlo standard error and the matrix method's truncation (``|E(M) - E(M + 16)|``), and, for
 the dropped table, the matrix method's own change from dropping the orders.
 
-    python tools/surface_pool_bin_cert.py RATES.json cert --sub-steps 8 16 32 64 --D 2e-9 0.8e-9 > OUT.jsonl
-    python tools/surface_pool_bin_cert.py RATES.json oracle --mm MM.py --sub-steps 64 --D 2e-9 --walkers 32000
+    python tools/surface_pool_bin_cert.py RATES.json cert --err-share 1e-3 \
+        --sub-steps 8 16 32 64 --D 2e-9 0.8e-9 > OUT.jsonl
+    python tools/surface_pool_bin_cert.py RATES.json oracle --err-share 1e-3 \
+        --mm MM.py --sub-steps 64 --D 2e-9 --walkers 32000
 """
 from __future__ import annotations
 
@@ -113,12 +115,14 @@ def cert(a, bins, own, G_max):
             for sub in a.sub_steps:
                 w0, t_walk = walk(lo, D, len(next(iter(rates.values()))), a, sub, a.walkers)
                 env = envelope_of(w0, G_max)
-                _arr, m0 = surface_pack(w0, envelope=env, rate_max=0.0, dither_seed=7, basis_bits=a.bits)
+                _arr, m0 = surface_pack(w0, envelope=env, rate_max=0.0, err_share=a.err_share, dither_seed=7,
+                                        basis_bits=a.bits)
                 base = dict(lo=lo, hi=hi, r=lo, D=D, sub_steps=sub, dt=float(w0.h) / sub, walkers=a.walkers)
                 print(json.dumps(dict(base, table="position_only", err_max=float(m0["fidelity"]["err_max"]),
                                       terms=_jsonable(m0["fidelity"].get("terms")))), flush=True)
                 for (pack, split, var), (rt, order, dropped) in tabs.items():
-                    _arr, meta = surface_pack(w0, envelope=env, rate_max=rt, dither_seed=7, basis_bits=a.bits)
+                    _arr, meta = surface_pack(w0, envelope=env, rate_max=rt, err_share=a.err_share, dither_seed=7,
+                                              basis_bits=a.bits)
                     fid = meta["fidelity"]
                     trunc = truncation_bound(dropped, hi, D, a.T)
                     print(json.dumps(dict(base, pack=pack, split=split, variant=var, order=order,
@@ -201,7 +205,8 @@ def oracle(a, bins, own, G_max):
                 for pack, nb in rates.items():
                     rt, order, _ = tabs[(pack, split, "all")]
                     rt_d, order_d, dropped = tabs[(pack, split, "drop")]
-                    arrays, meta = surface_pack(w, envelope=env, rate_max=rt, dither_seed=7, basis_bits=a.bits)
+                    arrays, meta = surface_pack(w, envelope=env, rate_max=rt, err_share=a.err_share, dither_seed=7,
+                                                basis_bits=a.bits)
                     err_max = float(meta["fidelity"]["err_max"])
                     rng = np.random.default_rng(a.seed + 17)
                     for k in range(a.draws):
@@ -227,6 +232,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("rates", help="JSON: per radius bin and pack, the per-order rates (rad/s)")
     p.add_argument("mode", choices=["cert", "oracle"])
+    p.add_argument("--err-share", type=float, required=True, help="maximum certified absolute complex signal error")
     p.add_argument("--rate-key", default="rate_pack_g")
     p.add_argument("--sub-steps", type=int, nargs="+", default=[8, 16, 32, 64])
     p.add_argument("--D", type=float, nargs="+", default=[2e-9, 0.8e-9])

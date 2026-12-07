@@ -9,7 +9,7 @@ the path basis read every step) is packed with :func:`dmipy_sim.replay.surface_p
 its certificate is printed as one JSON line: ``err_max`` and the terms ``field_read``, ``quadrature`` and
 ``quantisation_eps``, plus the wall time of the walk.
 
-    python tools/surface_pool_rate_cert.py RATES.json --sub-steps 8 16 32 64 --radii 0.15e-6 0.5e-6 1.5e-6 \
+    python tools/surface_pool_rate_cert.py RATES.json --err-share 1e-3 --sub-steps 8 16 32 64 --radii 0.15e-6 0.5e-6 1.5e-6 \
         --D 0.8e-9 2e-9 > OUT.jsonl
     python tools/surface_pool_rate_cert.py RATES.json --own-only           # the own n = 2 term, no walk
 
@@ -75,6 +75,7 @@ def spec_of(r, D, order, half=5e-6):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("rates", help="JSON: {table: [rate_1 .. rate_N]} (rad/s)")
+    p.add_argument("--err-share", type=float, help="maximum certified absolute complex signal error (required for packing)")
     p.add_argument("--sub-steps", type=int, nargs="+", default=[8, 16, 32])
     p.add_argument("--radii", type=float, nargs="+", default=[0.5e-6], help="lamella radii (m)")
     p.add_argument("--D", type=float, nargs="+", default=[2e-9], help="the pool's diffusivity (m^2/s)")
@@ -91,6 +92,8 @@ def main(argv=None):
     p.add_argument("--no-own", action="store_true", help="do not add the own n = 2 term")
     p.add_argument("--own-only", action="store_true", help="print the own n = 2 term and stop")
     a = p.parse_args(argv)
+    if not a.own_only and a.err_share is None:
+        p.error("--err-share is required for packing")
 
     own = own_n2_max(a.chi_eff_sin2, a.B0, a.chi_ratio, tuple(a.g_range))
     print(json.dumps(dict(own_n2=dict(B_max=own[0], g=own[1], r_over_a=own[2], chi_eff_sin2=a.chi_eff_sin2, B0=a.B0,
@@ -122,7 +125,8 @@ def main(argv=None):
                     if not a.no_own:
                         rates = rates.copy()
                         rates[1] += own[0]
-                    _arr, meta = surface_pack(w, envelope=env, rate_max=rates, dither_seed=7, basis_bits=8)
+                    _arr, meta = surface_pack(w, envelope=env, rate_max=rates, err_share=a.err_share, dither_seed=7,
+                                              basis_bits=8)
                     fid = meta["fidelity"]
                     print(json.dumps(dict(table=name, sub_steps=sub, D=D, r=r, walkers=a.walkers, T=a.T, K=a.K,
                                           dt=float(w.h) / sub, err_max=float(fid["err_max"]),
