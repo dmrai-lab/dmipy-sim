@@ -2557,6 +2557,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                         f"simulate_trajectories_adaptive, simulate_mt_trajectories); got {type(walk).__name__}. A pack is "
                         "the bands a walk accumulated; it is never built from samples on a grid")
     cw = walk
+    if len(cw.weighted_groups) > 1:
+        raise ValueError("weighted_groups: multiple selection groups require grouped field storage")
     if (cw.weighted_field_coeffs is None) != (weighted_field_plan is None):
         raise ValueError("weighted_field_plan is required exactly when the walk carries native weighted channels")
     envelope = cw.envelope if envelope is None else envelope

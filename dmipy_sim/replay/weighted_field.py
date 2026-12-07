@@ -262,6 +262,8 @@ def _encode_modes(coeffs, host, plan, *, seed, walker_index, window, generation)
 
 def encode_walk_field(walk, host, plan, *, window):
     """Encode one window and bind the selected rows, stable walker indices and weight digest."""
+    if len(walk.weighted_groups) > 1:
+        raise ValueError("weighted_groups: multiple selection groups require grouped field storage")
     counter_window = int(walk.block["window"]["index"]) if "window" in walk.block else window
     arrays, meta = encode_weighted_field(walk.weighted_field_coeffs[:, window], host, plan,
                                          seed=walk_seeds(walk), walker_index=walk.weighted_field_indices, window=counter_window,
