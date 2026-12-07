@@ -1482,7 +1482,8 @@ def _walk_geometry(
     field_mask : (n_walkers,) bool array, optional
         Explicit selection in input walker order. Supply this or ``field_voxel_thresholds`` with a weight matrix.
     field_voxel_thresholds : sequence of int, optional
-        Select by the SHA-256 prefix of the walker key against the threshold of its start voxel.
+        Select by the domain-separated SHA-256 prefix of the walker key against its start-voxel threshold.
+        See :func:`dmipy_sim.fields.weighted.voxel_mask` for the byte format.
     start_voxel : (n_walkers,) int array, optional
         C-order start-voxel labels for threshold selection.
     K_c3 : int, optional
