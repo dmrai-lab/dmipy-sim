@@ -2592,7 +2592,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             arrays, meta = join_windows(packs, fidelity=fid, walks=[dict(first=0, last=n - 1, seed=seed)],
                                         walkers_shuffled=True)
             pack = ReplayPack(arrays, meta, source=out_path)
-        if cw.weighted_field_coeffs is not None:
+        if cw.weighted_field_coeffs is not None or len(cw.weighted_groups) > 1:
             from .weighted_field import CHANNEL, check_weight_rule, encode_walk_field
 
             if codec is not None:
