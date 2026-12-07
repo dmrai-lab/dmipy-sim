@@ -43,6 +43,7 @@ SECONDS = {
     "physics/test_surface_relaxivity_t1.py": 98,
     "replay/test_consolidate_grid.py": 92,
     "replay/test_consolidate.py": 90,
+    "replay/test_weighted_field.py": 90,
     "test_walk_spool.py": 90,
     "geometry/test_sphere_union.py": 85,
     "test_rph_constructor.py": 84,

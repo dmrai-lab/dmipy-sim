@@ -1,0 +1,210 @@
+"""Weighted susceptibility channels of parallel hollow cylinders."""
+from __future__ import annotations
+
+from hashlib import sha256
+
+import numpy as np
+
+
+MAP_SAMPLE_WALKERS = 4
+FLOAT_RTOL = 2.0 ** -12
+_PORE_CHECK_ROWS = 32
+
+
+def indicator_weights(labels, channels):
+    """Return a float64 (source, channel) indicator partition from source-ordered integer labels."""
+    labels = np.asarray(labels)
+    if (labels.ndim != 1 or labels.dtype.kind not in "iu" or not isinstance(channels, (int, np.integer))
+            or channels < 1 or np.any(labels < 0) or np.any(labels >= channels)):
+        raise ValueError("indicator weights require integer source labels in [0, channels)")
+    return (labels[:, None] == np.arange(channels)).astype(np.float64)
+
+
+def weight_matrix(weights):
+    """Validate a finite signed float matrix and copy it to C-order little-endian float64."""
+    weights = np.asarray(weights)
+    if (weights.ndim != 2 or not all(weights.shape) or weights.dtype.kind != "f"
+            or not np.isfinite(weights).all()):
+        raise ValueError("field_weights requires a nonempty finite float matrix (sources, channels)")
+    return np.array(weights, dtype="<f8", order="C", copy=True)
+
+
+def weight_digest(weights):
+    """SHA-256 of the two little-endian uint64 dimensions followed by the canonical matrix bytes."""
+    weights = weight_matrix(weights)
+    return sha256(np.asarray(weights.shape, dtype="<u8").tobytes() + weights.tobytes()).hexdigest()
+
+
+def partition_weights(weights, columns):
+    """Return unsigned bucket columns for an explicitly declared indicator or signed partition."""
+    if columns is None:
+        return None
+    cols = np.asarray(columns)
+    if (cols.ndim != 1 or not cols.size or cols.dtype.kind not in "iu" or len(np.unique(cols)) != len(cols)
+            or np.any(cols < 0) or np.any(cols >= weights.shape[1])):
+        raise ValueError("field_partition requires distinct weight column indices")
+    unsigned = np.abs(weights[:, cols])
+    if not (np.all((unsigned == 0) | (unsigned == 1)) and np.all(unsigned.sum(axis=1) == 1)):
+        raise ValueError("field_partition requires exactly one unit-magnitude bucket per source")
+    return unsigned
+
+
+def voxel_mask(keys, start_voxel, thresholds):
+    """Select walker keys by domain-separated SHA-256 and integer start-voxel thresholds in [0, 2**64].
+
+    Hash b"g-subset/1|" followed by the two little-endian uint32 key words, in order. Read the first eight
+    digest bytes as a big-endian uint64 and select when it is strictly below the C-order start voxel's threshold.
+    """
+    keys = np.asarray(keys)
+    if keys.ndim != 2 or keys.shape[1] != 2 or keys.dtype.kind != "u" or keys.dtype.itemsize != 4:
+        raise ValueError("field_voxel_thresholds requires two uint32 key words per walker")
+    keys = keys.astype("<u4", copy=False)
+    voxels = np.asarray(start_voxel)
+    thresholds = tuple(thresholds)
+    if (voxels.shape != (len(keys),) or voxels.dtype.kind not in "iu"
+            or np.any(voxels < 0) or np.any(voxels >= len(thresholds))):
+        raise ValueError("field_voxel_thresholds requires one labelled start voxel per walker")
+    if any(not isinstance(t, (int, np.integer)) or not 0 <= int(t) <= 2**64 for t in thresholds):
+        raise ValueError("field_voxel_thresholds requires integer thresholds in [0, 2**64]")
+    return np.fromiter((int.from_bytes(sha256(b"g-subset/1|" + key.tobytes()).digest()[:8], "big") < int(thresholds[v])
+                        for key, v in zip(keys, voxels)), dtype=bool, count=len(keys))
+
+
+def host_components(modes):
+    """Map (..., 2, modes) outside-field coefficients to (..., 12, modes) in host order."""
+    re, im = np.moveaxis(np.asarray(modes), -2, 0)
+    zero = np.zeros_like(re)
+    return np.stack((zero, -re / 2, re / 2, im / 2, zero, zero,
+                     re / 12, -re / 12, zero, -im / 12, zero, zero), axis=-2)
+
+
+def check_modes(actual, expected, what):
+    """Refuse a discrepancy exceeding 2**-12 of the peak per walker, window and weight column.
+
+    The scale is the maximum absolute value in either representation over components and modes. The absolute
+    row bound accommodates cancellation in individual cosine modes and float32 source and ring reductions.
+    """
+    actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
+    if actual.shape != expected.shape:
+        raise ValueError(f"{what}: compared different shapes {actual.shape} and {expected.shape}")
+    scale = np.maximum(np.max(np.abs(actual), axis=(-2, -1), keepdims=True),
+                       np.max(np.abs(expected), axis=(-2, -1), keepdims=True))
+    if not np.all(np.abs(actual - expected) <= FLOAT_RTOL * scale):
+        raise ValueError(f"{what}: field modes differ by more than {FLOAT_RTOL:g} of the row peak")
+
+
+def weighted_device_read(field, weights, unsigned):
+    """Device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
+
+    The optional unsigned partition appends one transient (Re S, Im S) field. Nearest images and regular lattice
+    contributions are reduced separately, matching the ordinary exact field's order of operations.
+    """
+    import jax
+    import jax.numpy as jnp
+    from dmipy_analytic.jax.fields import hollow_cylinder_basis
+    from .hollow_cylinder import HollowCylinderField, lattice_regular_part
+
+    if not isinstance(field, HollowCylinderField) or field.read != "exact":
+        raise ValueError("field_weights requires a HollowCylinderField with read='exact'")
+    if weights.shape[0] != len(field.centers):
+        raise ValueError("field_weights requires one row per field source, in source order")
+    periodic = field.L is not None
+    area = field.outer_radii**2 - field.inner_radii**2
+    arrays = tuple(jnp.asarray(x, jnp.float32) for x in
+                   (field.centers, field.inner_radii, field.outer_radii, -area / 2, area / 12,
+                    field.L if periodic else 0, weights.T))
+    arrays += (jnp.asarray(np.all(weights == 1, axis=0)),)
+    if not np.isfinite(np.asarray(arrays[-1])).all():
+        raise ValueError("field_weights must be representable in the field read's float32 precision")
+    if unsigned is not None:
+        arrays += (jnp.asarray(unsigned.T, jnp.float32),)
+
+    def read(arrays, r, reference):
+        centers, a, b, tp, ta, length, weights = arrays[:7]
+        d = jnp.asarray(r[:2], centers.dtype) - centers
+        if periodic:
+            d = ((d + 0.5 * length) % length) - 0.5 * length
+        rho = jnp.concatenate((d, jnp.zeros_like(d[:, :1])), axis=-1)
+        axis = jnp.broadcast_to(jnp.asarray([0, 0, 1], centers.dtype), rho.shape)
+        local = hollow_cylinder_basis(rho, axis, a, b)
+        if periodic:
+            tail = lattice_regular_part(jax.lax.complex(d[:, 0], d[:, 1]), length)
+            pr, pi = tp * tail.real, tp * tail.imag
+
+        def compact(w):
+            re = jnp.sum(w * local[:, 1])
+            im = jnp.sum(w * local[:, 3])
+            if periodic:
+                re = re + jnp.sum(w * pr)
+                im = im - jnp.sum(w * pi)
+            return jnp.stack((-2 * re, 2 * im))
+
+        parts = [jax.lax.map(compact, weights).reshape(-1)]
+        if unsigned is not None:
+            parts.append(jax.lax.map(compact, arrays[8]).sum(axis=0))
+        if reference:
+            def full(w):
+                value = jnp.sum(w[:, None] * local, axis=0)
+                if periodic:
+                    p, q = jnp.sum(w * pr), jnp.sum(w * pi)
+                    u, v = jnp.sum(w * ta * tail.real), jnp.sum(w * ta * tail.imag)
+                    z = jnp.zeros_like(p)
+                    value = value + jnp.stack((z, p, -p, -q, z, z, u, -u, z, -v, z, z))
+                return value
+            parts.append(jax.lax.map(full, weights).reshape(-1))
+        return jnp.concatenate(parts)
+
+    key = ("weighted cylinder field", field.summation, weights.shape,
+           None if unsigned is None else unsigned.shape[1])
+    return arrays, read, key
+
+
+def check_sealed_lumen_field(field, positions, source_indices, weights, actual):
+    """Check compact per-pore fields (pores, C, 2) against signed closed-form neighbour sums.
+
+    Positions are metres. Source indices name the sheathed cylinder containing each point. The
+    source's nearest image contributes its analytic lumen term to the ordinary field. The weighted
+    neighbour field includes all other cylinders and periodic images, including images of the same
+    source. The error bound is 2**-12 times the sum of magnitude bounds for the weighted source terms.
+    For a periodic cell the bound includes one inverse cell area per source for lattice cancellation.
+    """
+    import jax
+    import jax.numpy as jnp
+    from .hollow_cylinder import lattice_regular_part
+
+    weights = weight_matrix(weights)
+    positions = np.asarray(positions, np.float64)
+    sources = np.asarray(source_indices)
+    centers, a, b = field.centers, field.inner_radii, field.outer_radii
+    if (positions.shape != (sources.size, 3) or sources.ndim != 1 or sources.dtype.kind not in "iu"
+            or np.any(sources < 0) or np.any(sources >= len(centers)) or not np.isfinite(positions).all()
+            or weights.shape[0] != len(centers)):
+        raise ValueError("weighted_field_pore: expected one finite position and owning source per sealed lumen")
+    actual = np.asarray(actual, dtype=np.float64)
+    if actual.shape != (len(positions), weights.shape[1], 2):
+        raise ValueError("weighted_field_pore: expected compact values of shape (pores, columns, 2)")
+    area = b**2 - a**2
+    weighted_area = area[:, None] * weights
+    magnitudes = np.abs(weighted_area)
+    for start in range(0, len(positions), _PORE_CHECK_ROWS):
+        rows = slice(start, start + _PORE_CHECK_ROWS)
+        offsets = positions[rows, None, :2] - centers
+        if field.L is not None:
+            offsets = ((offsets + field.L / 2) % field.L) - field.L / 2
+        z = offsets[..., 0] + 1j * offsets[..., 1]
+        own = np.arange(len(centers)) == sources[rows, None]
+        if np.any(np.abs(z[own]) >= a[sources[rows]]) or np.any((np.abs(z) < b) & ~own):
+            raise ValueError("weighted_field_pore: each point must be in its stated lumen and outside all neighbours")
+        neighbour = np.where(own, 0., 1 / np.where(own, 1., z)**2)
+        magnitude = np.abs(neighbour)
+        if field.L is not None:
+            with jax.enable_x64(True), jax.default_device(jax.devices("cpu")[0]):
+                tail = np.asarray(lattice_regular_part(jnp.asarray(z), jnp.float64(field.L)))
+            neighbour += tail
+            # The regular lattice part itself can cancel to zero at a symmetry point.
+            magnitude += np.abs(tail) + field.L ** -2
+        sums = neighbour @ weighted_area
+        expected = np.stack((sums.real, sums.imag), axis=-1)
+        scale = magnitude @ magnitudes
+        if not np.all(np.abs(actual[rows] - expected) <= FLOAT_RTOL * scale[..., None]):
+            raise ValueError("weighted_field_pore: values exceed the signed neighbour-sum tolerance")

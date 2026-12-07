@@ -1366,6 +1366,11 @@ def _walk_geometry(
     _trial_device=None,
     field_calibration=None,
     walker_rule=None,
+    field_weights=None,
+    field_partition=None,
+    field_mask=None,
+    field_voxel_thresholds=None,
+    start_voxel=None,
     _measure_read=False,
     _measure_pilot_walkers=None,
     _calibration_spec=None,
@@ -1468,6 +1473,19 @@ def _walk_geometry(
         trapezoid of consecutive reads accumulated onto ``K_c3 + 1`` cosine modes per window
         (``CoefficientWalk.field_coeffs``), what the pack's field channel stores. A strand basis is read by
         :func:`~dmipy_sim.engine.adaptive.simulate_trajectories_adaptive`.
+    field_weights : (n_sources, C) float array, optional
+        Signed weights in exact hollow-cylinder source order. For the selected connected walkers the kernel stores
+        the field's real and imaginary cosine modes in the same pass as the ordinary field. CPU JAX only.
+    field_partition : sequence of int, optional
+        Weight columns forming a partition by magnitude (exactly one entry of magnitude one per source).
+        Their unsigned sum is checked against the ordinary field before encoding.
+    field_mask : (n_walkers,) bool array, optional
+        Explicit selection in input walker order. Supply this or ``field_voxel_thresholds`` with a weight matrix.
+    field_voxel_thresholds : sequence of int, optional
+        Select by the domain-separated SHA-256 prefix of the walker key against its start-voxel threshold.
+        See :func:`dmipy_sim.fields.weighted.voxel_mask` for the byte format.
+    start_voxel : (n_walkers,) int array, optional
+        C-order start-voxel labels for threshold selection.
     K_c3 : int, optional
         The field's band (modes per window). None derives it on a pilot of
         :data:`~dmipy_sim.engine.accumulate.PILOT_WALKERS` walkers that keeps its block means
@@ -1727,6 +1745,30 @@ def _walk_geometry(
                                  "and without K_c3 (a given band is held to nothing)")
             if not np.isfinite(field_target_floor) or field_target_floor <= 0:
                 raise ValueError(f"field_target_floor is a positive error budget, got {field_target_floor!r}")
+        weighted = field_weights is not None
+        weighted_width = 0
+        if weighted:
+            from ..fields.weighted import (MAP_SAMPLE_WALKERS, check_modes, partition_weights, voxel_mask,
+                                           weight_digest, weight_matrix, weighted_device_read)
+            if _backend is not None or jax.default_backend() != "cpu":
+                raise ValueError("field_weights requires the CPU JAX producer")
+            if _pilot_only is not None or _measure_read:
+                raise ValueError("field_weights requires a production walk")
+            if (field_mask is None) == (field_voxel_thresholds is None):
+                raise ValueError("field_weights requires exactly one of field_mask and field_voxel_thresholds")
+            if kappa_MT > 0 or tiers != "all":
+                raise ValueError("field_weights requires a connected walk with tiers='all' and no MT binding")
+            matrix = weight_matrix(field_weights)
+            unsigned = partition_weights(matrix, field_partition)
+            partition = None if unsigned is None else np.array(field_partition, np.int32, copy=True)
+            signed_partition = partition is not None and np.any(matrix[:, partition] < 0)
+            weighted_arrays, weighted_read, weighted_key = weighted_device_read(
+                field_basis, matrix, unsigned if signed_partition else None)
+            n_channels = matrix.shape[1]
+            weighted_width = 2 * n_channels + (2 if signed_partition else 0)
+        elif any(value is not None for value in (field_partition, field_mask, field_voxel_thresholds)):
+            raise ValueError("field_partition and subset selection require field_weights")
+
         if _sampling:
             if not hasattr(field_basis, "device_read"):
                 raise TypeError(f"field_basis must be read on the device in the walk (a FieldGrid or a HollowCylinderField, "
@@ -1738,7 +1780,6 @@ def _walk_geometry(
             if K_c3 is not None or field_read_interval is not None:
                 raise ValueError("K_c3 and field_read_interval are the field channel's band and read interval: they go with field_basis=")
             _f_arrays, _f_read, _f_key, _n_ch = (), None, None, 0
-
         calibration_scope = None
         if _measure_read or field_calibration is not None:
             from .accumulate import read_checks
@@ -1792,9 +1833,15 @@ def _walk_geometry(
 
         # the cost: what this walk costs and which rule sized it, in the run's record before the walk starts
         cost_walkers = n_walkers if _measure_pilot_walkers is None else _measure_pilot_walkers
-        _announce_cost(run, _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name, n_ch=_n_ch,
-                                     itemsize=_acc.itemsize,
-                                     trial_bytes=_trial_record_bytes(record_trials, _trial_dtype)))
+        # Price the largest per-lane state, including the bounded map sample when weights are present.
+        sample_width = 12 * n_channels if weighted else 0
+        cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
+                        n_ch=_n_ch + weighted_width + sample_width, itemsize=_acc.itemsize,
+                        trial_bytes=_trial_record_bytes(record_trials, _trial_dtype))
+        if weighted and cost.backends_accepting:
+            refused = {name: "weighted susceptibility channels require CPU JAX" for name in cost.backends_accepting}
+            cost = dataclasses.replace(cost, backends_accepting=[], backends_refusing=cost.backends_refusing | refused)
+        _announce_cost(run, cost)
 
         permeability = geometry.permeability
         has_permeability = permeability is not None
@@ -2249,6 +2296,19 @@ def _walk_geometry(
             comp0_all = (jnp.asarray(labels0) if r0 is None
                          else jax.vmap(geometry.classify_position)(jnp.asarray(r0_all)).astype(jnp.int32))
 
+        if weighted:
+            geometry.check_connected_field_starts(comp0_all)
+            if field_mask is None:
+                start_voxel = np.array(start_voxel, copy=True)
+                selected = voxel_mask(walker_keys_all, start_voxel, field_voxel_thresholds)
+            else:
+                selected = np.asarray(field_mask)
+                if selected.dtype != np.bool_ or selected.shape != (n_walkers,):
+                    raise ValueError("field_mask requires one boolean per walker")
+                selected = selected.copy()
+            selected_rows = np.flatnonzero(selected)
+            sample_rows = selected_rows[:MAP_SAMPLE_WALKERS]
+
         # ── MT bound-pool equilibration (kappa_MT > 0) ──
         # An all-free start under-fills the macromolecular pool and biases the transfer;
         # equilibrate the bound occupancy (and spatial state) to f_b BEFORE t=0 and discard
@@ -2411,7 +2471,7 @@ def _walk_geometry(
 
         exact_constant_checks = _measure_read or _pilot_only is not None
 
-        def _walker(raw, cap, K_c3, rd):
+        def _walker(raw, cap, K_c3, rd, width, reference):
             """One walker's walk, window by window: per window its coefficients, contact, field modes, quadratic
             variation and the accumulation chain's residual; the events of its label and bound state (a buffer of
             ``cap`` entries each, counted past it); for the raw subset its positions, contact, label and bound state
@@ -2426,11 +2486,14 @@ def _walk_geometry(
                 fac_w = None if _fac_all is None else rest.pop(0)
                 node_w = None if _nodes is None else (rest.pop(0), rest.pop(0))
                 (f_arrays,) = rest
+                if width:
+                    f_arrays, w_arrays = f_arrays
                 if fac_w is None and node_w is None:
                     kind_w = kind
                 else:
                     kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w, node_w)))
                 read = _reader(f_arrays)
+                read_weighted = (lambda r: weighted_read(w_arrays, r, reference)) if width else None
                 if kind_name == "gen":
                     phys0 = (r0_w, key_w, side_w, jnp.int32(0), _work0())
                     lab0 = jnp.int8(0)
@@ -2457,13 +2520,15 @@ def _walk_geometry(
                 ev_c0 = events_init(lab0, cap) if ev_comp_on else None
                 ev_b0 = events_init(bnd0, cap) if ev_bound_on else None
                 carry0 = (phys0, b_prev0, ev_c0, ev_b0)
+                if width:
+                    carry0 = carry0 + (read_weighted(kind.read_pos_of(phys0)),)
 
                 def interval(c, b):
                     phys_a = c[0]
                     blt_a = kind.blt_of(phys_a) if has_blt else None
                     c, mom = _moment_scan(kind_w, c, sub_steps, m, dtype=_acc, read=read, n_ch=_n_ch, n_read=_n_read, dt_f=_dt_f,
                                           step0=b * sub_steps, checks=_checks, keep_reads=(raw and _keep_reads),
-                                          exact_constant_checks=exact_constant_checks)
+                                          exact_constant_checks=exact_constant_checks, weighted_read=read_weighted)
                     phys = c[0]
                     ys = (kind.pos_of(phys), (kind.blt_of(phys) - blt_a) if has_blt else None,
                           kind.label_of(phys) if has_lab else None, kind.bound_of(phys) if kind.bound_of is not None else None,
@@ -2475,17 +2540,29 @@ def _walk_geometry(
 
                 def window(c, w):
                     r_start = kind.pos_of(c[0])
-                    c, ap, ab, af, e, n, (qp, qb, qf, qd, ec), asg = ring_scan(interval, c, n_bw, K, m, has_blt=has_blt, dtype=_acc, K_c3=K_c3,
-                                                                               n_ch=_n_ch, emit=emit, count=count, offset=w * n_bw,
-                                                                               n_checks=len(_checks), segments=_seg)
+                    rs = ring_scan(interval, c, n_bw, K, m, has_blt=has_blt, dtype=_acc, K_c3=K_c3,
+                                   n_ch=_n_ch, emit=emit, count=count, offset=w * n_bw,
+                                   n_checks=len(_checks), segments=_seg, weighted_width=width)
+                    c, ap, ab, af, e, n, (qp, qb, qf, qd, ec), asg = rs[:8]
                     C, resid = coefficient_form(r_start, kind.pos_of(c[0]), ap, scale)
                     blt = (jnp.zeros((0,), _acc), jnp.zeros((), _acc)) if not has_blt else (scale * ab[1:], ab[0])
                     fc = jnp.zeros((0, 0), _acc) if af is None else field_mode_form(af, T_win)
-                    return c, (C, resid, blt, qp, (jnp.zeros((), _acc) if qb is None else qb), fc,
-                               (jnp.zeros((0,), _acc) if qf is None else qf), (jnp.zeros((0,), _acc) if qd is None else qd),
-                               (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg)
+                    out_w = (C, resid, blt, qp, (jnp.zeros((), _acc) if qb is None else qb), fc,
+                             (jnp.zeros((0,), _acc) if qf is None else qf), (jnp.zeros((0,), _acc) if qd is None else qd),
+                             (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg)
+                    if width:
+                        modes = field_mode_form(rs[8], T_win)
+                        compact = modes[:, :2 * n_channels].reshape(K_c3, n_channels, 2)
+                        total = jnp.stack((-2 * fc[:, 1], 2 * fc[:, 3]), axis=-1)
+                        # A unit weight at every source is the ordinary field in compact coordinates.
+                        # Use its projection directly to preserve the ordinary reduction's float32 bits.
+                        compact = jnp.where(w_arrays[7][None, :, None], total[:, None, :], compact)
+                        modes = jnp.concatenate((compact.reshape(K_c3, -1), modes[:, 2 * n_channels:]), axis=1)
+                        out_w += (modes,)
+                    return c, out_w
 
-                c, (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg) = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
+                c, outs = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
+                (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg), grp_out = outs[:12], outs[12:]
                 seg_out = ()
                 if _seg is not None:                       # the windows' rows in window order, then the block length
                     acc_s = asg[0]
@@ -2501,7 +2578,7 @@ def _walk_geometry(
                 bnd = jnp.concatenate([bnd0[None], e[3]]) if (raw and e[3] is not None) else jnp.zeros((0,), jnp.int8)
                 fs = (jnp.concatenate([b_prev0[None], e[4].reshape((-1, _n_ch))], axis=0) if (raw and e[4] is not None)
                       else jnp.zeros((0, 0), jnp.float32))         # the reads at their instants, or each block's mean
-                phys, _bp, ev_c, ev_b = c
+                phys, _bp, ev_c, ev_b = c[:4]
                 evz = (jnp.int32(0), jnp.zeros((0,), jnp.int32), jnp.zeros((0,), jnp.int8))
                 ev_c_out = evz if ev_c is None else (ev_c.n, ev_c.steps, ev_c.labels)
                 ev_b_out = evz if ev_b is None else (ev_b.n, ev_b.steps, ev_b.labels)
@@ -2511,18 +2588,19 @@ def _walk_geometry(
                 if _trial is not None:                                         # the record leaves the work as its own arrays
                     trial, work_f = tuple(jax.tree_util.tree_leaves(work_f[3])), work_f[:3]
                 return (C, resid, blt[1], blt[0], lab0, bnd0, fc, qf, qd, ec, occ, bnd, fs, pos, dlog, qp, qb, *seg_out, *trial,
-                        ev_c_out, ev_b_out, n.sum(), bad, work_f)
+                        *grp_out, ev_c_out, ev_b_out, n.sum(), bad, work_f)
             return one
 
-        def _batch_fn(raw, cap, K_c3, rd):
+        def _batch_fn(raw, cap, K_c3, rd, width, reference):
             return cached_batch(geometry, ("coefficient walk", kind_name, raw, cap, K_c3, crossing, binding, n_blocks, n_win,
                                            sub_steps, float(dt_sim), diffusivity, K, m, kappa_MT, dwell_time, _counting,
                                            _f_key, rd, _acc.name) + (() if _trial is None else (("trial record", _trial["slots"]) + _trial["key"],))
                                 + (() if _seg is None else (("segments", tuple(int(x) for x in _seg[0]), tuple(int(x) for x in _seg[1])),))
                                 + (() if _fac_all is None else (("permeability factor",),))
                                 + (("exact constant checks",) if exact_constant_checks else ())
-                                + (() if _nodes is None else (("object nodes",) + _nodes.table.key,)),
-                                lambda: jax.jit(jax.vmap(_walker(raw, cap, K_c3, rd),
+                                + (() if _nodes is None else (("object nodes",) + _nodes.table.key,))
+                                + (() if not width else ((weighted_key, reference),)),
+                                lambda: jax.jit(jax.vmap(_walker(raw, cap, K_c3, rd, width, reference),
                                                          in_axes=(0, 0, 0, 0, 0) + (() if _fac_all is None else (0,))
                                                          + (() if _nodes is None else (0, 0)) + (None,)),
                                                     compiler_options=walk_compiler_options()))
@@ -2532,8 +2610,7 @@ def _walk_geometry(
         dev = [0]
         _rd = [(1, float(dt_sim), (), True)]                # the read the batches take: the step's, then the walk's
 
-        def _call(a, b, raw, cap, K_c3, rd=None):
-            sel = slice(a, b) if b is not None else np.asarray(a)          # a range of walkers, or a pilot's indices
+        def _device_batch(sel, raw, cap, K_c3, rd, width=0, reference=False):
             r0_b = r0_all[sel]
             comp0_b = (comp0_all[sel] if kind_name == "pm" else
                        jnp.asarray(geometry.classify_positions_exact(r0_b), jnp.int32) if kind_name in ("relax", "mt")
@@ -2543,12 +2620,63 @@ def _walk_geometry(
                 (lambda x: jnp.concatenate([x, jnp.repeat(x[-1:], WALKER_LANES - n_b % WALKER_LANES, axis=0)]))
             fac_b = () if _fac_all is None else (pad(_fac_all[sel]),)
             node_b = () if _nodes is None else (pad(jnp.asarray(_nodes.keys[sel])), pad(jnp.asarray(_nodes.mask[sel])))
-            out = _batch_fn(raw, cap, K_c3, _rd[0] if rd is None else rd)(pad(r0_b), pad(walker_keys_all[sel]), pad(_side0(r0_b)),
-                                                                       pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b,
-                                                                       _f_arrays)
-            out = jax.tree_util.tree_map(lambda x: x[:n_b], out)          # the lanes the batch was padded with dropped
+            arrays = (_f_arrays, weighted_arrays) if width else _f_arrays
+            out = _batch_fn(raw, cap, K_c3, rd, width, reference)(
+                pad(r0_b), pad(walker_keys_all[sel]), pad(_side0(r0_b)),
+                pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays)
+            return jax.tree_util.tree_map(lambda x: x[:n_b], out)
+
+        def _call(a, b, raw, cap, K_c3, rd=None, production=False):
+            sel = slice(a, b) if b is not None else np.asarray(a)
+            rd = _rd[0] if rd is None else rd
+            extra = {}
+            if production and weighted and selected[a:b].any():
+                active = np.flatnonzero(selected[a:b])
+                sample = active[a + active <= sample_rows[-1]]
+                ordinary = np.flatnonzero(~selected[a:b])
+                parts, modes = [], []
+                for indices, width, reference in (
+                    (sample, weighted_width + 12 * n_channels, True),
+                    (active[len(sample):], weighted_width, False),
+                    (ordinary, 0, False),
+                ):
+                    if not len(indices):
+                        continue
+                    out = jax.tree_util.tree_map(np.asarray,
+                                                  _device_batch(a + indices, raw, cap, K_c3, rd, width, reference))
+                    if width:
+                        field_modes = out[len(names)]
+                        modes.append(field_modes[..., :weighted_width])
+                        if reference:
+                            extra["weighted_reference"] = field_modes[..., weighted_width:]
+                        out = out[:len(names)] + out[len(names) + 1:]
+                    parts.append((indices, out))
+                if len(parts) == 1:
+                    out = parts[0][1]
+                else:
+                    def restore_rows(*arrays):
+                        restored = np.empty((b - a,) + arrays[0].shape[1:], dtype=arrays[0].dtype)
+                        for (indices, _), array in zip(parts, arrays):
+                            restored[indices] = array
+                        return restored
+
+                    out = jax.tree_util.tree_map(restore_rows, *(part for _, part in parts))
+                values = np.concatenate(modes)
+                if partition is not None:
+                    if signed_partition:
+                        partition_modes = values[..., -2:]
+                    else:
+                        partition_modes = values.reshape(*values.shape[:-1], n_channels, 2)[..., partition, :].sum(
+                            axis=-2, dtype=np.float64)
+                    total = out[names.index("fc")][active]
+                    host_pair = np.stack((-2 * total[..., 1], 2 * total[..., 3]), axis=-2)
+                    check_modes(partition_modes.swapaxes(-2, -1), host_pair, "field_partition")
+                extra["weighted_field"] = values[..., :2 * n_channels]
+            else:
+                out = _device_batch(sel, raw, cap, K_c3, rd)
             *arrs, ev_c, ev_b, n_dev, bad_f, work_f = out
             got = {k: np.asarray(v) for k, v in zip(names, arrs)}
+            got.update(extra)
             for key, ev in (("c", ev_c), ("b", ev_b)):                      # the events compacted per batch: (counts, t, label)
                 n_ev, steps_ev, labs_ev = (np.asarray(x) for x in ev)
                 got["ev_" + key] = _compact_events(n_ev, steps_ev, labs_ev, dt_sim)
@@ -2867,6 +2995,9 @@ def _walk_geometry(
             K_c3_ = None
 
         rows = {k: _Rows(n_walkers) for k in names}
+        if weighted:
+            weighted_rows = _Rows(len(selected_rows))
+            reference_rows = _Rows(len(sample_rows))
         raw_rows = {k: _Rows(n_raw) for k in ("pos", "dlog", "occ", "bound", "fs")} if n_raw else None
         ev_parts = dict(c=[], b=[])
         pc_parts = []                                                     # the walkers that changed pool (drop_pool_changes)
@@ -2874,7 +3005,8 @@ def _walk_geometry(
 
         def _run(a, b, raw):
             try:
-                return _walk_batch(a, b, raw, cap, K_c3_)
+                return (_call(a, b, raw, cap, K_c3_, production=True) if weighted
+                        else _walk_batch(a, b, raw, cap, K_c3_))
             except Exception as e:
                 msg = str(e)
                 if not ("OOM" in msg or "out of memory" in msg.lower() or "RESOURCE_EXHAUSTED" in msg) or b - a < 2000:
@@ -2883,6 +3015,10 @@ def _walk_geometry(
                 log.info(f"  OOM: halving the batch to {mid - a}")
                 lo, hi = _run(a, mid, raw), _run(mid, b, raw)
                 got = {k: np.concatenate([lo[0][k], hi[0][k]], axis=0) for k in names}
+                for key in ("weighted_field", "weighted_reference"):
+                    pieces = [part[0][key] for part in (lo, hi) if key in part[0]]
+                    if pieces:
+                        got[key] = np.concatenate(pieces)
                 if "pc" in lo[0]:
                     got["pc"] = np.concatenate([lo[0]["pc"], hi[0]["pc"]])
                 for key in ("ev_c", "ev_b"):
@@ -2896,6 +3032,10 @@ def _walk_geometry(
                      ([(max(start, n_raw), end, False)] if end > n_raw else [])
             for a, b, raw in pieces:
                 got, bad, work_f, n_dev = _run(a, b, raw)
+                if "weighted_field" in got:
+                    weighted_rows.append(got["weighted_field"])
+                if "weighted_reference" in got:
+                    reference_rows.append(got["weighted_reference"])
                 if drop_pool_changes:
                     pc_parts.append(got["pc"])
                 _illegal_crossings[0] += bad
@@ -2991,6 +3131,22 @@ def _walk_geometry(
             raw_comp = raw_rows["occ"].array() if has_lab else None
             raw_bound = raw_rows["bound"].array() if ev_bound_on else None
             raw_field = raw_rows["fs"].array() if _sampling else None
+        weighted_record = {}
+        if weighted:
+            def reshape_modes(arr, count, components):
+                return arr.reshape(count, n_win, K_c3_, n_channels, components).transpose(0, 1, 3, 4, 2)
+
+            def weighted_array(store, count, components):
+                arr = store.array() if count else np.empty((0,), dtype=_acc.name)
+                return reshape_modes(arr, count, components)
+
+            coeffs = weighted_array(weighted_rows, len(selected_rows), 2)
+            weighted_record = dict(weighted_field_coeffs=coeffs, weighted_field_rows=selected_rows,
+                                   weighted_field_indices=selected_rows + int(first_walker),
+                                   weighted_field_sample=coeffs[:len(sample_rows)].copy(),
+                                   weighted_field_reference=weighted_array(reference_rows, len(sample_rows), 12))
+            work["weighted_field"] = dict(sha256=weight_digest(matrix), shape=list(matrix.shape),
+                                          partition=None if partition is None else partition.tolist())
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
@@ -3015,11 +3171,12 @@ def _walk_geometry(
             object_node_index=(None if _nodes is None else
                                np.int64(first_walker) + np.arange(int(n_walkers), dtype=np.int64)),
             segment_rows=(None if _seg is None else rows["seg"].array()),
+            start_voxel=start_voxel,
             segments=(None if _seg is None else dict(
                 edges=[[float(a) * float(dt_actual), float(b) * float(dt_actual)] for a, b in zip(*_seg)],
                 blocks=[[int(a), int(b)] for a, b in zip(*_seg)], h=float(dt_actual), step=float(dt_sim),
                 weight="(b - max(a, t))_+ at each step's midpoint", row="int_a^b (x(t) - x(0)) dt per axis (m s), x linear between the walk's steps",
-                precision=np.dtype(rows["seg"].array().dtype).name)))
+                precision=np.dtype(rows["seg"].array().dtype).name)), **weighted_record)
         object.__setattr__(cw, "run", run)
         return cw
 

@@ -161,6 +161,15 @@ class CoefficientWalk:
     #: (n,) int64 each walker's stable index in the seed (``first_walker + row`` of the walk that walked it), the walker
     #: index the node hash read: with the seed and the realised masses of ``work["object_nodes"]`` it recomputes every
     #: walker's node at every object, through :meth:`take` and :func:`join_walks`; None without object nodes
+    weighted_field_coeffs: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    #: (selected, windows, C, 2, K_c3) weighted real and imaginary susceptibility modes.
+    weighted_field_rows: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    #: (selected,) local row indices into the ordinary coefficients.
+    weighted_field_indices: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    #: (selected,) original walker indices in the walk's seed, for codec counters.
+    weighted_field_sample: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    weighted_field_reference: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    #: The sample in compact form and the independently accumulated host-shape modes used at pack write.
     start_voxel: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     #: (n,) int32 each walker's C-order tile at seeding, with the grid and original draw in work["seeding"]
 
@@ -243,7 +252,9 @@ class CoefficientWalk:
                                                 self.qv_field_increments,
                                                 self.raw_positions, self.raw_boundary, self.raw_compartment, self.raw_bound,
                                                 self.raw_field, self.qv_positions, self.qv_boundary, self.segment_rows,
-                                                self.permeability_factor, self.object_node_index, self.start_voxel) if a is not None)
+                                                self.permeability_factor, self.object_node_index, self.start_voxel,
+                                                self.weighted_field_coeffs, self.weighted_field_rows, self.weighted_field_indices,
+                                                self.weighted_field_sample, self.weighted_field_reference) if a is not None)
         if self.object_nodes is not None:
             n += sum(np.asarray(a).nbytes for a in (self.object_nodes.factors, self.object_nodes.fractions,
                                                     self.object_nodes.walkers))
@@ -276,6 +287,13 @@ class CoefficientWalk:
         import dataclasses
         idx = np.asarray(idx)
         out = {k: (None if getattr(self, k) is None else np.asarray(getattr(self, k))[idx]) for k in self._WALKER_ARRAYS}
+        if self.weighted_field_rows is not None:
+            selected = self.weighted_field_rows
+            requested = np.arange(self.n_walkers)[idx]
+            lookup = np.searchsorted(selected, requested)
+            keep = (lookup < len(selected)) & (np.r_[selected, -1][lookup] == requested)
+            out.update(weighted_field_rows=np.flatnonzero(keep), weighted_field_indices=self.weighted_field_indices[lookup[keep]],
+                       weighted_field_coeffs=self.weighted_field_coeffs[lookup[keep]])
         for k in ("comp_events", "bound_events"):
             ev = getattr(self, k)
             out[k] = None if ev is None else ev.take(idx)
@@ -323,6 +341,8 @@ class CoefficientWalk:
             boundary_endpoint=sl(self.boundary_endpoint), boundary_bands=sl(self.boundary_bands),
             compartment=comp, comp_events=comp_ev, bound_start=bnd, bound_events=bnd_ev,
             field_coeffs=sl(self.field_coeffs), qv_field=sl(self.qv_field), qv_field_increments=sl(self.qv_field_increments),
+            weighted_field_coeffs=sl(self.weighted_field_coeffs), weighted_field_sample=sl(self.weighted_field_sample),
+            weighted_field_reference=sl(self.weighted_field_reference),
             raw_positions=cut(self.raw_positions), raw_boundary=cut(self.raw_boundary),
             raw_compartment=cut(self.raw_compartment), raw_bound=cut(self.raw_bound), raw_field=cut_reads(self.raw_field),
             qv_positions=sl(self.qv_positions), qv_boundary=sl(self.qv_boundary),
@@ -342,7 +362,9 @@ class CoefficientWalk:
     #: the arrays a walk file holds (those present); the events as three tensors each; the rest in the header
     _FILE_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "bound_start", "field_coeffs",
                     "qv_field", "qv_field_increments", "raw_positions", "raw_boundary", "raw_compartment", "raw_bound", "raw_field", "qv_positions",
-                    "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index", "start_voxel")
+                    "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index", "start_voxel",
+                    "weighted_field_coeffs", "weighted_field_rows", "weighted_field_indices", "weighted_field_sample",
+                    "weighted_field_reference")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
                      "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping")
 
@@ -583,7 +605,7 @@ def join_walks(walks):
         raise ValueError(f"object_nodes: walks {[j for j, h in enumerate(has_nodes) if h]} were walked with object nodes "
                          f"and walks {[j for j, h in enumerate(has_nodes) if not h]} without; a piece of a walk with "
                          f"object nodes is walked with them, its mask selecting none of its walkers if need be")
-    for key in CoefficientWalk._WALKER_ARRAYS + ("trial_record",):
+    for key in CoefficientWalk._WALKER_ARRAYS + ("trial_record", "weighted_field_rows"):
         present = [getattr(w, key) is not None for w in walks]
         if any(present) and not all(present):
             raise ValueError(f"some walks carry {key} and some do not")
@@ -617,6 +639,14 @@ def join_walks(walks):
         return w0
     out = {k: (None if getattr(w0, k) is None else np.concatenate([np.asarray(getattr(w, k)) for w in walks]))
            for k in CoefficientWalk._WALKER_ARRAYS}
+    if w0.weighted_field_rows is not None:
+        offsets = np.cumsum([0] + [w.n_walkers for w in walks[:-1]])
+        out["weighted_field_rows"] = np.concatenate([w.weighted_field_rows + off for w, off in zip(walks, offsets)])
+        for key in ("weighted_field_coeffs", "weighted_field_indices"):
+            out[key] = np.concatenate([getattr(w, key) for w in walks])
+        from .fields.weighted import MAP_SAMPLE_WALKERS
+        for key in ("weighted_field_sample", "weighted_field_reference"):
+            out[key] = np.concatenate([getattr(w, key) for w in walks])[:MAP_SAMPLE_WALKERS]
     for key in ("comp_events", "bound_events"):
         out[key] = None if getattr(w0, key) is None else EventList.concatenate([getattr(w, key) for w in walks])
     if w0.trial_record is not None:

@@ -759,7 +759,10 @@ def _fetch_block(b, names, sh, scratch, pass_, read_rpk):
     the fetched files are the caller's to delete)."""
     paths = [sh.fetch(n, scratch) for n in names]
     if len(paths) == 1:
-        return read_rpk(paths[0]), paths
+        pack = read_rpk(paths[0])
+        if "weighted_field_rows" in pack.arrays:
+            raise ValueError("consolidate does not support sparse weighted_field rows")
+        return pack, paths
     from .bank import merge_packs
     return merge_packs(paths, id=_block_name(b, names, pass_), overlap="recertify"), paths
 
@@ -1186,6 +1189,8 @@ def _channel_kinds(name, tensors, n, moved):
     ``left`` (not moved: outside ``moved``). Refused by name: a moved tensor that is none of the three."""
     import fnmatch
     names = sorted(tensors)
+    if "weighted_field_rows" in tensors:
+        raise ValueError("consolidate_shard_set does not support sparse weighted_field rows")
     take = (lambda k: True) if moved is None else (lambda k: any(fnmatch.fnmatchcase(k, p) for p in moved))
     streams = {c: recs for c, recs in _events_streams(names).items() if take(c + "_events_offsets")}
     in_stream = {f"{c}_events_offsets" for c in streams} | {r for recs in streams.values() for r in recs}

@@ -585,7 +585,7 @@ def _events_step(ev, lab, gstep):
 
 # ---------------------------------------------------------------------------------------------------- the block
 def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, dt_f=0.0, step0=None, checks=(),
-                keep_reads=False, exact_constant_checks=False):
+                keep_reads=False, exact_constant_checks=False, weighted_read=None):
     """One block of ``length`` steps of ``kind`` from ``carry = (phys, b_prev, ev_comp, ev_bound)``: the physics carry
     stepped ``length`` times, with the moments of the increments ``M_j = sum_i tau_i^j (pos(c_i+1) - pos(c_i))`` (m+1,
     3) and the same ``B_j`` of the cumulative local time, ``tau_i = (i + 1/2) / length - 1/2``; each channel's
@@ -604,8 +604,17 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
     the global step ``step0 + i + 1``. Every moment, quadratic variation and check is held in ``dtype`` (float32 or
     float64, :func:`accumulation_dtype`), each increment formed in ``dtype`` from the carry's float32 values; the
     carry and the reads stay as the physics step holds them. Returns ``(carry, (M, B, Q, Qb, F, Qf, Qd, E, reads))``
-    (None where a channel is not recorded)."""
-    phys, b_prev, ev_c, ev_b = carry
+    (None where a channel is not recorded).
+
+    With ``weighted_read``, a flat vector of weighted field components is read at the same instants.
+    Its previous read is appended to the carry and its trapezoid moments to the result."""
+    weighted = weighted_read is not None
+    if weighted:
+        if read is None:
+            raise ValueError("a weighted read goes with the total's read")
+        phys, b_prev, ev_c, ev_b, bg_prev = carry
+    else:
+        phys, b_prev, ev_c, ev_b = carry
     length, n_read, m = int(length), int(n_read), int(m)
     if not 1 <= n_read <= length:
         raise ValueError(f"the field is read every {n_read} steps of a block of {length}: between 1 and the block")
@@ -647,6 +656,8 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
         wq = jnp.asarray(L / n_read, dtype)                      # a shorter interval enters the QV as (db dt_i / dt_f)^2
 
         def group(c, start):
+            if weighted:
+                c, (bgp, mfg) = c[:-1], c[-1]
             cc, mp, mb, qp, qb, evc, evb, bp, mf, qf, qd, bpd, ec, varies = c
             idx = start + jnp.arange(L, dtype=jnp.int32)
             (cc, mp, mb, qp, qb, evc, evb), _ = jax.lax.scan(step, (cc, mp, mb, qp, qb, evc, evb), idx)
@@ -670,8 +681,16 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
                     q_d = ec[1] + jnp.where(hit[:, None], ((bd - bpd.astype(dtype)) * span / ds.astype(dtype)[:, None]) ** 2, 0.0)
                     ec = jnp.stack([e_d, q_d])
                     bpd = jnp.where(hit[:, None], b[None, :], bpd)
+                if weighted:                                                      # the groups at the same instant
+                    bg = weighted_read(kind.read_pos_of(cc))
+                    incg = (bgp.astype(dtype) + bg.astype(dtype)) * half
+                    mfg = mfg + (tau ** js)[:, None] * incg[None, :]
+                    bgp = bg
                 bp = b
-            return (cc, mp, mb, qp, qb, evc, evb, bp, mf, qf, qd, bpd, ec, varies), (b if keep_reads else None)
+            out = (cc, mp, mb, qp, qb, evc, evb, bp, mf, qf, qd, bpd, ec, varies)
+            if weighted:
+                out = out + ((bgp, mfg),)
+            return out, (b if keep_reads else None)
         return group
 
     m0 = jnp.zeros((m + 1, 3), dtype)
@@ -685,14 +704,20 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
     ec0 = jnp.zeros((2, len(checks), int(n_ch)), dtype) if (read is not None and checks) else None
     varies0 = jnp.zeros(int(n_ch), dtype=bool) if checks and exact_constant_checks else None
     c = (phys, m0, b0, q0, qb0, ev_c, ev_b, b_prev, f0, qf0, qd0, bpd0, ec0, varies0)
+    if weighted:
+        c = c + ((bg_prev, jnp.zeros((m + 1,) + tuple(bg_prev.shape), dtype)),)
     c, reads = jax.lax.scan(group_of(n_read), c, jnp.arange(n_full, dtype=jnp.int32) * n_read)
     if rem:                                                                      # the block's end: the shorter interval
         c, last = group_of(rem)(c, jnp.int32(n_full * n_read))
         reads = None if reads is None else jnp.concatenate([reads, last[None]], axis=0)
+    if weighted:
+        c, (bg_prev, mfg) = c[:-1], c[-1]
     phys, mp, mb, qp, qb, ev_c, ev_b, b_prev, mf, qf, qd, _bpd, ec, varies = c
     if varies is not None:
         # Both trapezoids integrate a constant sample series exactly in real arithmetic.
         ec = ec.at[0].set(jnp.where(varies, ec[0], 0.0))
+    if weighted:
+        return (phys, b_prev, ev_c, ev_b, bg_prev), (mp, mb, qp, qb, mf, qf, qd, ec, reads, mfg)
     return (phys, b_prev, ev_c, ev_b), (mp, mb, qp, qb, mf, qf, qd, ec, reads)
 
 
@@ -710,7 +735,7 @@ def ring_projection(tab, mom):
 
 
 def ring_scan(interval, carry, n_blocks, K, m, *, has_blt, dtype, K_c3=None, n_ch=0, emit=None, count=None, offset=0, n_checks=0,
-              segments=None):
+              segments=None, weighted_width=0):
     """The ``n_blocks`` blocks of one walker (one window): ``interval(carry, b) -> (carry, ys, (M, B, Q, Qb, F, Qf, Qd,
     E, reads))`` walks block ``b`` (its moments from :func:`moment_scan`; ``b + offset`` is the walk-wide block index).
     Returns ``(carry, acc_pos (K+1, 3), acc_blt (K+1,) or None, acc_field (K_c3, n_ch) or None, emitted, counted,
@@ -723,7 +748,10 @@ def ring_scan(interval, carry, n_blocks, K, m, *, has_blt, dtype, K_c3=None, n_c
     walk-wide block edges of declared time segments, :func:`segment_blocks`) each segment's row ``sum_i c_s(t_i) dx_i``
     in block units, the moments projected on :func:`segment_table` by a :func:`ring_projection` of its own (the bands'
     product is the same program with or without it). The accumulators, the table and the ring's product are ``dtype``
-    (:func:`accumulation_dtype`), the dtype ``interval``'s moments are held in."""
+    (:func:`accumulation_dtype`), the dtype ``interval``'s moments are held in.
+
+    With ``weighted_width > 0``, the interval also returns weighted field moments, projected on the same
+    table and returned as one additional array of shape (K_c3, weighted_width)."""
     from ..replay.compression import block_table
     n_blocks, K, m = int(n_blocks), int(K), int(m)
     reads_f = int(n_ch) > 0                                                            # the field is read: its QVs
@@ -734,7 +762,13 @@ def ring_scan(interval, carry, n_blocks, K, m, *, has_blt, dtype, K_c3=None, n_c
         c, ys, mom = interval(c, b + offset)
         return c, (mom, None if emit is None else emit(ys), None if count is None else count(ys).astype(jnp.int32))
 
+    weighted = weighted_width > 0
+    if weighted and not has_f:
+        raise ValueError("the weighted modes go with the field's modes (K_c3 and a read)")
+
     def ring(state, idx):
+        if weighted:
+            state, afg = state[:-1], state[-1]
         c, ap, ab, af, n, qp, qb, qf, qd, ec, asg = state
         c, (mom, e, k) = jax.lax.scan(block, c, idx)
         tab = block_table(1.0, n_blocks, K, m, blocks=idx, xp=jnp, dtype=dtype)       # (R, K+1, m+1), no walker in it
@@ -755,7 +789,10 @@ def ring_scan(interval, carry, n_blocks, K, m, *, has_blt, dtype, K_c3=None, n_c
                 ec = ec + mom[7].sum(axis=0)
         if count is not None:
             n = n + k.sum().astype(jnp.int32)
-        return (c, ap, ab, af, n, qp, qb, qf, qd, ec, asg), e
+        out = (c, ap, ab, af, n, qp, qb, qf, qd, ec, asg)
+        if weighted:
+            out = out + (afg + ring_projection(tab_f, mom[9]),)
+        return out, e
 
     state = (carry, jnp.zeros((K + 1, 3), dtype), jnp.zeros((K + 1,), dtype) if has_blt else None,
              jnp.zeros((K_c3, int(n_ch)), dtype) if has_f else None,
@@ -764,6 +801,8 @@ def ring_scan(interval, carry, n_blocks, K, m, *, has_blt, dtype, K_c3=None, n_c
              jnp.zeros((int(n_ch),), dtype) if reads_f else None,
              jnp.zeros((2, int(n_checks), int(n_ch)), dtype) if (reads_f and n_checks) else None,
              jnp.zeros((len(segments[0]), 3), dtype) if segments is not None else None)
+    if weighted:
+        state = state + (jnp.zeros((K_c3, weighted_width), dtype),)
     n_full, rem = divmod(n_blocks, RING)
     parts = []
     if n_full:
@@ -774,7 +813,11 @@ def ring_scan(interval, carry, n_blocks, K, m, *, has_blt, dtype, K_c3=None, n_c
         state, e = ring(state, n_full * RING + jnp.arange(rem, dtype=jnp.int32))
         parts.append(e)
     stacked = parts[0] if len(parts) == 1 else jax.tree_util.tree_map(lambda *a: jnp.concatenate(a, axis=0), *parts)
+    if weighted:
+        state, afg = state[:-1], state[-1]
     c, ap, ab, af, n, qp, qb, qf, qd, ec, asg = state
+    if weighted:
+        return c, ap, ab, af, stacked, n, (qp, qb, qf, qd, ec), asg, afg
     return c, ap, ab, af, stacked, n, (qp, qb, qf, qd, ec), asg
 
 

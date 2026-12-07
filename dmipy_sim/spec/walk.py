@@ -45,7 +45,9 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
               window_T=None, raw_subset=0, battery=None, field_calibration=None, calibration_floor=None, query_scope=None,
               field_target_floor=None, field_cache=None, drop_pool_changes=None, pool_checkpoint=None,
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
-              permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None):
+              permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
+              field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None,
+              field_source_read=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
@@ -208,6 +210,12 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     (:data:`~dmipy_sim.engine.physics.MEMBRANE_COEFFICIENT`). The adaptive producer sizes its own steps and refuses
     it; a multi-surface bundle, which steps each pool at its own D, refuses it too.
 
+    ``field_weights``, ``field_partition``, ``field_mask`` and ``field_voxel_thresholds`` select native weighted
+    susceptibility channels as in :func:`~dmipy_sim.engine.core._walk_geometry`. Mask order is input walker order,
+    with explicit draws concatenated by pool name. Per-voxel thresholds require stratified start labels.
+    ``field_source_read`` selects the exact or near/far closed-form cylinder read. Weighted channels require the
+    exact read, so for a cell whose ordinary default is near/far, request ``field_source_read="exact"`` explicitly.
+
     ``run_dir`` is where the walk's record goes (:mod:`dmipy_sim.run`; the default root otherwise); with ``spool``
     every finished walker batch is written into it at once, and a call with the same arguments and the same
     ``run_dir`` resumes: the batches found there are read back, the rest walked -- a killed walk costs the batch
@@ -273,7 +281,9 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               window_T=None, raw_subset=0, battery=None, field_calibration=None, calibration_floor=None, query_scope=None,
               field_target_floor=None, field_cache=None, drop_pool_changes=None, pool_checkpoint=None,
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
-              permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None, _measure_read=False,
+              permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
+              field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None,
+              field_source_read=None, _measure_read=False,
               _measure_pilot_walkers=None):
     import logging
     from ..engine.core import _walk_geometry
@@ -301,6 +311,12 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
     if T_max is None:
         raise TypeError("walk needs T_max (seconds)")
     kind = field_source_kind(spec)
+    weighted_options = (field_weights, field_partition, field_mask, field_voxel_thresholds)
+    if any(v is not None for v in (*weighted_options, field_source_read)):
+        if kind != "grid" or _needs_bundle_walk(spec) or adaptive_steps:
+            raise SpecError("weighted field options require a fixed-step cylinder field")
+        if field_weights is None and any(v is not None for v in weighted_options[1:]):
+            raise SpecError("weighted field subset and partition require field_weights")
     if kind is not None and (envelope.chi_max is None or envelope.B0_max is None):
         raise SpecError(f"spec {spec.id!r} has a susceptibility field, and the envelope states no "
                         + ("chi_max" if envelope.chi_max is None else "B0_list")
@@ -446,7 +462,11 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             raise SpecError("the spec's seeded pool has no D and no diffusivity= was given")
         fb = None
         if kind == "grid":
-            fb = _single_geometry_field(spec, g, field_res, field_budget, field_cache)
+            fb = _single_geometry_field(spec, g, field_res, field_budget, field_cache, read=field_source_read)
+        if field_weights is not None:
+            walk_kw.update(field_weights=field_weights, field_partition=field_partition, field_mask=field_mask,
+                           field_voxel_thresholds=field_voxel_thresholds,
+                           start_voxel=None if drawn is None else drawn.start_voxel)
         if adaptive_steps:
             raise SpecError(f"adaptive_steps=True: adaptive stepping is for a bundle of curved tubes, and this spec "
                             f"walks one {type(g).__name__} (fused steps)")
@@ -455,8 +475,9 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             field_kw = {} if fb is None else dict(field_basis=fb, K_c3=K_c3, field_read_interval=field_read_interval,
                                                   field_target_floor=field_target_floor)
             law = walk_cost(1, float(D), g, T_max, block_h, tiers=tiers,
-                            **field_kw, **{k: v for k, v in walk_kw.items() if k not in ("sub_steps", "record_trials", "permeability_factor",
-                                                                                      "object_nodes")}).sub_steps
+                            **field_kw, **{k: v for k, v in walk_kw.items() if k not in ("sub_steps", "record_trials", "permeability_factor", "object_nodes",
+                                                                                 "field_weights", "field_partition", "field_mask",
+                                                                                 "field_voxel_thresholds", "start_voxel")}).sub_steps
             if int(sub_steps) < int(law):
                 raise SpecError(f"sub_steps={int(sub_steps)} is coarser than the step law's {int(law)} physics steps per "
                                 f"block for this walk; a pinned step may be finer, never coarser")
@@ -562,7 +583,7 @@ def field_source_kind(spec):
           "or describe the magnetic pool with surfaces a field route computes")
 
 
-def _single_geometry_field(spec, g, field_res, field_budget, field_cache=None):
+def _single_geometry_field(spec, g, field_res, field_budget, field_cache=None, *, read=None):
     """The field basis a single-geometry walk of ``spec`` reads in the walk: the closed form of a
     :class:`~dmipy_sim.geometry.MyelinatedCylinder` or :class:`~dmipy_sim.geometry.PackedMyelinatedCylinders`
     (:meth:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField.of`; a packed cell's over every image of its
@@ -575,7 +596,9 @@ def _single_geometry_field(spec, g, field_res, field_budget, field_cache=None):
         if field_res is not None:
             raise SpecError(f"field_res={field_res!r} is the node spacing of a field raster; the field of a "
                             f"{type(g).__name__} is read in closed form (HollowCylinderField.of), which has no nodes")
-        return HollowCylinderField.of(g)
+        return HollowCylinderField.of(g, read=read)
+    if read is not None:
+        raise SpecError("field_source_read requires a closed-form cylinder field")
     return field_grid_of_spec(spec, field_res=field_res, field_budget=field_budget, cache_dir=field_cache)
 
 

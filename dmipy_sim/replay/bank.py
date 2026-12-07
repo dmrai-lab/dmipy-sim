@@ -1439,6 +1439,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         if overlap not in ("refuse", "recertify"):
             raise ValueError("overlap is 'refuse' (disjoint voxel blocks) or 'recertify' (shards may share voxels; the floors are re-read)")
         pks = [pk if isinstance(pk, ReplayPack) else read_rpk(pk) for pk in packs]
+        if any("weighted_field_rows" in pk.arrays for pk in pks):
+            raise ValueError("merge_packs does not support sparse weighted_field rows")
         for pk in pks:
             pk.susceptibility_field                                      # every shard holds the equivalence
         if not pks:
@@ -2441,12 +2443,17 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                       sigma_star=None, planned_floor=None, provenance=None, blt_temporal_K=None, blt_dtype=np.float32,
                       susc_path_K=None, field_container="derived", voxel_grid=None, position_container="derived", blt_container="derived",
                       diffusivity=None, substrate_frame=None, out_path=None, verbose=False, fidelity=None, device="auto",
-                      window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None):
+                      window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None,
+                      expected_field_weights=None, sealed_lumen_field=None):
     """Assemble a self-certifying replay pack from a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`: the bands
     stored as the walk accumulated them, at its ``K`` or a stated smaller band, window by window (RPK.md 4.3), in
     the builder's containers; the contact (C2) in the same form; the occupancy (C1) as the static label or the
     events of a walk whose walkers change pool (RPK.md 9.5.7), the MT bound column likewise; the field (C3) as the
     modes the walk read along the path (``susc_path_K`` a smaller band of the walk's ``K_c3``). There is no other input: a pack is never built from samples.
+
+    For a native weighted field, ``expected_field_weights`` can verify the caller's re-derived matrix against the
+    walk's digest. ``sealed_lumen_field`` checks supplied analytic neighbour fields against that matrix. It takes
+    positions (m), owning source indices and compact field values, and requires the expected matrix.
 
     ``license`` is the SOURCE substrate's licence, which a pack never relicenses (RPK.md 10); ``pack_license`` is
     the terms the pack file itself is distributed under, as an SPDX expression, with ``pack_license_url`` where
@@ -2585,6 +2592,33 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             arrays, meta = join_windows(packs, fidelity=fid, walks=[dict(first=0, last=n - 1, seed=seed)],
                                         walkers_shuffled=True)
             pack = ReplayPack(arrays, meta, source=out_path)
+        if cw.weighted_field_coeffs is not None:
+            from .weighted_field import CHANNEL, check_weight_rule, encode_walk_field
+
+            if codec is not None:
+                raise ValueError("weighted_field does not support a secondary range codec")
+            if expected_field_weights is not None:
+                check_weight_rule({"weights": cw.work[CHANNEL]}, expected_field_weights,
+                                  field=cw.field_basis, sealed_lumens=sealed_lumen_field)
+            elif sealed_lumen_field is not None:
+                raise ValueError("sealed_lumen_field requires expected_field_weights")
+            arrays = dict(pack.arrays)
+            arrays[f"{CHANNEL}_rows"] = cw.weighted_field_rows
+            arrays[f"{CHANNEL}_indices"] = cw.weighted_field_indices
+            meta = dict(pack.meta)
+            channels = dict(meta["compression"]["channels"])
+            host = channels["susc_field_basis"]
+            windows = []
+            for i in range(n):
+                tensors, descriptor = encode_walk_field(cw, host, window=i)
+                prefix = "" if i == 0 else f"s{i}/"
+                arrays.update({prefix + key: value for key, value in tensors.items()})
+                windows.append(descriptor)
+            channels[CHANNEL] = dict(windows=windows)
+            meta["compression"] = dict(meta["compression"], channels=channels)
+            pack = ReplayPack(arrays, meta, source=out_path)
+        elif expected_field_weights is not None or sealed_lumen_field is not None:
+            raise ValueError("weighted field evidence requires a walk with native weighted channels")
         dropped = (_work or {}).get("dropped_pool_change")
         if dropped is not None:                       # the walkers the walk excluded, stated in the certificate
             pack.meta["fidelity"]["dropped_pool_change"] = dropped
@@ -3002,6 +3036,8 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         band_projection,
         surface_logweight_bridge,
     )
+    if "weighted_field_rows" in pack.arrays:
+        raise ValueError("window_of_pack does not support sparse weighted_field rows")
     if pack.n_windows != 1:
         raise ValueError("window_of_pack reads a one-window pack (pack.window(i) for a window of a table)")
     T, h = float(pack.T_window), float(pack.dt)
