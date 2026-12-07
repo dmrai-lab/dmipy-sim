@@ -85,6 +85,7 @@ def weighted():
 def test_native_subset_and_roundtrip(tmp_path):
     from dmipy_replay import read_rpk
     from dmipy_sim.coefficient_walk import CoefficientWalk
+    from dmipy_sim.replay.bank import merge_packs
     from dmipy_sim.replay.weighted_field import decode_weighted_field
 
     base, _ = ordinary()
@@ -103,7 +104,7 @@ def test_native_subset_and_roundtrip(tmp_path):
     np.testing.assert_array_equal(take.weighted_field_indices, [5, 1])
     np.testing.assert_array_equal(take.window(1).weighted_field_coeffs, walk.weighted_field_coeffs[[1, 0], 1:2])
     pack_path = tmp_path / "weighted.rpk"
-    make_pack(restored, env, out_path=pack_path)
+    make_pack(restored, env, out_path=str(pack_path))
     pack = read_rpk(pack_path)
     rec = pack.meta["compression"]["channels"]["weighted_field"]
     for i, meta in enumerate(rec["windows"]):
@@ -120,19 +121,24 @@ def test_native_subset_and_roundtrip(tmp_path):
     unweighted_pack = make_pack(base, env)
     for name, array in unweighted_pack.arrays.items():
         np.testing.assert_array_equal(pack.arrays[name], array, err_msg=name)
+    with pytest.raises(ValueError, match="sparse weighted_field rows"):
+        merge_packs([pack], id="weighted-merge")
 
 
 def test_indicators_and_ones():
     from dmipy_sim.fields.weighted import check_modes, host_components, indicator_weights
 
-    indicators = indicator_weights([0, 1, 0], 2)
-    W = np.column_stack((indicators, np.ones(3)))
-    walk, _ = run_walk(field_weights=W, field_mask=MASK, field_partition=[0, 1])
+    indicators = indicator_weights([0, 1, 2], 3)
+    fractional = np.array([-.25, .6, -1.3])
+    W = np.column_stack((indicators, np.ones(3), fractional))
+    walk, _ = run_walk(field_weights=W, field_mask=MASK, field_partition=[0, 1, 2])
     modes = walk.weighted_field_coeffs
     total = walk.field_coeffs[MASK].swapaxes(-2, -1)
     compact_total = np.stack((-2 * total[..., 1, :], 2 * total[..., 3, :]), axis=-2)
-    np.testing.assert_array_equal(modes[:, :, 2], compact_total)
-    check_modes(host_components(modes[:, :, :2].sum(axis=2)), total, "indicator partition")
+    np.testing.assert_array_equal(modes[:, :, 3], compact_total)
+    check_modes(host_components(modes[:, :, :3].sum(axis=2)), total, "indicator partition")
+    oracle = np.einsum("rwscm,s->rwcm", modes[:, :, :3], fractional)
+    check_modes(modes[:, :, 4], oracle, "signed fractional column")
 
 
 def test_signed_and_legendre_against_direct_quadrature(x64):
@@ -157,7 +163,7 @@ def test_signed_and_legendre_against_direct_quadrature(x64):
 
 
 def test_weight_binding_and_map_at_write(monkeypatch):
-    from dmipy_sim.replay import weighted_field as codec
+    import dmipy_sim.replay.weighted_field as codec
 
     walk, env, W = weighted()
     pack = make_pack(walk, env)
@@ -188,7 +194,7 @@ def test_weight_binding_and_map_at_write(monkeypatch):
 
 
 def test_dither_removes_coherent_rounding(monkeypatch):
-    from dmipy_sim.replay import weighted_field as codec
+    import dmipy_sim.replay.weighted_field as codec
 
     n = 4096
     keys = np.arange(n)
@@ -286,7 +292,7 @@ def test_public_walk_uses_stratified_start_labels():
 
     spec = cell().spec
     grid = Grid(shape=(2, 1, 1), voxel_size_m=(L / 2, L, L))
-    draw = StratifiedByVoxel(grid, {"extra": 4, "intra_exchanging": 0})
+    draw = StratifiedByVoxel(grid, {"extra": 4, "intra_exchanging": 2})
     with pytest.warns(UserWarning, match="do not start at spatial equilibrium"):
         cw = walk(spec, T_max=4 * H, block_h=H, K=K_POSITION, block_order=0, K_c3=K,
                   field_read_interval=H, events_capacity=24, envelope=walk_envelope(of=spec),
@@ -294,3 +300,5 @@ def test_public_walk_uses_stratified_start_labels():
                   field_voxel_thresholds=[0, 2**64], require_gpu=False)
     assert np.unique(cw.start_voxel).tolist() == [0, 1]
     np.testing.assert_array_equal(cw.weighted_field_rows, np.flatnonzero(cw.start_voxel == 1))
+    plain_lumen = next(pool.id for pool in spec.pools if pool.name == "intra_exchanging")
+    assert plain_lumen in cw.compartment[cw.weighted_field_rows]

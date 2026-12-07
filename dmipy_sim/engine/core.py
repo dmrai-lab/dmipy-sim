@@ -1759,7 +1759,7 @@ def _walk_geometry(
                 raise ValueError("field_weights requires a connected walk with tiers='all' and no MT binding")
             matrix = weight_matrix(field_weights)
             unsigned = partition_weights(matrix, field_partition)
-            partition = None if unsigned is None else np.asarray(field_partition, np.int32)
+            partition = None if unsigned is None else np.array(field_partition, np.int32, copy=True)
             signed_partition = partition is not None and np.any(matrix[:, partition] < 0)
             weighted_arrays, weighted_read, weighted_key = weighted_device_read(
                 field_basis, matrix, unsigned if signed_partition else None)
@@ -1834,10 +1834,13 @@ def _walk_geometry(
         cost_walkers = n_walkers if _measure_pilot_walkers is None else _measure_pilot_walkers
         # Price the largest per-lane state, including the bounded map sample when weights are present.
         sample_width = 12 * n_channels if weighted else 0
-        _announce_cost(run, _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
-                                     n_ch=_n_ch + weighted_width + sample_width,
-                                     itemsize=_acc.itemsize,
-                                     trial_bytes=_trial_record_bytes(record_trials, _trial_dtype)))
+        cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
+                        n_ch=_n_ch + weighted_width + sample_width, itemsize=_acc.itemsize,
+                        trial_bytes=_trial_record_bytes(record_trials, _trial_dtype))
+        if weighted and cost.backends_accepting:
+            refused = {name: "weighted susceptibility channels require CPU JAX" for name in cost.backends_accepting}
+            cost = dataclasses.replace(cost, backends_accepting=[], backends_refusing=cost.backends_refusing | refused)
+        _announce_cost(run, cost)
 
         permeability = geometry.permeability
         has_permeability = permeability is not None
@@ -2295,11 +2298,13 @@ def _walk_geometry(
         if weighted:
             geometry.check_connected_field_starts(comp0_all)
             if field_mask is None:
+                start_voxel = np.array(start_voxel, copy=True)
                 selected = voxel_mask(walker_keys_all, start_voxel, field_voxel_thresholds)
             else:
                 selected = np.asarray(field_mask)
                 if selected.dtype != np.bool_ or selected.shape != (n_walkers,):
                     raise ValueError("field_mask requires one boolean per walker")
+                selected = selected.copy()
             selected_rows = np.flatnonzero(selected)
             sample_rows = selected_rows[:MAP_SAMPLE_WALKERS]
 
@@ -3140,7 +3145,7 @@ def _walk_geometry(
                                    weighted_field_sample=coeffs[:len(sample_rows)].copy(),
                                    weighted_field_reference=weighted_array(reference_rows, len(sample_rows), 12))
             work["weighted_field"] = dict(sha256=weight_digest(matrix), shape=list(matrix.shape),
-                                          partition=None if unsigned is None else [int(c) for c in field_partition])
+                                          partition=None if partition is None else partition.tolist())
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
