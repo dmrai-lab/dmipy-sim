@@ -165,6 +165,8 @@ class CoefficientWalk:
     #: (n, n_windows, G, K_c3, n_ch) the field modes accumulated per source group in the same pass as
     #: ``field_coeffs`` (``_walk_geometry(field_groups=)``, :class:`~dmipy_sim.fields.groups.FieldGroups`); None without
     #: a group map
+    start_voxel: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    #: (n,) int32 each walker's C-order tile at seeding, with the grid and original draw in work["seeding"]
 
     def __post_init__(self):
         if self.spec is None and self.geometry is not None:
@@ -245,7 +247,7 @@ class CoefficientWalk:
                                                 self.qv_field_increments,
                                                 self.raw_positions, self.raw_boundary, self.raw_compartment, self.raw_bound,
                                                 self.raw_field, self.qv_positions, self.qv_boundary, self.segment_rows,
-                                                self.permeability_factor, self.object_node_index) if a is not None)
+                                                self.permeability_factor, self.object_node_index, self.start_voxel) if a is not None)
         if self.object_nodes is not None:
             n += sum(np.asarray(a).nbytes for a in (self.object_nodes.factors, self.object_nodes.fractions,
                                                     self.object_nodes.walkers))
@@ -259,7 +261,7 @@ class CoefficientWalk:
     #: the per-walker arrays, walker first: what :meth:`take` reorders
     _WALKER_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "bound_start", "field_coeffs",
                       "qv_field", "qv_field_increments", "qv_positions", "qv_boundary", "weights", "pool_changed", "segment_rows",
-                      "permeability_factor", "object_node_index", "group_field_coeffs")
+                      "permeability_factor", "object_node_index", "start_voxel", "group_field_coeffs")
 
     def start_error(self, t, *, per_face_local_time=False):
         """The start's term of a read at time ``t`` (s after the walk's start): ``{"relative_error", "flag"}``
@@ -344,7 +346,7 @@ class CoefficientWalk:
     #: the arrays a walk file holds (those present); the events as three tensors each; the rest in the header
     _FILE_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "bound_start", "field_coeffs",
                     "qv_field", "qv_field_increments", "raw_positions", "raw_boundary", "raw_compartment", "raw_bound", "raw_field", "qv_positions",
-                    "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index", "group_field_coeffs")
+                    "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index", "start_voxel", "group_field_coeffs")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
                      "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping")
 
@@ -596,12 +598,21 @@ def join_walks(walks):
     if works[0] is not None:
         same = [{k: (_without_count(v) if k == "permeability_factor" else _without_node_counts(v)
                      if k == "object_nodes" else v) for k, v in x.items()
-                 if k not in WORK_COUNTS and k != "block"} for x in works]
+                 if k not in WORK_COUNTS and k not in ("block", "seeding")} for x in works]
         for j, r in enumerate(same[1:], 1):
             if r != same[0]:
                 diff = sorted(k for k in set(r) | set(same[0]) if r.get(k) != same[0].get(k))
                 raise ValueError(f"walk {j}'s work record differs from walk 0's in {diff}")
         work = dict(works[0])
+        draws = [x.get("seeding") for x in works]
+        if any(draw is not None for draw in draws):
+            if any(draw is None or draw["grid"] != draws[0]["grid"] for draw in draws):
+                raise ValueError("stratified walks must use the same seeding grid to be joined")
+            if any(draw != draws[0] for draw in draws[1:]):
+                records = []
+                for draw in draws:
+                    records.extend(draw["draws"] if "draws" in draw else [draw])
+                work["seeding"] = dict(grid=draws[0]["grid"], draws=records)
         for k in WORK_COUNTS:
             if k in work:
                 vals = [x.get(k) for x in works]

@@ -1150,7 +1150,7 @@ def make_step_fn(geometry, diffusivity: float, dt: float, T2: float = None,
 def _pool_and_axon(geometry, comp_id):
     """Decode an encoded compartment id into ``(pool, k)``: 0 extra, ``k+1`` lumen of axon k,
     ``N_max+k+1`` sheath of axon k. Extra walkers carry the nearest axon as ``k``."""
-    pool = geometry.pool_of(comp_id)
+    pool = geometry.transport_pool_of(comp_id)
     k = jnp.where(pool == 1, comp_id - 1,
                   jnp.where(pool == 2, comp_id - jnp.int32(geometry.N_max) - 1, jnp.int32(0)))
     return pool, jnp.maximum(k, 0).astype(jnp.int32)

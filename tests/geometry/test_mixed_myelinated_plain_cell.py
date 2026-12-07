@@ -18,6 +18,9 @@ Exact, not statistical:
   dry sheath; the cell built from its spec seeds exactly those pools, start for start.
 """
 import hashlib
+from dataclasses import replace
+from pathlib import Path
+from statistics import NormalDist
 
 import jax
 import jax.numpy as jnp
@@ -27,6 +30,7 @@ import pytest
 from dmipy_sim.compartments import Compartments, Pool
 from dmipy_sim.geometry import PackedMyelinatedCylinders, pack_cylinders
 from dmipy_sim.geometry._boundary import bounce_budget
+from dmipy_sim.geometry.base import placement
 from dmipy_sim.geometry.myelin import concentric_wall_kernel
 from dmipy_sim.geometry.packed import packed_wall_kernel
 from dmipy_sim.geometry.packing import periodic_min_gap
@@ -142,6 +146,138 @@ def test_a_cell_of_plain_cylinders_is_one_wall_and_walks_back_to_the_same_class(
     assert type(back) is PackedMyelinatedCylinders and back.plain_mask[:4].all()
     np.testing.assert_array_equal(np.asarray(back._kappa_outer_jax), np.asarray(g._kappa_outer_jax))
     assert back.spec.to_dict() == spec.to_dict()
+
+
+def _split_cell(**kw):
+    return _cell([0.7, 0.7, 1.0, 1.0], kappa_outer=[0.0, 0.0, 4e-5, 2e-5], **kw)
+
+
+@pytest.mark.parametrize(("ratios", "seed_pools", "digest"), [
+    ([0.7, 0.7, 1.0, 1.0], None, "1d232a91cd34c17fe53ccc8b61be7cc9e470df4e16232208f914492d37654936"),
+    ([0.7, 0.7, 1.0, 1.0], ("extra",), "0641a1abaea1ffc559c730d58732a86b932b6e190d9cade17f0283228a8eafc0"),
+    ([0.7, 0.7, 1.0, 1.0], ("intra",), "b1191a5adaa349edc012acae0b2953e10f7f8b9ab6c0749b5f420dbf7248fca6"),
+    ([0.7, 0.7, 1.0, 1.0], ("extra", "intra"), "2bd80d43ca20172dd2caaf2620fefa5083f6bf7646cd5c1b772551bdefda626a"),
+    ([0.7] * 4, None, "e7d5fb4714f51b9ab369f361b3dbcbea1ffcca27a22e66cfd9790abde11b9007"),
+    ([1.0] * 4, None, "dccffa8e9abf9b97765cc7373861536faa16925639530a0f1d0c67013fbebf83"),
+    (None, None, "01c195e49ac29cd97463da79cf06b635e8c5f195629ddf59fd0a6f14d24773b6"),
+], ids=["mixed-wet", "mixed-extra", "mixed-lumens", "mixed-extra-lumens", "sheathed", "plain", "fixture"])
+def test_legacy_lumen_seed_positions_keep_their_bits(ratios, seed_pools, digest):
+    from dmipy_replay.spec.substrate import load_spec
+    from dmipy_sim.spec import geometry_from_spec
+
+    if ratios is None:
+        spec = load_spec(Path(__file__).parents[1] / "fixtures/substrates/packed_myelinated_cylinders.sub.json")
+    else:
+        spec = _cell(ratios, seed_pools=seed_pools).spec
+    g = geometry_from_spec(spec)
+    assert _sha(g.init_positions(4096, jax.random.PRNGKey(7))) == digest
+
+
+def test_both_split_pools_seed_the_same_bits_in_the_same_order():
+    from dmipy_sim.spec import geometry_from_spec, spec_of
+
+    g = _split_cell(seed_pools=("extra", "intra"))
+    legacy = geometry_from_spec(spec_of(g))
+    split = geometry_from_spec(spec_of(g, split_lumens=True))
+    key = jax.random.PRNGKey(7)
+    np.testing.assert_array_equal(split.init_positions(4096, key), legacy.init_positions(4096, key))
+    for actual, expected in zip(placement(split, 4096, key), placement(legacy, 4096, key)):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_split_spec_walk_records_the_named_lumen_ids():
+    from dmipy_sim import walk
+    from dmipy_sim.spec import spec_of
+    from tests._envelope import walk_envelope
+
+    g = _split_cell(seed_pools=("extra", "intra_exchanging"))
+    spec = spec_of(g, split_lumens=True)
+    w = walk(spec, 64, 1e-3, envelope=walk_envelope(of=spec), seed=7, require_gpu=False)
+    start = np.asarray(w.position_coeffs[:, 0, 0, :])
+    encoded = g.classify_positions_exact(start)
+    assert set(np.asarray(encoded)) == {0, 3, 4}
+    exchanging = spec.pool("intra_exchanging").id
+    np.testing.assert_array_equal(w.compartment, np.where(encoded == 0, 0, exchanging))
+
+
+@pytest.mark.parametrize(("name", "allowed"), [
+    ("intra_exchanging", (3, 4)),
+    ("intra_sealed", (1, 2)),
+])
+def test_only_the_selected_lumen_kind_is_seeded_by_area(name, allowed):
+    from dmipy_sim.spec import geometry_from_spec, spec_of
+
+    spec = spec_of(_split_cell(), split_lumens=True)
+    spec = replace(spec, seeding=replace(spec.seeding, pools=[0, spec.pool(name).id]))
+    g = geometry_from_spec(spec)
+    n = 4096
+    positions, labels = placement(g, n, jax.random.PRNGKey(7))
+    assert np.isin(labels, (0, *allowed)).all()
+    np.testing.assert_array_equal(labels, g.classify_positions_exact(np.asarray(positions)))
+    np.testing.assert_array_equal(g.pool_of(labels), np.where(labels == 0, 0, spec.pool(name).id))
+    # Each of the three multinomial counts has a binomial marginal. Bonferroni bounds the two-sided
+    # family error at 1e-3. At 4096 rows even the smallest expected nonzero count exceeds 200.
+    areas = np.pi * (OUTER * [0.7, 0.7, 1.0, 1.0]) ** 2
+    selected = np.r_[L ** 2 - np.pi * np.sum(OUTER ** 2), areas[np.asarray(allowed) - 1]]
+    p = selected / selected.sum()
+    counts = np.bincount(np.asarray(labels), minlength=5)[[0, *allowed]]
+    z = (counts - n * p) / np.sqrt(n * p * (1 - p))
+    assert np.max(np.abs(z)) < NormalDist().inv_cdf(1 - 1e-3 / (2 * len(p))), z
+
+
+def test_swapped_split_lumen_wall_roles_are_refused_by_name():
+    from dmipy_replay.spec.substrate import SpecError
+    from dmipy_sim.spec import geometry_from_spec, spec_of
+
+    spec = spec_of(_split_cell(), split_lumens=True)
+    axolemma, sheath, membrane = spec.walls
+    swapped = replace(spec, walls=[replace(axolemma, inside_pool=membrane.inside_pool), sheath,
+                                   replace(membrane, inside_pool=axolemma.inside_pool)])
+    with pytest.raises(SpecError, match="axolemma.*intra_exchanging.*intra_sealed"):
+        geometry_from_spec(swapped)
+
+
+def test_mixed_lumen_spellings_are_refused_by_name():
+    from dmipy_replay.spec.substrate import SpecError
+    from dmipy_sim.spec import geometry_from_spec, spec_of, validate
+
+    for ratios, name in (([0.7] * 4, "intra_sealed"), ([1.0] * 4, "intra_exchanging")):
+        spec = spec_of(_cell(ratios), split_lumens=True)
+        mixed = replace(spec, pools=[*spec.pools, replace(spec.pool(name), id=len(spec.pools), name="intra")])
+        for check in (validate, geometry_from_spec):
+            with pytest.raises(SpecError, match=f"'intra'.*'{name}'"):
+                check(mixed)
+
+
+@pytest.mark.parametrize(("field", "value"), [("D", 1e-9), ("water_fraction", 0.5)])
+def test_split_lumen_transport_inputs_must_match(field, value):
+    from dmipy_replay.spec.substrate import SpecError
+    from dmipy_sim.spec import geometry_from_spec, spec_of
+
+    spec = spec_of(_split_cell(), split_lumens=True)
+    pools = [replace(p, **{field: value}) if p.name == "intra_exchanging" else p for p in spec.pools]
+    with pytest.raises(SpecError, match=f"intra_sealed.*intra_exchanging.*{field}"):
+        geometry_from_spec(replace(spec, pools=pools))
+
+
+@pytest.mark.parametrize(("ratios", "names"), [
+    ([0.7, 0.7, 1.0, 1.0], ("intra_sealed", "intra_exchanging")),
+    ([0.7] * 4, ("intra_sealed",)),
+    ([1.0] * 4, ("intra_exchanging",)),
+])
+def test_split_spec_round_trips_the_cell_and_seeding(ratios, names):
+    from dmipy_replay.spec.substrate import SubstrateSpec
+    from dmipy_sim.spec import geometry_from_spec, spec_of
+
+    g = _cell(ratios, seed_pools=("extra", names[-1]), kappa_outer=4e-5, rho_outer=1e-6)
+    spec = spec_of(g, split_lumens=True)
+    assert set(p.name for p in spec.pools) == {"extra", "myelin", *names}
+    assert [spec.pool(i).name for i in spec.seeding.pools] == ["extra", names[-1]]
+    back = geometry_from_spec(SubstrateSpec.from_json(spec.to_json()))
+    assert back.seeded_pools == g.seeded_pools
+    assert spec_of(back, split_lumens=True).to_dict() == spec.to_dict()
+    np.testing.assert_array_equal(back.init_positions(4096, jax.random.PRNGKey(7)),
+                                  g.init_positions(4096, jax.random.PRNGKey(7)))
 
 
 # ── the all-myelinated cell is today's walk ─────────────────────────────────────────────────────────────────────────

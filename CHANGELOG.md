@@ -5,6 +5,37 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **A pool confined to a wall's surface: the CPU reference walk.** A pool may declare `"on_surface": {"wall": <name>,
+  "instance": i}` and be seeded `uniform_by_area` (`dmipy_sim.spec.surface_pool.surface_pool_of`, reading a spec DICT:
+  the substrate spec's dataclasses do not carry either key yet, and a `SubstrateSpec` is refused by name). Only a
+  straight `cylinder` is accepted; any other kind is refused by name (`surface_pool_kind`), as are a missing wall or
+  instance, a `water_fraction` (the pool holds no volume), a wall bounding the pool, a pool seeded with others or by
+  another rule, an axis off the box axes and a reflecting axial boundary. `dmipy_sim.engine.surface_pool.walk_surface_pool`
+  walks it through the engine's own accumulation chain (`moment_scan` / `ring_scan`): exact Gaussian steps in the arc
+  length (unwrapped, periodic on `2 pi r`) and the axial coordinate, no wall and no step bias, the lab position's bridge
+  bands, and the pool's own path basis `{1, cos 2 phi, sin 2 phi}` about the instance's centre read in the walk and
+  accumulated onto cosine modes in the field channel's layout; a counter-based random stream per walker and step.
+  `bank.quantise_surface_path` stores the basis with SUBTRACTIVE dither (a splitmix64 stream of the recorded seed and
+  each value's walker / channel / mode index; error uniform on half a step either side, mean 0, variance `step^2 /
+  12`), not round to nearest; `replay.surface_pack` builds the pack in memory with the walk-free certificate computed
+  on the surface walk itself and reads it (`surface_signal`). Validated against the Bloch-Torrey equation on the circle
+  with the field `A + B cos 2 (phi - phi_H)` and against the closed forms of the motion (`tests/test_surface_pool.py`).
+  No `.rpk` is written and no GPU kernel exists for it yet.
+- **The surface pool's path basis is `{cos n phi, sin n phi, n = 1 .. N_b}`, `N_b` declared by the pool.** A surface
+  pool states `"path_basis": {"order": N_b}` (16 when it states none; anything but a positive integer refused by name,
+  `surface_pool_basis`); its walk reads `2 N_b` channels named `cos{n}phi`, `sin{n}phi` in that order
+  (`spec.surface_pool.basis_channels`) into the same `susc_path_dct` layout, dithered as before. The constant channel
+  `1` of the previous basis is gone: `int gate A dt` is the same for every walker and the reader forms it exactly.
+  `surface_signal` takes the field's Fourier coefficients on the circle (`A`, `a`, `b`, one set or one per instance;
+  `field_coefficients` builds them from `(n, B_n, phi_n)` terms, several terms of one order adding) and refuses an
+  order beyond `N_b` (`surface_basis_order`) or above the certified amplitude (`surface_basis_rate`); the certificate
+  states `rate_max` per order and folds the orders' quadratic variation as the square of their summed roots.
+- **A surface pool on every instance of its wall.** `"on_surface": {"wall": <name>, "instance": "all"}`
+  (`spec.surface_pool.surface_instances_of`) puts one pool on every instance (one walk of many lamellae), seeded
+  uniformly by area over their union (an instance in proportion to its radius). Each walker gathers its instance's
+  radius and centre once at its start; `walk.stepping["instance"]` and the pack's `surface_instance` tensor say which.
+  Along a periodic in-plane axis an instance may wrap (its centre must lie in the box). `tools/surface_pool_scale.py`
+  is the CPU scale test (41,609 lamellae at 7.5 nm in a 3,146-fibre packed cell).
 - **A walk draws a permeability node per (walker, object).** `_walk_geometry(object_nodes=ObjectNodes(factors,
   fractions, seed, walkers))` (and `walk(object_nodes=)` on a spec of one geometry; `dmipy_sim.engine.physics.ObjectNodes`)
   gives each walker under the mask `walkers` a node at every object, drawn near the probabilities `fractions` by a

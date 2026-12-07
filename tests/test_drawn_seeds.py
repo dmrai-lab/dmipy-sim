@@ -30,6 +30,9 @@ def test_a_walk_from_drawn_seeds_is_the_walk_from_the_seeding(spec_grid):
     np.testing.assert_array_equal(a.boundary_endpoint, b.boundary_endpoint)
     np.testing.assert_array_equal(a.compartment, b.compartment)
     np.testing.assert_array_equal(np.asarray(a.weights), np.asarray(b.weights))
+    np.testing.assert_array_equal(a.start_voxel, b.start_voxel)
+    np.testing.assert_array_equal(np.bincount(a.start_voxel), np.bincount(drawn.start_voxel))
+    assert a.work["seeding"]["positions_sha256"] == drawn.positions_sha256
     assert a.n_walkers == drawn.n_walkers
 
 

@@ -284,8 +284,8 @@ def simulate_fused(
             # encoded: 0=extra, 1..N=intra, >N=myelin -- the seeding's own, or the given starts' by position
             compartments0 = (jax.vmap(geometry.classify_position)(jnp.asarray(r0, jnp.float32)).astype(jnp.int32)
                              if _r0_user_supplied else seeded_labels)
-            _to3 = geometry.pool_of                            # -> 0 extra, 1 intra, 2 myelin
-            spin_w = jnp.where(_to3(compartments0) == jnp.int32(2),
+            pool_of = geometry.pool_of
+            spin_w = jnp.where(geometry.transport_pool_of(compartments0) == jnp.int32(2),
                                jnp.float32(geometry._myelin_proton_density), jnp.float32(1.0))
 
             def _build_packed():
@@ -294,7 +294,7 @@ def simulate_fused(
 
                     def emit(carry, inputs):
                         nc, _ = step_fn(carry, inputs)
-                        return nc, _to3(nc[4])                 # nc[4] = compartment_id
+                        return nc, pool_of(nc[4])              # nc[4] = compartment_id
                     (r_ic_f, _r_uw_f, phi_all, log_w, comp_f, _), comp_seq_w = jax.lax.scan(
                         emit, (r0_w, r0_w, phi0, jnp.float32(0.0), comp0, key_w), (G_s, chi_s))
                     return r_ic_f, phi_all, log_w, comp_f, comp_seq_w
@@ -306,8 +306,8 @@ def simulate_fused(
                 r0, walker_keys, compartments0, *scan_inputs)
             signals = _ensemble_signal(spin_w, all_phi, all_log_w)
             if track_comp:
-                comp_origin_jax = _to3(compartments0)
-                comp_final = _to3(_comp_final_enc)
+                comp_origin_jax = pool_of(compartments0)
+                comp_final = pool_of(_comp_final_enc)
                 comp_seq = _comp_seq
         else:
             # Standard geometry path: one scan body whose carry is (r, phi, log_w, key, comp). The

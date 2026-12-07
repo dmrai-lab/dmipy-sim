@@ -174,6 +174,32 @@ seed and its index alone, whatever range of walkers a walk covers. The constant 
 change of it is a change of every walk."""
 
 
+def seed_rows(n):
+    """The rows a seeding pads a batch of ``n`` points to before it runs a JAX correction over them (the side pins of
+    :func:`~dmipy_sim.geometry.myelin._pin_seeds` and :func:`~dmipy_sim.geometry.packed._seed_keep_side`): ``n``
+    rounded up to a power of two, and never fewer than :data:`PLACEMENT_BLOCK`. A placement's batches are therefore
+    all one shape.
+
+    Why: the corrections run eagerly, one primitive at a time, and JAX compiles each primitive once per shape. A
+    seeding's batch sizes are drawn (the pools' counts are one multinomial draw), so unpadded every call met new shapes
+    and compiled every primitive again: 11 of 12 profile samples of a mixed-cylinder placement were in the compiler,
+    about 22 s a placement of 10,240 walkers. Why not a ``jax.jit`` of the correction: XLA fuses a jitted
+    function and, on the CPU, contracts ``a * b + c`` into one fused multiply-add, so its float32 results are not the
+    eager primitives' (measured on an AMD Ryzen 7 PRO 8700GE: 23 % of ``a * b + c`` and of the minimum image
+    ``q - L round(q / L)`` differ), while the eager primitives round every operation, as NumPy does. A walker's start
+    is a fixed byte of every walk, so the arithmetic stays the eager one; padding changes no row (every operation is
+    per row) and the padded rows are dropped."""
+    n = int(n)
+    return max(PLACEMENT_BLOCK, 1 << max(0, n - 1).bit_length())
+
+
+def pad_rows(a, rows, fill):
+    """``a`` (its first axis ``n <= rows``) followed by ``rows - n`` rows of ``fill``, in ``a``'s dtype."""
+    a = np.asarray(a)
+    pad = np.full((int(rows) - len(a),) + a.shape[1:], fill, dtype=a.dtype)
+    return np.concatenate([a, pad], axis=0)
+
+
 def placement_seed(key) -> int:
     """The NumPy seed of a placement drawn from the JAX key ``key``: an ``int32`` draw
     ``jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32)``, returned as a Python ``int``.
@@ -511,6 +537,10 @@ class Geometry(ABC):
         """
         c = jnp.asarray(compartment, jnp.int32)
         return jnp.where(c > 0, jnp.int32(1), jnp.int32(0)) if self.classify_returns_object_id else c
+
+    def transport_pool_of(self, compartment):
+        """Transport pool id of a compartment label, normally its spec pool ID."""
+        return self.pool_of(compartment)
 
     def classify_positions_exact(self, pts, chunk=100_000):
         """Exact labels for a batch of host-side points; the default vmaps `classify_position` in chunks of

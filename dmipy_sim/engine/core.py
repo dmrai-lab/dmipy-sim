@@ -721,6 +721,10 @@ def _backend_refusal(backend, name, res, geometry, *, field_pilot=False):
     field read in the walk by one that declares :data:`~dmipy_sim.engine.backends.FIELD_IN_WALK`; the rest are
     refused together, in their order."""
     have = getattr(backend, "capabilities", ())
+    if geometry._is_packed_myelinated and PACKED_MYELINATED in have:
+        gap = geometry.split_lumen_transport_gap()
+        if gap is not None:
+            return f"backend {name!r}: split lumen pools require the jax backend when {gap}"
     jax_only = [what for what in res.jax_only if not (
         (what == "the myelinated substrates" and geometry._is_packed_myelinated and PACKED_MYELINATED in have)
         or (what.startswith("in-walk field sampling of a") and FIELD_IN_WALK in have))]
@@ -2005,7 +2009,7 @@ def _walk_geometry(
         if record and uses_myelin_traj:
             # (Packed or isolated) myelinated cylinder: use the stripped trajectory step fn
             # (geometry + permeability only, rho/D=1 at all walls).  comp_id is the encoded id
-            # (0=extra, 1..N_max=intra, >N_max=myelin); compress to 0/1/2 at save.
+            # (0=extra, 1..N_max=intra, >N_max=myelin); map to the spec's pools at save.
             # The walk steps the in-cell position and records the continuous (unwrapped) one,
             # as every other periodic substrate's trajectory does (the isolated cylinder has no
             # cell to unwrap: the two are the same position).
@@ -2606,6 +2610,19 @@ def _walk_geometry(
             return dict(object_nodes=_nodes.echo._replace(walkers=_nodes.mask[sel].copy()),
                         object_node_index=np.int64(first_walker) + rows)
 
+        transport_ids = (geometry.transport_to_spec_pools()
+                         if _backend is not None and geometry._is_packed_myelinated and geometry.split_lumens else None)
+        if transport_ids is not None and r0 is not None and comp0_all is not None:
+            explicit_lumens = np.asarray(geometry.transport_pool_of(comp0_all)) == 1
+            start_pool_ids = np.asarray(geometry.pool_of(comp0_all))
+            if np.any(explicit_lumens & (start_pool_ids != transport_ids[1])):
+                raise ValueError(f"backend {_backend_name!r}: explicit starts seed intra_sealed in a split lumen cell")
+
+        def spec_pool_labels(labels):
+            if np.any((labels < 0) | (labels >= len(transport_ids))) or np.any(transport_ids[labels] < 0):
+                raise ValueError(f"backend {_backend_name!r} returned invalid transport pool labels for the split lumen cell")
+            return transport_ids[labels]
+
         def _backend_call(a, b, raw, cap, K_c3, rd=None):
             """One batch through the backend (#747): its :class:`~dmipy_sim.engine.backends.CoefficientBatch` laid out
             under the names of the JAX batch, the walk converting nothing -- a backend that hands back a walk of saves
@@ -2701,6 +2718,13 @@ def _walk_geometry(
                     return out
                 got["occ"] = _at_block_ends(got["lab"], got["ev_c"]) if ev_comp_on else np.repeat(got["lab"][:, None], n_t, axis=1)
                 got["bound"] = _at_block_ends(got["bnd"], got["ev_b"])
+            if transport_ids is not None and has_lab:
+                if batch.compartment is None:
+                    raise ValueError(f"backend {_backend_name!r} returned no transport pool labels for the split lumen cell")
+                got["lab"] = spec_pool_labels(got["lab"])
+                got["occ"] = spec_pool_labels(got["occ"])
+                counts, times, labels = got["ev_c"]
+                got["ev_c"] = (counts, times, spec_pool_labels(labels))
             if _trial is not None:
                 k, modes = int(_trial["slots"]), int(record_trials.modes)
                 want = ((n_b, k), (n_b, k), (n_b, k), (n_b, k, modes), (n_b,), (n_b,))
