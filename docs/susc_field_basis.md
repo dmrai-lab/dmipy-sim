@@ -352,9 +352,10 @@ extra water and open plain lumens. The outer walls of the sheaths are closed.
 
 Pass either `field_mask` in the input walker order or
 `field_voxel_thresholds` for stratified starts. Each threshold is an integer
-from 0 through 2⁶⁴. The selector hashes the two little-endian uint32 walker-key
-words with SHA-256, reads the first eight digest bytes as a big-endian integer,
-and selects the row when the integer is below its start voxel's threshold.
+from 0 through 2⁶⁴. The selector hashes the ASCII bytes `b"g-subset/1|"`
+followed by the two little-endian uint32 walker-key words, in order. It reads
+the first eight SHA-256 digest bytes as a big-endian uint64 and selects the
+row when the integer is strictly below its C-order start voxel's threshold.
 Explicit draws are concatenated by pool name. Each path is walked once.
 
 Pass `field_partition` as the column indices of an indicator or signed

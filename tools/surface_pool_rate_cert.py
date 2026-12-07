@@ -5,11 +5,11 @@ per order ``n = 1 .. N`` on ``sqrt(a_n^2 + b_n^2)``: the neighbours' field, its 
 order-2 term is added to ``rate_2`` here, from the closed form (:func:`own_n2_max`), unless ``--no-own``.
 
 For every table, radius, diffusivity and sub-step count, one surface walk on a single cylinder surface (T, K as given,
-the path basis read every step) is packed with :func:`dmipy_sim.replay.surface_pack.surface_pack` at those rates, and
-its certificate is printed as one JSON line: ``err_max`` and the terms ``field_read``, ``quadrature`` and
-``quantisation_eps``, plus the wall time of the walk.
+the path basis read every step) is measured with :func:`dmipy_sim.replay.surface_pack.surface_certificate`.
+Each JSON line reports ``err_max``, ``field_read``, ``quadrature``, ``quantisation_eps``, and the walk time.
+With ``--err-share``, each measurement also reports ``err_share`` and ``within_share`` and the sweep continues.
 
-    python tools/surface_pool_rate_cert.py RATES.json --sub-steps 8 16 32 64 --radii 0.15e-6 0.5e-6 1.5e-6 \
+    python tools/surface_pool_rate_cert.py RATES.json --err-share 1e-3 --sub-steps 8 16 32 64 --radii 0.15e-6 0.5e-6 1.5e-6 \
         --D 0.8e-9 2e-9 > OUT.jsonl
     python tools/surface_pool_rate_cert.py RATES.json --own-only           # the own n = 2 term, no walk
 
@@ -72,9 +72,19 @@ def spec_of(r, D, order, half=5e-6):
             "seeding": {"pools": [1], "rule": "uniform_by_area", "weights": "water_fraction"}}
 
 
+def certificate_columns(fidelity, err_share):
+    """The measured absolute complex signal error and its comparison with an optional share."""
+    err_max = float(fidelity["err_max"])
+    columns = dict(err_max=err_max)
+    if err_share is not None:
+        columns.update(err_share=err_share, within_share=err_max <= err_share)
+    return columns
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("rates", help="JSON: {table: [rate_1 .. rate_N]} (rad/s)")
+    p.add_argument("--err-share", type=float, help="compare against this share of absolute complex signal error")
     p.add_argument("--sub-steps", type=int, nargs="+", default=[8, 16, 32])
     p.add_argument("--radii", type=float, nargs="+", default=[0.5e-6], help="lamella radii (m)")
     p.add_argument("--D", type=float, nargs="+", default=[2e-9], help="the pool's diffusivity (m^2/s)")
@@ -91,7 +101,6 @@ def main(argv=None):
     p.add_argument("--no-own", action="store_true", help="do not add the own n = 2 term")
     p.add_argument("--own-only", action="store_true", help="print the own n = 2 term and stop")
     a = p.parse_args(argv)
-
     own = own_n2_max(a.chi_eff_sin2, a.B0, a.chi_ratio, tuple(a.g_range))
     print(json.dumps(dict(own_n2=dict(B_max=own[0], g=own[1], r_over_a=own[2], chi_eff_sin2=a.chi_eff_sin2, B0=a.B0,
                                       chi_ratio=a.chi_ratio))), flush=True)
@@ -105,7 +114,7 @@ def main(argv=None):
 
     from dmipy_replay.replay.envelope import Envelope
     from dmipy_sim.engine.surface_pool import walk_surface_pool
-    from dmipy_sim.replay.surface_pack import surface_pack
+    from dmipy_sim.replay.surface_pack import surface_certificate
     for sub in a.sub_steps:
         for D in a.D:
             for r in a.radii:
@@ -122,10 +131,9 @@ def main(argv=None):
                     if not a.no_own:
                         rates = rates.copy()
                         rates[1] += own[0]
-                    _arr, meta = surface_pack(w, envelope=env, rate_max=rates, dither_seed=7, basis_bits=8)
-                    fid = meta["fidelity"]
+                    fid = surface_certificate(w, envelope=env, rate_max=rates, dither_seed=7, basis_bits=8)
                     print(json.dumps(dict(table=name, sub_steps=sub, D=D, r=r, walkers=a.walkers, T=a.T, K=a.K,
-                                          dt=float(w.h) / sub, err_max=float(fid["err_max"]),
+                                          dt=float(w.h) / sub, **certificate_columns(fid, a.err_share),
                                           **{k: float(v) for k, v in fid["surface_basis"]["terms"].items()},
                                           rate_2=float(rates[1]), walk_s=t_walk)), flush=True)
 

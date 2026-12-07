@@ -50,10 +50,10 @@ def partition_weights(weights, columns):
 
 
 def voxel_mask(keys, start_voxel, thresholds):
-    """Select walker keys by unsigned SHA-256 prefixes and integer start-voxel thresholds in [0, 2**64].
+    """Select walker keys by domain-separated SHA-256 and integer start-voxel thresholds in [0, 2**64].
 
-    The hash input is the two key words in little-endian uint32 order. Its first eight bytes form a big-endian
-    uint64, selected when strictly below the threshold indexed by the C-order start voxel.
+    Hash b"g-subset/1|" followed by the two little-endian uint32 key words, in order. Read the first eight
+    digest bytes as a big-endian uint64 and select when it is strictly below the C-order start voxel's threshold.
     """
     keys = np.asarray(keys)
     if keys.ndim != 2 or keys.shape[1] != 2 or keys.dtype.kind != "u" or keys.dtype.itemsize != 4:
@@ -66,7 +66,7 @@ def voxel_mask(keys, start_voxel, thresholds):
         raise ValueError("field_voxel_thresholds requires one labelled start voxel per walker")
     if any(not isinstance(t, (int, np.integer)) or not 0 <= int(t) <= 2**64 for t in thresholds):
         raise ValueError("field_voxel_thresholds requires integer thresholds in [0, 2**64]")
-    return np.fromiter((int.from_bytes(sha256(key.tobytes()).digest()[:8], "big") < int(thresholds[v])
+    return np.fromiter((int.from_bytes(sha256(b"g-subset/1|" + key.tobytes()).digest()[:8], "big") < int(thresholds[v])
                         for key, v in zip(keys, voxels)), dtype=bool, count=len(keys))
 
 

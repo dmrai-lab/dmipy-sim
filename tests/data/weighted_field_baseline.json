@@ -47,6 +47,7 @@
     "walk.raw_field": "587aeff0d2043c3b1ffdd8b5663c8f6c1f66a239319029cba3ffed0ba5e07498",
     "walk.raw_positions": "bbaa9955917648288bf5e3da645b38a87d9e524aaa4a0d8a5585c38cc6411a52"
   },
+  "half_threshold_rows": [0, 2, 3, 4, 9, 11, 12, 16, 20, 21, 23, 25, 26, 28, 29, 32, 33, 35, 37, 38],
   "jax": [
     "0.10.2",
     "0.10.2"
