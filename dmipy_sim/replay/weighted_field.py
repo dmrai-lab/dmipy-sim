@@ -98,8 +98,9 @@ def encode_weighted_field(coeffs, host, *, seed, walker_index, window, sample, r
 
 def encode_walk_field(walk, host, *, window):
     """Encode one window and bind the selected rows, stable walker indices and weight digest."""
+    counter_window = int(walk.block["window"]["index"]) if "window" in walk.block else window
     arrays, meta = encode_weighted_field(walk.weighted_field_coeffs[:, window], host,
-                                         seed=walk.seed, walker_index=walk.weighted_field_indices, window=window,
+                                         seed=walk.seed, walker_index=walk.weighted_field_indices, window=counter_window,
                                          sample=walk.weighted_field_sample[:, window],
                                          reference=walk.weighted_field_reference[:, window])
     return arrays, dict(meta, weights=walk.work[CHANNEL])

@@ -58,6 +58,12 @@ def array_digests(walk, pack):
     return {name: sha256(np.ascontiguousarray(a).tobytes()).hexdigest() for name, a in arrays.items() if a is not None}
 
 
+def assert_same_bits(actual, expected, name):
+    a, b = np.asarray(actual), np.asarray(expected)
+    assert a.dtype == b.dtype and a.shape == b.shape, name
+    assert a.tobytes() == b.tobytes(), name
+
+
 def caller_weights(radii, dataset_id="synthetic-cylinder-cell"):
     """Build the caller's signed hash buckets and radius moments on a public synthetic fixture."""
     W = np.zeros((len(radii), 15))
@@ -86,15 +92,15 @@ def test_native_subset_and_roundtrip(tmp_path):
     from dmipy_replay import read_rpk
     from dmipy_sim.coefficient_walk import CoefficientWalk
     from dmipy_sim.replay.bank import merge_packs
-    from dmipy_sim.replay.weighted_field import decode_weighted_field
+    from dmipy_sim.replay.weighted_field import decode_weighted_field, encode_walk_field
 
     base, _ = ordinary()
     walk, env, W = weighted()
     assert walk.weighted_field_coeffs.nbytes == MASK.sum() * 2 * 15 * 2 * K * np.dtype("float32").itemsize
     for name in ARRAYS:
-        np.testing.assert_array_equal(getattr(walk, name), getattr(base, name), err_msg=name)
+        assert_same_bits(getattr(walk, name), getattr(base, name), name)
     for name in ("offsets", "t", "label"):
-        np.testing.assert_array_equal(getattr(walk.comp_events, name), getattr(base.comp_events, name))
+        assert_same_bits(getattr(walk.comp_events, name), getattr(base.comp_events, name), name)
     np.testing.assert_array_equal(walk.weighted_field_rows, np.flatnonzero(MASK))
     path = tmp_path / "walk.safetensors"
     walk.save(path)
@@ -118,9 +124,14 @@ def test_native_subset_and_roundtrip(tmp_path):
         assert np.all(np.abs(decoded - expected) <= .5 * arrays["weighted_field_scale"])
         assert arrays["weighted_field_b0u10"].shape == (MASK.sum(), 15, 2, 3)
     np.testing.assert_array_equal(pack.arrays["weighted_field_rows"], np.flatnonzero(MASK))
+    host = pack.meta["compression"]["channels"]["susc_field_basis"]
+    isolated, descriptor = encode_walk_field(restored.window(1), host, window=0)
+    assert descriptor["dither"]["window"] == 1
+    for name, array in isolated.items():
+        np.testing.assert_array_equal(array, pack.arrays[f"s1/{name}"])
     unweighted_pack = make_pack(base, env)
     for name, array in unweighted_pack.arrays.items():
-        np.testing.assert_array_equal(pack.arrays[name], array, err_msg=name)
+        assert_same_bits(pack.arrays[name], array, name)
     with pytest.raises(ValueError, match="sparse weighted_field rows"):
         merge_packs([pack], id="weighted-merge")
 
@@ -135,7 +146,7 @@ def test_indicators_and_ones():
     modes = walk.weighted_field_coeffs
     total = walk.field_coeffs[MASK].swapaxes(-2, -1)
     compact_total = np.stack((-2 * total[..., 1, :], 2 * total[..., 3, :]), axis=-2)
-    np.testing.assert_array_equal(modes[:, :, 3], compact_total)
+    assert_same_bits(modes[:, :, 3], compact_total, "all-ones column")
     check_modes(host_components(modes[:, :, :3].sum(axis=2)), total, "indicator partition")
     oracle = np.einsum("rwscm,s->rwcm", modes[:, :, :3], fractional)
     check_modes(modes[:, :, 4], oracle, "signed fractional column")
@@ -302,3 +313,6 @@ def test_public_walk_uses_stratified_start_labels():
     np.testing.assert_array_equal(cw.weighted_field_rows, np.flatnonzero(cw.start_voxel == 1))
     plain_lumen = next(pool.id for pool in spec.pools if pool.name == "intra_exchanging")
     assert plain_lumen in cw.compartment[cw.weighted_field_rows]
+    total = cw.field_coeffs[cw.weighted_field_rows]
+    compact_total = np.stack((-2 * total[..., 1], 2 * total[..., 3]), axis=-2)
+    assert_same_bits(cw.weighted_field_coeffs[:, :, 0], compact_total, "single all-ones column")
