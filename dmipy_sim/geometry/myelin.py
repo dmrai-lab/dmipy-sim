@@ -1124,6 +1124,20 @@ class PackedMyelinatedCylinders(Geometry):
         dry pool behind an open face fills during the walk."""
         return not any(self.volume_fraction(n) > 0.0 for n in set(self.reachable_pools) - set(self.seeded_pools))
 
+    def check_connected_field_starts(self, encoded):
+        """Require starts in extra water or open plain lumens, with closed outer sheath walls."""
+        n = self.N_actual
+        plain = np.asarray(self.plain_mask[:n], bool)
+        outer = np.asarray(self._kappa_outer_jax)[:n]
+        if np.any(outer[~plain] > 0):
+            raise ValueError("field_weights requires closed outer sheath walls")
+        if encoded is None:
+            raise ValueError("field_weights requires encoded start compartments")
+        connected = np.r_[True, plain & (outer > 0)]
+        ids = np.asarray(encoded)
+        if np.any((ids < 0) | (ids > n)) or not connected[ids].all():
+            raise ValueError("field_weights starts must be in extra water or open plain lumens")
+
     def water_domains(self):
         """The water domains of the seeded walkers, when no sheath is among the :attr:`reachable_pools`.
 

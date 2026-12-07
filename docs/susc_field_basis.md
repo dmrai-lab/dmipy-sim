@@ -339,3 +339,47 @@ the largest fraction of its own floor.
   K-sweep before being trusted.
 - MT with emergent binding evolves a bound pool sequentially; it uses the same read `b(t)`, but its own
   mode requirement has not been measured separately.
+
+## Weighted outside-field channels
+
+For a fixed-step CPU walk of connected packed-cylinder water, pass
+`field_weights` as a signed floating-point matrix. Its rows follow the
+closed-form basis's sheath source order and its columns define the channel
+weights. Use `dmipy_sim.fields.weighted.indicator_weights` to build an indicator
+matrix from source labels. Set `field_source_read="exact"` when the cell would
+otherwise choose the near/far field read. The connected water consists of
+extra water and open plain lumens. The outer walls of the sheaths are closed.
+
+Pass either `field_mask` in the input walker order or
+`field_voxel_thresholds` for stratified starts. Each threshold is an integer
+from 0 through 2⁶⁴. The selector hashes the two little-endian uint32 walker-key
+words with SHA-256, reads the first eight digest bytes as a big-endian integer,
+and selects the row when the integer is below its start voxel's threshold.
+Explicit draws are concatenated by pool name. Each path is walked once.
+
+Pass `field_partition` as the column indices of an indicator or signed
+partition. Each source row must have exactly one unit-magnitude entry in
+those columns. An indicator partition is checked using the sum of its
+accumulated columns. A signed partition uses a transient unsigned
+accumulator. The float check allows 2⁻¹² of the largest magnitude in either
+compact result per walker and window. The absolute bound applies to each
+mode and accommodates cancellation in individual modes.
+
+The walk stores native weighted modes in shape
+`(selected, windows, columns, 2, modes)` with real and imaginary components.
+The two corresponding components of the ordinary field give an all-ones
+column bit for bit. The other host components follow from the linear
+outside-field map. Before encoding, the writer compares all 12 mapped
+components to an independent host-shape accumulation for up to the first
+four selected rows in each window, using the same 2⁻¹² relative-to-peak bound
+per walker, window and weight column.
+
+The pack records the SHA-256 of the two little-endian uint64 matrix dimensions
+followed by C-order little-endian float64 weights. Each window uses the ordinary
+field's integer mode ranges, with steps derived over the selected rows and
+subtractive dither keyed by the original walker index. The decoded rounding
+error is bounded by half a step and has variance step²/12 under the uniform
+dither model. The sparse row-index tensor locates the selected rows within the
+ordinary tensors. At write and decode, the producer's weighted codec can check
+a caller's re-derived matrix digest and verify signed analytic neighbour sums
+at caller-supplied sealed-lumen positions.

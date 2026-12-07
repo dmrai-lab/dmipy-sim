@@ -542,6 +542,10 @@ class Geometry(ABC):
         """Transport pool id of a compartment label, normally its spec pool ID."""
         return self.pool_of(compartment)
 
+    def check_connected_field_starts(self, encoded):
+        """Require starts in the connected water of a geometry supporting weighted outside fields."""
+        raise ValueError("field_weights requires a geometry with connected outside-field water")
+
     def classify_positions_exact(self, pts, chunk=100_000):
         """Exact labels for a batch of host-side points; the default vmaps `classify_position` in chunks of
         ``chunk`` points (a classifier gathers per point, and a 512k-walker start classified at once was 2.8 GB
