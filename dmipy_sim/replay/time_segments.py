@@ -398,6 +398,7 @@ def tier_quantisation_terms(pack, gate_seq, env, *, slice_bytes=None):
     walker range at a time (``slice_bytes``, :func:`~dmipy_sim.replay.compression.slice_walkers`)."""
     from dmipy_analytic.constants import GAMMA
     from . import compression as cx
+    from .weighted_field import ordinary_tensors
     from dmipy_replay.replay.field import susc_path_coeffs
     from dmipy_replay.replay.replay import surface_logweight
     chi = np.asarray(gate_seq.chi_perp if gate_seq.chi_perp is not None else np.ones(gate_seq.n_t), np.float64)
@@ -407,11 +408,12 @@ def tier_quantisation_terms(pack, gate_seq, env, *, slice_bytes=None):
     for win, t0, T_w in pack._windows():
         if t0 >= gate_seq.T:
             break
+        arrays = ordinary_tensors(win.arrays)
         cm = ch.get("boundary_local_time")
-        if cm and "blt_band_scale" in win.arrays:
-            sc = np.asarray(win.arrays["blt_band_scale"], np.float64)
+        if cm and "blt_band_scale" in arrays:
+            sc = np.asarray(arrays["blt_band_scale"], np.float64)
             step2 = (sc.reshape(-1, sc.shape[-1]) ** 2).max(axis=0)
-            live = _walker_max(win.arrays, lambda a: np.abs(_r_compression.bridge_bands(a, cm)).max(axis=0), slice_bytes)[:step2.shape[0]] > 0
+            live = _walker_max(arrays, lambda a: np.abs(_r_compression.bridge_bands(a, cm)).max(axis=0), slice_bytes)[:step2.shape[0]] > 0
             step2 = np.where(live, step2, 0.0)
             K = step2.shape[0]
             a_, m_ = cx.encode_boundary_bands(np.zeros(K, np.float32), np.zeros(K, np.float32), np.eye(K), T=T_w,
@@ -419,11 +421,11 @@ def tier_quantisation_terms(pack, gate_seq, env, *, slice_bytes=None):
             w = np.asarray(surface_logweight(a_, 1.0, m_, chi, float(gate_seq.dt), t0=t0), np.float64)
             v_c += float(np.sum(w ** 2 * step2) / 12.0)
         pm = ch.get("susc_field_basis")
-        if pm and "susc_path_scale" in win.arrays:
-            S = np.asarray(win.arrays["susc_path_scale"], np.float64)
+        if pm and "susc_path_scale" in arrays:
+            S = np.asarray(arrays["susc_path_scale"], np.float64)
             step2 = (S.reshape((-1,) + S.shape[-2:]) ** 2).max(axis=0)          # (stored components, K)
-            full = susc_path_coeffs(_r_compression.walker_rows(win.arrays, 0, 1), pm)[1]
-            amax = _walker_max(win.arrays, lambda a: np.abs(susc_path_coeffs(a, pm)[0]).max(axis=0), slice_bytes)   # (full components, K)
+            full = susc_path_coeffs(_r_compression.walker_rows(arrays, 0, 1), pm)[1]
+            amax = _walker_max(arrays, lambda a: np.abs(susc_path_coeffs(a, pm)[0]).max(axis=0), slice_bytes)   # (full components, K)
             stored = list(pm["channels"])
             live = np.stack([amax[full.index(nm), :step2.shape[1]] > 0 for nm in stored])
             step2 = np.where(live, step2, 0.0)
@@ -688,6 +690,7 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
     from dmipy_analytic.constants import GAMMA
     from ..coefficient_walk import CoefficientWalk
     from .compression import slice_walkers
+    from .weighted_field import ROWS as WEIGHTED_ROWS, ordinary_tensors
     from dmipy_replay.phantom.grid import Grid
     from dmipy_replay import ReplayPack
     parts = _partitions(partitions)
@@ -709,6 +712,8 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
             raise ValueError("pack= names a walk's sibling; a pack source is its own declaration")
         view = decl = source; kind = "pack"
         src = dict(kind="pack", walk=None, pack=dict(id=source.id, digest=source.digest))
+        if WEIGHTED_ROWS in source.arrays:
+            view = ReplayPack(ordinary_tensors(source.arrays), source.meta, source=source.source)
     else:
         raise TypeError(f"segment rows are read from a CoefficientWalk (with its pack) or a ReplayPack; got {type(source).__name__}")
     meta = decl.meta

@@ -337,7 +337,8 @@ def _union_floor(pks, w, env, *, device="auto"):
     :func:`compression.floor_sums` of each walker range at a time from the shards' own tensors (the union is never
     decoded whole), added, and read by :func:`compression.floor_from_sums` -- the pack-level floor
     (:func:`compression.measure_floor_coded`) of the union, exactly, over the battery of ``env``."""
-    pieces = [pk.arrays for pk in pks]
+    from .weighted_field import ordinary_tensors
+    pieces = [ordinary_tensors(pk.arrays) for pk in pks]
     bounds = np.cumsum([0] + [_r_compression.position_shape(p)[0] for p in pieces]); n_w = int(bounds[-1])
     dt, n_t = float(pks[0].dt), int(pks[0].n_t)
     G, meta = _cx.acquisition_battery(n_t, dt, env)
@@ -387,7 +388,9 @@ def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="au
     list of them for a walk held in consecutive pieces (a merge's shards, in walker order); ``chunk`` walkers are
     decoded at a time (default :func:`~dmipy_sim.replay.compression.slice_walkers`). Returns ``(ijk, pools, n, floor,
     err)`` with ``err`` all ``nan``: the codec error is the certifying pack's, or the walk-free certificate's."""
-    pieces = list(positions) if isinstance(positions, (list, tuple)) else [positions]
+    from .weighted_field import ordinary_tensors
+    shards = positions if isinstance(positions, (list, tuple)) else [positions]
+    pieces = [ordinary_tensors(p) for p in shards]
     bounds = np.cumsum([0] + [_r_compression.position_shape(p)[0] for p in pieces]); n_w = int(bounds[-1])
     chunk = _cx.slice_walkers(pieces[0]) if chunk is None else int(chunk)
     G, _ = _cx.acquisition_battery(int(n_t), float(dt), env); n_m = G.shape[0]
@@ -1251,6 +1254,11 @@ def _codec_signature(comp):
     if "channels" in sig:
         sig["channels"] = {c: ({k: v for k, v in m.items() if k not in _MEASURED_CHANNEL_KEYS + _FIELD_READ_CHANNEL_KEYS} if isinstance(m, dict) else m)
                            for c, m in sig["channels"].items()}
+        from .weighted_field import CHANNEL
+        if CHANNEL in sig["channels"]:
+            sig["channels"][CHANNEL] = dict(windows=[
+                {k: v for k, v in win.items() if k not in ("weights", "map_check")}
+                for win in sig["channels"][CHANNEL]["windows"]])
     return sig
 
 
@@ -1436,15 +1444,17 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     memory."""
     with Run("merge_packs", params=dict(id=id, n_packs=len(packs), overlap=overlap, out_path=out_path)) as run:
         from dmipy_replay.phantom.grid import Grid
+        from .weighted_field import ROWS, check_identity, identity, is_weighted_tensor, sparse_tensors
         if overlap not in ("refuse", "recertify"):
             raise ValueError("overlap is 'refuse' (disjoint voxel blocks) or 'recertify' (shards may share voxels; the floors are re-read)")
         pks = [pk if isinstance(pk, ReplayPack) else read_rpk(pk) for pk in packs]
-        if any("weighted_field_rows" in pk.arrays for pk in pks):
-            raise ValueError("merge_packs does not support sparse weighted_field rows")
         for pk in pks:
             pk.susceptibility_field                                      # every shard holds the equivalence
         if not pks:
             raise ValueError("merge_packs takes at least one shard")
+        weighted = identity(pks[0].meta)
+        for i, pk in enumerate(pks[1:], 1):
+            check_identity(weighted, identity(pk.meta), where=f"shard {i}")
         def same(key, get):
             """The shards' value of ``key``, which must agree; floats agree to rounding (two shards of one spec
             computed the substrate frame on different machines and differ by an ulp), everything else exactly."""
@@ -1462,6 +1472,16 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         n = [int(pk.meta["walk_params"]["n_walkers"]) for pk in pks]
         reads = [field_read_record(pk.meta) for pk in pks]
         arrays = {}
+        sparse = [sparse_tensors(pk.arrays, pk.meta, m) for pk, m in zip(pks, n)]
+        if weighted is not None:
+            offsets = np.cumsum([0, *n[:-1]])
+            for name in sparse[0]:
+                parts = [piece[name] for piece in sparse]
+                shapes = {(np.shape(p)[1:], p.dtype) for p in parts}
+                if len(shapes) != 1:
+                    raise ValueError(f"the shards differ in sparse tensor {name!r} shape or dtype")
+                arrays[name] = ([np.asarray(p, np.int64) + off for p, off in zip(parts, offsets)]
+                                if name == ROWS else parts)
         scale_keys = [k for k in pks[0].arrays if k.endswith("_band_scale") or k.split("/")[-1] == "susc_path_scale"]   # every window's
         # a scale table with a block axis: the band scales carry one from the start ((n_blocks, ...)); the path channel's
         # (n_ch, K) gains one here
@@ -1476,7 +1496,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             for k in scale_keys:
                 arrays[k] = np.concatenate([table(pk, k) for pk in pks])
         for k in pks[0].arrays:
-            if k in ("voxel_certificate", "band_block") or (k == "voxel_ijk" and pv0 is not None) or k in scale_keys:
+            if (k in ("voxel_certificate", "band_block") or (k == "voxel_ijk" and pv0 is not None)
+                    or k in scale_keys or is_weighted_tensor(k)):
                 continue                                                      # (without a certificate ``voxel_ijk`` is the walkers' own)
             if k.startswith("susc_grid_"):                                    # the substrate's field grid: one table, every shard's
                 for pk in pks[1:]:
@@ -1618,7 +1639,8 @@ _SHARED_KEYS = ("spin_weights", "comp_static", "band_block", "voxel_ijk", "voxel
 
 def _is_shared_key(k):
     """Whether a tensor is the walk's rather than a window's: per-walker constants and substrate tables."""
-    return k in _SHARED_KEYS or k.startswith("susc_grid_")
+    from .weighted_field import SHARED
+    return k in _SHARED_KEYS or k in SHARED or k.startswith("susc_grid_")
 
 
 def _same_keys(records, keys, where):
@@ -1978,8 +2000,11 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
     once, refused when two windows disagree in one; the channel numbers a codec measures the worst over the windows;
     the window table ``{n, T, walks}`` and the block record over the whole walk; ``fidelity`` the whole's certificate
     and the precision tiers read from it. The metadata is window 0's otherwise."""
+    from .weighted_field import CHANNEL, check_identity, descriptors, identity
     arrays = dict(packs[0].arrays)
+    weighted = identity(packs[0].meta)
     for i, pk in enumerate(packs[1:], start=1):
+        check_identity(weighted, identity(pk.meta), where=f"window {i}")
         for k, v in pk.arrays.items():
             if _is_shared_key(k):
                 if not np.array_equal(np.asarray(v), np.asarray(arrays[k])):
@@ -1991,6 +2016,8 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
     T_win = float(packs[0].meta["walk_params"]["windows"]["T"])
     cm = meta["compression"]
     chans = cm.get("channels") or {}
+    if weighted is not None:
+        chans[CHANNEL] = dict(windows=[descriptors(pk.meta)[0] for pk in packs])
     for c, mm in chans.items():                                   # the measured numbers: the worst over the windows
         if isinstance(mm, dict):
             for k in _MEASURED_CHANNEL_KEYS:
@@ -2593,18 +2620,16 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                                         walkers_shuffled=True)
             pack = ReplayPack(arrays, meta, source=out_path)
         if cw.weighted_field_coeffs is not None:
-            from .weighted_field import CHANNEL, check_weight_rule, encode_walk_field
+            from .weighted_field import CHANNEL, INDICES, KEYS, ROWS, SEEDS, check_weight_rule, encode_walk_field, walk_seeds
 
-            if codec is not None:
-                raise ValueError("weighted_field does not support a secondary range codec")
             if expected_field_weights is not None:
                 check_weight_rule({"weights": cw.work[CHANNEL]}, expected_field_weights,
                                   field=cw.field_basis, sealed_lumens=sealed_lumen_field)
             elif sealed_lumen_field is not None:
                 raise ValueError("sealed_lumen_field requires expected_field_weights")
             arrays = dict(pack.arrays)
-            arrays[f"{CHANNEL}_rows"] = cw.weighted_field_rows
-            arrays[f"{CHANNEL}_indices"] = cw.weighted_field_indices
+            arrays.update({ROWS: cw.weighted_field_rows, INDICES: cw.weighted_field_indices,
+                           KEYS: cw.weighted_field_keys, SEEDS: walk_seeds(cw)})
             meta = dict(pack.meta)
             channels = dict(meta["compression"]["channels"])
             host = channels["susc_field_basis"]
@@ -3036,8 +3061,7 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         band_projection,
         surface_logweight_bridge,
     )
-    if "weighted_field_rows" in pack.arrays:
-        raise ValueError("window_of_pack does not support sparse weighted_field rows")
+    from .weighted_field import CHANNEL, reproject
     if pack.n_windows != 1:
         raise ValueError("window_of_pack reads a one-window pack (pack.window(i) for a window of a table)")
     T, h = float(pack.T_window), float(pack.dt)
@@ -3134,6 +3158,9 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         pm_new["band"] = dict(rule="reprojected", parent_K=int(pm["K"]), K=Kf_new)
         pm_new["read"] = pm.get("read")
         arrays.update(a_); chan_meta["susc_field_basis"] = pm_new
+        if CHANNEL in ch:
+            weighted, chan_meta[CHANNEL] = reproject(pack, pm_new, Mf, window=int(round(t0 / T_new)))
+            arrays.update(weighted)
         chan_meta["susceptibility_grid"] = dict(ch.get("susceptibility_grid") or {})
         channels["susceptibility"] = True
         gm = chan_meta["susceptibility_grid"]

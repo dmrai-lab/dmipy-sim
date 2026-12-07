@@ -2299,6 +2299,7 @@ def _walk_geometry(
             geometry.check_connected_field_starts(comp0_all)
             if field_mask is None:
                 start_voxel = np.array(start_voxel, copy=True)
+                field_voxel_thresholds = tuple(field_voxel_thresholds)
                 selected = voxel_mask(walker_keys_all, start_voxel, field_voxel_thresholds)
             else:
                 selected = np.asarray(field_mask)
@@ -3142,10 +3143,13 @@ def _walk_geometry(
             coeffs = weighted_array(weighted_rows, len(selected_rows), 2)
             weighted_record = dict(weighted_field_coeffs=coeffs, weighted_field_rows=selected_rows,
                                    weighted_field_indices=selected_rows + int(first_walker),
+                                   weighted_field_keys=np.asarray(walker_keys_all, np.uint32)[selected_rows],
                                    weighted_field_sample=coeffs[:len(sample_rows)].copy(),
                                    weighted_field_reference=weighted_array(reference_rows, len(sample_rows), 12))
+            selector = (dict(kind="mask") if field_mask is not None else
+                        dict(kind="voxel_thresholds", hash="sha256", thresholds=[int(t) for t in field_voxel_thresholds]))
             work["weighted_field"] = dict(sha256=weight_digest(matrix), shape=list(matrix.shape),
-                                          partition=None if partition is None else partition.tolist())
+                                          partition=None if partition is None else partition.tolist(), selector=selector)
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),

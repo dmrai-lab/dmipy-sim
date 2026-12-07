@@ -26,6 +26,7 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     over them (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
     import copy
     from .bank import combine_window_fidelity
+    from .weighted_field import CHANNEL, descriptors
     seg = pack.windows; n = int(seg["n"]); n_keep = int(n_keep)
     if n_keep < 1 or n_keep > n:
         raise ValueError(f"keep between 1 and {n} windows; got {n_keep}")
@@ -34,6 +35,8 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     keep = {k: v for k, v in pack.arrays.items()
             if "/" not in k or int(k[1:k.index("/")]) < n_keep}
     meta = copy.deepcopy(pack.meta)
+    if descriptors(meta):
+        meta["compression"]["channels"][CHANNEL]["windows"] = descriptors(meta)[:n_keep]
     wp = meta["walk_params"]; T_seg = float(seg["T"])
     walks = [dict(w, last=min(int(w["last"]), n_keep - 1)) for w in seg.get("walks") or [] if int(w["first"]) < n_keep]
     wp.update(T_max=n_keep * T_seg, windows=dict(n=n_keep, T=T_seg, walks=walks))

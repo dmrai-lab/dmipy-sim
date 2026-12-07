@@ -19,23 +19,23 @@ ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment
           "qv_field", "qv_field_increments", "qv_positions", "qv_boundary", "raw_positions", "raw_field")
 
 
-def cell():
+def cell(*, static=False):
     from dmipy_sim import Compartments, Pool
     from dmipy_sim.geometry import PackedMyelinatedCylinders
 
     return PackedMyelinatedCylinders(OUTER * RATIO, RATIO, CENTRES, L, N_max=4, kappa_inner=0.,
-                                     kappa_outer=np.array([0., 4e-5, 0., 0.]),
+                                     kappa_outer=np.zeros(4) if static else np.array([0., 4e-5, 0., 0.]),
                                      compartments=Compartments(intra=Pool(D=D), myelin=Pool(D=0.), extra=Pool(D=D)),
-                                     split_lumens=True, seed_pools=("extra", "intra_exchanging"))
+                                     split_lumens=True, seed_pools=("extra",) if static else ("extra", "intra_exchanging"))
 
 
-def run_walk(**kwargs):
+def run_walk(*, geometry=None, **kwargs):
     from dmipy_sim.engine.core import _walk_geometry
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
     from dmipy_sim.replay.compression import certificate_settings
     from tests._envelope import walk_envelope
 
-    geometry = cell()
+    geometry = cell() if geometry is None else geometry
     env = walk_envelope(of=geometry.spec)
     settings = dict(field_basis=HollowCylinderField.of(geometry, read="exact"), K_c3=K,
                     field_read_interval=H, K=K_POSITION, envelope=certificate_settings(env), f_band=float(env.band_hz),
@@ -92,7 +92,7 @@ def test_native_subset_and_roundtrip(tmp_path):
     from dmipy_replay import read_rpk
     from dmipy_sim.coefficient_walk import CoefficientWalk
     from dmipy_sim.replay.bank import merge_packs
-    from dmipy_sim.replay.weighted_field import decode_weighted_field, encode_walk_field
+    from dmipy_sim.replay.weighted_field import SEEDS, decode_weighted_field, encode_walk_field
 
     base, _ = ordinary()
     walk, env, W = weighted()
@@ -117,7 +117,7 @@ def test_native_subset_and_roundtrip(tmp_path):
         prefix = "" if i == 0 else f"s{i}/"
         arrays = {name[len(prefix):]: data for name, data in pack.arrays.items()
                   if name.startswith(prefix + "weighted_field")}
-        decoded = decode_weighted_field(arrays, meta, walker_index=pack.arrays["weighted_field_indices"],
+        decoded = decode_weighted_field(dict(arrays, **{SEEDS: pack.arrays[SEEDS]}), meta, walker_index=pack.arrays["weighted_field_indices"],
                                         expected_weights=W)
         expected = walk.weighted_field_coeffs[:, i]
         assert decoded.shape == expected.shape
@@ -132,8 +132,10 @@ def test_native_subset_and_roundtrip(tmp_path):
     unweighted_pack = make_pack(base, env)
     for name, array in unweighted_pack.arrays.items():
         assert_same_bits(pack.arrays[name], array, name)
-    with pytest.raises(ValueError, match="sparse weighted_field rows"):
-        merge_packs([pack], id="weighted-merge")
+    merged = merge_packs([pack], id="weighted-merge")
+    for name in pack.arrays:
+        if name.split("/")[-1].startswith("weighted_field_"):
+            assert_same_bits(merged.arrays[name], pack.arrays[name], name)
 
 
 def test_indicators_and_ones():
@@ -222,7 +224,7 @@ def test_dither_removes_coherent_rounding(monkeypatch):
                                                    sample=sample, reference=reference)
         meta["weights"] = {"sha256": weight_digest(W)}
         decoded = codec.decode_weighted_field(arrays, meta, walker_index=keys, expected_weights=W)
-        return abs(((decoded[1:] - x[1:]) / arrays["weighted_field_scale"]).mean())
+        return abs(((decoded[1:] - x[1:]) / arrays["weighted_field_scale"][1:]).mean())
 
     limit = 5 / np.sqrt(12 * (n - 1))
     assert bias() < limit
