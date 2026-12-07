@@ -7,7 +7,7 @@ from functools import lru_cache
 import numpy as np
 import pytest
 
-from tests.replay.test_weighted_field import H, N, assert_same_bits, caller_weights, cell, make_pack, run_walk
+from tests.replay.test_weighted_field import H, K, N, TEST_HOST, assert_same_bits, caller_weights, cell, make_pack, run_walk
 
 
 @lru_cache(maxsize=1)
@@ -20,6 +20,19 @@ def assembly_walks():
     sparse, _ = run_walk(**settings, field_voxel_thresholds=[2**63])
     dense, _ = run_walk(**settings, field_voxel_thresholds=[2**64])
     return ordinary, sparse, dense, env, weights
+
+
+@lru_cache(maxsize=1)
+def assembly_plan():
+    from dmipy_sim.replay.bank import mode_window_matrix
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    dense = assembly_walks()[2]
+    original = dense.weighted_field_coeffs[:, 0]
+    projected = [np.einsum("jk,wcrk->wcrj", mode_window_matrix(8 * H, K, i * 4 * H, 4 * H, K), original)
+                 for i in range(2)]
+    maxima = np.max(np.abs([original, *projected]), axis=0)
+    return plan_weighted_field(maxima, TEST_HOST, seed=dense.seed, a_max_source="pilot_max_abs_in_planned_windows")
 
 
 def assembly_shards(which, **kw):
@@ -37,6 +50,8 @@ def assembly_shards(which, **kw):
     grid = Grid(shape=(2, 1, 1), voxel_size_m=(width_x * um, (ymax - ymin) * um, (zmax - zmin) * um),
                 origin_m=((centre_x - width_x / 2) * um, (ymin + ymax) / 2 * um, (zmin + zmax) / 2 * um))
     halves = (np.arange(N // 2), np.arange(N // 2, N))
+    if which != "ordinary":
+        kw["weighted_field_plan"] = assembly_plan()
     shards = [make_pack(replace(walk.take(rows), first_walker=int(rows[0])), env,
                         fidelity="derived", voxel_grid=grid, **kw) for rows in halves]
     return grid, shards
@@ -137,13 +152,14 @@ def test_sparse_layout_rebases_rows_after_an_empty_block(tmp_path):
     second = np.flatnonzero(ijk[:, 0] == 1)
     assert len(first)
     con = Consolidator(tmp_path, grid=grid)
-    pack = make_pack(walk.take(first), env, fidelity="derived", voxel_grid=grid)
+    pack = make_pack(walk.take(first), env, fidelity="derived", voxel_grid=grid, weighted_field_plan=assembly_plan())
     prepared = prepare_block("empty", pack, grid).save(str(tmp_path / "empty.prepared"))
     con.append(prepared)
     con.checkpoint()
     con = Consolidator(tmp_path, grid=grid)
     con.resume()
-    con.add("next", make_pack(walk.take(second), env, fidelity="derived", voxel_grid=grid))
+    con.add("next", make_pack(walk.take(second), env, fidelity="derived", voxel_grid=grid,
+                              weighted_field_plan=assembly_plan()))
     manifest, index = con.finish("sparse")
     selected = np.flatnonzero(np.isin(second, walk.weighted_field_rows))
     assert len(selected)
@@ -175,13 +191,36 @@ def test_sparse_assembly_refuses_mismatched_metadata(tmp_path, field):
     assert con.n_rows == first.n_walkers
 
 
+def test_sparse_assembly_refuses_one_ulp_step_mismatch(tmp_path):
+    from hashlib import sha256
+
+    from dmipy_sim.replay.bank import merge_packs
+    from dmipy_sim.replay.consolidate import Consolidator
+    from dmipy_sim.replay.weighted_field import descriptor
+
+    grid, (first, second) = assembly_shards("sparse")
+    meta = deepcopy(second.meta)
+    channel = descriptor(meta)
+    steps = np.asarray(channel["steps"], dtype="<f8")
+    steps[0, 0, 0] = np.nextafter(steps[0, 0, 0], np.inf)
+    channel.update(steps=steps.tolist(), steps_sha256=sha256(steps.tobytes()).hexdigest())
+    second = type(second)(second.arrays, meta)
+    with pytest.raises(ValueError, match=r"weighted_field\.steps_sha256"):
+        merge_packs([first, second], id="mismatch", overlap="recertify", device="numpy")
+    con = Consolidator(tmp_path, grid=grid)
+    con.add("first", first)
+    with pytest.raises(ValueError, match=r"weighted_field\.steps_sha256"):
+        con.add("second", second)
+    assert con.n_rows == first.n_walkers
+
+
 def test_sparse_secondary_encoding_and_rewindow(tmp_path):
     from dmipy_replay import read_rpk
     from dmipy_replay.replay.codec import CODEC
     from dmipy_replay.replay.container import read_safetensors
-    from dmipy_sim.replay.bank import merge_packs, mode_window_matrix
+    from dmipy_sim.replay.bank import merge_packs, mode_window_matrix, window_of_pack
     from dmipy_sim.replay.reencode import rewindow_pack
-    from dmipy_sim.replay.weighted_field import INDICES, SHARED, decode_weighted_field, descriptors, is_weighted_tensor
+    from dmipy_sim.replay.weighted_field import INDICES, SHARED, decode_weighted_field, descriptor, is_weighted_tensor
 
     _, fixed = assembly_shards("sparse")
     _, sparse, _, env, W = assembly_walks()
@@ -189,7 +228,7 @@ def test_sparse_secondary_encoding_and_rewindow(tmp_path):
         path = tmp_path / f"secondary-{i}.rpk"
         start = i * (N // 2)
         make_pack(replace(sparse.take(np.arange(start, start + N // 2)), first_walker=start), env,
-                  codec=CODEC, chunk_walkers=8, fidelity="derived", out_path=str(path))
+                  codec=CODEC, chunk_walkers=8, fidelity="derived", out_path=str(path), weighted_field_plan=assembly_plan())
         stored, _ = read_safetensors(path)
         assert "pos_x_b0z12_chunks" in stored
         restored = read_rpk(path)
@@ -198,20 +237,27 @@ def test_sparse_secondary_encoding_and_rewindow(tmp_path):
                 assert_same_bits(restored.arrays[name], plain.arrays[name], name)
 
     merged = merge_packs(fixed, id="sparse", overlap="recertify", device="numpy")
-    parent = descriptors(merged.meta)[0]
+    plan = descriptor(merged.meta)
+    parent = plan["windows"][0]
     indices = merged.arrays[INDICES]
-    original = decode_weighted_field(merged.arrays, parent, walker_index=indices, expected_weights=W)
+    original = decode_weighted_field(merged.arrays, plan, walker_index=indices, expected_weights=W)
+    with pytest.raises(ValueError, match=r"weighted_field_plan.*new plan"):
+        window_of_pack(merged, 0, 4 * H, path_K=K - 1)
     out_path = tmp_path / "rewindowed.rpk"
     rewindow_pack(merged, 4 * H, out_path=out_path)
     rewindowed = read_rpk(out_path)
     for name in SHARED:
         assert_same_bits(rewindowed.arrays[name], merged.arrays[name], name)
-    for i, descriptor in enumerate(descriptors(rewindowed.meta)):
-        assert descriptor["weights"] == parent["weights"]
-        assert descriptor["dither"]["window"] == i
-        assert descriptor["dither"]["generation"] == parent["dither"]["generation"] + 1
+    child = descriptor(rewindowed.meta)
+    assert child["steps_sha256"] == plan["steps_sha256"]
+    assert child["steps"] == plan["steps"]
+    assert child["bits"] == plan["bits"]
+    for i, window in enumerate(child["windows"]):
+        assert window["weights"] == parent["weights"]
+        assert window["dither"]["window"] == i
+        assert window["dither"]["generation"] == parent["dither"]["generation"] + 1
         arrays = rewindowed.window(i).arrays
-        actual = decode_weighted_field(arrays, descriptor, walker_index=indices, expected_weights=W)
-        projection = mode_window_matrix(parent["T"], parent["K"], i * 4 * H, 4 * H, descriptor["K"])
+        actual = decode_weighted_field(arrays, child, walker_index=indices, expected_weights=W, window=i)
+        projection = mode_window_matrix(parent["T"], parent["K"], i * 4 * H, 4 * H, window["K"])
         expected = np.einsum("jk,wcrk->wcrj", projection, original)
-        assert np.all(np.abs(actual - expected) <= .5 * arrays["weighted_field_scale"])
+        assert np.all(np.abs(actual - expected) <= .5 * np.asarray(child["steps"]))

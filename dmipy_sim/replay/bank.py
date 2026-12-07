@@ -20,6 +20,7 @@ assembled here yet.
 """
 from __future__ import annotations
 import dmipy_replay.replay.compression as _r_compression
+from copy import deepcopy
 import functools
 import json
 import re
@@ -1074,7 +1075,7 @@ def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
         scale = np.ones(amax.shape, np.float64); arrays, cont = {}, []
         for i, (k0, k1, b) in enumerate(ranges):
             lim = 2 ** (b - 1) - 1
-            sc = amax[:, k0:k1] / lim; sc[sc == 0] = _ZERO_STEP
+            sc = _cx.field_step(amax[:, k0:k1], b)
             scale[:, k0:k1] = sc
             q = np.clip(np.rint(coeffs[:, :, k0:k1] / sc[None]), -lim, lim)           # (n_w, n_ch, m)
             t = _cx._store_range(np.swapaxes(q, 1, 2), b)                              # (n_w, m | bytes, n_ch)
@@ -1086,14 +1087,12 @@ def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
     itype = np.int8 if bits == 8 else np.int16
     lim = 2 ** (bits - 1) - 1
     if _cx.resolve_device(device) == "numpy":
-        scale = np.abs(coeffs).max(axis=0) / lim                     # (n_ch, K), per channel AND band
-        scale[scale == 0] = _ZERO_STEP
+        scale = _cx.field_step(np.abs(coeffs).max(axis=0), bits)     # (n_ch, K), per channel AND band
         q = np.clip(np.rint(coeffs / scale), -lim, lim).astype(itype)
     else:
         import jax.numpy as jnp
         c = jnp.asarray(coeffs, jnp.float32)
-        scale = np.asarray(jnp.max(jnp.abs(c), axis=0)) / lim
-        scale[scale == 0] = _ZERO_STEP
+        scale = _cx.field_step(jnp.max(jnp.abs(c), axis=0), bits)
         q = np.asarray(jnp.clip(jnp.round(c / jnp.asarray(scale, jnp.float32)[None]), -lim, lim)).astype(itype)
     meta["bits"] = int(bits); meta["dtype"] = np.dtype(itype).name
     return {"susc_path_dct": q, "susc_path_scale": np.asarray(scale, np.float32)}, meta
@@ -2017,7 +2016,7 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
     cm = meta["compression"]
     chans = cm.get("channels") or {}
     if weighted is not None:
-        chans[CHANNEL] = dict(windows=[descriptors(pk.meta)[0] for pk in packs])
+        chans[CHANNEL]["windows"] = [descriptors(pk.meta)[0] for pk in packs]
     for c, mm in chans.items():                                   # the measured numbers: the worst over the windows
         if isinstance(mm, dict):
             for k in _MEASURED_CHANNEL_KEYS:
@@ -2471,15 +2470,18 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                       susc_path_K=None, field_container="derived", voxel_grid=None, position_container="derived", blt_container="derived",
                       diffusivity=None, substrate_frame=None, out_path=None, verbose=False, fidelity=None, device="auto",
                       window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None,
-                      expected_field_weights=None, sealed_lumen_field=None):
+                      expected_field_weights=None, sealed_lumen_field=None, weighted_field_plan=None):
     """Assemble a self-certifying replay pack from a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`: the bands
     stored as the walk accumulated them, at its ``K`` or a stated smaller band, window by window (RPK.md 4.3), in
     the builder's containers; the contact (C2) in the same form; the occupancy (C1) as the static label or the
     events of a walk whose walkers change pool (RPK.md 9.5.7), the MT bound column likewise; the field (C3) as the
     modes the walk read along the path (``susc_path_K`` a smaller band of the walk's ``K_c3``). There is no other input: a pack is never built from samples.
 
-    For a native weighted field, ``expected_field_weights`` can verify the caller's re-derived matrix against the
-    walk's digest. ``sealed_lumen_field`` checks supplied analytic neighbour fields against that matrix. It takes
+    A native weighted field requires ``weighted_field_plan``, derived from a pilot with
+    :func:`~dmipy_sim.replay.weighted_field.plan_weighted_field` and shared by every shard and window.
+    Pass the host container used by that plan as ``field_container``.
+    ``expected_field_weights`` can verify the caller's re-derived matrix against the walk's digest.
+    ``sealed_lumen_field`` checks supplied analytic neighbour fields against that matrix. It takes
     positions (m), owning source indices and compact field values, and requires the expected matrix.
 
     ``license`` is the SOURCE substrate's licence, which a pack never relicenses (RPK.md 10); ``pack_license`` is
@@ -2555,6 +2557,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                         f"simulate_trajectories_adaptive, simulate_mt_trajectories); got {type(walk).__name__}. A pack is "
                         "the bands a walk accumulated; it is never built from samples on a grid")
     cw = walk
+    if (cw.weighted_field_coeffs is None) != (weighted_field_plan is None):
+        raise ValueError("weighted_field_plan is required exactly when the walk carries native weighted channels")
     envelope = cw.envelope if envelope is None else envelope
     if envelope is None:
         raise ValueError("state the envelope this pack is certified for: build_replay_pack(..., envelope=...) with "
@@ -2635,11 +2639,13 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             host = channels["susc_field_basis"]
             windows = []
             for i in range(n):
-                tensors, descriptor = encode_walk_field(cw, host, window=i)
+                tensors, descriptor = encode_walk_field(cw, host, weighted_field_plan, window=i)
                 prefix = "" if i == 0 else f"s{i}/"
                 arrays.update({prefix + key: value for key, value in tensors.items()})
                 windows.append(descriptor)
-            channels[CHANNEL] = dict(windows=windows)
+            channel = deepcopy(weighted_field_plan)
+            channel["steps"] = np.asarray(channel["steps"], dtype=np.float64).tolist()
+            channels[CHANNEL] = dict(channel, windows=windows)
             meta["compression"] = dict(meta["compression"], channels=channels)
             pack = ReplayPack(arrays, meta, source=out_path)
         elif expected_field_weights is not None or sealed_lumen_field is not None:
@@ -3143,7 +3149,12 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     pm = ch.get("susc_field_basis")
     if pm is not None:
         Cf, names = susc_path_coeffs(pack.arrays, pm)                                     # (n_w, n_ch_full, K_f)
-        Kf_new = int(path_K) if path_K is not None else max(2, int(np.ceil(int(pm["K"]) * T_new / T)))
+        if CHANNEL in ch:
+            Kf_new = int(pm["K"])
+            if path_K is not None and int(path_K) != Kf_new:
+                raise ValueError("weighted_field_plan: changing the field band requires a new plan")
+        else:
+            Kf_new = int(path_K) if path_K is not None else max(2, int(np.ceil(int(pm["K"]) * T_new / T)))
         Kf_new = min(Kf_new, int(pm["K"]))
         Mf = mode_window_matrix(T, int(pm["K"]), t0, T_new, Kf_new)
         Cfn = np.einsum("jk,wck->wcj", Mf, Cf)

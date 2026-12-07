@@ -36,7 +36,8 @@ fixed padding and completed at close) and the small tables as one file each.
 
 The optional ``sparse_columns`` table uses the same part format with offsets on the selected row axis.
 ``weighted_field_rows`` maps that axis to the ordinary layout rows. The original seed, walker index and
-key, the scales and the encoded modes follow the selected row order in every window.
+key follow the selected row order. Every window stores the selected rows' codes using the shared step table in the
+weighted channel descriptor.
 """
 from __future__ import annotations
 import argparse
@@ -414,9 +415,9 @@ def shard_identity(pk, grid=None):
                  substrate=_spec_identity(meta.get("substrate")), replay_envelope=_envelope_identity(meta.get("replay_envelope")),
                  grid=(meta["fidelity"].get("per_voxel") or {}).get("grid") or (None if grid is None else grid.to_meta()),
                  names=sorted(k for k in pk.arrays if k not in ("band_block", "voxel_ijk", "voxel_certificate")))
-    weights = identity(meta)
-    if weights is not None:
-        ident["weighted_field"] = weights
+    weighted = identity(meta)
+    if weighted is not None:
+        ident["weighted_field"] = weighted
     return ident
 
 
