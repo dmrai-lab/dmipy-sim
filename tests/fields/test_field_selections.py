@@ -168,16 +168,15 @@ def test_digest_matches_documented_byte_form():
     assert selections_digest(selection) == hashlib.sha256(prefix + half + full).hexdigest()
 
 
-def test_multigroup_pack_encoding_is_refused(walks):
-    from dmipy_sim.replay.weighted_field import encode_walk_field
-    from tests.replay.test_weighted_field import make_pack
+def test_multigroup_pack_binds_column_layout(walks):
+    from dmipy_sim.replay.weighted_field import descriptor, group_columns
+    from tests.replay.test_weighted_field import field_plan, make_pack
 
-    multi, *_, env = walks
-    message = "multiple selection groups require grouped field storage"
-    with pytest.raises(ValueError, match=message):
-        encode_walk_field(multi, None, None, window=0)
-    with pytest.raises(ValueError, match=message):
-        make_pack(multi, env)
+    multi, dense, *_, env = walks
+    pack = make_pack(multi, env, weighted_field_plan=field_plan(dense))
+    channel = descriptor(pack.meta)
+    check_selections(channel, multi.weighted_groups)
+    assert group_columns(pack.meta) == {0: (0, True), 1: (1, False), 2: (1, False), 3: (1, False)}
 
 
 def test_single_selection_keeps_fixed_step_codes(walks):

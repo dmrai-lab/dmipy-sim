@@ -32,7 +32,7 @@ def cell(*, static=False):
                                      split_lumens=True, seed_pools=("extra",) if static else ("extra", "intra_exchanging"))
 
 
-def run_walk(*, geometry=None, **kwargs):
+def run_walk(*, geometry=None, n=N, **kwargs):
     from dmipy_sim.engine.core import _walk_geometry
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
     from dmipy_sim.replay.compression import certificate_settings
@@ -44,7 +44,7 @@ def run_walk(*, geometry=None, **kwargs):
                     field_read_interval=H, K=K_POSITION, envelope=certificate_settings(env), f_band=float(env.band_hz),
                     window_T=4 * H, seed=3, require_gpu=False, block_order=0, events_capacity=24,
                     raw_subset=N)
-    return _walk_geometry(N, D, geometry, 8 * H, H, **(settings | kwargs)), env
+    return _walk_geometry(n, D, geometry, 8 * H, H, **(settings | kwargs)), env
 
 
 TEST_HOST = dict(K=K, container=[dict(modes=[0, 2], bits=10), dict(modes=[2, K], bits=16)])
@@ -527,3 +527,93 @@ def test_public_walk_uses_stratified_start_labels():
     total = cw.field_coeffs[cw.weighted_field_rows]
     compact_total = np.stack((-2 * total[..., 1], 2 * total[..., 3]), axis=-2)
     assert_same_bits(cw.weighted_field_coeffs[:, :, 0], compact_total, "single all-ones column")
+
+
+@lru_cache(maxsize=2)
+def grouped_fixture(window_T=4 * H):
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from dmipy_sim.replay.bank import mode_window_matrix
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    geometry = cell(static=True)
+    radii = HollowCylinderField.of(geometry, read="exact").outer_radii
+    scaled = 2 * (radii - radii.min()) / (radii.max() - radii.min()) - 1
+    matrix = np.zeros((len(radii), 11))
+    moments = [4, 5, 6]
+    buckets = [10, 0, 9, 1, 8, 2, 7, 3]
+    matrix[:, moments] = np.polynomial.legendre.legvander(scaled, 3)[:, 1:]
+    settings = dict(geometry=geometry, raw_subset=0, window_T=window_T, walker_batch_size=19,
+                    first_walker=17, field_weights=matrix, start_voxel=np.zeros(N, np.int32),
+                    field_sketch=dict(rule="salted-hash/1", G=len(buckets), columns=buckets),
+                    field_selections=[dict(columns=[moments[0]], selector="all"),
+                                      dict(columns=[*buckets, *moments[1:]], selector={"g-subset/1": [2**63]})])
+    walk, env = run_walk(**settings)
+    maxima = np.empty((1, matrix.shape[1], 2, K))
+    for group in walk.weighted_groups:
+        coeffs = group["coeffs"]
+        if window_T == 8 * H:
+            # The fixed plan serves the parent and both planned half-duration projections.
+            projections = [mode_window_matrix(8 * H, K, i * 4 * H, 4 * H, K) for i in range(2)]
+            coeffs = np.concatenate((coeffs, *(np.einsum("jk,wcrk->wcrj", m, coeffs[:, 0])[:, None]
+                                               for m in projections)), axis=1)
+        maxima[:, group["columns"]] = np.abs(coeffs).max(axis=(0, 1))
+    plan = plan_weighted_field(maxima, TEST_HOST, seed=walk.seed, headroom=2)
+    return walk, env, matrix, plan, settings
+
+
+def test_grouped_roundtrip_and_dense_bytes(tmp_path, record_property):
+    from dmipy_replay import read_rpk
+    from dmipy_sim.coefficient_walk import CoefficientWalk
+    from dmipy_sim.replay.weighted_field import decode_weighted_field, descriptor, group_columns, is_weighted_tensor
+
+    walk, env, matrix, plan, settings = grouped_fixture()
+    walk_path = tmp_path / "walk.safetensors"
+    walk.save(walk_path)
+    path = tmp_path / "grouped.rpk"
+    make_pack(CoefficientWalk.load(walk_path), env, weighted_field_plan=plan, out_path=str(path))
+    pack = read_rpk(path)
+    channel = descriptor(pack.meta)
+    assert channel["steps_sha256"] == plan["steps_sha256"]
+    assert channel["weights"]["sketch"] == walk.work["weighted_field"]["sketch"]
+    assert channel["weights"]["sha256"] == walk.work["weighted_field"]["sha256"]
+    assert group_columns(pack.meta) == {c: (int(c != 4), c == 4) for c in range(11)}
+    assert len(walk.weighted_groups[1]["rows"]) == 17
+    assert {name for name in pack.arrays if is_weighted_tensor(name)} == {
+        "weighted_field_g0_codes", "s1/weighted_field_g0_codes",
+        "weighted_field_g1_codes", "s1/weighted_field_g1_codes", "weighted_field_g1_rows",
+        "weighted_field_g1_indices", "weighted_field_g1_keys", "weighted_field_g1_seeds",
+    }
+    for window in range(walk.n_windows):
+        arrays = pack.window(window).arrays
+        for group, original in enumerate(walk.weighted_groups):
+            decoded = decode_weighted_field(pack.arrays, channel, expected_weights=matrix, group=group, window=window,
+                                            expected_selections=settings["field_selections"])
+            np.testing.assert_array_equal(decoded, decode_weighted_field(
+                arrays, channel, expected_weights=matrix, group=group, window=window))
+            difference = np.abs(decoded - original["coeffs"][:, window])
+            steps = plan["steps"][original["columns"]]
+            assert np.all(difference <= 0.5 * steps)
+            record_property(f"group_{group}_window_{window}", dict(
+                rows=len(decoded), max_error=float(difference.max()), max_steps=float((difference / steps).max())))
+        dense = arrays["weighted_field_g0_codes"]
+        assert dense.dtype == np.uint8 and dense.shape == (pack.n_walkers, 13)
+        assert dense.nbytes == pack.n_walkers * 13
+    channel["selections_digest"] = "0" * 64
+    with pytest.raises(ValueError, match="selections_digest"):
+        decode_weighted_field(pack.arrays, channel, expected_weights=matrix)
+
+
+def test_grouped_map_check_on_each_group():
+    from dataclasses import replace
+    from dmipy_sim.fields.weighted import MAP_SAMPLE_WALKERS
+
+    walk, env, _, plan, _ = grouped_fixture()
+    for group in walk.weighted_groups:
+        assert len(group["sample"]) == min(len(group["rows"]), MAP_SAMPLE_WALKERS)
+        np.testing.assert_array_equal(group["sample"], group["coeffs"][:MAP_SAMPLE_WALKERS])
+    first, second = walk.weighted_groups
+    wrong = second["reference"].copy()
+    wrong[0, 0, 0, 0, 0] += 1
+    planted = replace(walk, weighted_groups=[first, dict(second, reference=wrong)])
+    with pytest.raises(ValueError, match=r"group 1: weighted_field_map"):
+        make_pack(planted, env, weighted_field_plan=plan)

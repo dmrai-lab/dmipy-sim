@@ -34,8 +34,8 @@ table: every column a list of parts ``{file, rows, data_offset, nbytes}``), ``in
 (voxel, pool)), ``columns/<name>.p<NNN>.safetensors`` (a part is a safetensors file whose header is written with a
 fixed padding and completed at close) and the small tables as one file each.
 
-The optional ``sparse_columns`` table uses the same part format with offsets on the selected row axis.
-``weighted_field_rows`` maps that axis to the ordinary layout rows. The original seed, walker index and
+The optional ``sparse_columns`` table uses the same part format with offsets on each group's selected row axis.
+Each group's rows tensor maps that axis to the ordinary layout rows. The original seed, walker index and
 key follow the selected row order. Every window stores the selected rows' codes using the shared step table in the
 weighted channel descriptor.
 """
@@ -52,7 +52,10 @@ import time
 
 import numpy as np
 
-from .weighted_field import ROWS, check_identity, identity, is_weighted_tensor, ordinary_tensors, sparse_tensors
+from .weighted_field import (
+    check_identity, counter_rows, counter_runs, descriptor, identity, is_weighted_rows,
+    join_counter_runs, ordinary_tensors, sparse_axes, weighted_tensors,
+)
 
 BAND_GROUPS = (16, 32, 64, 128, 192, 256)                  # cumulative band counts of the position groups (the first at 16 bit)
 PATH_GROUPS = (8, 16, 32)                                  # cumulative mode counts of the field path groups
@@ -352,8 +355,9 @@ class PreparedBlock:
         if self.directory is None:
             for k, rows, _ in self.groups:
                 v = self.tensors[k]
-                order = self.sparse_order if is_weighted_tensor(k) else self.order
-                if k == ROWS:
+                axis = self.sparse_axes.get(k)
+                order = self.order if axis is None else self.sparse_orders[axis]
+                if is_weighted_rows(k):
                     for a in range(0, len(v), rows):
                         yield k, v[a:a + rows]
                     continue
@@ -368,7 +372,8 @@ class PreparedBlock:
 
     def column_rows(self, name):
         """The number of entries on the column's walker or selected row axis."""
-        return self.n_sparse if is_weighted_tensor(name) else self.n
+        axis = self.sparse_axes.get(name)
+        return self.n if axis is None else self.sparse_counts[axis]
 
     def save(self, path):
         """The block written under ``path`` (its record and one ``.npy`` file per column), atomically: the directory
@@ -388,7 +393,7 @@ class PreparedBlock:
             fh[c].write(np.ascontiguousarray(x, dtype=dts[c]).tobytes())
         for f in fh.values():
             f.flush(); os.fsync(f.fileno()); f.close()
-        record = {k: v for k, v in self.__dict__.items() if k not in ("tensors", "order", "sparse_order", "directory")}
+        record = {k: v for k, v in self.__dict__.items() if k not in ("tensors", "order", "sparse_orders", "directory")}
         with open(os.path.join(part, self.RECORD), "wb") as f:
             pickle.dump(record, f, protocol=pickle.HIGHEST_PROTOCOL); f.flush(); os.fsync(f.fileno())
         if os.path.exists(path):
@@ -447,14 +452,21 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     pool = np.asarray(pk.arrays[POOL_KEY]).astype(np.int64) if POOL_KEY in pk.arrays else np.zeros(n, np.int64)
     vox = np.ravel_multi_index(ijk.T, bins.shape)
     order = np.lexsort((pool, vox)); vox, pool = vox[order], pool[order]
-    sparse = sparse_tensors(pk.arrays, meta, n)
-    sparse_order = None
-    if sparse:
+    weighted = weighted_tensors(pk.arrays, meta, n)
+    channel = descriptor(meta)
+    axes = sparse_axes(channel)
+    sparse_orders = {}
+    if axes:
         inverse = np.empty(n, np.int64)
         inverse[order] = np.arange(n)
-        selected = inverse[np.asarray(sparse[ROWS])]
-        sparse_order = np.argsort(selected)
-        sparse[ROWS] = selected[sparse_order]
+        for axis in set(axes.values()):
+            selected = inverse[np.asarray(weighted[axis])]
+            sparse_orders[axis] = np.argsort(selected)
+            weighted[axis] = selected[sparse_orders[axis]]
+    ordinary_runs = None
+    if channel is not None and "ordinary_counter_runs" in channel:
+        indices, seeds = counter_rows(channel)
+        ordinary_runs = counter_runs(indices[order], seeds[order])
     # the band and mode variances the read predicates use: the walker sum, the worst populated voxel, read a walker
     # range at a time
     vs = np.flatnonzero(np.r_[True, vox[1:] != vox[:-1]]); counts = np.diff(np.r_[vs, n])
@@ -494,7 +506,7 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
         if np.shape(v)[:1] != (n,):
             raise ValueError(f"{name}: array {k!r} is not walker-leading")
     groups, columns = [], []
-    tensors.update(sparse)
+    tensors.update(weighted)
     for k, v in tensors.items():
         probe = columns_of(k, np.asarray(v[:1]), band_groups, path_groups)
         rowbytes = int(np.prod(v.shape[1:])) * v.dtype.itemsize
@@ -515,7 +527,8 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
         prov=dict(id=meta.get("id"), n_walkers=n, shard=name, rounds=(meta.get("provenance") or {}).get("shards"),
                   **({} if read is None else dict(field_read_interval=read["interval"]))),
         groups=groups, columns=columns, tensors=tensors, order=order, directory=None,
-        n_sparse=0 if sparse_order is None else len(sparse_order), sparse_order=sparse_order)
+        sparse_axes=axes, sparse_counts={k: len(v) for k, v in sparse_orders.items()}, sparse_orders=sparse_orders,
+        ordinary_counter_runs=ordinary_runs)
 
 
 class Consolidator:
@@ -535,6 +548,7 @@ class Consolidator:
         self.acc = {"band_sq": None, "band_n": 0, "band_max": None, "path_sq": None, "path_n": 0}
         self.grid = None; self.strays = 0; self.band_groups = None; self.path_groups = ()
         self.repaired = None
+        self.counter_channels = []
 
     # ---- a shard
     def add(self, name, pk):
@@ -597,7 +611,7 @@ class Consolidator:
                 self.columns[c] = Column(c, np.dtype(dt), shape, self.out, self.cap, lambda p, rec: self.up.put(p, rec["file"]))
         self.columns["band_block"].append(blk.astype(np.uint16))
         for c, x in block.chunks():
-            self.columns[c].append(x + self.n_rows if c == ROWS else x)
+            self.columns[c].append(x + self.n_rows if is_weighted_rows(c) else x)
         self.index += [(v, p, self.n_rows + s, self.n_rows + e) for v, p, s, e in block.ranges]
         self.n_rows += n
         self.certs.append(block.cert)
@@ -607,6 +621,8 @@ class Consolidator:
         self.reads.append(block.read)
         self.prov.append(block.prov)
         self.done.append(name)
+        if block.ordinary_counter_runs is not None:
+            self.counter_channels.append(dict(ordinary_counter_runs=block.ordinary_counter_runs))
 
     # ---- checkpoint and resume
     def checkpoint(self):
@@ -617,7 +633,7 @@ class Consolidator:
                   column_defs={k: [c.dtype.name, list(c.row_shape)] for k, c in self.columns.items()},
                   index=self.index, seeds=self.seeds, prov=self.prov, fid=self.fid, chan=self.chan, reads=self.reads, meta0=self.meta0, ident0=self.ident0,
                   uploaded=list(self.up.done), band_groups=list(self.band_groups), path_groups=list(self.path_groups),
-                  repaired=self.repaired)
+                  repaired=self.repaired, counter_channels=self.counter_channels)
         np.savez(os.path.join(self.out, "state.npz"), **{k: (np.asarray(v) if v is not None else np.zeros(0)) for k, v in self.acc.items()},
                  **{f"scale__{k}__{i}": a for k, arrs in self.scales.items() for i, a in enumerate(arrs)},
                  **{f"cert__{i}__ijk": c[0] for i, c in enumerate(self.certs)}, **{f"cert__{i}__cert": c[1] for i, c in enumerate(self.certs)},
@@ -631,6 +647,7 @@ class Consolidator:
         self.done, self.n_rows, self.n_blocks = st["done"], st["n_rows"], st["n_blocks"]
         self.index = [tuple(r) for r in st["index"]]; self.seeds, self.prov, self.fid, self.chan, self.reads = st["seeds"], st["prov"], st["fid"], st["chan"], st["reads"]
         self.meta0, self.ident0 = st["meta0"], st["ident0"]; self.grid = Grid.from_meta(self.ident0["grid"])
+        self.counter_channels = st.get("counter_channels", [])
         if self.recipe_grid is None:                          # a pass appended to a layout is certified on the layout's grid
             self.recipe_grid = self.grid
         self.band_groups, self.path_groups = tuple(st["band_groups"]), tuple(st["path_groups"]); self.repaired = st.get("repaired")
@@ -722,6 +739,10 @@ class Consolidator:
         meta = dict(self.meta0)
         meta.update(id=id, compression=comp_meta, fidelity=fid, walk_params=dict(self.meta0["walk_params"], n_walkers=self.n_rows, seed=self.seeds),
                     provenance=dict(self.meta0.get("provenance") or {}, shards=self.prov))
+        channel = descriptor(meta)
+        if self.counter_channels:
+            channel["ordinary_counter_runs"] = join_counter_runs(self.counter_channels)
+        axes = sparse_axes(channel)
         charge_field_read(meta, self.reads)                    # the blocks' rounds read the field at their own intervals: the layout states the coarsest
         meta["columnar"] = {"band_groups": list(self.band_groups), "path_groups": list(self.path_groups), "sorted_by": ["block", "voxel", "pool"],
                             "band_variance": (self.acc["band_sq"] / self.acc["band_n"]).T.tolist(),
@@ -729,7 +750,7 @@ class Consolidator:
                             "path_mode_variance": (None if self.acc["path_sq"] is None else (self.acc["path_sq"] / self.acc["path_n"]).tolist()),
                             "stray_certificate_rows": self.strays,
                             "repair": (None if not rep else dict(voxels=len(rep["voxels"]), shards=len(self.done) - rep["first_shard"]))}
-        columns = {k: c_.manifest(c_.row) for k, c_ in self.columns.items() if not is_weighted_tensor(k)}
+        columns = {k: c_.manifest(c_.row) for k, c_ in self.columns.items() if k not in axes}
         for k, v in tables.items():
             rel = f"columns/{k}.safetensors"; f = os.path.join(self.out, rel)
             os.makedirs(os.path.dirname(f), exist_ok=True)
@@ -744,8 +765,8 @@ class Consolidator:
         from dmipy_replay.replay.replay import declared_susceptibility_field
         declared_susceptibility_field(meta, has_field=bool(self.path_groups))   # the layout holds the equivalence
         manifest = {"meta": meta, "columns": columns}
-        if ROWS in self.columns:
-            manifest["sparse_columns"] = {k: c_.manifest(c_.row) for k, c_ in self.columns.items() if is_weighted_tensor(k)}
+        if axes:
+            manifest["sparse_columns"] = {k: c_.manifest(c_.row) for k, c_ in self.columns.items() if k in axes}
         json.dump(index, open(os.path.join(self.out, "index.json"), "w"))
         json.dump(manifest, open(os.path.join(self.out, "manifest.json"), "w"))
         self.up.put(os.path.join(self.out, "index.json"), "index.json"); self.up.put(os.path.join(self.out, "manifest.json"), "manifest.json")
@@ -1227,7 +1248,7 @@ def _channel_kinds(name, tensors, n, moved):
     ``left`` (not moved: outside ``moved``). Refused by name: a moved tensor that is none of the three."""
     import fnmatch
     names = sorted(tensors)
-    if "weighted_field_rows" in tensors:
+    if any(is_weighted_rows(k) for k in tensors):
         raise ValueError("consolidate_shard_set does not support sparse weighted_field rows")
     take = (lambda k: True) if moved is None else (lambda k: any(fnmatch.fnmatchcase(k, p) for p in moved))
     streams = {c: recs for c, recs in _events_streams(names).items() if take(c + "_events_offsets")}

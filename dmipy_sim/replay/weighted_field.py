@@ -1,10 +1,18 @@
-"""Native sparse weighted-field encoding for coefficient walks."""
+"""Native weighted-field encoding for coefficient walks.
 
+A grouped channel binds the weight rule, ordered selection groups and full step table once.
+Each window holds one packed code tensor per group. Dense codes follow ordinary row order
+and use the shared ordinary counter runs. Sparse groups share their selected row identities
+across windows. A single selection uses the original weighted field tensor names and record.
+"""
+
+from copy import deepcopy
 from hashlib import sha256
 
 import numpy as np
 
 from ..fields.salted import sketch_columns, sketch_record
+from ..fields.selections import check_group_rows, check_selections, selection_groups
 from ..fields.weighted import FLOAT_RTOL, check_modes, check_sealed_lumen_field, host_components, weight_digest, weight_matrix
 from .compression import SLICE_BYTES, field_step, pack_bits
 
@@ -262,9 +270,10 @@ def _encode_modes(coeffs, host, plan, *, seed, walker_index, window, generation)
 
 
 def encode_walk_field(walk, host, plan, *, window):
-    """Encode one window and bind the selected rows, stable walker indices and weight digest."""
+    """Encode one window's weighted code tensors and return its descriptor."""
     if len(walk.weighted_groups) > 1:
-        raise ValueError("weighted_groups: multiple selection groups require grouped field storage")
+        arrays, channel = encode_walk_groups(walk.window(window), host, plan)
+        return {k: v for k, v in arrays.items() if not is_weighted_shared(k)}, channel["windows"][0]
     weights = walk.work[CHANNEL]
     _check_sketch(weights)
     counter_window = int(walk.block["window"]["index"]) if "window" in walk.block else window
@@ -273,6 +282,136 @@ def encode_walk_field(walk, host, plan, *, window):
                                          sample=walk.weighted_field_sample[:, window],
                                          reference=walk.weighted_field_reference[:, window])
     return arrays, dict(meta, weights=weights)
+
+
+def _group_name(index, name):
+    return f"{CHANNEL}_g{index}_{name[len(CHANNEL) + 1:]}"
+
+
+def _group_plan(plan, columns):
+    steps = np.asarray(plan["steps"], np.float64)[columns]
+    pilot = dict(plan["pilot"], a_max=np.asarray(plan["pilot"]["a_max"], np.float64)[columns])
+    return dict(plan, steps=steps, steps_sha256=_steps_digest(steps), pilot=pilot)
+
+
+def _window_prefix(window):
+    return "" if window == 0 else f"s{window}/"
+
+
+def group_columns(meta):
+    """Map each full-matrix column to its (zero-based group index, dense flag) in a pack."""
+    channel = descriptor(meta)
+    if channel is None:
+        return {}
+    if "groups" not in channel:
+        return {c: (0, False) for c in range(channel["windows"][0]["C"])}
+    return {c: (i, group["dense"]) for i, group in enumerate(_check_groups(channel)) for c in group["columns"]}
+
+
+def _check_groups(channel):
+    groups = channel["groups"]
+    weights = channel["weights"]
+    layout = [dict(columns=g["columns"], selector=g["selector"]) for g in groups]
+    selection_groups(layout, weights["shape"][1], partition=weights["partition"])
+    if any(g["dense"] is not (g["selector"] == "all") for g in groups):
+        raise ValueError("weighted_field.group_layout: dense flag must agree with the selector")
+    check_selections(channel, groups)
+    return groups
+
+
+def counter_rows(channel):
+    """Expand ordinary row counter runs into uint64 walker indices and seeds in stored order."""
+    runs = channel["ordinary_counter_runs"]
+    if not runs:
+        return np.empty(0, np.uint64), np.empty(0, np.uint64)
+    if any(not all(type(value) is int for value in (seed, first, count)) or not 0 <= seed <= int(_M64)
+           or first < 0 or count <= 0 or first + count > 2**64 for seed, first, count in runs):
+        raise ValueError(f"{CHANNEL}.ordinary_counter_runs requires valid seed, first walker and count records")
+    seeds, first, counts = np.asarray(runs, np.uint64).T
+    counts = counts.astype(np.intp)
+    starts = np.cumsum(counts, dtype=np.uint64) - counts.astype(np.uint64)
+    indices = np.arange(int(counts.sum()), dtype=np.uint64) + np.repeat(first - starts, counts)
+    return indices, np.repeat(seeds, counts)
+
+
+def counter_runs(indices, seeds):
+    """Encode the ordinary row order as contiguous (seed, first walker, count) runs."""
+    if not len(indices):
+        return []
+    seeds = np.broadcast_to(np.asarray(seeds, np.uint64), np.shape(indices))
+    cuts = np.r_[0, np.flatnonzero((seeds[1:] != seeds[:-1]) | (np.diff(indices) != 1)) + 1, len(indices)]
+    return [[int(seeds[a]), int(indices[a]), int(b - a)] for a, b in zip(cuts[:-1], cuts[1:])]
+
+
+def join_counter_runs(channels):
+    """Concatenate ordinary row counter runs, coalescing adjacent ranges of one seed."""
+    joined = []
+    for channel in channels:
+        for seed, first, count in channel["ordinary_counter_runs"]:
+            if joined and seed == joined[-1][0] and first == joined[-1][1] + joined[-1][2]:
+                joined[-1][2] += count
+            else:
+                joined.append([seed, first, count])
+    return joined
+
+
+def encode_walk_groups(walk, host, plan, *, expected_weights=None, sealed_lumens=None):
+    """Encode every weighted window and return its tensors and pack channel descriptor."""
+    weights = walk.work[CHANNEL]
+    if expected_weights is not None:
+        check_weight_rule({"weights": weights}, expected_weights, field=walk.field_basis, sealed_lumens=sealed_lumens)
+    elif sealed_lumens is not None:
+        raise ValueError("sealed_lumen_field requires expected_field_weights")
+    channel = deepcopy(plan)
+    channel["steps"] = np.asarray(channel["steps"], dtype=np.float64).tolist()
+    channel["windows"] = []
+    if len(walk.weighted_groups) <= 1:
+        arrays = {ROWS: walk.weighted_field_rows, INDICES: walk.weighted_field_indices,
+                  KEYS: walk.weighted_field_keys, SEEDS: walk_seeds(walk)}
+        for window in range(walk.n_windows):
+            tensors, meta = encode_walk_field(walk, host, plan, window=window)
+            arrays.update({_window_prefix(window) + k: v for k, v in tensors.items()})
+            channel["windows"].append(meta)
+        return arrays, channel
+
+    channel["weights"] = {k: v for k, v in weights.items() if k != "selections_digest"}
+    channel["selections_digest"] = weights["selections_digest"]
+    channel["groups"] = [{key: g[key] for key in ("columns", "selector", "dense")} for g in walk.weighted_groups]
+    groups = _check_groups(channel)
+    _check_sketch(weights)
+    K, C = int(host["K"]), weights["shape"][1]
+    _plan_steps(plan, C, K)
+    seed = int(walk.seed) & int(_M64)
+    arrays = {}
+    if any(g["dense"] for g in groups):
+        indices = walk.ordinary_walker_indices()
+        channel["ordinary_counter_runs"] = counter_runs(indices, seed)
+    windows = [[] for _ in range(walk.n_windows)]
+    for i, group in enumerate(walk.weighted_groups):
+        check_group_rows(group, walk.n_walkers)
+        if group["dense"]:
+            seeds, walker_index = seed, indices
+        else:
+            walker_index = group["indices"]
+            seeds = np.full(len(walker_index), seed, np.uint64)
+            arrays.update({_group_name(i, name): value for name, value in
+                           zip(SHARED, (group["rows"], walker_index, group["keys"], seeds))})
+        group_plan = _group_plan(plan, group["columns"])
+        if "sample" not in group or "reference" not in group:
+            raise ValueError(f"weighted_field_map: group {i} requires a write-time sample and reference")
+        for window, records in enumerate(windows):
+            counter_window = int(walk.block["window"]["index"]) if "window" in walk.block else window
+            try:
+                tensors, record = encode_weighted_field(
+                    group["coeffs"][:, window], host, group_plan, seed=seeds, walker_index=walker_index,
+                    window=counter_window, sample=group["sample"][:, window], reference=group["reference"][:, window])
+            except ValueError as exc:
+                raise ValueError(f"weighted_field group {i}: {exc}") from exc
+            record["dither"].pop("seed", None)
+            arrays[_window_prefix(window) + _group_name(i, CODES)] = tensors[CODES]
+            records.append(record)
+    channel["windows"] = [dict(C=C, K=K, T=host["T"], groups=records) for records in windows]
+    return arrays, channel
 
 
 def walk_seeds(walk):
@@ -322,11 +461,49 @@ def check_weight_rule(meta, expected_weights, *, field=None, sealed_lumens=None)
         check_sealed_lumen_field(field, positions, sources, expected_weights, compact)
 
 
-def decode_weighted_field(arrays, channel, *, walker_index, expected_weights, window=0, field=None, sealed_lumens=None):
-    """Decode (selected, C, 2, modes) and verify the fixed matrix and any sketch rule for this window."""
+def decode_weighted_field(arrays, channel, *, walker_index=None, expected_weights, window=0, group=0,
+                          expected_selections=None, field=None, sealed_lumens=None):
+    """Decode one group's (rows, columns, 2, modes) and verify its recorded rules.
+
+    Pass the full tensor mapping or the tensors of the requested window without their window prefix.
+    Grouped packs supply the counters from their ordinary row runs or sparse tensors. A legacy
+    pack accepts its selected walker indices explicitly or reads them from the stored tensor.
+    Supply ``expected_selections`` to verify the digest against an independently supplied layout.
+    """
     meta = channel["windows"][window]
-    check_weight_rule(meta, expected_weights, field=field, sealed_lumens=sealed_lumens)
-    return _decode_modes(arrays, channel, meta, walker_index)
+    grouped = "groups" in channel
+    check_weight_rule(channel if grouped else meta, expected_weights, field=field, sealed_lumens=sealed_lumens)
+    if expected_selections is not None:
+        check_selections(channel if grouped else meta["weights"], expected_selections)
+    if not grouped:
+        if group != 0:
+            raise IndexError("weighted_field: legacy packs have only group 0")
+        name = _window_prefix(window) + CODES
+        tensors = {CODES: arrays[name if name in arrays else CODES]}
+        if "seed" not in meta["dither"]:
+            tensors[SEEDS] = arrays[SEEDS]
+        return _decode_modes(tensors, channel, meta, arrays[INDICES] if walker_index is None else walker_index)
+    groups = _check_groups(channel)
+    if not 0 <= group < len(groups):
+        raise IndexError(f"weighted_field: group {group} is outside the stored layout")
+    _plan_steps(channel, meta["C"], meta["K"])
+    return _decode_group(arrays, channel, window, group, walker_index)[0]
+
+
+def _decode_group(arrays, channel, window, group, walker_index=None):
+    layout = channel["groups"][group]
+    meta = channel["windows"][window]["groups"][group]
+    name = _group_name(group, CODES)
+    window_name = _window_prefix(window) + name
+    if layout["dense"]:
+        indices, seeds = counter_rows(channel)
+    else:
+        indices, seeds = (np.asarray(arrays[_group_name(group, field)]) for field in (INDICES, SEEDS))
+    if walker_index is not None and not np.array_equal(walker_index, indices):
+        raise ValueError(f"weighted_field: group {group} walker indices differ from the stored counters")
+    tensors = {CODES: arrays[window_name if window_name in arrays else name], SEEDS: seeds}
+    modes = _decode_modes(tensors, _group_plan(channel, layout["columns"]), meta, indices)
+    return modes, indices, seeds
 
 
 def _decode_modes(arrays, plan, meta, walker_index):
@@ -360,13 +537,38 @@ def _decode_modes(arrays, plan, meta, walker_index):
 
 
 def is_weighted_tensor(name):
-    """Whether a pack tensor belongs to the sparse channel, in any window."""
+    """Whether a pack tensor belongs to a weighted group, in any window."""
     return name.rsplit("/", 1)[-1].startswith(CHANNEL + "_")
+
+
+def is_weighted_rows(name):
+    """Whether a tensor maps selected rows to ordinary rows."""
+    return is_weighted_tensor(name) and name.endswith("_rows")
+
+
+def is_weighted_shared(name):
+    """Whether a tensor holds weighted row identities shared by all windows."""
+    return is_weighted_tensor(name) and name.endswith(("_rows", "_indices", "_keys", "_seeds"))
+
+
+def sparse_axes(channel):
+    """Map each sparse tensor name to the rows tensor defining its selected axis."""
+    if channel is None:
+        return {}
+    if "groups" not in channel:
+        return dict.fromkeys((*SHARED, *(_window_prefix(w) + CODES for w in range(len(channel["windows"])))), ROWS)
+    axes = {}
+    for i, group in enumerate(channel["groups"]):
+        if not group["dense"]:
+            rows = _group_name(i, ROWS)
+            axes.update({_group_name(i, name): rows for name in SHARED})
+            axes.update({_window_prefix(w) + _group_name(i, CODES): rows for w in range(len(channel["windows"]))})
+    return axes
 
 
 def ordinary_tensors(arrays):
     """The ordinary pack tensors for readers whose row axis contains every walker."""
-    if ROWS not in arrays:
+    if not any(is_weighted_tensor(k) for k in arrays):
         return arrays
     return {k: v for k, v in arrays.items() if not is_weighted_tensor(k)}
 
@@ -390,6 +592,13 @@ def identity(meta):
     windows = channel["windows"]
     first = windows[0]
     _plan_steps(channel, first["C"], first["K"])
+    if any((w["C"], w["K"]) != (first["C"], first["K"]) for w in windows[1:]):
+        raise ValueError(f"{CHANNEL}.steps must cover every window")
+    if "groups" in channel:
+        weights = channel["weights"]
+        _check_sketch(weights)
+        return dict(weights=weights, steps_sha256=channel["steps_sha256"], bits=channel["bits"],
+                    groups=channel["groups"], selections_digest=channel["selections_digest"])
     weights = first["weights"]
     for field in ("sha256", "shape", "partition", "selector"):
         if field not in weights or any(w["weights"].get(field) != weights[field] for w in windows[1:]):
@@ -398,8 +607,6 @@ def identity(meta):
         if any(w["weights"].get(field) != weights.get(field) for w in windows[1:]):
             raise ValueError(f"{CHANNEL}.weights.{field} must agree across windows")
     _check_sketch(weights)
-    if any((w["C"], w["K"]) != (first["C"], first["K"]) for w in windows[1:]):
-        raise ValueError(f"{CHANNEL}.steps must cover every window")
     return dict(weights=weights, steps_sha256=channel["steps_sha256"], bits=channel["bits"])
 
 
@@ -409,7 +616,14 @@ def check_identity(expected, actual, *, where):
         if expected != actual:
             raise ValueError(f"{where} differs in {CHANNEL} presence")
         return
-    for field in ("sha256", "shape", "partition", "selector", "sketch", "sketch_columns"):
+    a, b = expected.get("groups", ()), actual.get("groups", ())
+    if [(g["columns"], g["dense"]) for g in a] != [(g["columns"], g["dense"]) for g in b]:
+        raise ValueError(f"{where} differs in {CHANNEL}.group_layout")
+    if [g["selector"] for g in a] != [g["selector"] for g in b]:
+        raise ValueError(f"{where} differs in {CHANNEL}.selector")
+    if expected.get("selections_digest") != actual.get("selections_digest"):
+        raise ValueError(f"{where} differs in {CHANNEL}.selections_digest")
+    for field in ("sha256", "shape", "partition", "selector", "sketch", "sketch_columns", "selections_digest"):
         if expected["weights"].get(field) != actual["weights"].get(field):
             raise ValueError(f"{where} differs in {CHANNEL}.weights.{field}")
     for field in ("steps_sha256", "bits"):
@@ -417,36 +631,51 @@ def check_identity(expected, actual, *, where):
             raise ValueError(f"{where} differs in {CHANNEL}.{field}")
 
 
-def sparse_tensors(arrays, meta, n_walkers):
-    """Validate and return the tensors indexed by the pack's selected rows."""
+def weighted_tensors(arrays, meta, n_walkers):
+    """Validate and return tensors for the ordinary and selected weighted row axes."""
     tensors = {k: v for k, v in arrays.items() if is_weighted_tensor(k)}
-    windows = descriptors(meta)
-    if not windows and not tensors:
+    channel = descriptor(meta)
+    if channel is None:
+        if tensors:
+            raise ValueError(f"{CHANNEL} tensors require a channel descriptor")
         return {}
-    if not windows:
-        raise ValueError(f"{CHANNEL} tensors require a channel descriptor")
-    expected = set(SHARED)
-    expected.update(CODES if i == 0 else f"s{i}/{CODES}" for i in range(len(windows)))
+    windows = channel["windows"]
+    grouped = "groups" in channel
+    groups = _check_groups(channel) if grouped else [dict(dense=False, columns=list(range(windows[0]["C"])))]
+    expected = set()
+    for i, group in enumerate(groups):
+        names = {name: _group_name(i, name) if grouped else name for name in (*SHARED, CODES)}
+        count = n_walkers
+        if group["dense"]:
+            if sum(run[2] for run in channel["ordinary_counter_runs"]) != count:
+                raise ValueError(f"{CHANNEL}.ordinary_counter_runs must cover every ordinary row")
+        else:
+            expected.update(names[name] for name in SHARED)
+            if names[ROWS] not in tensors:
+                raise ValueError(f"{names[ROWS]} is required for the selected row axis")
+            rows = np.asarray(tensors[names[ROWS]])
+            if (rows.ndim != 1 or rows.dtype.kind not in "iu" or np.any(rows < 0)
+                    or np.any(rows >= n_walkers) or np.any(rows[1:] <= rows[:-1])):
+                raise ValueError(f"{names[ROWS]} must be unique, increasing and within the ordinary row range")
+            count = len(rows)
+            keys = np.asarray(tensors.get(names[KEYS]))
+            if keys.shape != (count, 2) or keys.dtype != np.uint32:
+                raise ValueError(f"{names[KEYS]} requires two uint32 key words per selected row")
+            for field in (INDICES, SEEDS):
+                name = names[field]
+                value = np.asarray(tensors.get(name))
+                if value.shape != (count,) or value.dtype.kind not in "iu":
+                    raise ValueError(f"{name} requires one integer per selected row")
+        width = _code_bytes(channel, len(group["columns"]))
+        for w in range(len(windows)):
+            name = _window_prefix(w) + names[CODES]
+            expected.add(name)
+            value = tensors.get(name)
+            if value is None or value.shape != (count, width) or value.dtype != np.uint8:
+                raise ValueError(f"{name} must hold {width} code bytes per row")
     if set(tensors) != expected:
         differing = ", ".join(sorted(set(tensors) ^ expected))
         raise ValueError(f"{CHANNEL} tensors differ from the descriptor: {differing}")
-    rows = np.asarray(tensors[ROWS])
-    if (rows.ndim != 1 or rows.dtype.kind not in "iu" or np.any(rows < 0) or
-            np.any(rows >= n_walkers) or np.any(rows[1:] <= rows[:-1])):
-        raise ValueError(f"{ROWS} must be unique, increasing and within the ordinary row range")
-    if np.shape(tensors[KEYS]) != (len(rows), 2) or np.asarray(tensors[KEYS]).dtype != np.uint32:
-        raise ValueError(f"{KEYS} requires two uint32 key words per selected row")
-    for name in (INDICES, SEEDS):
-        if np.shape(tensors[name]) != rows.shape or np.asarray(tensors[name]).dtype.kind not in "iu":
-            raise ValueError(f"{name} requires one integer per selected row")
-    for name, value in tensors.items():
-        if np.shape(value)[:1] != rows.shape:
-            raise ValueError(f"{name} must hold one entry per selected row")
-    width = _code_bytes(descriptor(meta), windows[0]["C"])
-    for name in expected.difference(SHARED):
-        value = tensors[name]
-        if value.shape != (len(rows), width) or value.dtype != np.uint8:
-            raise ValueError(f"{name} must hold {width} code bytes per selected row")
     return tensors
 
 
@@ -459,6 +688,22 @@ def reproject(pack, host, matrix, *, window):
     else:
         parent = windows[pack.meta["provenance"]["window"]["index"]]
     arrays = pack.arrays
+    if "groups" in plan:
+        _check_groups(plan)
+        _plan_steps(plan, parent["C"], parent["K"])
+        tensors = {k: v for k, v in arrays.items() if is_weighted_shared(k)}
+        records = []
+        parent_window = 0 if len(windows) == 1 else pack.meta["provenance"]["window"]["index"]
+        for i, layout in enumerate(plan["groups"]):
+            modes, indices, seeds = _decode_group(arrays, plan, parent_window, i)
+            projected = np.einsum("jk,wcrk->wcrj", matrix, modes)
+            previous = parent["groups"][i]
+            encoded, record = _encode_modes(projected, host, _group_plan(plan, layout["columns"]), seed=seeds,
+                                            walker_index=indices, window=window,
+                                            generation=int(previous["dither"]["generation"]) + 1)
+            tensors[_group_name(i, CODES)] = encoded[CODES]
+            records.append(dict(record, map_check=previous["map_check"]))
+        return tensors, dict(plan, windows=[dict(parent, T=host["T"], groups=records)])
     indices, seeds = np.asarray(arrays[INDICES]), np.asarray(arrays[SEEDS])
     modes = _decode_modes(arrays, plan, parent, indices)
     projected = np.einsum("jk,wcrk->wcrj", matrix, modes)

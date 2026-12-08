@@ -1791,7 +1791,7 @@ def _walk_geometry(
                 groups = selection_groups(field_selections, n_channels, partition=partition)
             if sketch_cols and not any(set(sketch_cols).issubset(group["columns"]) for group in groups):
                 raise ValueError("field_sketch.columns must lie inside one field_selections group")
-            map_sample = len(groups) == 1
+            legacy_weighted = len(groups) == 1
             weighted_width = 2 * n_channels + (2 if signed_partition else 0)
 
             @lru_cache(maxsize=32)
@@ -1880,7 +1880,7 @@ def _walk_geometry(
         # the cost: what this walk costs and which rule sized it, in the run's record before the walk starts
         cost_walkers = n_walkers if _measure_pilot_walkers is None else _measure_pilot_walkers
         # Price the largest per-lane state, including the bounded map sample when weights are present.
-        sample_width = 12 * n_channels if weighted and map_sample else 0
+        sample_width = 12 * n_channels if weighted else 0
         cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
                         n_ch=_n_ch + weighted_width + sample_width, itemsize=_acc.itemsize,
                         trial_bytes=_trial_record_bytes(record_trials, _trial_dtype))
@@ -2360,7 +2360,7 @@ def _walk_geometry(
                 masks.append(mask)
             membership = np.stack(masks, axis=1)
             selected_rows = [np.flatnonzero(mask) for mask in membership.T]
-            sample_rows = selected_rows[0][:MAP_SAMPLE_WALKERS] if map_sample else ()
+            sample_rows = [selected[:MAP_SAMPLE_WALKERS] for selected in selected_rows]
 
         # ── MT bound-pool equilibration (kappa_MT > 0) ──
         # An all-free start under-fills the macromolecular pool and biases the transfer;
@@ -2704,15 +2704,14 @@ def _walk_geometry(
                 patterns, labels = np.unique(membership[a:b], axis=0, return_inverse=True)
                 parts = []
                 group_parts = [[] for _ in groups]
+                reference_parts = [[] for _ in groups]
                 for pattern_id, pattern in enumerate(patterns):
                     indices = np.flatnonzero(labels == pattern_id)
                     active_groups = tuple(np.flatnonzero(pattern))
                     kernel = weighted_kernel(active_groups) if active_groups else None
-                    if map_sample and active_groups:
-                        n_sample = np.searchsorted(indices, sample_rows[-1] - a, side="right")
-                        batches = ((indices[:n_sample], True), (indices[n_sample:], False))
-                    else:
-                        batches = ((indices, False),)
+                    last_sample = max((sample_rows[g][-1] for g in active_groups if len(sample_rows[g])), default=-1)
+                    n_sample = np.searchsorted(indices, last_sample - a, side="right")
+                    batches = ((indices[:n_sample], True), (indices[n_sample:], False))
                     for batch, reference in batches:
                         if not len(batch):
                             continue
@@ -2724,8 +2723,6 @@ def _walk_geometry(
                             out = out[:len(names)] + out[len(names) + 1:]
                             compact = modes[..., :2 * n_channels]
                             end = 2 * n_channels + 2 * with_unsigned
-                            if reference:
-                                extra["weighted_reference"] = modes[..., end:]
                             columns = compact.reshape(*compact.shape[:-1], n_channels, 2)
                             if active_partition is not None:
                                 partition_modes = (modes[..., 2 * n_channels:end] if with_unsigned else
@@ -2736,8 +2733,15 @@ def _walk_geometry(
                             for g in active_groups:
                                 modes_g = columns[..., groups[g]["columns"], :]
                                 group_parts[g].append((batch, modes_g.reshape(*compact.shape[:-1], -1)))
+                                if reference and len(sample_rows[g]):
+                                    count = np.searchsorted(batch, sample_rows[g][-1] - a, side="right")
+                                    if count:
+                                        host_modes = modes[:count, ..., end:].reshape(count, *compact.shape[1:-1], n_channels, 12)
+                                        columns_g = list(range(n_channels)) if legacy_weighted else groups[g]["columns"]
+                                        host_modes = host_modes[..., columns_g, :]
+                                        reference_parts[g].append((batch[:count], host_modes.reshape(*host_modes.shape[:-2], -1)))
                         parts.append((batch, out))
-                for key, pieces in zip(group_keys, group_parts):
+                for key, pieces in zip((*group_keys, *reference_keys), (*group_parts, *reference_parts)):
                     if len(pieces) == 1:
                         extra[key] = pieces[0][1]
                     elif pieces:
@@ -3076,11 +3080,12 @@ def _walk_geometry(
             K_c3_ = None
 
         rows = {k: _Rows(n_walkers) for k in names}
-        group_keys = []
+        group_keys, reference_keys = [], []
         if weighted:
             group_keys = [("weighted_field", g) for g in range(len(groups))]
             weighted_rows = [_Rows(len(selected)) for selected in selected_rows]
-            reference_rows = _Rows(len(sample_rows))
+            reference_keys = [("weighted_reference", g) for g in range(len(groups))]
+            reference_rows = [_Rows(len(selected)) for selected in sample_rows]
         raw_rows = {k: _Rows(n_raw) for k in ("pos", "dlog", "occ", "bound", "fs")} if n_raw else None
         ev_parts = dict(c=[], b=[])
         pc_parts = []                                                     # the walkers that changed pool (drop_pool_changes)
@@ -3098,7 +3103,7 @@ def _walk_geometry(
                 log.info(f"  OOM: halving the batch to {mid - a}")
                 lo, hi = _run(a, mid, raw), _run(mid, b, raw)
                 got = {k: np.concatenate([lo[0][k], hi[0][k]], axis=0) for k in names}
-                for key in (*group_keys, "weighted_reference"):
+                for key in (*group_keys, *reference_keys):
                     pieces = [part[0][key] for part in (lo, hi) if key in part[0]]
                     if pieces:
                         got[key] = np.concatenate(pieces)
@@ -3116,11 +3121,9 @@ def _walk_geometry(
             for a, b, raw in pieces:
                 got, bad, work_f, n_dev = _run(a, b, raw)
                 if weighted:
-                    for key, store in zip(group_keys, weighted_rows):
+                    for key, store in zip((*group_keys, *reference_keys), (*weighted_rows, *reference_rows)):
                         if key in got:
                             store.append(got[key])
-                if "weighted_reference" in got:
-                    reference_rows.append(got["weighted_reference"])
                 if drop_pool_changes:
                     pc_parts.append(got["pc"])
                 _illegal_crossings[0] += bad
@@ -3224,7 +3227,7 @@ def _walk_geometry(
 
             keys = np.asarray(walker_keys_all, np.uint32)
             weighted_groups = []
-            for group, selected, store in zip(groups, selected_rows, weighted_rows):
+            for g, (group, selected, store) in enumerate(zip(groups, selected_rows, weighted_rows)):
                 selector = group["selector"]
                 if isinstance(selector, dict):
                     selector = {SUBSET: [int(t) for t in selector[SUBSET]]}
@@ -3232,12 +3235,17 @@ def _walk_geometry(
                 selected_keys = keys[selected]
                 descriptor = dict(columns=group["columns"], selector=selector, dense=selector == "all")
                 coeffs = weighted_array(store, len(selected), len(group["columns"]), 2)
-                weighted_groups.append(bind_group_rows(descriptor, selected, indices, selected_keys, coeffs))
+                bound = bind_group_rows(descriptor, selected, indices, selected_keys, coeffs)
+                if not legacy_weighted:
+                    count = len(sample_rows[g])
+                    bound.update(sample=coeffs[:count].copy(),
+                                 reference=weighted_array(reference_rows[g], count, len(group["columns"]), 12))
+                weighted_groups.append(bound)
             weighted_record["weighted_groups"] = weighted_groups
-            if map_sample:
+            if legacy_weighted:
                 group = weighted_groups[0]
                 coeffs = group["coeffs"]
-                reference = weighted_array(reference_rows, len(sample_rows), n_channels, 12)
+                reference = weighted_array(reference_rows[0], len(sample_rows[0]), n_channels, 12)
                 if group["columns"] != list(range(n_channels)):
                     order = np.argsort(group["columns"])
                     coeffs = coeffs[:, :, order]
@@ -3245,13 +3253,13 @@ def _walk_geometry(
                                        weighted_field_indices=(group["rows"] + int(first_walker) if group["dense"]
                                                                else group["indices"]),
                                        weighted_field_keys=group["keys"],
-                                       weighted_field_sample=coeffs[:len(sample_rows)].copy(),
+                                       weighted_field_sample=coeffs[:len(sample_rows[0])].copy(),
                                        weighted_field_reference=reference)
             work["weighted_field"] = dict(sha256=weight_digest(matrix, sketch_columns=sketch_cols), shape=list(matrix.shape),
                                           partition=None if partition is None else partition.tolist())
             if sketch_cols:
                 work["weighted_field"].update(sketch_record(sketch_cols, n_channels))
-            if map_sample:
+            if legacy_weighted:
                 selector = group["selector"]
                 if isinstance(selector, dict):
                     selector = dict(kind="voxel_thresholds", hash="sha256", thresholds=selector[SUBSET])
