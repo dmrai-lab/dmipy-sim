@@ -32,8 +32,10 @@ def weight_matrix(weights):
 def weight_digest(weights, *, sketch_columns=()):
     """Hash the fixed (moment) columns only when sketch columns are present.
 
-    The SHA-256 input is the two little-endian uint64 dimensions of the fixed matrix followed by its
-    canonical little-endian float64 bytes in source and column order.
+    Pass the ``salted-hash/1`` placeholder columns as ``sketch_columns``; ``salted-hash/2``'s columns carry the
+    group masks, which are weights, and are hashed with the rest (pass none). The SHA-256 input is the two
+    little-endian uint64 dimensions of the fixed matrix followed by its canonical little-endian float64 bytes in
+    source and column order.
     """
     weights = weight_matrix(weights)
     if sketch_columns:
@@ -99,17 +101,24 @@ def check_modes(actual, expected, what):
         raise ValueError(f"{what}: field modes differ by more than {FLOAT_RTOL:g} of the row peak")
 
 
-def weighted_device_read(field, weights, unsigned, *, sketch=()):
+def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None):
     """Device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
 
     The optional unsigned partition appends one transient (Re S, Im S) field. Nearest images and regular lattice
     contributions are reduced separately, matching the ordinary exact field's order of operations.
-    The ordered sketch columns use each walker's signed one-based bucket codes in source order.
+    The ordered sketch columns use each walker's signed one-based bucket codes in source order. Under
+    ``salted-hash/1`` (the default) a sketch column's per-source weight IS the salted sign where the source's bucket
+    is the column's (the column is a zero placeholder). Under ``salted-hash/2`` the columns are the groups' blocks of
+    ``sketch_G`` (column ``(q, j)`` is ``sketch[q sketch_G + j]``, bucket ``j``), and the salted sign multiplies the
+    column's weight, the group's 0/1 mask: ``sign_i [bucket_i == j] W[i, col]``.
     """
     import jax
     import jax.numpy as jnp
     from dmipy_analytic.jax.fields import hollow_cylinder_basis
     from .hollow_cylinder import HollowCylinderField, lattice_regular_part
+    from .salted import RULE_GROUPED
+
+    grouped = sketch_rule == RULE_GROUPED
 
     if not isinstance(field, HollowCylinderField) or field.read != "exact":
         raise ValueError("field_weights requires a HollowCylinderField with read='exact'")
@@ -120,12 +129,22 @@ def weighted_device_read(field, weights, unsigned, *, sketch=()):
     arrays = tuple(jnp.asarray(x, jnp.float32) for x in
                    (field.centers, field.inner_radii, field.outer_radii, -area / 2, area / 12,
                     field.L if periodic else 0, weights.T))
-    arrays += (jnp.asarray(np.all(weights == 1, axis=0)),)
+    if sketch and grouped:
+        # A mask column is a unit column only for a walker whose every source is in the column's bucket with sign +1
+        # (decided per walker in the walk); the static flag covers the fixed columns, the second the full masks.
+        in_sketch = np.isin(np.arange(weights.shape[1]), sketch)
+        arrays += (jnp.asarray(np.all(weights == 1, axis=0) & ~in_sketch),)
+    else:
+        arrays += (jnp.asarray(np.all(weights == 1, axis=0)),)
     if not np.isfinite(np.asarray(arrays[-1])).all():
         raise ValueError("field_weights must be representable in the field read's float32 precision")
     if unsigned is not None:
         arrays += (jnp.asarray(unsigned.T, jnp.float32),)
-    if sketch:
+    if sketch and grouped:
+        bucket_ids = np.zeros(weights.shape[1], dtype=np.int8)
+        bucket_ids[list(sketch)] = np.arange(len(sketch), dtype=np.int8) % np.int8(sketch_G) + np.int8(1)
+        arrays += (jnp.asarray(np.all(weights == 1, axis=0) & in_sketch), jnp.asarray(bucket_ids))
+    elif sketch:
         bucket_ids = np.zeros(weights.shape[1], dtype=np.int8)
         bucket_ids[list(sketch)] = np.arange(1, len(sketch) + 1, dtype=np.int8)
         arrays += (jnp.asarray(bucket_ids),)
@@ -157,6 +176,8 @@ def weighted_device_read(field, weights, unsigned, *, sketch=()):
             def column(args):
                 fixed, bucket = args
                 salted = jnp.where(jnp.abs(codes) == bucket, jnp.sign(codes), 0).astype(weights.dtype)
+                if grouped:
+                    salted = salted * fixed                  # the group's 0/1 mask
                 return project(jnp.where(bucket != 0, salted, fixed))
 
             return jax.lax.map(column, (weights, arrays[-1]))
@@ -178,6 +199,8 @@ def weighted_device_read(field, weights, unsigned, *, sketch=()):
 
     key = ("weighted cylinder field", field.summation, weights.shape,
            None if unsigned is None else unsigned.shape[1], sketch)
+    if sketch and grouped:
+        key += ((RULE_GROUPED, int(sketch_G)),)
     return arrays, read, key
 
 

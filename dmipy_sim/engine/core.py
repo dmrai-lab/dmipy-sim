@@ -1494,6 +1494,11 @@ def _walk_geometry(
         ``rule="salted-hash/1"``, ``G`` (1 to 64) and ordered bucket ``columns``. These columns must be zero
         in ``field_weights``, share a selection group and lie outside ``field_partition``. Their weights depend
         on the original walker key and source index. The remaining columns are fixed moments in P1, P2, ... order.
+        ``rule="salted-hash/2"`` is one sketch per outer-radius quartile: ``G`` buckets per group, ``4 G`` ordered
+        ``columns`` (group ``q``'s block ``columns[q G:(q + 1) G]``) and the three quartile ``edges``; every column
+        of a block carries its group's 0/1 mask in ``field_weights`` (the blocks partition the sources), and the
+        walk multiplies it by the walker's salted sign where the source's bucket is the column's. The masks and
+        edges are checked against the field sources' outer radii. See :mod:`dmipy_sim.fields.salted`.
     start_voxel : (n_walkers,) int array, optional
         C-order start-voxel labels for threshold selection.
     K_c3 : int, optional
@@ -1763,9 +1768,11 @@ def _walk_geometry(
         if field_sketch is not None and not weighted:
             raise ValueError("field_sketch requires field_weights")
         weighted_width = 0
+        sketch_rule, sketch_G, sketch_grouped = None, None, False
         if weighted:
             from functools import lru_cache
-            from ..fields.salted import signed_buckets, sketch_record, validate_sketch
+            from ..fields.hollow_cylinder import HollowCylinderField
+            from ..fields.salted import RULE_GROUPED, signed_buckets, sketch_record, validate_sketch
             from ..fields.selections import SUBSET, bind_group_rows, selection_groups, selections_digest
             from ..fields.weighted import (MAP_SAMPLE_WALKERS, check_modes, partition_weights, voxel_mask,
                                            weight_digest, weight_matrix, weighted_device_read)
@@ -1778,7 +1785,12 @@ def _walk_geometry(
             if kappa_MT > 0 or tiers != "all":
                 raise ValueError("field_weights requires a connected walk with tiers='all' and no MT binding")
             matrix = weight_matrix(field_weights)
-            sketch_cols = () if field_sketch is None else validate_sketch(field_sketch, matrix, field_partition)
+            sketch_cols = () if field_sketch is None else validate_sketch(
+                field_sketch, matrix, field_partition,
+                outer_radii=field_basis.outer_radii if isinstance(field_basis, HollowCylinderField) else None)
+            if sketch_cols:
+                sketch_rule, sketch_G = field_sketch["rule"], int(field_sketch["G"])
+                sketch_grouped = sketch_rule == RULE_GROUPED
             unsigned = partition_weights(matrix, field_partition)
             partition = None if unsigned is None else np.array(field_partition, np.int32, copy=True)
             signed_partition = partition is not None and np.any(matrix[:, partition] < 0)
@@ -1807,7 +1819,8 @@ def _walk_geometry(
                     active_weights[:, columns] = matrix[:, columns]
                 active_sketch = sketch_cols if sketch_cols and sketch_cols[0] in columns else ()
                 arrays, read, key = weighted_device_read(field_basis, active_weights,
-                                                        unsigned if with_unsigned else None, sketch=active_sketch)
+                                                        unsigned if with_unsigned else None, sketch=active_sketch,
+                                                        sketch_rule=sketch_rule, sketch_G=sketch_G)
                 return arrays, read, key, active_partition, with_unsigned, active_sketch
 
             # Validate the source even if no walker is selected.
@@ -2545,7 +2558,10 @@ def _walk_geometry(
                     unit_columns = w_arrays[7]
                     if sketch:
                         unit_bucket = jnp.all(codes == codes[0]) & (codes[0] > 0)
-                        unit_columns = unit_columns | (unit_bucket & (w_arrays[-1] == codes[0]))
+                        unit_sketch = unit_bucket & (w_arrays[-1] == codes[0])
+                        if sketch_grouped:                     # salted-hash/2: the mask must hold every source too
+                            unit_sketch = unit_sketch & w_arrays[-2]
+                        unit_columns = unit_columns | unit_sketch
                 if fac_w is None and node_w is None:
                     kind_w = kind
                 else:
@@ -2686,7 +2702,7 @@ def _walk_geometry(
             if kernel is not None:
                 w_arrays, read, key, _, with_unsigned, sketch = kernel
                 if sketch:
-                    codes = signed_buckets(np.asarray(keys_b), matrix.shape[0], len(sketch))
+                    codes = signed_buckets(np.asarray(keys_b), matrix.shape[0], sketch_G, sketch_rule)
                     sketch_args = (jnp.asarray(codes),)
                 arrays = (_f_arrays, w_arrays)
                 width = (14 if reference else 2) * n_channels + 2 * with_unsigned
@@ -3255,9 +3271,15 @@ def _walk_geometry(
                                        weighted_field_keys=group["keys"],
                                        weighted_field_sample=coeffs[:len(sample_rows[0])].copy(),
                                        weighted_field_reference=reference)
-            work["weighted_field"] = dict(sha256=weight_digest(matrix, sketch_columns=sketch_cols), shape=list(matrix.shape),
+            # salted-hash/1's sketch columns are placeholders and stay out of the digest; salted-hash/2's carry the
+            # group masks, which are weights, so its digest covers the whole matrix
+            work["weighted_field"] = dict(sha256=weight_digest(matrix, sketch_columns=() if sketch_grouped else sketch_cols),
+                                          shape=list(matrix.shape),
                                           partition=None if partition is None else partition.tolist())
-            if sketch_cols:
+            if sketch_grouped:
+                work["weighted_field"].update(sketch_record(sketch_cols, n_channels, rule=sketch_rule, G=sketch_G,
+                                                            edges=field_sketch["edges"]))
+            elif sketch_cols:
                 work["weighted_field"].update(sketch_record(sketch_cols, n_channels))
             if legacy_weighted:
                 selector = group["selector"]

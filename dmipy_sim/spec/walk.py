@@ -214,7 +214,8 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     susceptibility channels as in :func:`~dmipy_sim.engine.core._walk_geometry`. Mask order is input walker order,
     with explicit draws concatenated by pool name. Per-voxel thresholds require stratified start labels.
     ``field_selections`` assigns disjoint weight columns to all walkers or to a per-voxel subset.
-    ``field_sketch`` supplies per-walker ``salted-hash/1`` weights for ordered zero columns in a single selection group.
+    ``field_sketch`` supplies per-walker ``salted-hash/1`` weights for ordered zero columns in a single selection group,
+    or ``salted-hash/2`` weights (one sketch per outer-radius quartile) on ordered columns that carry the group masks.
     ``field_source_read`` selects the exact or near/far closed-form cylinder read. Weighted channels require the
     exact read, so for a cell whose ordinary default is near/far, request ``field_source_read="exact"`` explicitly.
 
