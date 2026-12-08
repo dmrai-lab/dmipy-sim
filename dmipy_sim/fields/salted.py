@@ -83,3 +83,38 @@ def validate_sketch(sketch, weights, partition):
     if partition is not None and np.isin(partition, columns).any():
         raise ValueError("field_partition overlaps field_sketch.columns")
     return columns
+
+
+#: The released g-channel layout: G salted sketch buckets plus Legendre moments P1..P5 of the source outer radius,
+#: P1 stored on every walker. The digest is the canonical spec of that layout (spec_json(8, [1, 2, 3, 4, 5])).
+LAYOUT_G = 8
+LAYOUT_MOMENT_ORDER = 5
+LAYOUT_SPEC_SHA256 = "c87f172b1ee3fca8a0c3b982da977ae269200d49f23561470bfa46df78a5b46e"
+
+
+def g_channel_layout(outer_radii, thresholds, *, G=LAYOUT_G, moment_order=LAYOUT_MOMENT_ORDER):
+    """The weight matrix, selection groups and sketch input of the g-channel layout for sources with ``outer_radii``.
+
+    Columns: 0 = P1 (group ``all``: every walker), 1..G = the salted sketch buckets (zero placeholders; the walk
+    computes them per walker key), G+1.. = P2..P``moment_order``. The sketch and P2.. form the ``g-subset/1`` group
+    with the per-voxel ``thresholds``. Moments are Legendre polynomials of x = 2 (b - b_min) / (b_max - b_min) - 1.
+    Returns ``(weights, field_selections, field_sketch)`` for the walk's ``field_weights``, ``field_selections`` and
+    ``field_sketch`` inputs.
+    """
+    b = np.asarray(outer_radii, dtype=np.float64)
+    if b.ndim != 1 or b.size < 2 or not np.isfinite(b).all() or b.max() <= b.min():
+        raise ValueError("g_channel_layout requires at least two finite, distinct outer radii")
+    if not isinstance(moment_order, (int, np.integer)) or moment_order < 1:
+        raise ValueError("g_channel_layout.moment_order must be a positive integer")
+    x = 2 * (b - b.min()) / (b.max() - b.min()) - 1
+    P = np.polynomial.legendre.legvander(x, int(moment_order))[:, 1:]          # P1..Pm
+    width = 1 + int(G) + int(moment_order) - 1
+    W = np.zeros((b.size, width))
+    W[:, 0] = P[:, 0]
+    W[:, 1 + int(G):] = P[:, 1:]
+    sketch_cols = list(range(1, 1 + int(G)))
+    subset_cols = sketch_cols + list(range(1 + int(G), width))
+    selections = [{"columns": [0], "selector": "all"},
+                  {"columns": subset_cols, "selector": {"g-subset/1": [int(t) for t in thresholds]}}]
+    sketch = {"rule": RULE, "G": int(G), "columns": sketch_cols}
+    return W, selections, sketch
