@@ -690,7 +690,7 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
     from dmipy_analytic.constants import GAMMA
     from ..coefficient_walk import CoefficientWalk
     from .compression import slice_walkers
-    from .weighted_field import ROWS as WEIGHTED_ROWS, ordinary_tensors
+    from .weighted_field import is_weighted_tensor, ordinary_tensors
     from dmipy_replay.phantom.grid import Grid
     from dmipy_replay import ReplayPack
     parts = _partitions(partitions)
@@ -712,7 +712,7 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
             raise ValueError("pack= names a walk's sibling; a pack source is its own declaration")
         view = decl = source; kind = "pack"
         src = dict(kind="pack", walk=None, pack=dict(id=source.id, digest=source.digest))
-        if WEIGHTED_ROWS in source.arrays:
+        if any(is_weighted_tensor(k) for k in source.arrays):
             view = ReplayPack(ordinary_tensors(source.arrays), source.meta, source=source.source)
     else:
         raise TypeError(f"segment rows are read from a CoefficientWalk (with its pack) or a ReplayPack; got {type(source).__name__}")

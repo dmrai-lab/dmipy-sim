@@ -29,9 +29,15 @@ def weight_matrix(weights):
     return np.array(weights, dtype="<f8", order="C", copy=True)
 
 
-def weight_digest(weights):
-    """SHA-256 of the two little-endian uint64 dimensions followed by the canonical matrix bytes."""
+def weight_digest(weights, *, sketch_columns=()):
+    """Hash the fixed (moment) columns only when sketch columns are present.
+
+    The SHA-256 input is the two little-endian uint64 dimensions of the fixed matrix followed by its
+    canonical little-endian float64 bytes in source and column order.
+    """
     weights = weight_matrix(weights)
+    if sketch_columns:
+        weights = np.delete(weights, sketch_columns, axis=1)
     return sha256(np.asarray(weights.shape, dtype="<u8").tobytes() + weights.tobytes()).hexdigest()
 
 
@@ -93,11 +99,12 @@ def check_modes(actual, expected, what):
         raise ValueError(f"{what}: field modes differ by more than {FLOAT_RTOL:g} of the row peak")
 
 
-def weighted_device_read(field, weights, unsigned):
+def weighted_device_read(field, weights, unsigned, *, sketch=()):
     """Device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
 
     The optional unsigned partition appends one transient (Re S, Im S) field. Nearest images and regular lattice
     contributions are reduced separately, matching the ordinary exact field's order of operations.
+    The ordered sketch columns use each walker's signed one-based bucket codes in source order.
     """
     import jax
     import jax.numpy as jnp
@@ -118,8 +125,12 @@ def weighted_device_read(field, weights, unsigned):
         raise ValueError("field_weights must be representable in the field read's float32 precision")
     if unsigned is not None:
         arrays += (jnp.asarray(unsigned.T, jnp.float32),)
+    if sketch:
+        bucket_ids = np.zeros(weights.shape[1], dtype=np.int8)
+        bucket_ids[list(sketch)] = np.arange(1, len(sketch) + 1, dtype=np.int8)
+        arrays += (jnp.asarray(bucket_ids),)
 
-    def read(arrays, r, reference):
+    def read(arrays, r, reference, codes):
         centers, a, b, tp, ta, length, weights = arrays[:7]
         d = jnp.asarray(r[:2], centers.dtype) - centers
         if periodic:
@@ -139,7 +150,18 @@ def weighted_device_read(field, weights, unsigned):
                 im = im - jnp.sum(w * pi)
             return jnp.stack((-2 * re, 2 * im))
 
-        parts = [jax.lax.map(compact, weights).reshape(-1)]
+        def weighted_columns(project):
+            if codes is None:
+                return jax.lax.map(project, weights)
+
+            def column(args):
+                fixed, bucket = args
+                salted = jnp.where(jnp.abs(codes) == bucket, jnp.sign(codes), 0).astype(weights.dtype)
+                return project(jnp.where(bucket != 0, salted, fixed))
+
+            return jax.lax.map(column, (weights, arrays[-1]))
+
+        parts = [weighted_columns(compact).reshape(-1)]
         if unsigned is not None:
             parts.append(jax.lax.map(compact, arrays[8]).sum(axis=0))
         if reference:
@@ -151,11 +173,11 @@ def weighted_device_read(field, weights, unsigned):
                     z = jnp.zeros_like(p)
                     value = value + jnp.stack((z, p, -p, -q, z, z, u, -u, z, -v, z, z))
                 return value
-            parts.append(jax.lax.map(full, weights).reshape(-1))
+            parts.append(weighted_columns(full).reshape(-1))
         return jnp.concatenate(parts)
 
     key = ("weighted cylinder field", field.summation, weights.shape,
-           None if unsigned is None else unsigned.shape[1])
+           None if unsigned is None else unsigned.shape[1], sketch)
     return arrays, read, key
 
 

@@ -261,3 +261,171 @@ def test_sparse_secondary_encoding_and_rewindow(tmp_path):
         projection = mode_window_matrix(parent["T"], parent["K"], i * 4 * H, 4 * H, window["K"])
         expected = np.einsum("jk,wcrk->wcrj", projection, original)
         assert np.all(np.abs(actual - expected) <= .5 * np.asarray(child["steps"]))
+
+
+def grouped_grid(walk, n_cells):
+    from dmipy_replay.phantom.grid import Grid
+
+    starts = np.asarray(walk.position_coeffs[:, 0, 0], np.float64)
+    unit = 1e-8
+    lower = np.floor(starts.min(axis=0) / unit) - 1
+    widths = np.ceil(starts.max(axis=0) / unit) + 1 - lower
+    widths[0] = np.ceil(widths[0] / n_cells)
+    return Grid(shape=(n_cells, 1, 1), voxel_size_m=widths * unit, origin_m=(lower + widths / 2) * unit)
+
+
+
+def grouped_shards(split, *, window_T=4 * H, **kwargs):
+    from tests.replay.test_weighted_field import grouped_fixture
+
+    walk, env, _, plan, settings = grouped_fixture(window_T)
+    shards = []
+    for a, b in ((0, split), (split, N)):
+        shard_settings = dict(settings, first_walker=walk.first_walker + a, start_voxel=np.zeros(b - a, np.int32))
+        piece, _ = run_walk(n=b - a, **shard_settings)
+        shards.append(make_pack(piece, env, weighted_field_plan=plan, blt_container=((None, 8),), **kwargs))
+    return shards
+
+
+@pytest.mark.parametrize("split", [1, 20, 39])
+def test_grouped_shard_codes_and_sparse_rebase(split):
+    from dmipy_sim.replay.bank import merge_packs
+    from dmipy_sim.replay.weighted_field import descriptor, is_weighted_tensor
+    from tests.replay.test_weighted_field import grouped_fixture
+
+    walk, env, _, plan, _ = grouped_fixture()
+    whole = make_pack(walk, env, weighted_field_plan=plan)
+    merged = merge_packs(grouped_shards(split), id="joined", overlap="recertify", device="numpy")
+    for name in whole.arrays:
+        if is_weighted_tensor(name):
+            assert_same_bits(merged.arrays[name], whole.arrays[name], name)
+    assert descriptor(merged.meta)["ordinary_counter_runs"] == [[walk.seed, walk.first_walker, N]]
+
+
+@pytest.mark.parametrize("field", ["group_layout", "selector", "selections_digest", "steps_sha256", "sketch.spec_sha256"])
+def test_grouped_assembly_refuses_mismatched_metadata(tmp_path, field):
+    from hashlib import sha256
+    from dmipy_sim.replay.bank import merge_packs
+    from dmipy_sim.replay.consolidate import Consolidator
+    from dmipy_sim.replay.weighted_field import descriptor
+    from tests.replay.test_weighted_field import grouped_fixture
+
+    walk, *_ = grouped_fixture(8 * H)
+    grid = grouped_grid(walk, 2)
+    first, second = grouped_shards(20, window_T=8 * H, voxel_grid=grid)
+    meta = deepcopy(second.meta)
+    channel = descriptor(meta)
+    if field == "group_layout":
+        channel["groups"][1]["columns"].reverse()
+    elif field == "selector":
+        channel["groups"][1]["selector"]["g-subset/1"][0] += 1
+    elif field == "selections_digest":
+        channel[field] = "0" * 64
+    elif field == "sketch.spec_sha256":
+        channel["weights"]["sketch"]["spec_sha256"] = "0" * 64
+    else:
+        steps = np.asarray(channel["steps"], dtype="<f8")
+        steps[0, 0, 0] = np.nextafter(steps[0, 0, 0], np.inf)
+        channel.update(steps=steps.tolist(), steps_sha256=sha256(steps.tobytes()).hexdigest())
+    second = type(second)(second.arrays, meta)
+    with pytest.raises(ValueError, match=rf"weighted_field\.{field}"):
+        merge_packs([first, second], id="mismatch", overlap="recertify", device="numpy")
+    con = Consolidator(tmp_path, grid=grid)
+    con.add("first", first)
+    with pytest.raises(ValueError, match=rf"weighted_field\.{field}"):
+        con.add("second", second)
+    assert con.n_rows == first.n_walkers
+
+
+def test_grouped_layout_sorts_dense_codes_with_ordinary_rows(tmp_path):
+    from dmipy_sim.replay.consolidate import Consolidator, prepare_block
+    from dmipy_sim.replay.weighted_field import counter_rows, decode_weighted_field, descriptor, is_weighted_tensor
+    from tests.replay.test_weighted_field import grouped_fixture
+
+    walk, env, matrix, plan, _ = grouped_fixture(8 * H)
+    grid = grouped_grid(walk, 4)
+    ijk, inside = grid.bin(np.asarray(walk.position_coeffs[:, 0, 0]))
+    assert inside.all()
+    shards = [make_pack(walk.take(np.flatnonzero(ijk[:, 0] % 2 == parity)), env, voxel_grid=grid,
+                        weighted_field_plan=plan) for parity in range(2)]
+    path = tmp_path / "layout"
+    con = Consolidator(path, grid=grid, cap_bytes=200)
+    orders = []
+    parts = {k: [] for k in shards[0].arrays if is_weighted_tensor(k)}
+    offset = 0
+    for i, pack in enumerate(shards):
+        prepared = prepare_block(str(i), pack, grid)
+        indices, _ = counter_rows(descriptor(pack.meta))
+        ijk, inside = grid.bin(pack.r0)
+        assert inside.all()
+        pool = np.asarray(pack.arrays["comp_static"])
+        order = np.lexsort((pool, np.ravel_multi_index(ijk.T, grid.shape)))
+        orders.append(indices[order])
+        selected = np.flatnonzero(np.isin(order, pack.arrays["weighted_field_g1_rows"]))
+        sparse_order = np.searchsorted(pack.arrays["weighted_field_g1_rows"], order[selected])
+        for k, values in parts.items():
+            if k == "weighted_field_g1_rows":
+                values.append(selected + offset)
+            else:
+                values.append(pack.arrays[k][order if k == "weighted_field_g0_codes" else sparse_order])
+        offset += len(order)
+        con.append(prepared.save(str(tmp_path / f"prepared-{i}")))
+        con.checkpoint()
+        con = Consolidator(path, grid=grid, cap_bytes=200)
+        con.resume()
+    manifest, index = con.finish("grouped")
+    assert set(manifest["sparse_columns"]) == set(parts) - {"weighted_field_g0_codes"}
+    layout = (path, manifest, index)
+    actual = {}
+    for k, values in parts.items():
+        table = "columns" if k == "weighted_field_g0_codes" else "sparse_columns"
+        actual[k] = _layout_tensor(layout, table, k)
+        assert_same_bits(actual[k], np.concatenate(values), k)
+    channel = descriptor(manifest["meta"])
+    indices, _ = counter_rows(channel)
+    np.testing.assert_array_equal(indices, np.concatenate(orders))
+    for group in range(2):
+        actual_modes = decode_weighted_field(actual, channel, expected_weights=matrix, group=group)
+        expected = np.concatenate([decode_weighted_field(pk.arrays, descriptor(pk.meta),
+                                                        expected_weights=matrix, group=group) for pk in shards])
+        stored_indices = indices if group == 0 else actual["weighted_field_g1_indices"]
+        source_indices = np.concatenate([counter_rows(descriptor(pk.meta))[0] if group == 0 else
+                                         pk.arrays["weighted_field_g1_indices"] for pk in shards])
+        by_index = np.argsort(source_indices)
+        np.testing.assert_array_equal(actual_modes, expected[by_index[np.searchsorted(source_indices[by_index], stored_indices)]])
+
+
+def test_grouped_secondary_codec_rewindow_and_truncate(tmp_path):
+    from dmipy_replay import read_rpk
+    from dmipy_replay.replay.codec import CODEC
+    from dmipy_replay.replay.container import read_safetensors
+    from dmipy_sim.replay.bank import mode_window_matrix
+    from dmipy_sim.replay.reencode import rewindow_pack, truncate_pack
+    from dmipy_sim.replay.weighted_field import decode_weighted_field, descriptor, is_weighted_tensor
+    from tests.replay.test_weighted_field import grouped_fixture
+
+    walk, env, matrix, plan, _ = grouped_fixture(8 * H)
+    parent = make_pack(walk, env, weighted_field_plan=plan)
+    path = tmp_path / "secondary.rpk"
+    make_pack(walk, env, weighted_field_plan=plan, out_path=str(path), codec=CODEC, chunk_walkers=8)
+    assert "pos_x_b0z12_chunks" in read_safetensors(path)[0]
+    stored = read_rpk(path)
+    for name in parent.arrays:
+        if is_weighted_tensor(name):
+            assert_same_bits(stored.arrays[name], parent.arrays[name], name)
+    child = rewindow_pack(stored, 4 * H, out_path=tmp_path / "rewindowed.rpk")
+    rec = descriptor(child.meta)
+    assert rec["steps"] == descriptor(parent.meta)["steps"]
+    assert rec["groups"] == descriptor(parent.meta)["groups"]
+    for i in range(2):
+        projection = mode_window_matrix(8 * H, K, i * 4 * H, 4 * H, K)
+        for group, layout in enumerate(rec["groups"]):
+            original = decode_weighted_field(parent.arrays, descriptor(parent.meta), expected_weights=matrix, group=group)
+            expected = np.einsum("jk,wcrk->wcrj", projection, original)
+            actual = decode_weighted_field(child.arrays, rec, expected_weights=matrix, group=group, window=i)
+            assert np.all(np.abs(actual - expected) <= .5 * np.asarray(rec["steps"])[layout["columns"]])
+    truncated = truncate_pack(child, 1)
+    assert descriptor(truncated.meta)["windows"] == rec["windows"][:1]
+    for name in truncated.arrays:
+        if is_weighted_tensor(name):
+            assert_same_bits(truncated.arrays[name], child.arrays[name], name)
