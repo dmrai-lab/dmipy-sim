@@ -47,7 +47,7 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None):
+              field_source_read=None, field_sketch=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
@@ -214,6 +214,7 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     susceptibility channels as in :func:`~dmipy_sim.engine.core._walk_geometry`. Mask order is input walker order,
     with explicit draws concatenated by pool name. Per-voxel thresholds require stratified start labels.
     ``field_selections`` assigns disjoint weight columns to all walkers or to a per-voxel subset.
+    ``field_sketch`` supplies per-walker ``salted-hash/1`` weights for ordered zero columns in a single selection group.
     ``field_source_read`` selects the exact or near/far closed-form cylinder read. Weighted channels require the
     exact read, so for a cell whose ordinary default is near/far, request ``field_source_read="exact"`` explicitly.
 
@@ -284,7 +285,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, _measure_read=False,
+              field_source_read=None, field_sketch=None, _measure_read=False,
               _measure_pilot_walkers=None):
     import logging
     from ..engine.core import _walk_geometry
@@ -316,7 +317,9 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         raise SpecError("field_selections cannot be combined with field_mask or field_voxel_thresholds")
     if field_selections is not None and field_weights is None:
         raise SpecError("field_selections requires field_weights")
-    weighted_options = (field_weights, field_partition, field_mask, field_voxel_thresholds, field_selections)
+    if field_sketch is not None and field_weights is None:
+        raise SpecError("field_sketch requires field_weights")
+    weighted_options = (field_weights, field_partition, field_mask, field_voxel_thresholds, field_selections, field_sketch)
     if any(v is not None for v in (*weighted_options, field_source_read)):
         if kind != "grid" or _needs_bundle_walk(spec) or adaptive_steps:
             raise SpecError("weighted field options require a fixed-step cylinder field")
@@ -470,7 +473,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             fb = _single_geometry_field(spec, g, field_res, field_budget, field_cache, read=field_source_read)
         if field_weights is not None:
             walk_kw.update(field_weights=field_weights, field_partition=field_partition, field_mask=field_mask,
-                           field_voxel_thresholds=field_voxel_thresholds, field_selections=field_selections,
+                           field_voxel_thresholds=field_voxel_thresholds, field_selections=field_selections, field_sketch=field_sketch,
                            start_voxel=None if drawn is None else drawn.start_voxel)
         if adaptive_steps:
             raise SpecError(f"adaptive_steps=True: adaptive stepping is for a bundle of curved tubes, and this spec "
@@ -482,7 +485,8 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             law = walk_cost(1, float(D), g, T_max, block_h, tiers=tiers,
                             **field_kw, **{k: v for k, v in walk_kw.items() if k not in ("sub_steps", "record_trials", "permeability_factor", "object_nodes",
                                                                                  "field_weights", "field_partition", "field_mask",
-                                                                                 "field_voxel_thresholds", "field_selections", "start_voxel")}).sub_steps
+                                                                                 "field_voxel_thresholds", "field_selections", "field_sketch",
+                                                                                 "start_voxel")}).sub_steps
             if int(sub_steps) < int(law):
                 raise SpecError(f"sub_steps={int(sub_steps)} is coarser than the step law's {int(law)} physics steps per "
                                 f"block for this walk; a pinned step may be finer, never coarser")

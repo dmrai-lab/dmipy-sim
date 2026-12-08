@@ -4,7 +4,8 @@ from hashlib import sha256
 
 import numpy as np
 
-from ..fields.weighted import FLOAT_RTOL, check_modes, check_sealed_lumen_field, host_components, weight_digest
+from ..fields.salted import sketch_columns, sketch_record
+from ..fields.weighted import FLOAT_RTOL, check_modes, check_sealed_lumen_field, host_components, weight_digest, weight_matrix
 from .compression import SLICE_BYTES, field_step, pack_bits
 
 
@@ -264,12 +265,14 @@ def encode_walk_field(walk, host, plan, *, window):
     """Encode one window and bind the selected rows, stable walker indices and weight digest."""
     if len(walk.weighted_groups) > 1:
         raise ValueError("weighted_groups: multiple selection groups require grouped field storage")
+    weights = walk.work[CHANNEL]
+    _check_sketch(weights)
     counter_window = int(walk.block["window"]["index"]) if "window" in walk.block else window
     arrays, meta = encode_weighted_field(walk.weighted_field_coeffs[:, window], host, plan,
                                          seed=walk_seeds(walk), walker_index=walk.weighted_field_indices, window=counter_window,
                                          sample=walk.weighted_field_sample[:, window],
                                          reference=walk.weighted_field_reference[:, window])
-    return arrays, dict(meta, weights=walk.work[CHANNEL])
+    return arrays, dict(meta, weights=weights)
 
 
 def walk_seeds(walk):
@@ -277,22 +280,50 @@ def walk_seeds(walk):
     return np.full(len(walk.weighted_field_indices), int(walk.seed) & int(_M64), np.uint64)
 
 
-def check_weight_rule(meta, expected_weights, *, field=None, sealed_lumens=None):
-    """Verify the re-derived weights and any analytic sealed-lumen evidence.
+def _check_sketch(weights):
+    if "sketch" not in weights and "sketch_columns" not in weights:
+        return ()
+    sketch = weights.get("sketch")
+    if not isinstance(sketch, dict) or not isinstance(sketch.get("spec"), str):
+        raise ValueError("weighted_field.sketch.spec requires canonical rule JSON")
+    spec = sketch["spec"]
+    if sha256(spec.encode()).hexdigest() != sketch.get("spec_sha256"):
+        raise ValueError("weighted_field.sketch.spec_sha256 does not match the stored spec")
+    width = weights["shape"][1]
+    columns = sketch_columns(weights.get("sketch_columns"), width)
+    if spec != sketch_record(columns, width)["sketch"]["spec"]:
+        raise ValueError("weighted_field.sketch.spec does not match the canonical rule for these columns")
+    return columns
 
-    The evidence is a tuple of positions in metres, owning source indices and compact fields.
+
+def check_weight_rule(meta, expected_weights, *, field=None, sealed_lumens=None):
+    """Verify the fixed matrix digest, any sketch spec digest and any analytic sealed-lumen evidence.
+
+    Supply the full source-ordered matrix with zero placeholders in sketch columns. Its digest covers
+    only the fixed (moment) columns. Evidence consists of positions in metres, owning source indices
+    and compact fields for the fixed columns.
     """
-    if weight_digest(expected_weights) != meta["weights"]["sha256"]:
+    weights = meta["weights"]
+    columns = _check_sketch(weights)
+    if columns:
+        expected_weights = weight_matrix(expected_weights)
+        if list(expected_weights.shape) != weights["shape"] or np.any(expected_weights[:, columns] != 0):
+            raise ValueError("weighted_field_weights: expected the recorded shape and zero sketch columns")
+    if weight_digest(expected_weights, sketch_columns=columns) != weights["sha256"]:
         raise ValueError("weighted_field_weights: the re-derived weights do not match the recorded digest")
     if sealed_lumens is not None:
         if field is None:
             raise ValueError("weighted_field_pore: sealed-lumen evidence requires the source field")
+        if columns:
+            expected_weights = np.delete(expected_weights, columns, axis=1)
+            if not expected_weights.shape[1]:
+                raise ValueError("weighted_field_pore: sealed-lumen evidence requires fixed columns")
         positions, sources, compact = sealed_lumens
         check_sealed_lumen_field(field, positions, sources, expected_weights, compact)
 
 
 def decode_weighted_field(arrays, channel, *, walker_index, expected_weights, window=0, field=None, sealed_lumens=None):
-    """Decode (selected, C, 2, modes) for a window's unprefixed tensors and verify the weight matrix."""
+    """Decode (selected, C, 2, modes) and verify the fixed matrix and any sketch rule for this window."""
     meta = channel["windows"][window]
     check_weight_rule(meta, expected_weights, field=field, sealed_lumens=sealed_lumens)
     return _decode_modes(arrays, channel, meta, walker_index)
@@ -352,7 +383,7 @@ def descriptors(meta):
 
 
 def identity(meta):
-    """The matrix, selector and exact fixed-table digest shared by every window."""
+    """The fixed matrix, sketch rule, selector and exact fixed-table digest shared by every window."""
     channel = descriptor(meta)
     if channel is None:
         return None
@@ -363,6 +394,10 @@ def identity(meta):
     for field in ("sha256", "shape", "partition", "selector"):
         if field not in weights or any(w["weights"].get(field) != weights[field] for w in windows[1:]):
             raise ValueError(f"{CHANNEL}.weights.{field} must agree across windows")
+    for field in ("sketch", "sketch_columns"):
+        if any(w["weights"].get(field) != weights.get(field) for w in windows[1:]):
+            raise ValueError(f"{CHANNEL}.weights.{field} must agree across windows")
+    _check_sketch(weights)
     if any((w["C"], w["K"]) != (first["C"], first["K"]) for w in windows[1:]):
         raise ValueError(f"{CHANNEL}.steps must cover every window")
     return dict(weights=weights, steps_sha256=channel["steps_sha256"], bits=channel["bits"])
@@ -374,8 +409,8 @@ def check_identity(expected, actual, *, where):
         if expected != actual:
             raise ValueError(f"{where} differs in {CHANNEL} presence")
         return
-    for field in ("sha256", "shape", "partition", "selector"):
-        if expected["weights"][field] != actual["weights"][field]:
+    for field in ("sha256", "shape", "partition", "selector", "sketch", "sketch_columns"):
+        if expected["weights"].get(field) != actual["weights"].get(field):
             raise ValueError(f"{where} differs in {CHANNEL}.weights.{field}")
     for field in ("steps_sha256", "bits"):
         if expected[field] != actual[field]:
