@@ -345,6 +345,44 @@ def test_fixed_steps_refuse_overflow(fixed_field_case, headroom, factor):
         encode_fixed(x, host, plan, np.arange(100, 100 + N))
 
 
+@pytest.mark.parametrize("headroom", [1.25, 2.0])
+def test_fixed_steps_carry_the_stated_headroom(fixed_field_case, headroom):
+    """The planned step is field_step(a_max x headroom, bits) per mode range, exactly; at headroom 1 it is
+    smaller by the headroom. The walk's admission and its codes both rest on the headroom (GEV at 1 - 1/N_pack, lead
+    2520), so a planner that drops it must fail here."""
+    from dmipy_sim.replay.compression import field_step
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    _, pilot, host, _ = fixed_field_case
+    a_max = np.max(np.abs(pilot), axis=0)
+    plan = plan_weighted_field(pilot, host, seed=59, headroom=headroom)
+    plain = plan_weighted_field(pilot, host, seed=59, headroom=1.0)
+    assert plan["pilot"]["headroom"] == headroom
+    for entry in plan["bits"]:
+        k0, k1 = entry["modes"]
+        expected = field_step(a_max[..., k0:k1] * headroom, entry["bits"])
+        np.testing.assert_array_equal(plan["steps"][..., k0:k1], expected)
+    live = a_max > 0
+    np.testing.assert_allclose(plan["steps"][live] / plain["steps"][live], headroom, rtol=1e-12)
+    assert plan["steps_sha256"] != plain["steps_sha256"]
+
+
+def test_fixed_steps_admit_and_round_trip_inside_the_headroom(fixed_field_case):
+    """A coefficient beyond the pilot's a_max but inside a_max x headroom is ADMITTED and decodes within half a step:
+    the headroom is real room in the codes, not only in the admission check."""
+    from dmipy_sim.replay.weighted_field import decode_weighted_field, plan_weighted_field
+
+    coeffs, pilot, host, _ = fixed_field_case
+    plan = plan_weighted_field(pilot, host, seed=59, headroom=1.25)
+    x = coeffs[0].copy()
+    x[10, 1, 0, 1] = 1.2 * pilot[0, 1, 0, 1]
+    x[11, 2, 1, 3] = -1.2 * pilot[0, 2, 1, 3]
+    indices = np.arange(100, 100 + N)
+    arrays, channel, weights = encode_fixed(x, host, plan, indices)
+    decoded = decode_weighted_field(arrays, channel, walker_index=indices, expected_weights=weights)
+    assert np.all(np.abs(decoded - x) <= 0.5 * plan["steps"] * (1 + 1e-9))
+
+
 def test_fixed_steps_refuse_host_bit_limit(fixed_field_case):
     from dmipy_sim.replay.weighted_field import plan_weighted_field
 
