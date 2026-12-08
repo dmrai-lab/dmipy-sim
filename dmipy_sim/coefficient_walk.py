@@ -167,6 +167,8 @@ class CoefficientWalk:
     #: (selected,) local row indices into the ordinary coefficients.
     weighted_field_indices: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     #: (selected,) original walker indices in the walk's seed, for codec counters.
+    weighted_field_keys: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    #: (selected, 2) uint32 original walker key words used by the selector.
     weighted_field_sample: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     weighted_field_reference: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     #: The sample in compact form and the independently accumulated host-shape modes used at pack write.
@@ -257,10 +259,12 @@ class CoefficientWalk:
                                                 self.raw_field, self.qv_positions, self.qv_boundary, self.segment_rows,
                                                 self.permeability_factor, self.object_node_index, self.start_voxel,
                                                 self.weighted_field_coeffs, self.weighted_field_rows, self.weighted_field_indices,
-                                                self.weighted_field_sample, self.weighted_field_reference) if a is not None)
+                                                self.weighted_field_keys, self.weighted_field_sample,
+                                                self.weighted_field_reference) if a is not None)
         group_arrays = {id(group[name]): group[name] for group in self.weighted_groups
                         for name in ("rows", "indices", "keys", "coeffs")}
-        for array in (self.weighted_field_rows, self.weighted_field_indices, self.weighted_field_coeffs):
+        for array in (self.weighted_field_rows, self.weighted_field_indices,
+                      self.weighted_field_keys, self.weighted_field_coeffs):
             group_arrays.pop(id(array), None)
         n += sum(array.nbytes for array in group_arrays.values())
         if self.object_nodes is not None:
@@ -306,6 +310,7 @@ class CoefficientWalk:
             if self.weighted_field_rows is not None:
                 taken, lookup = selected_in_take(self.weighted_field_rows)
                 out.update(weighted_field_rows=taken, weighted_field_indices=self.weighted_field_indices[lookup],
+                           weighted_field_keys=self.weighted_field_keys[lookup],
                            weighted_field_coeffs=self.weighted_field_coeffs[lookup])
             if self.weighted_groups:
                 from .fields.selections import bind_group_rows
@@ -386,7 +391,7 @@ class CoefficientWalk:
                     "qv_field", "qv_field_increments", "raw_positions", "raw_boundary", "raw_compartment", "raw_bound", "raw_field", "qv_positions",
                     "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index", "start_voxel",
                     "weighted_field_coeffs", "weighted_field_rows", "weighted_field_indices", "weighted_field_sample",
-                    "weighted_field_reference")
+                    "weighted_field_reference", "weighted_field_keys")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
                      "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping")
 
@@ -692,7 +697,7 @@ def join_walks(walks):
         offsets = np.cumsum([0] + [w.n_walkers for w in walks[:-1]])
     if w0.weighted_field_rows is not None:
         out["weighted_field_rows"] = np.concatenate([w.weighted_field_rows + off for w, off in zip(walks, offsets)])
-        for key in ("weighted_field_coeffs", "weighted_field_indices"):
+        for key in ("weighted_field_coeffs", "weighted_field_indices", "weighted_field_keys"):
             out[key] = np.concatenate([getattr(w, key) for w in walks])
         from .fields.weighted import MAP_SAMPLE_WALKERS
         for key in ("weighted_field_sample", "weighted_field_reference"):

@@ -318,6 +318,15 @@ def pack_bits(u, bits):
     return out
 
 
+def field_step(a_max, bits):
+    """Divide field magnitudes by the largest signed code to obtain steps in coefficient units.
+
+    A zero step uses the smallest normal float32 value, the host field's step for zero modes.
+    """
+    step = np.asarray(a_max) / (2 ** (bits - 1) - 1)
+    return np.where(step == 0, np.finfo(np.float32).tiny, step)
+
+
 def _store_range(q, bits):
     """The stored tensor of integer band values ``q`` ``(N, m[, n_axes])`` in ``[-lim, lim]`` at ``bits``: native
     ``int8`` / ``int16``, or offset-binary (``q + 2**(bits-1)``) bit-packed along the band axis."""

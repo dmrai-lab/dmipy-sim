@@ -22,23 +22,23 @@ ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment
           "qv_field", "qv_field_increments", "qv_positions", "qv_boundary", "raw_positions", "raw_field")
 
 
-def cell():
+def cell(*, static=False):
     from dmipy_sim import Compartments, Pool
     from dmipy_sim.geometry import PackedMyelinatedCylinders
 
     return PackedMyelinatedCylinders(OUTER * RATIO, RATIO, CENTRES, L, N_max=4, kappa_inner=0.,
-                                     kappa_outer=np.array([0., 4e-5, 0., 0.]),
+                                     kappa_outer=np.zeros(4) if static else np.array([0., 4e-5, 0., 0.]),
                                      compartments=Compartments(intra=Pool(D=D), myelin=Pool(D=0.), extra=Pool(D=D)),
-                                     split_lumens=True, seed_pools=("extra", "intra_exchanging"))
+                                     split_lumens=True, seed_pools=("extra",) if static else ("extra", "intra_exchanging"))
 
 
-def run_walk(**kwargs):
+def run_walk(*, geometry=None, **kwargs):
     from dmipy_sim.engine.core import _walk_geometry
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
     from dmipy_sim.replay.compression import certificate_settings
     from tests._envelope import walk_envelope
 
-    geometry = cell()
+    geometry = cell() if geometry is None else geometry
     env = walk_envelope(of=geometry.spec)
     settings = dict(field_basis=HollowCylinderField.of(geometry, read="exact"), K_c3=K,
                     field_read_interval=H, K=K_POSITION, envelope=certificate_settings(env), f_band=float(env.band_hz),
@@ -47,9 +47,22 @@ def run_walk(**kwargs):
     return _walk_geometry(N, D, geometry, 8 * H, H, **(settings | kwargs)), env
 
 
+TEST_HOST = dict(K=K, container=[dict(modes=[0, 2], bits=10), dict(modes=[2, K], bits=16)])
+
+
+def field_plan(walk, **kwargs):
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    coeffs = np.asarray(walk.weighted_field_coeffs)
+    return plan_weighted_field(np.abs(coeffs).max(axis=1), TEST_HOST, seed=walk.seed,
+                               a_max_source="pilot_max_abs_across_windows", **kwargs)
+
+
 def make_pack(walk, env, **kwargs):
     from dmipy_sim.replay.bank import build_replay_pack
 
+    if walk.weighted_field_coeffs is not None and "weighted_field_plan" not in kwargs:
+        kwargs["weighted_field_plan"] = field_plan(walk)
     return build_replay_pack(walk, id="weighted-field-fixture", license="CC0-1.0", citation="test fixture",
                              envelope=env, position_container=((K_POSITION, 12),),
                              field_container=((2, 10), (K, 16)), **kwargs)
@@ -95,7 +108,7 @@ def test_native_subset_and_roundtrip(tmp_path):
     from dmipy_replay import read_rpk
     from dmipy_sim.coefficient_walk import CoefficientWalk
     from dmipy_sim.replay.bank import merge_packs
-    from dmipy_sim.replay.weighted_field import decode_weighted_field, encode_walk_field
+    from dmipy_sim.replay.weighted_field import CODES, SEEDS, decode_weighted_field, encode_walk_field
 
     base, _ = ordinary()
     walk, env, W = weighted()
@@ -108,6 +121,8 @@ def test_native_subset_and_roundtrip(tmp_path):
     path = tmp_path / "walk.safetensors"
     walk.save(path)
     restored = CoefficientWalk.load(path)
+    with pytest.raises(ValueError, match="weighted_field_plan"):
+        make_pack(restored, env, weighted_field_plan=None)
     take = restored.take([5, 3, 1])
     np.testing.assert_array_equal(take.weighted_field_rows, [0, 2])
     np.testing.assert_array_equal(take.weighted_field_indices, [5, 1])
@@ -120,23 +135,26 @@ def test_native_subset_and_roundtrip(tmp_path):
         prefix = "" if i == 0 else f"s{i}/"
         arrays = {name[len(prefix):]: data for name, data in pack.arrays.items()
                   if name.startswith(prefix + "weighted_field")}
-        decoded = decode_weighted_field(arrays, meta, walker_index=pack.arrays["weighted_field_indices"],
-                                        expected_weights=W)
+        decoded = decode_weighted_field(dict(arrays, **{SEEDS: pack.arrays[SEEDS]}), rec,
+                                        walker_index=pack.arrays["weighted_field_indices"], expected_weights=W, window=i)
         expected = walk.weighted_field_coeffs[:, i]
         assert decoded.shape == expected.shape
-        assert np.all(np.abs(decoded - expected) <= .5 * arrays["weighted_field_scale"])
-        assert arrays["weighted_field_b0u10"].shape == (MASK.sum(), 15, 2, 3)
+        assert np.all(np.abs(decoded - expected) <= .5 * np.asarray(rec["steps"]))
+        assert arrays[CODES].shape == (MASK.sum(), 15 * 2 * (2 * 10 + 2 * 16) // 8)
+        assert "steps" not in meta
     np.testing.assert_array_equal(pack.arrays["weighted_field_rows"], np.flatnonzero(MASK))
     host = pack.meta["compression"]["channels"]["susc_field_basis"]
-    isolated, descriptor = encode_walk_field(restored.window(1), host, window=0)
+    isolated, descriptor = encode_walk_field(restored.window(1), host, rec, window=0)
     assert descriptor["dither"]["window"] == 1
     for name, array in isolated.items():
         np.testing.assert_array_equal(array, pack.arrays[f"s1/{name}"])
     unweighted_pack = make_pack(base, env)
     for name, array in unweighted_pack.arrays.items():
         assert_same_bits(pack.arrays[name], array, name)
-    with pytest.raises(ValueError, match="sparse weighted_field rows"):
-        merge_packs([pack], id="weighted-merge")
+    merged = merge_packs([pack], id="weighted-merge")
+    for name in pack.arrays:
+        if name.split("/")[-1].startswith("weighted_field_"):
+            assert_same_bits(merged.arrays[name], pack.arrays[name], name)
 
 
 def test_indicators_and_ones():
@@ -217,20 +235,181 @@ def test_dither_removes_coherent_rounding(monkeypatch):
     host = {"K": 1, "T": H, "bits": 8}
     sample = x[:1]
     reference = codec.host_components(sample)
+    plan = codec.plan_weighted_field(sample, host, seed=6)
     W = np.ones((1, 1))
     from dmipy_sim.fields.weighted import weight_digest
 
     def bias():
-        arrays, meta = codec.encode_weighted_field(x, host, seed=42, walker_index=keys, window=0,
+        arrays, meta = codec.encode_weighted_field(x, host, plan, seed=42, walker_index=keys, window=0,
                                                    sample=sample, reference=reference)
         meta["weights"] = {"sha256": weight_digest(W)}
-        decoded = codec.decode_weighted_field(arrays, meta, walker_index=keys, expected_weights=W)
-        return abs(((decoded[1:] - x[1:]) / arrays["weighted_field_scale"]).mean())
+        decoded = codec.decode_weighted_field(arrays, dict(plan, windows=[meta]), walker_index=keys, expected_weights=W)
+        return abs(((decoded[1:] - x[1:]) / np.asarray(plan["steps"])).mean())
 
     limit = 5 / np.sqrt(12 * (n - 1))
     assert bias() < limit
     monkeypatch.setattr(codec, "dither", lambda seed, walker_index, window, shape: np.zeros((len(walker_index),) + shape))
     assert bias() > limit
+
+
+@pytest.fixture(scope="module")
+def fixed_field_case():
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    host = dict(K=4, T=H, container=[dict(modes=[0, 1], bits=3), dict(modes=[1, 2], bits=5),
+                                     dict(modes=[2, 4], bits=6)])
+    peak = np.array([1., 2., 1.5, 2.5])[None, None, :] * np.array([1., .5, 2.])[:, None, None]
+    peak = peak * np.array([1., .75])[None, :, None]
+    rng = np.random.default_rng(59)
+    pilot = np.stack([peak, -peak])
+    coeffs = rng.uniform(-.45, .45, (2, N, 3, 2, K)) * peak
+    plan = plan_weighted_field(pilot, host, seed=59)
+    return coeffs, pilot, host, plan
+
+
+def encode_fixed(coeffs, host, plan, indices, window=0):
+    from dmipy_sim.fields.weighted import host_components, weight_digest
+    from dmipy_sim.replay.weighted_field import encode_weighted_field
+
+    weights = np.eye(coeffs.shape[1])
+    sample = coeffs[:4]
+    arrays, record = encode_weighted_field(coeffs, host, plan, seed=23, walker_index=indices,
+                                          window=window, sample=sample, reference=host_components(sample))
+    record["weights"] = dict(sha256=weight_digest(weights))
+    return arrays, dict(plan, windows=[record]), weights
+
+
+def test_fixed_steps_round_trip(fixed_field_case, record_property):
+    from dmipy_sim.replay.weighted_field import decode_weighted_field
+
+    coeffs, _, host, plan = fixed_field_case
+    steps = plan["steps"]
+    assert steps.dtype == np.float64
+    assert steps.shape == (3, 2, K)
+    maxima = np.zeros(steps.shape)
+    for window, original in enumerate(coeffs):
+        indices = np.arange(len(original))
+        arrays, channel, weights = encode_fixed(original, host, plan, indices, window)
+        decoded = decode_weighted_field(arrays, channel, walker_index=indices, expected_weights=weights)
+        maxima = np.maximum(maxima, np.max(np.abs(decoded - original) / steps, axis=0))
+    by_range = np.stack([maxima[..., k0:k1].max(axis=(1, 2))
+                         for k0, k1 in (r["modes"] for r in plan["bits"])], axis=1)
+    record_property("max_error_over_step_by_column_and_range", json.dumps(by_range.tolist()))
+    assert np.all(maxima <= .5), by_range
+    for c, bounds in enumerate(plan["error"]["per_column"]):
+        assert bounds["half_step_max"] == steps[c].max() / 2
+        assert bounds["variance_max"] == pytest.approx((steps[c] ** 2 / 12).max())
+    assert plan["pilot"]["seed"] == 59
+    assert plan["pilot"]["n_walkers"] == 2
+    assert plan["pilot"]["headroom"] == 1.25
+
+
+@pytest.mark.parametrize("cut", [1, 20, 39])
+def test_fixed_sparse_codes_are_shard_independent(fixed_field_case, cut):
+    from dmipy_sim.replay.weighted_field import CODES
+
+    coeffs, _, host, plan = fixed_field_case
+    indices = np.flatnonzero(np.arange(N) % 5 != 2)
+    for window, original in enumerate(coeffs):
+        full, _, _ = encode_fixed(original[indices], host, plan, indices, window)
+        parts = [encode_fixed(original[rows], host, plan, rows, window)[0][CODES]
+                 for rows in (indices[indices < cut], indices[indices >= cut])]
+        assert_same_bits(np.concatenate(parts), full[CODES], f"split at {cut}, window {window}")
+
+
+def test_fixed_steps_code_bytes(fixed_field_case):
+    from dmipy_sim.replay.weighted_field import CODES
+
+    coeffs, _, host, plan = fixed_field_case
+    indices = np.flatnonzero(np.arange(N) % 5 != 2)
+    for window, original in enumerate(coeffs):
+        arrays, _, _ = encode_fixed(original[indices], host, plan, indices, window)
+        expected_bits = len(indices) * original.shape[1] * 2 * sum(
+            (k1 - k0) * r["bits"] for r in plan["bits"] for k0, k1 in [r["modes"]])
+        assert set(arrays) == {CODES}
+        assert arrays[CODES].dtype == np.uint8
+        assert 8 * arrays[CODES].nbytes == expected_bits
+
+
+@pytest.mark.parametrize("headroom,factor", [(1.25, 1.5 * 1.25), (1.0, 1.001)],
+                         ids=["default-headroom", "no-headroom"])
+def test_fixed_steps_refuse_overflow(fixed_field_case, headroom, factor):
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    coeffs, pilot, host, _ = fixed_field_case
+    plan = plan_weighted_field(pilot, host, seed=59, headroom=headroom)
+    x = coeffs[0].copy()
+    x[10, 1, 0, 1] = factor * pilot[0, 1, 0, 1]
+    with pytest.raises(ValueError, match=rf"weighted_field_overflow: walker 110, column 1, component 0, mode 1 "
+                                         rf"in mode range \[1, 2\), \|coefficient\| / pilot a_max = {factor:g}"):
+        encode_fixed(x, host, plan, np.arange(100, 100 + N))
+
+
+@pytest.mark.parametrize("headroom", [1.25, 2.0])
+def test_fixed_steps_carry_the_stated_headroom(fixed_field_case, headroom):
+    """The planned step is field_step(a_max x headroom, bits) per mode range, exactly; at headroom 1 it is
+    smaller by the headroom. The walk's admission and its codes both rest on the headroom (GEV at 1 - 1/N_pack, lead
+    2520), so a planner that drops it must fail here."""
+    from dmipy_sim.replay.compression import field_step
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    _, pilot, host, _ = fixed_field_case
+    a_max = np.max(np.abs(pilot), axis=0)
+    plan = plan_weighted_field(pilot, host, seed=59, headroom=headroom)
+    plain = plan_weighted_field(pilot, host, seed=59, headroom=1.0)
+    assert plan["pilot"]["headroom"] == headroom
+    for entry in plan["bits"]:
+        k0, k1 = entry["modes"]
+        expected = field_step(a_max[..., k0:k1] * headroom, entry["bits"])
+        np.testing.assert_array_equal(plan["steps"][..., k0:k1], expected)
+    live = a_max > 0
+    np.testing.assert_allclose(plan["steps"][live] / plain["steps"][live], headroom, rtol=1e-12)
+    assert plan["steps_sha256"] != plain["steps_sha256"]
+
+
+def test_fixed_steps_admit_and_round_trip_inside_the_headroom(fixed_field_case):
+    """A coefficient beyond the pilot's a_max but inside a_max x headroom is ADMITTED and decodes within half a step:
+    the headroom is real room in the codes, not only in the admission check."""
+    from dmipy_sim.replay.weighted_field import decode_weighted_field, plan_weighted_field
+
+    coeffs, pilot, host, _ = fixed_field_case
+    plan = plan_weighted_field(pilot, host, seed=59, headroom=1.25)
+    x = coeffs[0].copy()
+    x[10, 1, 0, 1] = 1.2 * pilot[0, 1, 0, 1]
+    x[11, 2, 1, 3] = -1.2 * pilot[0, 2, 1, 3]
+    indices = np.arange(100, 100 + N)
+    arrays, channel, weights = encode_fixed(x, host, plan, indices)
+    decoded = decode_weighted_field(arrays, channel, walker_index=indices, expected_weights=weights)
+    assert np.all(np.abs(decoded - x) <= 0.5 * plan["steps"] * (1 + 1e-9))
+
+
+def test_fixed_steps_refuse_host_bit_limit(fixed_field_case):
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    _, pilot, host, plan = fixed_field_case
+    budget = plan["steps"].copy()
+    budget[1, 0, 1] /= 2
+    with pytest.raises(ValueError, match=r"weighted_field_bits: column 1.*mode range \[1, 2\).*5 bits"):
+        plan_weighted_field(pilot, host, seed=59, max_step=budget)
+
+
+def test_p1_all_rows_has_only_fixed_codes_per_window():
+    from dmipy_sim.replay.weighted_field import CODES, INDICES, ROWS, SHARED, decode_weighted_field, descriptor, is_weighted_tensor
+
+    weights = np.ones((3, 1))
+    walk, env = run_walk(field_weights=weights, field_voxel_thresholds=[2**64],
+                         start_voxel=np.zeros(N, np.int32))
+    pack = make_pack(walk, env)
+    channel = descriptor(pack.meta)
+    np.testing.assert_array_equal(pack.arrays[ROWS], np.arange(N))
+    assert channel["windows"][0]["weights"]["selector"]["thresholds"] == [2**64]
+    names = {name for name in pack.arrays if is_weighted_tensor(name)}
+    assert names == {*SHARED, CODES, f"s1/{CODES}"}
+    for i, original in enumerate(walk.weighted_field_coeffs.swapaxes(0, 1)):
+        arrays = pack.window(i).arrays
+        decoded = decode_weighted_field(arrays, channel, walker_index=pack.arrays[INDICES], expected_weights=weights, window=i)
+        assert np.all(np.abs(decoded - original) <= .5 * np.asarray(channel["steps"]))
+        assert arrays[CODES].nbytes == N * 2 * (2 * 10 + 2 * 16) // 8
 
 
 @pytest.fixture
@@ -241,6 +420,7 @@ def weighted_field_baseline():
 
 def test_thresholds_and_empty_subset(weighted_field_baseline):
     from dmipy_sim.fields.weighted import voxel_mask
+    from dmipy_sim.replay.weighted_field import CODES
 
     keys = np.arange(2 * N, dtype=np.uint32).reshape(N, 2)
     voxels = (np.arange(N) % 2).astype(np.int32)
@@ -257,7 +437,8 @@ def test_thresholds_and_empty_subset(weighted_field_baseline):
     W = np.ones((3, 1))
     walk, env = run_walk(field_weights=W, field_voxel_thresholds=[0, 0], start_voxel=voxels)
     assert walk.weighted_field_coeffs.shape == (0, 2, 1, 2, K)
-    assert make_pack(walk, env).arrays["weighted_field_b0u10"].shape[0] == 0
+    pilot, _ = run_walk(field_weights=W, field_mask=MASK)
+    assert make_pack(walk, env, weighted_field_plan=field_plan(pilot)).arrays[CODES].shape[0] == 0
 
 
 def test_subset_independent_of_design_arm():
@@ -301,8 +482,8 @@ def test_sealed_lumen_signed_neighbours(x64):
                              np.tile(compact, (12, 1, 1)))
     evidence = (at, sources, compact)
     pack = make_pack(walk, env, expected_field_weights=W, sealed_lumen_field=evidence)
-    meta = pack.meta["compression"]["channels"]["weighted_field"]["windows"][0]
-    decode_weighted_field(pack.arrays, meta, walker_index=walk.weighted_field_indices, expected_weights=W,
+    channel = pack.meta["compression"]["channels"]["weighted_field"]
+    decode_weighted_field(pack.arrays, channel, walker_index=walk.weighted_field_indices, expected_weights=W,
                           field=field, sealed_lumens=evidence)
     flipped = W.copy()
     flipped[0, :12] *= -1

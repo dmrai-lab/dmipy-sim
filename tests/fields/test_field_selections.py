@@ -173,11 +173,30 @@ def test_multigroup_pack_encoding_is_refused(walks):
     from tests.replay.test_weighted_field import make_pack
 
     multi, *_, env = walks
-    message = "multiple selection groups are stored by round C"
+    message = "multiple selection groups require grouped field storage"
     with pytest.raises(ValueError, match=message):
-        encode_walk_field(multi, None, window=0)
+        encode_walk_field(multi, None, None, window=0)
     with pytest.raises(ValueError, match=message):
         make_pack(multi, env)
+
+
+def test_single_selection_keeps_fixed_step_codes(walks):
+    from dmipy_sim.replay.weighted_field import CODES, KEYS, descriptor
+    from tests.replay.test_weighted_field import field_plan, make_pack
+
+    _, _, sparse, _, env = walks
+    grouped, _ = run_walk(field_weights=weights(), start_voxel=sparse.start_voxel, walker_batch_size=19,
+                          field_selections=[dict(columns=[3, 0, 1, 2], selector={"g-subset/1": THRESHOLDS})])
+    plan = field_plan(sparse)
+    original = make_pack(sparse, env, weighted_field_plan=plan)
+    selected = make_pack(grouped, env, weighted_field_plan=plan)
+    channel = descriptor(selected.meta)
+    assert channel["steps_sha256"] == plan["steps_sha256"]
+    for window in channel["windows"]:
+        assert window["weights"]["selector"] == sparse.work["weighted_field"]["selector"]
+        check_selections(window["weights"], grouped.weighted_groups)
+    for name in (KEYS, CODES, f"s1/{CODES}"):
+        assert_same_bits(selected.arrays[name], original.arrays[name], name)
 
 
 def test_group_records_follow_take_window_join_and_save(walks, tmp_path):

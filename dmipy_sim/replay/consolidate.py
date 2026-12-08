@@ -33,6 +33,11 @@ The layout: ``manifest.json`` (the merged meta as :func:`~dmipy_sim.replay.bank.
 table: every column a list of parts ``{file, rows, data_offset, nbytes}``), ``index.json`` (the row range of every
 (voxel, pool)), ``columns/<name>.p<NNN>.safetensors`` (a part is a safetensors file whose header is written with a
 fixed padding and completed at close) and the small tables as one file each.
+
+The optional ``sparse_columns`` table uses the same part format with offsets on the selected row axis.
+``weighted_field_rows`` maps that axis to the ordinary layout rows. The original seed, walker index and
+key follow the selected row order. Every window stores the selected rows' codes using the shared step table in the
+weighted channel descriptor.
 """
 from __future__ import annotations
 import argparse
@@ -46,6 +51,8 @@ import threading
 import time
 
 import numpy as np
+
+from .weighted_field import ROWS, check_identity, identity, is_weighted_tensor, ordinary_tensors, sparse_tensors
 
 BAND_GROUPS = (16, 32, 64, 128, 192, 256)                  # cumulative band counts of the position groups (the first at 16 bit)
 PATH_GROUPS = (8, 16, 32)                                  # cumulative mode counts of the field path groups
@@ -152,7 +159,8 @@ class Column:
         if self.cur is None or self.cur.rows == 0:
             return
         self.cur.close()
-        rec = {"file": f"columns/{os.path.basename(self.cur.path)}", "rows": [self.start, self.row], "data_offset": 8 + HEADER_PAD, "nbytes": self.cur.nbytes}
+        rec = {"file": os.path.relpath(self.cur.path, self.out_dir), "rows": [self.start, self.row],
+               "data_offset": 8 + HEADER_PAD, "nbytes": self.cur.nbytes}
         self.parts.append(rec); self.on_close(self.cur.path, rec); self.cur = None
 
     def state(self):
@@ -162,7 +170,7 @@ class Column:
         self.parts, self.row = list(st["parts"]), int(st["row"])
         if st["open"] is not None:
             self.start = int(st["open"]["start"]); rows = int(st["open"]["rows"]); path = self._path(len(self.parts))
-            rec = {"file": f"columns/{os.path.basename(path)}", "rows": [self.start, self.start + rows], "data_offset": 8 + HEADER_PAD,
+            rec = {"file": os.path.relpath(path, self.out_dir), "rows": [self.start, self.start + rows], "data_offset": 8 + HEADER_PAD,
                    "nbytes": rows * int(np.prod(self.row_shape, dtype=np.int64)) * self.dtype.itemsize}
             if not os.path.exists(path):                       # closed and uploaded by a finish that ended after its close
                 if rec["file"] not in uploaded:
@@ -344,14 +352,23 @@ class PreparedBlock:
         if self.directory is None:
             for k, rows, _ in self.groups:
                 v = self.tensors[k]
-                for a in range(0, self.n, rows):
-                    yield from columns_of(k, np.asarray(v[self.order[a:a + rows]]), self.band_groups, self.path_groups).items()
+                order = self.sparse_order if is_weighted_tensor(k) else self.order
+                if k == ROWS:
+                    for a in range(0, len(v), rows):
+                        yield k, v[a:a + rows]
+                    continue
+                for a in range(0, len(order), rows):
+                    yield from columns_of(k, np.asarray(v[order[a:a + rows]]), self.band_groups, self.path_groups).items()
             return
         mm = {c: np.load(os.path.join(self.directory, "columns", f"{c}.npy"), mmap_mode="r") for c, _, _ in self.columns}
-        for _, rows, cols in self.groups:
-            for a in range(0, self.n, rows):
+        for k, rows, cols in self.groups:
+            for a in range(0, self.column_rows(k), rows):
                 for c in cols:
                     yield c, mm[c][a:a + rows]
+
+    def column_rows(self, name):
+        """The number of entries on the column's walker or selected row axis."""
+        return self.n_sparse if is_weighted_tensor(name) else self.n
 
     def save(self, path):
         """The block written under ``path`` (its record and one ``.npy`` file per column), atomically: the directory
@@ -362,14 +379,16 @@ class PreparedBlock:
         shutil.rmtree(part, ignore_errors=True); os.makedirs(os.path.join(part, "columns"))
         fh, dts = {}, {c: np.dtype(dt) for c, dt, _ in self.columns}
         for c, dt, shape in self.columns:
-            fh[c] = open(os.path.join(part, "columns", f"{c}.npy"), "wb")
+            file = os.path.join(part, "columns", f"{c}.npy")
+            os.makedirs(os.path.dirname(file), exist_ok=True)
+            fh[c] = open(file, "wb")
             np.lib.format.write_array_header_1_0(fh[c], {"descr": np.lib.format.dtype_to_descr(dts[c]), "fortran_order": False,
-                                                         "shape": (self.n, *shape)})
+                                                         "shape": (self.column_rows(c), *shape)})
         for c, x in self.chunks():
             fh[c].write(np.ascontiguousarray(x, dtype=dts[c]).tobytes())
         for f in fh.values():
             f.flush(); os.fsync(f.fileno()); f.close()
-        record = {k: v for k, v in self.__dict__.items() if k not in ("tensors", "order", "directory")}
+        record = {k: v for k, v in self.__dict__.items() if k not in ("tensors", "order", "sparse_order", "directory")}
         with open(os.path.join(part, self.RECORD), "wb") as f:
             pickle.dump(record, f, protocol=pickle.HIGHEST_PROTOCOL); f.flush(); os.fsync(f.fileno())
         if os.path.exists(path):
@@ -392,10 +411,14 @@ def shard_identity(pk, grid=None):
     names of its tensors."""
     from .bank import _codec_signature, _spec_identity, _walk_identity, _envelope_identity
     meta = pk.meta
-    return dict(walk_params=_walk_identity(meta["walk_params"]), compression=_codec_signature(meta["compression"]),
-                substrate=_spec_identity(meta.get("substrate")), replay_envelope=_envelope_identity(meta.get("replay_envelope")),
-                grid=(meta["fidelity"].get("per_voxel") or {}).get("grid") or (None if grid is None else grid.to_meta()),
-                names=sorted(k for k in pk.arrays if k not in ("band_block", "voxel_ijk", "voxel_certificate")))
+    ident = dict(walk_params=_walk_identity(meta["walk_params"]), compression=_codec_signature(meta["compression"]),
+                 substrate=_spec_identity(meta.get("substrate")), replay_envelope=_envelope_identity(meta.get("replay_envelope")),
+                 grid=(meta["fidelity"].get("per_voxel") or {}).get("grid") or (None if grid is None else grid.to_meta()),
+                 names=sorted(k for k in pk.arrays if k not in ("band_block", "voxel_ijk", "voxel_certificate")))
+    weighted = identity(meta)
+    if weighted is not None:
+        ident["weighted_field"] = weighted
+    return ident
 
 
 def prepare_block(name, pk, grid=None, layout_grid=None):
@@ -424,14 +447,23 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     pool = np.asarray(pk.arrays[POOL_KEY]).astype(np.int64) if POOL_KEY in pk.arrays else np.zeros(n, np.int64)
     vox = np.ravel_multi_index(ijk.T, bins.shape)
     order = np.lexsort((pool, vox)); vox, pool = vox[order], pool[order]
+    sparse = sparse_tensors(pk.arrays, meta, n)
+    sparse_order = None
+    if sparse:
+        inverse = np.empty(n, np.int64)
+        inverse[order] = np.arange(n)
+        selected = inverse[np.asarray(sparse[ROWS])]
+        sparse_order = np.argsort(selected)
+        sparse[ROWS] = selected[sparse_order]
     # the band and mode variances the read predicates use: the walker sum, the worst populated voxel, read a walker
     # range at a time
     vs = np.flatnonzero(np.r_[True, vox[1:] != vox[:-1]]); counts = np.diff(np.r_[vs, n])
     cell = np.empty(n, np.int64); cell[order] = np.repeat(np.arange(len(vs)), counts)    # each walker's voxel
     band_sq, per_vox = None, None
-    step = slice_walkers(pk.arrays)
+    ordinary = ordinary_tensors(pk.arrays)
+    step = slice_walkers(ordinary)
     for a in range(0, n, step):
-        C2 = read_position_coeffs(walker_rows(pk.arrays, a, a + step), dtype=np.float64)[:, 2:, :] ** 2
+        C2 = read_position_coeffs(walker_rows(ordinary, a, a + step), dtype=np.float64)[:, 2:, :] ** 2
         band_sq = C2.sum(axis=0) if band_sq is None else band_sq + C2.sum(axis=0)
         o = np.argsort(cell[a:a + step], kind="stable"); c_ = cell[a:a + step][o]
         first = np.flatnonzero(np.r_[True, c_[1:] != c_[:-1]])
@@ -448,7 +480,7 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     if has_susc_path(pk.arrays):
         from dmipy_replay.replay.field import susc_path_coeffs
         for a in range(0, n, step):
-            s_ = (np.asarray(susc_path_coeffs(walker_rows(pk.arrays, a, a + step), pm)[0], np.float64) ** 2).sum(axis=0)
+            s_ = (np.asarray(susc_path_coeffs(walker_rows(ordinary, a, a + step), pm)[0], np.float64) ** 2).sum(axis=0)
             path_sq = s_ if path_sq is None else path_sq + s_
     # the scale tables with their block axis; every row's block within the shard
     scale_keys = [k for k in pk.arrays if k.endswith("_band_scale") or k.split("/")[-1] == "susc_path_scale"]
@@ -457,14 +489,16 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     nb = int(scales[scale_keys[0]].shape[0]) if scale_keys else 0
     blk = (np.asarray(pk.arrays["band_block"], np.int64) if "band_block" in pk.arrays else np.zeros(n, np.int64))[order]
     # the per-row columns, gathered in the row order a range of rows at a time
-    tensors = {k: v for k, v in pk.arrays.items() if not (k in ("voxel_ijk", "voxel_certificate", "band_block") or k in scale_keys)}
+    tensors = {k: v for k, v in ordinary.items() if not (k in ("voxel_ijk", "voxel_certificate", "band_block") or k in scale_keys)}
     for k, v in tensors.items():
         if np.shape(v)[:1] != (n,):
             raise ValueError(f"{name}: array {k!r} is not walker-leading")
     groups, columns = [], []
+    tensors.update(sparse)
     for k, v in tensors.items():
         probe = columns_of(k, np.asarray(v[:1]), band_groups, path_groups)
-        groups.append((k, max(1, int(SLICE_BYTES // max(1, np.asarray(v[:1]).nbytes))), list(probe)))
+        rowbytes = int(np.prod(v.shape[1:])) * v.dtype.itemsize
+        groups.append((k, max(1, int(SLICE_BYTES // max(1, rowbytes))), list(probe)))
         columns += [(c, x.dtype.str, tuple(x.shape[1:])) for c, x in probe.items()]
     key = vox * 8 + pool
     starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]]); ends = np.r_[starts[1:], n]
@@ -480,7 +514,8 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
         seed=[int(x) for x in seed] if isinstance(seed, (list, tuple)) else int(seed), read=read,
         prov=dict(id=meta.get("id"), n_walkers=n, shard=name, rounds=(meta.get("provenance") or {}).get("shards"),
                   **({} if read is None else dict(field_read_interval=read["interval"]))),
-        groups=groups, columns=columns, tensors=tensors, order=order, directory=None)
+        groups=groups, columns=columns, tensors=tensors, order=order, directory=None,
+        n_sparse=0 if sparse_order is None else len(sparse_order), sparse_order=sparse_order)
 
 
 class Consolidator:
@@ -512,6 +547,7 @@ class Consolidator:
         from .bank import _agree
         if self.meta0 is None:
             return
+        check_identity(self.ident0.get("weighted_field"), ident.get("weighted_field"), where=f"shard {name}")
         for k, v in ident.items():
             if not _agree(v, self.ident0[k]):
                 where = k
@@ -557,10 +593,11 @@ class Consolidator:
             raise ValueError(f"{name}: columns {names} differ from the first shard's {sorted(self.columns)}")
         for c, dt, shape in [("band_block", np.dtype(np.uint16).str, ()), *block.columns]:
             if c not in self.columns:
+                os.makedirs(os.path.join(self.out, "columns", os.path.dirname(c)), exist_ok=True)
                 self.columns[c] = Column(c, np.dtype(dt), shape, self.out, self.cap, lambda p, rec: self.up.put(p, rec["file"]))
         self.columns["band_block"].append(blk.astype(np.uint16))
         for c, x in block.chunks():
-            self.columns[c].append(x)
+            self.columns[c].append(x + self.n_rows if c == ROWS else x)
         self.index += [(v, p, self.n_rows + s, self.n_rows + e) for v, p, s, e in block.ranges]
         self.n_rows += n
         self.certs.append(block.cert)
@@ -679,7 +716,7 @@ class Consolidator:
                         m[k] = float(max(vals))
         if comp_meta.get("walker_preserving"):
             from .bank import _precision_tiers
-            shapes = {k: np.broadcast_to(np.zeros((), c_.dtype), (self.n_rows, *c_.row_shape)) for k, c_ in self.columns.items()}
+            shapes = {k: np.broadcast_to(np.zeros((), c_.dtype), (c_.row, *c_.row_shape)) for k, c_ in self.columns.items()}
             shapes.update(tables)
             comp_meta["precision_tiers"] = _precision_tiers(shapes, self.n_rows, fid.get("floor_max"), False)
         meta = dict(self.meta0)
@@ -692,9 +729,11 @@ class Consolidator:
                             "path_mode_variance": (None if self.acc["path_sq"] is None else (self.acc["path_sq"] / self.acc["path_n"]).tolist()),
                             "stray_certificate_rows": self.strays,
                             "repair": (None if not rep else dict(voxels=len(rep["voxels"]), shards=len(self.done) - rep["first_shard"]))}
-        columns = {k: c_.manifest(self.n_rows) for k, c_ in self.columns.items()}
+        columns = {k: c_.manifest(c_.row) for k, c_ in self.columns.items() if not is_weighted_tensor(k)}
         for k, v in tables.items():
-            rel = f"columns/{k}.safetensors"; f = os.path.join(self.out, rel); save_file({k: v}, f)
+            rel = f"columns/{k}.safetensors"; f = os.path.join(self.out, rel)
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            save_file({k: v}, f)
             with open(f, "rb") as fh:
                 hn = struct.unpack("<Q", fh.read(8))[0]
             columns[k] = {"dtype": v.dtype.name, "shape": list(v.shape), "per_row": False,
@@ -705,6 +744,8 @@ class Consolidator:
         from dmipy_replay.replay.replay import declared_susceptibility_field
         declared_susceptibility_field(meta, has_field=bool(self.path_groups))   # the layout holds the equivalence
         manifest = {"meta": meta, "columns": columns}
+        if ROWS in self.columns:
+            manifest["sparse_columns"] = {k: c_.manifest(c_.row) for k, c_ in self.columns.items() if is_weighted_tensor(k)}
         json.dump(index, open(os.path.join(self.out, "index.json"), "w"))
         json.dump(manifest, open(os.path.join(self.out, "manifest.json"), "w"))
         self.up.put(os.path.join(self.out, "index.json"), "index.json"); self.up.put(os.path.join(self.out, "manifest.json"), "manifest.json")
@@ -759,10 +800,7 @@ def _fetch_block(b, names, sh, scratch, pass_, read_rpk):
     the fetched files are the caller's to delete)."""
     paths = [sh.fetch(n, scratch) for n in names]
     if len(paths) == 1:
-        pack = read_rpk(paths[0])
-        if "weighted_field_rows" in pack.arrays:
-            raise ValueError("consolidate does not support sparse weighted_field rows")
-        return pack, paths
+        return read_rpk(paths[0]), paths
     from .bank import merge_packs
     return merge_packs(paths, id=_block_name(b, names, pass_), overlap="recertify"), paths
 

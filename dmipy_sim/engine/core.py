@@ -3199,7 +3199,7 @@ def _walk_geometry(
                 arr = store.array() if count else np.empty((0,), dtype=_acc.name)
                 return arr.reshape(count, n_win, K_c3_, n_columns, components).transpose(0, 1, 3, 4, 2)
 
-            keys = np.asarray(walker_keys_all)
+            keys = np.asarray(walker_keys_all, np.uint32)
             weighted_groups = []
             for group, selected, store in zip(groups, selected_rows, weighted_rows):
                 selector = group["selector"]
@@ -3221,10 +3221,18 @@ def _walk_geometry(
                 weighted_record.update(weighted_field_coeffs=coeffs, weighted_field_rows=group["rows"],
                                        weighted_field_indices=(group["rows"] + int(first_walker) if group["dense"]
                                                                else group["indices"]),
+                                       weighted_field_keys=group["keys"],
                                        weighted_field_sample=coeffs[:len(sample_rows)].copy(),
                                        weighted_field_reference=reference)
             work["weighted_field"] = dict(sha256=weight_digest(matrix), shape=list(matrix.shape),
                                           partition=None if partition is None else partition.tolist())
+            if map_sample:
+                selector = group["selector"]
+                if isinstance(selector, dict):
+                    selector = dict(kind="voxel_thresholds", hash="sha256", thresholds=selector[SUBSET])
+                else:
+                    selector = dict(kind="mask" if selector == "field_mask" else "all")
+                work["weighted_field"]["selector"] = selector
             if field_selections is not None:
                 work["weighted_field"]["selections_digest"] = selections_digest(weighted_groups)
         cw = CoefficientWalk(
