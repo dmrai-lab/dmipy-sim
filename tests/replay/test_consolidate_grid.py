@@ -12,7 +12,8 @@ import pytest
 from dmipy_sim.replay.consolidate import consolidate
 from dmipy_sim.replay.consolidate import manifest_grid
 from dmipy_replay.phantom import Grid
-from dmipy_sim.replay.bank import build_replay_pack, merge_packs, voxel_certificate
+from dmipy_sim.replay import bank
+from dmipy_sim.replay.bank import build_replay_pack, combine_window_fidelity, merge_packs, voxel_certificate
 from dmipy_replay import ReplayPack, read_rpk
 from dmipy_sim.replay.container import write_rpk
 from dmipy_sim.spec import StratifiedByVoxel
@@ -66,6 +67,79 @@ def test_a_walkers_shards_merge_with_the_union_weights_of_their_voxels(rounds):
     assert not np.allclose(np.asarray(b.spin_weights), np.concatenate([np.asarray(p.spin_weights) for p in written[:2]]))
     assert np.asarray(b.arrays["voxel_ijk"]).shape == (b.n_walkers, 3) and "per_voxel" not in b.meta["fidelity"]
     np.testing.assert_array_equal(np.asarray(b.arrays["voxel_ijk"]), np.concatenate([np.asarray(p.arrays["voxel_ijk"]) for p in written[:2]]))
+
+
+def test_multi_window_build_and_merge_keep_the_pack_voxel_certificate(spec_grid, tmp_path):
+    spec, grid, _ = spec_grid
+    spec = spec_without_source(spec)
+    paths = []
+    for seed in (100, 200):
+        counts = np.full(grid.shape, 4)
+        cw = walk(spec, T_max=8e-4, window_T=4e-4, block_h=2e-4, seed=seed, require_gpu=False, K=3,
+                  seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": counts, "intra": counts}),
+                  envelope=walk_envelope(of=spec))
+        path = tmp_path / f"shard-{seed}.rpk"
+        build_replay_pack(cw, id="t/shard", license="x", citation="x", K=3, voxel_grid=grid, out_path=str(path))
+        pk = read_rpk(path)
+        assert pk.n_windows == 2
+        fid = pk.meta["fidelity"]
+        assert "per_voxel" in fid
+        windows = [window["per_voxel"] for window in fid["windows"]]
+        assert fid["per_voxel"]["floor_max"] == max(window["floor_max"] for window in windows)
+        assert fid["per_voxel"]["err_max"] is None
+        assert fid["per_voxel"]["within_2x_floor_fraction"] is None
+        assert fid["per_voxel"]["grid"] == grid.to_meta()
+        paths.append(path)
+
+    merged = merge_packs(paths, id="t/merged", overlap="recertify", out_path=str(tmp_path / "merged.rpk"))
+    assert merged.n_windows == 2
+    summary = merged.meta["fidelity"]["per_voxel"]
+    assert summary["grid"] == grid.to_meta()
+    assert summary["shards"] == 2 and summary["recertified"]
+    np.testing.assert_array_equal(merged.arrays["voxel_certificate"][..., 0], np.full((8, 2), 8))
+
+
+def test_multi_window_build_combines_voxel_fidelity_over_all_windows(monkeypatch, tmp_path):
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.geometry import FreeDiffusion
+
+    grid = Grid(shape=(3, 1, 1), voxel_size_m=(1e-3,) * 3, origin_m=(-5e-4,) * 3)
+    cw = _walk_geometry(12, 2e-9, FreeDiffusion(), 8e-4, 2e-4, seed=7, require_gpu=False, K=3, window_T=4e-4)
+    # Controlled certificate rows exercise finite errors, which the coded floor estimator leaves unknown.
+    floors = ([0.125, 0.25, 0.25], [0.0625, 0.125, 0.5])
+    errors = ([0.125, 0.25, 0.25], [0.25, 0.5, 0.5])
+    measurements = iter(zip(floors, errors))
+
+    def measure(*args, **kwargs):
+        floor, error = next(measurements)
+        return (np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]]), [0], np.full((3, 1), 4),
+                np.array(floor)[:, None], np.array(error)[:, None])
+
+    monkeypatch.setattr(bank, "voxel_floor_coded", measure)
+    path = tmp_path / "windows.rpk"
+    build_replay_pack(cw, id="test/windows", license="x", citation="x", K=3,
+                      envelope=walk_envelope(of=cw.spec), voxel_grid=grid, out_path=str(path))
+    fidelity = read_rpk(path).fidelity
+    summary = fidelity["per_voxel"]
+    assert summary["floor_max"] == 0.5
+    assert summary["floor_median"] == 0.25
+    assert summary["err_max"] == 0.75
+    assert summary["within_2x_floor_fraction"] == pytest.approx(1 / 3, abs=5e-7)
+    assert summary["windows_combined"] == "worst over windows"
+
+
+@pytest.mark.parametrize("key, value", [
+    ("walkers_min", 5),
+    ("n_voxels", 2),
+    ("grid", {"shape": [2, 1, 1]}),
+    ("pools", [1]),
+    ("thin_voxels", 1),
+])
+def test_window_voxel_census_disagreement_is_refused_by_name(key, value):
+    summary = dict(grid={"shape": [1, 1, 1]}, pools=[0], n_voxels=1, walkers_min=4, thin_voxels=0,
+                   floor_max=0.1, floor_median=0.1, err_max=None, within_2x_floor_fraction=None)
+    with pytest.raises(ValueError, match=rf"window 1 disagrees with window 0 in fidelity\.per_voxel\.{key}"):
+        combine_window_fidelity([dict(per_voxel=summary), dict(per_voxel=dict(summary, **{key: value}))])
 
 
 def test_the_pack_certificate_is_the_one_a_build_with_the_grid_measures(rounds):
