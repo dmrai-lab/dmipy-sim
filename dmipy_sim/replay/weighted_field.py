@@ -11,7 +11,7 @@ from hashlib import sha256
 
 import numpy as np
 
-from ..fields.salted import sketch_columns, sketch_record
+from ..fields.salted import RULE_GROUPED, check_sketch_record, sketch_columns
 from ..fields.selections import check_group_rows, check_selections, selection_groups
 from ..fields.weighted import FLOAT_RTOL, check_modes, check_sealed_lumen_field, host_components, weight_digest, weight_matrix
 from .compression import SLICE_BYTES, field_step, pack_bits
@@ -420,8 +420,13 @@ def walk_seeds(walk):
 
 
 def _check_sketch(weights):
+    return _sketch_rule(weights)[0]
+
+
+def _sketch_rule(weights):
+    """The recorded sketch columns and their rule (``((), None)`` without a sketch)."""
     if "sketch" not in weights and "sketch_columns" not in weights:
-        return ()
+        return (), None
     sketch = weights.get("sketch")
     if not isinstance(sketch, dict) or not isinstance(sketch.get("spec"), str):
         raise ValueError("weighted_field.sketch.spec requires canonical rule JSON")
@@ -430,25 +435,27 @@ def _check_sketch(weights):
         raise ValueError("weighted_field.sketch.spec_sha256 does not match the stored spec")
     width = weights["shape"][1]
     columns = sketch_columns(weights.get("sketch_columns"), width)
-    if spec != sketch_record(columns, width)["sketch"]["spec"]:
-        raise ValueError("weighted_field.sketch.spec does not match the canonical rule for these columns")
-    return columns
+    return columns, check_sketch_record(sketch, columns, width)
 
 
 def check_weight_rule(meta, expected_weights, *, field=None, sealed_lumens=None):
     """Verify the fixed matrix digest, any sketch spec digest and any analytic sealed-lumen evidence.
 
-    Supply the full source-ordered matrix with zero placeholders in sketch columns. Its digest covers
-    only the fixed (moment) columns. Evidence consists of positions in metres, owning source indices
+    Supply the full source-ordered matrix: under ``salted-hash/1`` with zero placeholders in the sketch columns, its
+    digest covering only the fixed (moment) columns; under ``salted-hash/2`` with the group masks in the sketch
+    columns, its digest covering the whole matrix. Evidence consists of positions in metres, owning source indices
     and compact fields for the fixed columns.
     """
     weights = meta["weights"]
-    columns = _check_sketch(weights)
+    columns, rule = _sketch_rule(weights)
+    grouped = rule == RULE_GROUPED
     if columns:
         expected_weights = weight_matrix(expected_weights)
-        if list(expected_weights.shape) != weights["shape"] or np.any(expected_weights[:, columns] != 0):
+        if grouped and list(expected_weights.shape) != weights["shape"]:
+            raise ValueError("weighted_field_weights: expected the recorded shape with the salted-hash/2 group masks")
+        if not grouped and (list(expected_weights.shape) != weights["shape"] or np.any(expected_weights[:, columns] != 0)):
             raise ValueError("weighted_field_weights: expected the recorded shape and zero sketch columns")
-    if weight_digest(expected_weights, sketch_columns=columns) != weights["sha256"]:
+    if weight_digest(expected_weights, sketch_columns=() if grouped else columns) != weights["sha256"]:
         raise ValueError("weighted_field_weights: the re-derived weights do not match the recorded digest")
     if sealed_lumens is not None:
         if field is None:
