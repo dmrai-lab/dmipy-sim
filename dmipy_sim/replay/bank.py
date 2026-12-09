@@ -2625,6 +2625,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                         field_container = FieldCodec.of(ch0["susc_field_basis"])
                 packs.append(pk)
             fid = _round_certificate(combine_window_fidelity([pk.meta["fidelity"] for pk in packs]))
+            if voxel_grid is not None:
+                # The shared voxel tensors describe the starts of the walk. A strict reader requires the pack-level fidelity summary.
+                fid["per_voxel"] = packs[0].meta["fidelity"]["per_voxel"]
             if sigma_star is not None:
                 fid.update(_target_statements(fid, sigma_star, planned_floor))
             seed = seed_value(cw.seed)

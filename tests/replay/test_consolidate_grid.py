@@ -68,6 +68,33 @@ def test_a_walkers_shards_merge_with_the_union_weights_of_their_voxels(rounds):
     np.testing.assert_array_equal(np.asarray(b.arrays["voxel_ijk"]), np.concatenate([np.asarray(p.arrays["voxel_ijk"]) for p in written[:2]]))
 
 
+def test_multi_window_build_and_merge_keep_the_pack_voxel_certificate(spec_grid, tmp_path):
+    spec, grid, _ = spec_grid
+    spec = spec_without_source(spec)
+    paths = []
+    for seed in (100, 200):
+        counts = np.full(grid.shape, 4)
+        cw = walk(spec, T_max=8e-4, window_T=4e-4, block_h=2e-4, seed=seed, require_gpu=False, K=3,
+                  seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": counts, "intra": counts}),
+                  envelope=walk_envelope(of=spec))
+        path = tmp_path / f"shard-{seed}.rpk"
+        build_replay_pack(cw, id="t/shard", license="x", citation="x", K=3, voxel_grid=grid, out_path=str(path))
+        pk = read_rpk(path)
+        assert pk.n_windows == 2
+        fid = pk.meta["fidelity"]
+        assert "per_voxel" in fid
+        assert fid["per_voxel"] == fid["windows"][0]["per_voxel"]
+        assert fid["per_voxel"]["grid"] == grid.to_meta()
+        paths.append(path)
+
+    merged = merge_packs(paths, id="t/merged", overlap="recertify", out_path=str(tmp_path / "merged.rpk"))
+    assert merged.n_windows == 2
+    summary = merged.meta["fidelity"]["per_voxel"]
+    assert summary["grid"] == grid.to_meta()
+    assert summary["shards"] == 2 and summary["recertified"]
+    np.testing.assert_array_equal(merged.arrays["voxel_certificate"][..., 0], np.full((8, 2), 8))
+
+
 def test_the_pack_certificate_is_the_one_a_build_with_the_grid_measures(rounds):
     grid, _, _, cert, written, _ = rounds
     arrays, pv = voxel_certificate(written[2], grid)
