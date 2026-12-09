@@ -252,6 +252,31 @@ def test_dither_removes_coherent_rounding(monkeypatch):
     assert bias() > limit
 
 
+def test_dither_attenuation_matches_quantisation(record_property):
+    from dmipy_sim.replay.weighted_field import dither_attenuation
+
+    coefficients = np.array([0.61, -0.37, 0.14, 0.53])
+    weights = np.array([1.25, -0.75, 0.0, 0.5])
+    step_scales = np.array([0.45, 0.90, 1.0, 1.5])
+    steps = step_scales[:, None] * np.array([0.8, 0.6, 1.1, 0.8])
+    attenuation = dither_attenuation(steps, weights)
+    rng = np.random.default_rng(42)
+    # |phase error| <= 1.3875, so cos(phase error) has range < 0.82.
+    # With this sample count, four SE is at most 0.007 by the range bound.
+    n = 65_536
+    for scale, step, expected in zip(step_scales, steps, attenuation, strict=True):
+        dither = rng.uniform(-0.5, 0.5, size=(n, coefficients.size))
+        codes = np.rint(coefficients / step + dither)
+        decoded = (codes - dither) * step
+        # Symmetry makes the mean imaginary part zero.
+        samples = np.cos(np.sum((decoded - coefficients) * weights, axis=-1))
+        mc = samples.mean()
+        se = samples.std(ddof=1) / np.sqrt(n)
+        comparison = dict(scale=scale, steps=step.tolist(), formula=expected, mc=mc, se=se)
+        record_property(f"dither_attenuation_{scale:g}", json.dumps(comparison))
+        assert abs(mc - expected) <= 4 * se, comparison
+
+
 @pytest.fixture(scope="module")
 def fixed_field_case():
     from dmipy_sim.replay.weighted_field import plan_weighted_field
