@@ -56,6 +56,21 @@ def dither(seed, walker_index, window, shape):
     return u.reshape((-1,) + tuple(shape))
 
 
+def dither_attenuation(steps, weights):
+    """Return the multiplier of exp(i phi) from independent subtractive dither.
+
+    The multiplier per read is prod_k sinc(weights_k * steps_k / 2), with
+    sinc(x) = sin(x) / x and sinc(0) = 1. Each unclipped coefficient error
+    is uniform on the interval of width steps_k centred at zero.
+
+    Steps are quantisation widths in coefficient units. Weights convert
+    coefficients to phase, so weights_k * steps_k is in radians. The inputs
+    broadcast with coefficients on the last axis and reads on leading axes.
+    """
+    half_phase_width = np.asarray(weights, np.float64) * np.asarray(steps, np.float64) / 2
+    return np.prod(np.sinc(half_phase_width / np.pi), axis=-1)
+
+
 def _ranges(host):
     if host.get("container") is not None:
         return [dict(modes=list(r["modes"]), bits=int(r["bits"])) for r in host["container"]]
