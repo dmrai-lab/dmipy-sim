@@ -18,6 +18,7 @@ import datetime as _dt
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import re
@@ -142,8 +143,10 @@ def pinned_stack():
     missing = [k for k, m in refs.items() if m is None]
     if missing:
         raise SystemExit(f"gpu tier: tests.yml states no {', '.join(missing)}")
-    return [f"dmipy-analytic[special,jax] @ git+https://github.com/dmrai-lab/dmipy-analytic@{refs['DMIPY_ANALYTIC_REF'].group(1)}",
-            f"dmipy-replay[torch] @ git+https://github.com/dmrai-lab/dmipy-replay@{refs['DMIPY_REPLAY_REF'].group(1)}"]
+    return {
+        "dmipy-analytic": refs["DMIPY_ANALYTIC_REF"].group(1),
+        "dmipy-replay": refs["DMIPY_REPLAY_REF"].group(1),
+    }
 
 
 try:
@@ -154,17 +157,27 @@ except ImportError:                                   # `budget` needs no Modal
 if modal is not None:
     app = modal.App("dmipy-sim-gpu-tier")
     gpu_constraints = "/tmp/dmipy-sim-gpu-constraints.txt"
+    # The container imports this module without a checkout of the workflows.
+    pins = pinned_stack() if modal.is_local() else {}
+    extras = {"dmipy-analytic": "special,jax", "dmipy-replay": "torch"}
+    requirements = [
+        f"{name}[{extras[name]}] @ git+https://github.com/dmrai-lab/{name}@{commit}"
+        for name, commit in pins.items()
+    ]
     image = (modal.Image.debian_slim(python_version="3.12")
              .apt_install("git")
              # Use the CPU lane's numeric versions with the CUDA-capable Torch build for the device tests.
              .add_local_file(str(ROOT / "ci" / "constraints.txt"), "/tmp/dmipy-sim-cpu-constraints.txt", copy=True)
              .run_commands(f"sed '/^torch==/s/+cpu$//' /tmp/dmipy-sim-cpu-constraints.txt > {gpu_constraints}")
              .pip_install("jax[cuda12]", "torch", "pytest", "pytest-timeout", extra_options=f"-c {gpu_constraints}")
-             # the commits tests.yml pins, never the released packages; read where the app is launched, since the
-             # container imports its own copy of this file, beside no workflows
-             .pip_install(*(pinned_stack() if modal.is_local() else ()), extra_options=f"-c {gpu_constraints}")
+             .pip_install(*requirements, extra_options=f"-c {gpu_constraints}")
              .add_local_dir(str(ROOT), "/repo", copy=True, ignore=[".git", "**/__pycache__", ".jax_cache", "docs"])
              .run_commands(f'pip install -c {gpu_constraints} -e "/repo[dev,interop]"'))
+    if pins:
+        image = image.run_commands(shlex.join([
+            "python", "-I", "/repo/ci/check_pinned_installs.py",
+            *(f"{name}={commit}" for name, commit in pins.items()),
+        ]))
 
     @app.function(image=image, gpu="T4", timeout=TIMEOUT_S, retries=0)
     def gpu_tests(beacon):
