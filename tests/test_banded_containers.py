@@ -21,7 +21,7 @@ import dmipy_replay as dr
 from dmipy_sim.engine.core import _walk_geometry
 from dmipy_replay import sequences as _seqmod
 from dmipy_sim.replay import compression as _cx
-from dmipy_sim.replay.bank import build_replay_pack, merge_packs
+from dmipy_sim.replay.bank import _encode_contact, _surface_gates, build_replay_pack, merge_packs
 from dmipy_replay.spec.tissue import Tissue
 from tests.conftest import dense_relaxation_logweight
 from dmipy_sim.replay.reencode import prefix_pack
@@ -479,6 +479,54 @@ def test_derived_contact_meets_surface_budget_with_at_most_one_extra_bit(small_c
     assert max(r["bits"] for r in ranges) <= 4
     # One byte is the smallest possible increase over the insufficient minimum layout.
     assert _cx.packed_row_bytes(ranges) == _cx.packed_row_bytes(_contact_ranges(minimum)) + 1
+
+
+def test_derived_contact_selects_layout_against_the_whole_surface_battery():
+    """The stimulated echo projects the second sine band to 8 / sqrt(s) for this window.
+
+    Two walkers' coefficients are 2/7 and 5/7 of the band maximum. At three bits they round
+    inward by one contact unit each, and their exact gated contacts differ by nine units.
+    The second walker has weight exp(-8/21), which cancels the two signed signal changes
+    at the larger rho2 where one contact unit contributes 1/21 to the log-weight.
+    At the smaller rho2 the same weights leave a positive mean change above budget.
+    Full-window reads see only the exact endpoints, and four bits represent both coefficients.
+    """
+    T = 0.125
+    h = T / 8
+    contact_unit = 2.0**-21  # m, one three-bit residual after the stimulated-echo projection
+    endpoint = -contact_unit * np.array([105, 105, 105, 168], dtype=np.float32)
+    bands = np.zeros((4, 8))
+    bands[:, 1] = (contact_unit / 8) * np.array([6, 15, 21, 0])
+    rho2 = D0 / (21 * contact_unit) * np.array([0.5, 1.0])
+    weights = np.array([1.0, np.exp(-8 / 21), 1.0, 1.0])
+    gates = _surface_gates(int(T / h) + 1)
+    budget = 1e-5
+    # The endpoint split-half spread exceeds this pack floor for both layouts.
+    floor = budget / _cx.BUDGET
+
+    def logweights(encoded):
+        arrays, meta = encoded
+        return np.array([
+            [_r_compression.surface_logweight_bridge(arrays, meta, rho / D0, gate, h)
+             for rho in rho2]
+            for gate in gates
+        ])
+
+    start = np.zeros_like(endpoint)
+    exact = logweights(_cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=np.float64))
+    minimum = _cx.encode_boundary_bands(start, endpoint, bands, T=T, container=((None, 3),))
+    selected = _encode_contact(endpoint, bands, _cx.BAND_CONTAINER, T=T, h=h, D=D0,
+                               env={"rho2_list": rho2}, w=weights, floor=floor, dtype=np.float32)
+    exact_signal = np.exp(exact)
+    refused_change = np.average(np.exp(logweights(minimum)) - exact_signal, axis=-1, weights=weights)
+    selected_change = np.average(np.exp(logweights(selected)) - exact_signal, axis=-1, weights=weights)
+
+    assert abs(refused_change[0, 0]) <= budget
+    assert abs(refused_change[-1, -1]) <= budget
+    assert refused_change[-1, 0] > budget
+    selected_error = np.abs(selected_change)
+    assert np.all(selected_error <= budget), selected_error
+    assert selected[1]["container"] == [{"bands": [0, 8], "bits": 4}]
 
 
 @pytest.mark.parametrize("recorded", [True, False], ids=["recorded-contact", "no-contact"])
