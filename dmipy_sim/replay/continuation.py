@@ -135,7 +135,8 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     and the whole's certificate the bound over every window (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
     from .host_dither import refuse_host_coding
     refuse_host_coding(pack.meta, "append_windows (a continuation)")
-    from .bank import FieldCodec, build_replay_pack, combine_window_fidelity, _is_shared_key, _precision_tiers, _MEASURED_CHANNEL_KEYS
+    from .bank import (FieldCodec, build_replay_pack, combine_window_fidelity, declare_whole_cell_fidelity,
+                       _is_shared_key, _precision_tiers, _MEASURED_CHANNEL_KEYS)
     from ..coefficient_walk import CoefficientWalk
     if not isinstance(walk, CoefficientWalk):
         raise TypeError(f"a continuation is the CoefficientWalk continue_walk returns; got {type(walk).__name__}")
@@ -194,6 +195,7 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     prov = meta.setdefault("provenance", {})
     prov["continuations"] = list(prov.get("continuations") or []) + [dict(first=S0, last=S0 + S1 - 1, seed=int(seed))]
     restate_one_maximum(meta)
+    declare_whole_cell_fidelity(meta)
     out = ReplayPack(arrays, meta, source=out_path)
     if out_path is not None:
         write_rpk(out_path, {k: v for k, v in arrays.items() if v is not None}, meta)

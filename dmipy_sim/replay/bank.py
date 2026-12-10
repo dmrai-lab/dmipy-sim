@@ -483,6 +483,35 @@ def per_voxel_summary(grid_meta, pools, cert, **extra):
                 thin_voxels=int(((n > 0) & (n < 2)).sum()), **extra)
 
 
+def spatial_voxel_summary(meta):
+    """The measured grid's summary, or None for a pack with only a whole-cell declaration."""
+    summary = (meta.get("fidelity") or {}).get("per_voxel")
+    return None if summary is None or summary.get("scope") == "whole_cell" else summary
+
+
+def declare_whole_cell_fidelity(meta):
+    """State the pack-wide certificate on one substrate-attached voxel spanning the domain in metres.
+
+    In a ``scope="whole_cell"`` row, label 0 represents all pools pooled. The row carries the census,
+    floor and error of the pack or window. The declaration has no voxel-table tensors. A certificate
+    measured on an explicit grid takes precedence.
+    """
+    from dmipy_replay.phantom.grid import Grid
+
+    if spatial_voxel_summary(meta) is not None:
+        return
+    domain = meta["substrate"]["domain"]
+    lo = np.asarray(domain["box_min"], np.float64)
+    hi = np.asarray(domain["box_max"], np.float64)
+    grid = Grid(shape=(1, 1, 1), voxel_size_m=hi - lo, origin_m=(hi + lo) / 2, attach="substrate")
+    fidelity = meta["fidelity"]
+    n = meta["walk_params"]["n_walkers"]
+    for fid in (fidelity, *fidelity.get("windows", ())):
+        if spatial_voxel_summary({"fidelity": fid}) is None:
+            cert = [[[n, fid["floor_max"], fid["err_max"]]]]
+            fid["per_voxel"] = per_voxel_summary(grid.to_meta(), [0], cert, scope="whole_cell")
+
+
 def voxel_certificate(pack, grid, *, envelope=None, device="auto"):
     """The per-voxel certificate of a pack that carries none, as its arrays and its summary: a shard whose writer
     measures no floor (the grid is the recipe's, not the shard's). The walkers are binned on ``grid`` by where they
@@ -1575,10 +1604,11 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     which a recertifying merge renormalises their weights to the union. ``packs`` are :class:`ReplayPack` objects
     or paths. The merged walk is never decoded whole: the floors are read a walker range at a time from the shards'
     own tensors. With ``out_path`` the merged tensors are streamed from the shards' to the file
-    (:func:`write_rpk`) and the pack returned is mapped from it (:func:`read_rpk`); without, they are concatenated in
-    memory."""
+    (:func:`write_rpk`) and the producer returns the mapped tensors with the merged header. Without
+    ``out_path``, the tensors are concatenated in memory."""
     with Run("merge_packs", params=dict(id=id, n_packs=len(packs), overlap=overlap, out_path=out_path)) as run:
         from dmipy_replay.phantom.grid import Grid
+        from dmipy_replay.replay.container import read_safetensors
         from .weighted_field import (CHANNEL, check_identity, descriptor, identity, is_weighted_rows,
                                      is_weighted_tensor, join_counter_runs, weighted_tensors)
         if overlap not in ("refuse", "recertify"):
@@ -1604,7 +1634,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         wp = same("walk_params", lambda pk: _walk_identity(pk.meta["walk_params"]))
         same("substrate", lambda pk: _spec_identity(pk.meta.get("substrate")))
         same("replay_envelope", lambda pk: _envelope_identity(pk.meta.get("replay_envelope")))
-        pv0 = same("per-voxel grid", lambda pk: ((pk.meta.get("fidelity") or {}).get("per_voxel") or {}).get("grid"))
+        pv0 = same("per-voxel grid", lambda pk: (spatial_voxel_summary(pk.meta) or {}).get("grid"))
         same("array names", lambda pk: sorted(pk.arrays))
         n = [int(pk.meta["walk_params"]["n_walkers"]) for pk in pks]
         reads = [field_read_record(pk.meta) for pk in pks]
@@ -1657,6 +1687,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                 raise ValueError(f"array {k!r} is not walker-leading in every shard; it cannot be concatenated")
             arrays[k] = parts
         fid = dict(pks[0].meta.get("fidelity") or {})
+        if pv0 is None:
+            fid.pop("per_voxel", None)                                  # the whole-cell declaration uses the union's figures
         if not (pv0 is not None and overlap == "refuse"):                  # disjoint voxel blocks may share a seed's walker indices
             _refuse_shared_walkers(pks)
         fids = [pk.meta.get("fidelity") or {} for pk in pks]
@@ -1770,12 +1802,14 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         from .host_dither import state_requires
         state_requires(meta, [pk.meta.get("requires") for pk in pks[1:]])  # every shard's features, shard 0's first
         charge_field_read(meta, reads)                                   # each shard read the field at its own interval; the pack states the coarsest
+        declare_whole_cell_fidelity(meta)
         ReplayPack(arrays, meta).susceptibility_field                    # the merged pack holds the equivalence
         if out_path is None:
             return ReplayPack({k: np.concatenate(v) if isinstance(v, list) else v for k, v in arrays.items()}, meta)
         write_rpk(out_path, arrays, meta)
         run.artifact(out_path)
-        return read_rpk(out_path)
+        mapped, _ = read_safetensors(out_path)
+        return ReplayPack(mapped, meta, source=str(out_path))
 
 
 WINDOW_T = 0.1          #: the storage rule's window (s): a pack stores its walk in windows of this duration (RPK.md 4.3)
@@ -1816,8 +1850,8 @@ def combine_window_fidelity(fids):
         if any(v is None for v in vals):
             continue
         out[k] = float(sum(vals)) if k.startswith("err_") else float(max(vals))
-    if all("per_voxel" in f for f in fids):
-        summaries = [f["per_voxel"] for f in fids]
+    summaries = [spatial_voxel_summary({"fidelity": f}) for f in fids]
+    if all(s is not None for s in summaries):
         out["per_voxel"] = summaries[0] if len(summaries) == 1 else _combine_window_voxels(summaries)
     fams = sorted({fam for f in fids for fam in (f.get("per_family") or {})})
     if fams:
@@ -2793,7 +2827,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     certificate a partition needs (:func:`voxel_floor_coded`). Each window is certified on the walk's starting
     voxels and pools, and the pack stores ONE voxel table bounded over all the windows
     (:func:`_combine_window_certificates`): per (voxel, pool) the walkers of the one census, the largest floor over
-    the windows and the summed error, with ``fidelity.per_voxel`` the summary of that stored table.
+    the windows and the summed error, with ``fidelity.per_voxel`` the summary of that stored table. If
+    ``voxel_grid`` is omitted, the header declares the pack-wide certificate on a single voxel spanning
+    the substrate's domain, with ``scope="whole_cell"``. Label 0 in that row represents all pools pooled.
     ``codec`` is how the band ranges of the integer containers
     are stored: ``None`` (the default), the fixed-width container, or ``"bitshuffle-zlib"``, every range as zigzag integers
     bit-transposed in blocks and deflated per chunk of ``chunk_walkers`` walkers (a power of two, REQUIRED with a codec and
@@ -2956,6 +2992,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
         dropped = (_work or {}).get("dropped_pool_change")
         if dropped is not None:                       # the walkers the walk excluded, stated in the certificate
             pack.meta["fidelity"]["dropped_pool_change"] = dropped
+        declare_whole_cell_fidelity(pack.meta)
         stored = {k: v for k, v in pack.arrays.items() if v is not None}
         stored_meta = pack.meta
         if codec is not None:
@@ -3604,7 +3641,9 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     for key in ("pack_license", "pack_license_url"):
         if pack.meta.get(key):
             meta[key] = pack.meta[key]
-    return ReplayPack(arrays, _cx.restate_one_maximum(meta), source=None)
+    _cx.restate_one_maximum(meta)
+    declare_whole_cell_fidelity(meta)
+    return ReplayPack(arrays, meta, source=None)
 
 
 def copy_provenance(prov):

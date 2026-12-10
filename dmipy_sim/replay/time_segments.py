@@ -528,13 +528,15 @@ def _envelope(meta, g_max):
 
 def _floor_target(meta, given):
     """The floor the widths are derived at: ``given``, else the pack's ``fidelity.target_floor``, else its median
-    per-voxel floor."""
+    spatial per-voxel floor."""
+    from .bank import spatial_voxel_summary
+
     if given is not None:
         return float(given)
     fid = meta.get("fidelity") or {}
     if fid.get("target_floor") is not None:
         return float(fid["target_floor"])
-    pv = fid.get("per_voxel") or {}
+    pv = spatial_voxel_summary(meta) or {}
     if pv.get("floor_median") is not None:
         return float(pv["floor_median"])
     raise ValueError("the pack declares no floor target (fidelity.target_floor) and no per-voxel certificate: give floor_target=")
@@ -689,6 +691,7 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
     by one range, not by the walker count."""
     from dmipy_analytic.constants import GAMMA
     from ..coefficient_walk import CoefficientWalk
+    from .bank import spatial_voxel_summary
     from .compression import slice_walkers
     from .weighted_field import is_weighted_tensor, ordinary_tensors
     from dmipy_replay.phantom.grid import Grid
@@ -720,7 +723,7 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
         raise TypeError(f"segment rows are read from a CoefficientWalk (with its pack) or a ReplayPack; got {type(source).__name__}")
     meta = decl.meta
     if grid is None:
-        g_meta = ((meta.get("fidelity") or {}).get("per_voxel") or {}).get("grid")
+        g_meta = (spatial_voxel_summary(meta) or {}).get("grid")
         if g_meta is None:
             raise ValueError("the pack carries no per-voxel grid: give grid=")
         grid = Grid.from_meta(g_meta)

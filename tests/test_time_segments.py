@@ -109,6 +109,20 @@ def _term(sigma2, floor):
     return 3.0 * np.sqrt(sigma2) * floor + 0.5 * sigma2
 
 
+def test_whole_cell_fidelity_cannot_choose_a_segment_layout_grid_or_floor(tmp_path):
+    from dmipy_replay.phantom import Grid
+    from tests.data.replay_fidelity.make_fixture import build_pack, load_walk
+
+    pack = build_pack(load_walk())
+    parts = _partitions()
+    with pytest.raises(ValueError, match="no per-voxel grid: give grid="):
+        segment_rows(pack, parts, tmp_path)
+    whole_cell = Grid.from_meta(pack.meta["fidelity"]["per_voxel"]["grid"])
+    grid = whole_cell.with_voxel_size(np.asarray(whole_cell.voxel_size_m) / 2)
+    with pytest.raises(ValueError, match="give floor_target="):
+        segment_rows(pack, parts, tmp_path, grid=grid)
+
+
 def test_a_partition_is_read_from_its_sequence():
     """A PGSE is two lobes under the gate's +1 and -1, a stimulated echo's mixing time is a segment its gate stores, a
     DDE's two bipolar pairs are four lobes; ``b_matrix`` is the b-value of refocused levels (the builder's own b to its

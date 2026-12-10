@@ -35,10 +35,10 @@ SOURCES = ("header:data_offsets", "header:containers", "derived:float32_count", 
 
 #: the stages of the two committed packs: (file bytes, header bytes) and per tier (raw, bit-packed, stored)
 STAGES = {
-    CYLINDER: {"file": (48000, 7408),
+    CYLINDER: {"file": (48416, 7824),
                "tiers": {"positions": (67200, 34944, 34944), "contact": (22400, 5248, 5248),
                          "occupancy": (400, None, 400)}},
-    STRANDS: {"file": (26220, 18944),
+    STRANDS: {"file": (26652, 19376),
               "tiers": {"positions": (6480, 3558, 3558), "contact": (2160, 916, 916), "field": (17280, 2352, 2352),
                         "occupancy": (90, None, 90), "weights": (360, None, 360)}},
 }

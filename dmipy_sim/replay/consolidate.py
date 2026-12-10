@@ -291,12 +291,14 @@ def _no_grid(name):
 
 
 def certify_voxels(name, pk, grid):
-    """``pk.meta`` of a shard on the recipe's ``grid``: a shard with a per-voxel certificate must be on that grid; one
-    without is certified here (:func:`~dmipy_sim.replay.bank.voxel_certificate`), and the voxel its walker states (a
-    writer's walker-leading ``voxel_ijk``) is checked against the binning of its start."""
-    from .bank import _agree, voxel_certificate
+    """``pk.meta`` of a shard on the recipe's ``grid``. An existing spatial certificate must use that grid.
+
+    A shard with only a whole-cell declaration is certified on the recipe's grid. The walker-leading
+    ``voxel_ijk``, when present, is checked against the binning of its starts.
+    """
+    from .bank import _agree, spatial_voxel_summary, voxel_certificate
     from dmipy_replay.phantom.grid import Grid
-    meta = pk.meta; pv = (meta.get("fidelity") or {}).get("per_voxel")
+    meta = pk.meta; pv = spatial_voxel_summary(meta)
     if pv is not None:
         if grid is not None and not _agree(Grid.from_meta(pv["grid"]).to_meta(), grid.to_meta()):
             raise ValueError(f"shard {name}: its per-voxel grid {pv['grid']!r} is not the recipe's {grid.to_meta()!r}")
@@ -414,11 +416,11 @@ def shard_identity(pk, grid=None):
     """What every shard of one layout shares: its walk (block and window table), codec, substrate, envelope, the
     grid it is certified on (its own per-voxel certificate's, else the recipe's ``grid``; None when neither) and the
     names of its tensors."""
-    from .bank import _codec_signature, _spec_identity, _walk_identity, _envelope_identity
+    from .bank import _codec_signature, _spec_identity, _walk_identity, _envelope_identity, spatial_voxel_summary
     meta = pk.meta
     ident = dict(walk_params=_walk_identity(meta["walk_params"]), compression=_codec_signature(meta["compression"]),
                  substrate=_spec_identity(meta.get("substrate")), replay_envelope=_envelope_identity(meta.get("replay_envelope")),
-                 grid=(meta["fidelity"].get("per_voxel") or {}).get("grid") or (None if grid is None else grid.to_meta()),
+                 grid=(spatial_voxel_summary(meta) or {}).get("grid") or (None if grid is None else grid.to_meta()),
                  names=sorted(k for k in pk.arrays if k not in ("band_block", "voxel_ijk", "voxel_certificate")))
     weighted = identity(meta)
     if weighted is not None:

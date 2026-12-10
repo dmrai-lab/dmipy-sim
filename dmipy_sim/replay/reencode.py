@@ -25,7 +25,7 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     nothing is re-encoded (RPK.md 8.3). The windows keep their certificates and the whole's is the bound
     over them (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
     import copy
-    from .bank import combine_window_fidelity
+    from .bank import combine_window_fidelity, declare_whole_cell_fidelity
     from .weighted_field import CHANNEL, descriptors
     seg = pack.windows; n = int(seg["n"]); n_keep = int(n_keep)
     if n_keep < 1 or n_keep > n:
@@ -47,7 +47,9 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     meta.setdefault("provenance", {})["truncated"] = dict(parent_id=pack.meta.get("id"), windows_kept=n_keep, of=n)
     if id is not None:
         meta["id"] = id
-    out = type(pack)(keep, restate_one_maximum(meta), source=None)
+    restate_one_maximum(meta)
+    declare_whole_cell_fidelity(meta)
+    out = type(pack)(keep, meta, source=None)
     if out_path is not None:
         save_pack(out, out_path)
     return out
@@ -70,7 +72,7 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
     bands and ``time_dropped``. ``envelope`` is the certificate settings every window is certified under: by default
     :func:`stated_envelope`, the parent's envelope on the default battery."""
     import copy
-    from .bank import window_of_pack, combine_window_fidelity, join_windows
+    from .bank import window_of_pack, combine_window_fidelity, declare_whole_cell_fidelity, join_windows
     if pack.n_windows != 1:
         raise ValueError(f"this pack already stores its walk in {pack.n_windows} windows of "
                          f"{float(pack.windows['T']) * 1e3:.3f} ms; rewindow reads a one-window walk")
@@ -109,6 +111,7 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
     wp = pack.meta.get("walk_params", {}) or {}
     arrays, meta = join_windows(packs, fidelity=fid, walks=[dict(first=0, last=n - 1, seed=wp.get("seed"))],
                                  walkers_shuffled=bool(pack.meta.get("compression", {}).get("precision_tiers", {}).get("walkers_shuffled", False)))
+    declare_whole_cell_fidelity(meta)
     src = pack.source
     parent_sha = sha256_of(src) if src is not None and not str(src).startswith("hf://") else None
     pf = pack.meta.get("fidelity") or {}
@@ -158,7 +161,7 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
     ``out_path`` writes the pack with its tensors as they are. ``provenance.surface_envelope_restated`` records
     the edges, the battery's top and the reference."""
     import copy
-    from .bank import surface_envelope, restate_maxima, combine_window_fidelity
+    from .bank import surface_envelope, restate_maxima, combine_window_fidelity, declare_whole_cell_fidelity
     from dmipy_replay.replay.compression import local_time_at
     if not pack.has_surface:
         raise ValueError("this pack carries no contact channel (C2): there is no surface envelope to state")
@@ -207,6 +210,7 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
         restate_maxima(fid)
     fid["surface_rho2_over_D_max"] = edge
     pack.meta["fidelity"] = fid
+    declare_whole_cell_fidelity(pack.meta)
     env = pack.meta.setdefault("replay_envelope", {})
     env.setdefault("tissue", {})["rho2_over_D_max"] = edge
     pack.meta.setdefault("provenance", {})["surface_envelope_restated"] = dict(

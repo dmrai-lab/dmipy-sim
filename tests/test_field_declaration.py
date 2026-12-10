@@ -239,7 +239,10 @@ KINDS = ("cylinder", "sphere", "mesh", "sphere_union", "label_volume", "swept_po
 
 def _pack_with(base, spec):
     """``base``'s tensors (with or without C3) under ``spec``."""
+    from dmipy_sim.replay.bank import declare_whole_cell_fidelity
+
     meta = copy.deepcopy(base.meta); meta["substrate"] = spec
+    declare_whole_cell_fidelity(meta)
     return ReplayPack(dict(base.arrays), meta)
 
 
@@ -276,9 +279,10 @@ def test_the_writers_refuse_every_mismatch_on_every_surface_kind(kind, surface_s
 def _columnar_dir(tmp, base, spec, stored):
     """A columnar layout's manifest and index around ``base``'s meta under ``spec``, with or without field modes."""
     import json
-    from dmipy_replay.phantom import Grid
+    from dmipy_sim.replay.bank import declare_whole_cell_fidelity
+
     meta = copy.deepcopy(base.meta); meta["substrate"] = spec
-    meta["fidelity"]["per_voxel"] = dict(grid=Grid(shape=(1, 1, 1), voxel_size_m=(1e-3,) * 3).to_meta(), floor_median=0.01)
+    declare_whole_cell_fidelity(meta)
     tmp.mkdir(parents=True, exist_ok=True)
     (tmp / "manifest.json").write_text(json.dumps(dict(meta=meta, columns={})))
     (tmp / "index.json").write_text(json.dumps(dict(n_rows=0, band_groups=[8], path_groups=([16] if stored else []))))
