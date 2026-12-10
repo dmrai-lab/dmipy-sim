@@ -566,6 +566,47 @@ def test_requires_a_multi_window_dithered_pack_keeps_the_list():
     assert meta["requires"] == ["host_dither/1"]
 
 
+def test_dithered_windows_store_bounded_voxel_rows_and_honest_surface_flag(monkeypatch, tmp_path):
+    from dmipy_replay.phantom.grid import Grid
+    from dmipy_sim.replay import bank
+    from tests._envelope import walk_envelope
+
+    walk = walk_of("cell_walk")
+    grid = Grid(shape=(2, 1, 1), voxel_size_m=(1e-3,) * 3, origin_m=(-1e-3, -5e-4, -5e-4))
+    measure = bank.voxel_floor_coded
+    rows = []
+
+    def measure_window(*args, dithers, **kwargs):
+        assert [window for _, window in dithers] == [len(rows)]
+        result = measure(*args, dithers=dithers, **kwargs)
+        rows.append(result)
+        return result
+
+    monkeypatch.setattr(bank, "voxel_floor_coded", measure_window)
+    pack = bank.build_replay_pack(
+        walk, id="test/dithered-voxels", license="CC0-1.0", citation="test fixture",
+        envelope=walk_envelope(of=walk.spec, rho2_max=None), voxel_grid=grid,
+        position_container=((3, 8),), field_container=8, host_dither=True, link_field=True,
+    )
+    assert pack.n_windows == 2
+    ijk, _, counts, floor0, err0 = rows[0]
+    _, _, _, floor1, err1 = rows[1]
+    assert np.any(floor1 > floor0)
+    expected = np.stack([counts, np.fmax(floor0, floor1), err0 + err1], axis=-1).astype(np.float32)
+    np.testing.assert_array_equal(pack.arrays["voxel_ijk"], ijk)
+    np.testing.assert_array_equal(pack.arrays["voxel_certificate"], expected)
+    assert "s1/voxel_certificate" not in pack.arrays
+    assert pack.fidelity["per_voxel"]["floor_max"] == pytest.approx(np.nanmax(expected[..., 1]), rel=5e-6)
+
+    header = written_header(pack, tmp_path / "dithered-voxels.rpk")
+    assert header["requires"] == ["host_dither/1", "linked_channels/1"]
+    assert len(field_pm(pack)["linked"]) == 3
+    assert pack.has_surface
+    assert header["compression"]["channels"]["boundary_local_time"]["declared"] == "present"
+    assert header["replay_envelope"]["surface_relaxivity"] is False
+    assert header["replay_envelope"]["tissue"]["rho2_over_D_max"] == 0.0
+
+
 def test_state_requires_merges_in_order_without_duplicates():
     from dmipy_sim.replay import host_dither as hd
 
