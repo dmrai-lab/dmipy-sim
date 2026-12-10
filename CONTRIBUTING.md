@@ -22,6 +22,9 @@ not merely when the tests pass.
 
 ## Running it yourself
 
+Push and pull request CPU tests share the numeric stack in `ci/constraints.txt`.
+A daily `latest` job reports numeric dependency drift and runs the host-dither smoke tests.
+
 ```bash
 git clone https://github.com/dmrai-lab/dmipy-sim.git
 cd dmipy-sim

@@ -153,14 +153,18 @@ except ImportError:                                   # `budget` needs no Modal
 
 if modal is not None:
     app = modal.App("dmipy-sim-gpu-tier")
+    gpu_constraints = "/tmp/dmipy-sim-gpu-constraints.txt"
     image = (modal.Image.debian_slim(python_version="3.12")
              .apt_install("git")
-             .pip_install("jax[cuda12]", "torch", "pytest", "pytest-timeout")      # torch: the pose-series tests on a CUDA device
+             # Use the CPU lane's numeric versions with the CUDA-capable Torch build for the device tests.
+             .add_local_file(str(ROOT / "ci" / "constraints.txt"), "/tmp/dmipy-sim-cpu-constraints.txt", copy=True)
+             .run_commands(f"sed '/^torch==/s/+cpu$//' /tmp/dmipy-sim-cpu-constraints.txt > {gpu_constraints}")
+             .pip_install("jax[cuda12]", "torch", "pytest", "pytest-timeout", extra_options=f"-c {gpu_constraints}")
              # the commits tests.yml pins, never the released packages; read where the app is launched, since the
              # container imports its own copy of this file, beside no workflows
-             .pip_install(*(pinned_stack() if modal.is_local() else ()))
+             .pip_install(*(pinned_stack() if modal.is_local() else ()), extra_options=f"-c {gpu_constraints}")
              .add_local_dir(str(ROOT), "/repo", copy=True, ignore=[".git", "**/__pycache__", ".jax_cache", "docs"])
-             .run_commands('pip install -e "/repo[dev,interop]"'))
+             .run_commands(f'pip install -c {gpu_constraints} -e "/repo[dev,interop]"'))
 
     @app.function(image=image, gpu="T4", timeout=TIMEOUT_S, retries=0)
     def gpu_tests(beacon):
