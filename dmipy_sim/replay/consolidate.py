@@ -1251,7 +1251,7 @@ def _events_streams(names):
 def _channel_kinds(name, tensors, n, moved):
     """Every tensor of a shard (``{name: (dtype, shape)}``, ``n`` walkers) as what the layout does with it: ``row`` (a
     per-row column), ``scale`` (a scale table, one slab per shard), ``events`` (an events stream: offsets and records),
-    ``left`` (not moved: outside ``moved``). Refused by name: a moved tensor that is none of the three."""
+    ``certificate`` (a shard's measured voxel table), or ``left`` (outside ``moved``). Other tensors are refused by name."""
     import fnmatch
     names = sorted(tensors)
     if any(is_weighted_rows(k) for k in tensors):
@@ -1268,6 +1268,8 @@ def _channel_kinds(name, tensors, n, moved):
             kinds[k] = "events"
         elif _is_scale_table(k):
             kinds[k] = "scale"
+        elif "voxel_certificate" in tensors and k in ("voxel_ijk", "voxel_certificate"):
+            kinds[k] = "certificate"
         elif list(shape[:1]) == [n]:
             kinds[k] = "row"
         else:
@@ -1314,6 +1316,8 @@ def _pass1(state, place, path, grid, sub, moved):
                seed=seed, identity=_canonical(ident), kinds=kinds, streams=streams,
                tensors={k: [dt, shape[1:] if kinds[k] == "row" else shape] for k, (dt, shape) in tensors.items()},
                clamped=clamped, fidelity={k: (pk.meta.get("fidelity") or {}).get(k) for k in ("err_max", "floor_max")})
+    if "certificate" in kinds.values():
+        rec["voxel_fidelity"] = pk.fidelity["per_voxel"]
     _atomic_npz(state.path("pass1", f"s{place:05d}.npz"), voxel=vox, key=key, **{f"events/{c}": v for c, v in counts.items()})
     _atomic_json(rec_json, rec)
     del pk
@@ -1323,16 +1327,23 @@ def _pass1(state, place, path, grid, sub, moved):
 def _layout_of(recs, grid, sub, state):
     """The plan and the column table of the set from pass 1's records: refused unless every shard is the first's walk
     (identity), holds the first's tensors with the first's kinds, dtypes and row shapes, and starts in a voxel."""
+    def layout_kinds(record):
+        kinds = record["kinds"]
+        voxel_tables = {"voxel_ijk", "voxel_certificate"} if "voxel_certificate" in kinds else set()
+        return {k: kind for k, kind in kinds.items() if k not in voxel_tables}
+
     r0 = recs[0]
+    first_kinds = layout_kinds(r0)
     for r in recs[1:]:
         if r["identity"] != r0["identity"]:
             a, b = json.loads(r0["identity"]), json.loads(r["identity"])
             where = ", ".join(k for k in a if _canonical(a.get(k)) != _canonical(b.get(k))) or "identity"
             raise ValueError(f"shard {r['place']} ({r['file']}) differs from shard 0 in {where}: the shards of one set are one walk's")
-        if r["kinds"] != r0["kinds"]:
-            diff = sorted(set(r["kinds"].items()) ^ set(r0["kinds"].items()))
+        kinds = layout_kinds(r)
+        if kinds != first_kinds:
+            diff = sorted(set(kinds.items()) ^ set(first_kinds.items()))
             raise ValueError(f"shard {r['place']} ({r['file']}) holds other tensors than shard 0: {diff[:4]}")
-        for k, kind in r0["kinds"].items():
+        for k, kind in first_kinds.items():
             if kind in ("row", "scale") and r["tensors"][k] != r0["tensors"][k]:
                 raise ValueError(f"shard {r['place']} ({r['file']}): tensor {k!r} is {r['tensors'][k]}, shard 0's {r0['tensors'][k]}")
             if kind == "events" and r["tensors"][k][0] != r0["tensors"][k][0]:
@@ -1435,6 +1446,8 @@ def _pass2(state, rec, path, job, cols, streams, scale_names):
             raise ValueError(f"shard {s} ({rec['file']}): {k} holds {slab.shape[0]} blocks; a shard of a set holds one")
         slabs[k] = slab; digests[k] = _sha(arrays[k])
     for k, kind in rec["kinds"].items():
+        if kind == "certificate":
+            slabs[k] = np.asarray(arrays[k]); digests[k] = _sha(arrays[k])
         if kind == "row":
             put(k, arrays[k]); digests[k] = _sha(arrays[k])
     sums = _variance_sums({k: v for k, v in arrays.items() if rec["kinds"][k] != "left"}, pk.meta)
@@ -1568,9 +1581,10 @@ def _pass3(state, v, plan, cols):
     _atomic_json(done, dict(voxel=v, rows=[a, b]))
 
 
-def _save_table(out_dir, name, arr, columns, **extra):
+def _save_table(out_dir, name, arr, columns, *, directory="columns", **extra):
     from safetensors.numpy import save_file
-    rel = f"columns/{name}.safetensors"; f = os.path.join(out_dir, rel)
+    os.makedirs(os.path.join(out_dir, directory), exist_ok=True)
+    rel = f"{directory}/{name}.safetensors"; f = os.path.join(out_dir, rel)
     save_file({name: np.ascontiguousarray(arr)}, f + ".tmp"); os.replace(f + ".tmp", f)
     with open(f, "rb") as fh:
         hn = struct.unpack("<Q", fh.read(8))[0]
@@ -1593,7 +1607,8 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     tensor) is moved, by its structure alone: a walker-leading tensor becomes a per-row column, its rows' bytes as the
     shard stores them; a scale table (``*_band_scale``, ``susc_path_scale``) a table of one slab per shard; an events
     stream ``<c>_events_offsets`` (with its records ``<c>_events_*``) the per-row ``<c>_events_count`` and its records in
-    the final row order. A tensor outside ``channels`` is left out and listed (``columnar.left_out``); a moved tensor of
+    the final row order. A measured voxel table is retained per shard with its own grid and pool labels, separate from
+    the layout's columns and fidelity. A tensor outside ``channels`` is left out and listed (``columnar.left_out``); a moved tensor of
     no such structure is refused by name. Nothing is decoded or requantised.
 
     **Parts.** A per-row column is cut into parts at voxel edges, each within ``cap_bytes`` unless one voxel is larger
@@ -1665,8 +1680,16 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     # the tables, the sums
     band_sq = path_sq = None
     slabs = {k: [] for k in scale_names}
+    voxel_tables = {}
     for r in recs:
-        with np.load(state.path("pass2", f"s{r['place']:05d}.npz")) as z:
+        place = r["place"]
+        with np.load(state.path("pass2", f"s{place:05d}.npz")) as z:
+            if "voxel_fidelity" in r:
+                tables = {}
+                for k, kind in r["kinds"].items():
+                    if kind == "certificate":
+                        _save_table(out_dir, k, z["slab/" + k], tables, directory=f"shards/s{place:05d}")
+                voxel_tables[place] = dict(fidelity=r["voxel_fidelity"], tables=tables)
             for k in slabs:
                 slabs[k].append(z["slab/" + k])
             if "band_sq" in z.files:
@@ -1692,9 +1715,12 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
                         "sub": list(s3), "sub_cells_clamped": int(sum(r["clamped"] for r in recs)), "part_cap_bytes": float(cap_bytes),
                         "band_variance": None if band_sq is None else (band_sq / max(N, 1)).T.tolist(),
                         "path_mode_variance": None if path_sq is None else (path_sq / max(N, 1)).tolist(),
-                        "left_out": sorted(k for k, kind in recs[0]["kinds"].items() if kind == "left")}
+                        "left_out": sorted({k for r in recs for k, kind in r["kinds"].items() if kind == "left"})}
     shard_rows = [dict(place=r["place"], file=r["file"], sha256=r["sha256"], bytes=r["bytes"], n_walkers=r["n_walkers"], id=r["id"],
                        seed=r["seed"], tensors=p["tensors"]) for r, p in zip(recs, p2)]
+    for row in shard_rows:
+        if row["place"] in voxel_tables:
+            row["voxel_certificate"] = voxel_tables[row["place"]]
     manifest = {"format": SHARD_SET_FORMAT, "meta": meta, "columns": columns, "shards": shard_rows}
     rows = []
     for v in range(plan.G):
@@ -1728,7 +1754,8 @@ def verify_shard_set(out_dir):
     """The layout under ``out_dir`` held to its manifest's custody: from the layout alone, :data:`ROW_SOURCE` is a
     permutation of every (shard, index) the manifest lists and every shard's rows of each column -- gathered through it in
     the shard's index order, its events streams rebuilt from the counts and records, its scale slabs -- hash to the sha256
-    the manifest states for that shard's tensor. Refused by name (the column and the shard place) on the first mismatch;
+    the manifest states for that shard's tensor. A measured voxel table is checked against its shard's digest.
+    Refused by name (the column and the shard place) on the first mismatch;
     returns ``{"rows", "shards", "tensors"}`` checked."""
     man = json.load(open(os.path.join(out_dir, "manifest.json")))
     if man.get("format") != SHARD_SET_FORMAT:
@@ -1769,6 +1796,14 @@ def verify_shard_set(out_dir):
             data = _read_column(out_dir, c)
             for p in range(len(shards)):
                 hold(k, p, data[p] if c.get("slab_axis") else data[p:p + 1])
+    for p, shard in enumerate(shards):
+        certificate = shard.get("voxel_certificate")
+        tables = {} if certificate is None else certificate["tables"]
+        expected = {"voxel_ijk", "voxel_certificate"}.intersection(shard["tensors"]).difference(cols)
+        if tables.keys() != expected:
+            raise ValueError(f"shard {p} ({shard['file']}): retained voxel tables disagree with the manifest's tensor digests")
+        for k, table in tables.items():
+            hold(k, p, _read_column(out_dir, table))
     for c_name, cnt in counts.items():
         off_final = np.r_[0, np.cumsum(cnt)]
         of = {k: c for k, c in cols.items() if c.get("count") == c_name + EVENT_COUNT_SUFFIX}
