@@ -99,12 +99,16 @@ def test_a_pack_in_the_integer_containers_replays_every_knob_like_the_float_one(
     back = read_rpk(str(tmp / "bands.rpk"))
     np.testing.assert_allclose(back.replay(seq), b.replay(seq), rtol=1e-12)
     assert back.arrays["pos_x_b1"].dtype == np.int8
-    from dmipy_replay import ReplayPack
-    wp = back.meta["walk_params"]                                                           # the same walkers under another seed: two walks to count once each
-    other = ReplayPack(dict(back.arrays), dict(back.meta, walk_params=dict(wp, seed=int(wp["seed"]) + 1)))
-    m = merge_packs([b, other], id="t/merged")                                             # two blocks, each with its scales
-    assert m.n_walkers == 2 * b.n_walkers and m.arrays["pos_band_scale"].shape[0] == 2 and m.arrays["band_block"][-1] == 1
-    np.testing.assert_allclose(m.positions()[b.n_walkers:], Xb, rtol=0, atol=1e-15)
+    # two shards of one walk (two seeds), the contact layout the walk's, fixed on the first: each block keeps its scales.
+    # A copy of the same walkers is no union to certify the contact on: their quantisation adds coherently.
+    from dmipy_sim.replay.bank import plan_contact_container
+    walks = [_walk_geometry(300, D0, d.Cylinder(2e-6, (0, 0, 1)), 0.01, 5e-4, seed=s, require_gpu=False) for s in (0, 1)]
+    layout = plan_contact_container(walks[0], n_walkers=600, blt_temporal_K=8, K=8, **stated(G_max=3.0, of=walks[0]))
+    shards = [build_replay_pack(w, id=f"t/shard{i}", K=8, license="x", citation="x", blt_temporal_K=8, blt_container=layout,
+                                position_container=((4, 16), (None, 8)), **stated(G_max=3.0, of=w)) for i, w in enumerate(walks)]
+    m = merge_packs(shards, id="t/merged")
+    assert m.n_walkers == 600 and m.arrays["pos_band_scale"].shape[0] == 2 and m.arrays["band_block"][-1] == 1
+    np.testing.assert_allclose(m.positions()[300:], shards[1].positions(), rtol=0, atol=1e-15)
 
 
 def test_a_prefix_of_a_banded_pack_replays(packs):

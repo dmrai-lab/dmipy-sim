@@ -726,6 +726,7 @@ class Consolidator:
                 fid[k] = float(agg(vals))
         if all("within_2x_floor" in f for f in self.fid):
             fid["within_2x_floor"] = bool(all(f["within_2x_floor"] for f in self.fid))
+        _certify_contact(fid, self.fid, where=f"the consolidation of {len(self.fid)} shards")
         fid.pop("per_family", None)
         fid["per_voxel"] = per_voxel_summary(self.ident0["grid"], pools, c, shards=len(self.done), recertified=bool(rep))
         if is_cell_grid(self.ident0["grid"], self.meta0["substrate"]["domain"]):
@@ -1529,6 +1530,29 @@ def _fidelity_of(recs, grid, n_v, stated):
     fid["per_voxel"] = dict(grid=gm, n_v=[int(x) for x in n_v])
     fid["absent"] = [dict(ABSENT_FLOOR_MEDIAN)]
     return fid
+
+
+def _certify_contact(fid, fids, *, where):
+    """The layout's contact quantisation certified from the shards' recorded sums (:func:`bank.certify_contact_assembly`)
+    against the floor the layout states (the largest shard ``floor_surface``), window by window for shards of several
+    storage windows, the windows' errors added (:func:`bank.combine_window_fidelity`'s rule). The shards' weights are
+    their own: the layout's union weights are a repair's, applied to whole cells."""
+    from .bank import certify_contact_assembly
+    if all(f.get("windows") for f in fids):
+        if len({len(f["windows"]) for f in fids}) != 1:
+            raise ValueError(f"{where}: the shards hold different numbers of storage windows")
+        windows = []
+        for i in range(len(fids[0]["windows"])):
+            per = [f["windows"][i] for f in fids]
+            union = dict(per[0])
+            if all(p.get("floor_surface") is not None for p in per):
+                union["floor_surface"] = float(max(float(p["floor_surface"]) for p in per))
+            windows.append(certify_contact_assembly(union, per, where=f"{where}, window {i}"))
+        fid["windows"] = windows
+        if all(w_.get("err_surface_quantisation") is not None for w_ in windows):
+            fid["err_surface_quantisation"] = float(sum(float(w_["err_surface_quantisation"]) for w_ in windows))
+        return fid
+    return certify_contact_assembly(fid, fids, where=where)
 
 
 def _variance_sums(arrays, meta):
