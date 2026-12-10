@@ -142,6 +142,107 @@ def test_window_voxel_census_disagreement_is_refused_by_name(key, value):
         combine_window_fidelity([dict(per_voxel=summary), dict(per_voxel=dict(summary, **{key: value}))])
 
 
+def _two_window_rows():
+    """Certificate rows for the two windows of the smallest multi-window fixture: window 1's floor exceeds
+    window 0's on voxel 2."""
+    ijk = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]])
+    pools = [0]
+    counts = np.full((3, 1), 4)
+    floors = ([0.125, 0.25, 0.25], [0.0625, 0.125, 0.5])
+    errors = ([0.125, 0.25, 0.25], [0.25, 0.5, 0.5])
+    rows = [(ijk, pools, np.stack([counts, np.array(f)[:, None], np.array(e)[:, None]], axis=-1))
+            for f, e in zip(floors, errors)]
+    return rows, floors, errors
+
+
+def test_multi_window_build_stores_the_voxel_table_bounded_over_all_windows(monkeypatch, tmp_path):
+    """A two-window build stores ONE voxel table bounded over the windows: per (voxel, pool) the walkers of the
+    one census, the largest floor over the windows and the summed error, and its ``fidelity.per_voxel`` is the
+    summary of that stored table."""
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.geometry import FreeDiffusion
+
+    grid = Grid(shape=(3, 1, 1), voxel_size_m=(1e-3,) * 3, origin_m=(-5e-4,) * 3)
+    cw = _walk_geometry(12, 2e-9, FreeDiffusion(), 8e-4, 2e-4, seed=7, require_gpu=False, K=3, window_T=4e-4)
+    rows, floors, errors = _two_window_rows()
+    measurements = iter(rows)
+
+    def measure(*args, **kwargs):
+        ijk, pools, cert = next(measurements)
+        return ijk, pools, cert[..., 0], cert[..., 1], cert[..., 2]
+
+    monkeypatch.setattr(bank, "voxel_floor_coded", measure)
+    path = tmp_path / "windows.rpk"
+    build_replay_pack(cw, id="test/windows", license="x", citation="x", K=3,
+                      envelope=walk_envelope(of=cw.spec), voxel_grid=grid, out_path=str(path))
+    pack = read_rpk(path)
+    assert pack.n_windows == 2
+    np.testing.assert_array_equal(np.asarray(pack.arrays["voxel_ijk"]), rows[0][0])
+    cert = np.asarray(pack.arrays["voxel_certificate"], np.float64)
+    np.testing.assert_allclose(cert[..., 0], rows[0][2][..., 0], rtol=1e-6)                          # the walkers are window 0's
+    np.testing.assert_allclose(cert[..., 1], np.maximum(floors[0], floors[1])[:, None], rtol=1e-6)     # the row-wise max floor
+    assert cert[2, 0, 1] > rows[0][2][2, 0, 1]                                                          # window 1's larger floor is the one stored
+    np.testing.assert_allclose(cert[..., 2], (np.array(errors[0]) + np.array(errors[1]))[:, None], rtol=1e-6)  # the row-wise sum
+    # the summary of the stored table is the combined fidelity.per_voxel
+    pv = pack.meta["fidelity"]["per_voxel"]
+    recomputed = bank.per_voxel_summary(grid.to_meta(), rows[0][1], cert, windows_combined="worst over windows")
+    assert set(pv) == set(recomputed)
+    for k, v in recomputed.items():
+        if isinstance(v, float):
+            assert pv[k] == pytest.approx(v, rel=5e-6), k       # the meta states six significant digits
+        else:
+            assert pv[k] == v, k
+
+
+def test_a_single_window_build_stores_its_own_voxel_table(monkeypatch, tmp_path):
+    """One window: the stored table is the window's own rows and the summary its own, with no window bound."""
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.geometry import FreeDiffusion
+
+    grid = Grid(shape=(3, 1, 1), voxel_size_m=(1e-3,) * 3, origin_m=(-5e-4,) * 3)
+    cw = _walk_geometry(12, 2e-9, FreeDiffusion(), 8e-4, 2e-4, seed=7, require_gpu=False, K=3)
+    rows, _, _ = _two_window_rows()
+    ijk, pools, cert = rows[0]
+
+    def measure(*args, **kwargs):
+        return ijk, pools, cert[..., 0], cert[..., 1], cert[..., 2]
+
+    monkeypatch.setattr(bank, "voxel_floor_coded", measure)
+    path = tmp_path / "single.rpk"
+    build_replay_pack(cw, id="test/single", license="x", citation="x", K=3,
+                      envelope=walk_envelope(of=cw.spec), voxel_grid=grid, out_path=str(path))
+    pack = read_rpk(path)
+    assert pack.n_windows == 1
+    np.testing.assert_array_equal(np.asarray(pack.arrays["voxel_ijk"]), ijk)
+    np.testing.assert_allclose(np.asarray(pack.arrays["voxel_certificate"], np.float64), cert, rtol=1e-6)
+    pv = pack.meta["fidelity"]["per_voxel"]
+    assert "windows_combined" not in pv
+    recomputed = bank.per_voxel_summary(grid.to_meta(), pools, np.asarray(pack.arrays["voxel_certificate"], np.float64))
+    assert set(pv) == set(recomputed)
+    for k, v in recomputed.items():
+        if isinstance(v, float):
+            assert pv[k] == pytest.approx(v, rel=5e-6), k
+        else:
+            assert pv[k] == v, k
+
+
+def test_a_later_window_handing_its_rows_in_another_voxel_order_is_refused_by_name():
+    """The windows' certificate rows are in window 0's voxel order; another order is refused by name."""
+    rows, _, _ = _two_window_rows()
+    ijk, pools, cert = rows[1]
+    with pytest.raises(ValueError, match="window 1 hands its voxel rows in another order than window 0's voxel_ijk"):
+        bank._combine_window_certificates([rows[0], (ijk[::-1], pools, cert[::-1])])
+
+
+def test_a_later_window_with_another_walker_census_is_refused_by_name():
+    """One census across the windows: a later window whose (voxel, pool) walker counts differ is refused by name."""
+    rows, _, _ = _two_window_rows()
+    ijk, pools, cert = rows[1]
+    other = cert.copy(); other[1, 0, 0] = 5.0
+    with pytest.raises(ValueError, match="window 1 disagrees with window 0 in the per-voxel walker census"):
+        bank._combine_window_certificates([rows[0], (ijk, pools, other)])
+
+
 def test_the_pack_certificate_is_the_one_a_build_with_the_grid_measures(rounds):
     grid, _, _, cert, written, _ = rounds
     arrays, pv = voxel_certificate(written[2], grid)
