@@ -432,6 +432,8 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     grid's meta: the layout's; None: the shard's own) and ordered by (voxel, pool), its band and mode variances summed
     over the walkers and maximised over its populated voxels, a walker range at a time. Everything here is the
     shard's own: shards prepare independently and in any order, and append in the layout's."""
+    from .host_dither import refuse_host_coding
+    refuse_host_coding(pk.meta, "the columnar consolidation (prepare_block)")
     from .bank import field_read_record, _MEASURED_CHANNEL_KEYS
     from .compression import SLICE_BYTES, slice_walkers
     from dmipy_replay.replay.compression import read_position_coeffs, walker_rows
@@ -1295,6 +1297,8 @@ def _pass1(state, place, path, grid, sub, moved):
     from dmipy_replay import read_rpk
     sha = _file_sha(path)
     pk = read_rpk(path)
+    from .host_dither import refuse_host_coding
+    refuse_host_coding(pk.meta, "consolidate_shard_set (rows reordered by voxel, the dither's runs by walker)")
     n = int(pk.meta["walk_params"]["n_walkers"])
     tensors = {k: (str(np.asarray(v).dtype), list(np.shape(v))) for k, v in pk.arrays.items()}
     kinds, streams = _channel_kinds(os.path.basename(path), tensors, n, moved)

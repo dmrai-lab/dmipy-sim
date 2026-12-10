@@ -710,6 +710,8 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
     elif isinstance(source, ReplayPack):
         if pack is not None:
             raise ValueError("pack= names a walk's sibling; a pack source is its own declaration")
+        from .host_dither import refuse_host_coding
+        refuse_host_coding(source.meta, "segment_rows of a quantised pack")
         view = decl = source; kind = "pack"
         src = dict(kind="pack", walk=None, pack=dict(id=source.id, digest=source.digest))
         if any(is_weighted_tensor(k) for k in source.arrays):

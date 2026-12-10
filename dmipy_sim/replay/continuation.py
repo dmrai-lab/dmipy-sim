@@ -133,6 +133,8 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     :func:`continue_walk`) built as a pack with the pack's own codec, band, containers and window length, its
     windows stored under the next ``s{i}/`` keys, the table's ``walks`` gaining the continuation with its ``seed``,
     and the whole's certificate the bound over every window (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
+    from .host_dither import refuse_host_coding
+    refuse_host_coding(pack.meta, "append_windows (a continuation)")
     from .bank import FieldCodec, build_replay_pack, combine_window_fidelity, _is_shared_key, _precision_tiers, _MEASURED_CHANNEL_KEYS
     from ..coefficient_walk import CoefficientWalk
     if not isinstance(walk, CoefficientWalk):

@@ -5,6 +5,20 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Subtractive dither for the host positions and field, and linked field channels (opt-in).**
+  `build_replay_pack(host_dither=True)` stores the position bands and the field modes with subtractive dither at
+  the same containers and bits (`dmipy_sim.replay.host_dither`): a splitmix64 stream per value at
+  `((walker * n_ch + channel) * K + mode)`, its seed derived from the walk's seed with the labels `host_field` and
+  `host_pos`, the step `max|c| / (2^(bits-1) - 3/2)` so nothing clips; recorded in `compression.dither` and
+  `compression.channels.susc_field_basis.dither`. `link_field=True` stores `iso_P_{xx,yy,xy}` alone and declares
+  `aniso_G_{xx,yy,xy} = -1/6` of them (`susc_field_basis.linked`) where a float check on the walk's coefficients holds
+  to 0.05 of a step; a pair that does not hold is stored and recorded in `linked_refused`, and shards that differ
+  are refused at merge. Both are off by default, and a pack is then the bytes the builder wrote before.
+  A dithered or linked pack lists the features a reader must implement in its header's `requires`
+  (`host_dither/1`, `linked_channels/1`: `host_dither.FEATURE_HOST_DITHER`, `FEATURE_LINKED_CHANNELS`), so a reader
+  without them refuses it by name instead of reading it wrong; one window, the windows joined and the shards merged
+  all carry the list, and a pack with neither adds no `requires`. `consolidate_shard_set` refuses a dithered or linked
+  shard by name (it reorders rows, and the dither's runs are by walker).
 - **A pool confined to a wall's surface: the CPU reference walk.** A pool may declare `"on_surface": {"wall": <name>,
   "instance": i}` and be seeded `uniform_by_area` (`dmipy_sim.spec.surface_pool.surface_pool_of`, reading a spec DICT:
   the substrate spec's dataclasses do not carry either key yet, and a `SubstrateSpec` is refused by name). Only a
