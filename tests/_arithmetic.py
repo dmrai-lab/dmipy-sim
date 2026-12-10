@@ -12,6 +12,7 @@ ARITHMETIC_SETTINGS = {
     "numpy-without-avx512": {"NPY_DISABLE_CPU_FEATURES": "AVX512_ICL X86_V4"},
     "numpy-without-avx2-or-avx512": {"NPY_DISABLE_CPU_FEATURES": "AVX512_ICL X86_V4 X86_V3"},
     "openblas-haswell": {"OPENBLAS_CORETYPE": "Haswell"},
+    "openblas-prescott": {"OPENBLAS_CORETYPE": "Prescott"},
     "openblas-nehalem": {"OPENBLAS_CORETYPE": "Nehalem"},
     "openblas-skylakex": {"OPENBLAS_CORETYPE": "SkylakeX"},
     "one-thread": {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},

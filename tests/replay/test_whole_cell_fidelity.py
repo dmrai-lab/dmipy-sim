@@ -115,13 +115,26 @@ def test_gridded_pack_preserves_reference_bytes(tmp_path):
     assert sha256(path.read_bytes()).hexdigest() == expected
 
 
+def test_gridded_measured_pack_preserves_reference_bytes(tmp_path):
+    """The same pack with the measured certificate (read on the walk's raw subset) is its recorded bytes."""
+    path = tmp_path / "gridded-measured.rpk"
+    write_gridded(path, fidelity="measured")
+    assert sha256(path.read_bytes()).hexdigest() == (DATA / "gridded_measured.sha256").read_text().split()[0]
+
+
+#: the fixture maker's mode and the file its digest is recorded in
+GRIDDED_MODES = {"gridded": "gridded.sha256", "gridded-measured": "gridded_measured.sha256"}
+
+
+@pytest.mark.parametrize("mode", sorted(GRIDDED_MODES))
 @pytest.mark.parametrize("setting", sorted(ARITHMETIC_SETTINGS))
-def test_gridded_pack_bytes_do_not_depend_on_the_cpu_arithmetic(tmp_path, setting):
+def test_gridded_pack_bytes_do_not_depend_on_the_cpu_arithmetic(tmp_path, setting, mode):
     """The gridded pack is the recorded bytes under every arithmetic setting: its header's per-walker float sums are of
-    readings whose bits no CPU feature moves, summed in a fixed order, and its contact layout is chosen from them."""
+    readings whose bits no CPU feature moves, summed in a fixed order, and its contact layout is chosen from them;
+    with the measured certificate too, whose raw subset's gated contact is summed in a fixed order."""
     path = tmp_path / "gridded.rpk"
-    run_under(setting, DATA / "make_fixture.py", "gridded", path)
-    expected = (DATA / "gridded.sha256").read_text().split()[0]
+    run_under(setting, DATA / "make_fixture.py", mode, path)
+    expected = (DATA / GRIDDED_MODES[mode]).read_text().split()[0]
     assert sha256(path.read_bytes()).hexdigest() == expected, f"{setting}: {ARITHMETIC_SETTINGS[setting]}"
 
 

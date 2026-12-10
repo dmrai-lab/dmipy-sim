@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 import numpy as np
 
 from ..run import Run, _code
-from ..math.portable import ordered_matmul, portable_exp, portable_expm1
+from ..math.portable import ordered_matmul, portable_exp, portable_expm1, portable_geomspace
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
 
@@ -245,7 +245,8 @@ def surface_envelope(ell, w, *, rho2_over_D_hi, reference=None, tol=2.0, n_grid=
     ever lowers the weight, so a rise is band ripple, and it is what a gate over that stretch would turn into a
     weight above one. The edge is the largest grid point below which every point is finite, has its error within
     ``tol`` floors and its gain within one floor; ``err`` and ``floor`` are the largest of each up to it. 0 when
-    even the first point fails."""
+    even the first point fails. The grid is :func:`~dmipy_sim.math.portable.portable_geomspace`, so the edge it
+    returns is the same number on every CPU."""
     ell = np.asarray(ell, np.float64)
     w = np.asarray(w, np.float64)
     n_w = ell.shape[0]
@@ -258,7 +259,7 @@ def surface_envelope(ell, w, *, rho2_over_D_hi, reference=None, tol=2.0, n_grid=
     n_eff = 1.0 / float(np.sum(p ** 2))
     edge = err = floor = 0.0
     with np.errstate(over="ignore", invalid="ignore"):
-        for rd in np.geomspace(1.0, float(rho2_over_D_hi), int(n_grid)):
+        for rd in portable_geomspace(1.0, float(rho2_over_D_hi), int(n_grid)):
             # the readings and their means in CPU-independent bits (portable exp, NumPy's fixed pairwise sum in place of
             # a BLAS dot), so the edge this decides is every machine's
             a_ref = portable_exp(rd * s_ref)
@@ -3384,13 +3385,16 @@ def refuse_uncertified_contact(pack, envelope, where):
                          "relaxivity")
 
 
-def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
+def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None, trace=None):
     """The contact tier's measured certificate (RPK.md 9.4 rule 4) on the raw subset: the surface-weighted signal
     ``<exp((rho2 / D) int chi dB)>`` at every ``rho2`` of the envelope's ``rho2_list`` under the battery's transverse
     on-time gates (:func:`_surface_gates`: the whole window, and a stimulated echo's two transverse quarters; the
     ungated total is the bridge's exact endpoint), from the stored bridge
     (:func:`~dmipy_sim.replay.compression.surface_logweight_bridge`) against the raw block contacts, and the
-    split-half floor of the raw reading: ``(err, floor)`` the largest over the rows."""
+    split-half floor of the raw reading: ``(err, floor)`` the largest over the rows. Every reading is in
+    CPU-independent arithmetic (:mod:`dmipy_sim.math.portable`). ``trace``, a list when given, receives each row's
+    ``rho2``, gate index, ``err``, ``floor`` and the raw subset's per-walker log-weight ``raw_reading`` (a mean over the
+    walkers absorbs a last bit of one of them) and changes nothing else."""
     raw = np.asarray(raw_boundary, np.float64)                                   # (n_raw, n_blocks + 1): block j's contact at sample j
     n_raw, n_s = raw.shape
     w = np.ones(n_raw) if w is None else np.asarray(w, np.float64)
@@ -3400,12 +3404,16 @@ def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
     err = floor = 0.0
     for rho in rhos:
         r = rho / float(D)
-        for gate in [None] + _surface_gates(n_s):
+        for g_i, gate in enumerate([None] + _surface_gates(n_s)):
             lw_dec = np.asarray(_surface_reading(arrays, meta, r, gate, h), np.float64)[:n_raw]
-            lw_raw = r * (raw[:, 1:].sum(1) if gate is None else raw[:, 1:] @ np.asarray(gate, np.float64)[:-1])
+            # the gated raw contact summed in a fixed order (a BLAS gemv's bits move with the CPU's kernel)
+            lw_raw = r * (raw[:, 1:].sum(1) if gate is None else ordered_matmul(raw[:, 1:], np.asarray(gate, np.float64)[:-1]))
             s_dec, s_raw = portable_exp(lw_dec), portable_exp(lw_raw)
-            err = max(err, abs(wmean(s_dec, slice(None)) - wmean(s_raw, slice(None))))
-            floor = max(floor, abs(wmean(s_raw, A) - wmean(s_raw, B)))
+            e_row = abs(wmean(s_dec, slice(None)) - wmean(s_raw, slice(None)))
+            f_row = abs(wmean(s_raw, A) - wmean(s_raw, B))
+            if trace is not None:
+                trace.append(dict(rho2=float(rho), gate=g_i, err=float(e_row), floor=float(f_row), raw_reading=lw_raw))
+            err, floor = max(err, e_row), max(floor, f_row)
     return dict(err=float(err), floor=float(floor), n_walkers=int(n_raw), rho2_list=rhos)
 
 

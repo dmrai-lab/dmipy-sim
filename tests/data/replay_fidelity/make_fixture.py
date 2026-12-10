@@ -2,7 +2,8 @@
 
 Run from the simulator checkout with its test dependencies installed:
 `python tests/data/replay_fidelity/make_fixture.py MODE OUTPUT`.
-The `gridded` mode writes the reference bytes with only build identity removed.
+The `gridded` mode writes the reference bytes with only build identity removed; `gridded-measured` the same pack
+with the measured certificate (`fidelity="measured"`, read on the walk's raw subset).
 Run that mode with the reference revision's simulator on PYTHONPATH to regenerate
 the reference digest. The `whole-cell` mode writes a normal pack for reader tests.
 """
@@ -29,7 +30,7 @@ def build_pack(walk, **kwargs):
                              envelope=walk_envelope(of=walk.spec), **kwargs)
 
 
-def write_gridded(path):
+def write_gridded(path, fidelity="derived"):
     import numpy as np
     from dmipy_replay.phantom import Grid
     from dmipy_sim.replay.container import write_rpk
@@ -40,7 +41,7 @@ def write_gridded(path):
     shape = (2, 2, 1)
     sizes = (hi - lo) / shape
     grid = Grid(shape=shape, voxel_size_m=sizes, origin_m=lo + sizes / 2)
-    pack = build_pack(walk, voxel_grid=grid)
+    pack = build_pack(walk, voxel_grid=grid, fidelity=fidelity)
     provenance = {k: v for k, v in pack.meta["provenance"].items() if k != "code"}
     meta = dict(pack.meta, provenance=provenance)
     write_rpk(path, {k: v for k, v in pack.arrays.items() if v is not None}, meta)
@@ -48,11 +49,13 @@ def write_gridded(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("gridded", "whole-cell"))
+    parser.add_argument("mode", choices=("gridded", "gridded-measured", "whole-cell"))
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.mode == "gridded":
         write_gridded(args.output)
+    elif args.mode == "gridded-measured":
+        write_gridded(args.output, fidelity="measured")
     else:
         build_pack(load_walk(), out_path=str(args.output))
     print(sha256(args.output.read_bytes()).hexdigest(), args.output.name)

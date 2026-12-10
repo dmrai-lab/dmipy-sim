@@ -5,10 +5,11 @@ NumPy dispatches ``np.exp`` / ``np.expm1`` on float64 to a kernel chosen at impo
 same function: the same input gives a different last bit on different machines. A pack header that records per-walker
 sums of such values (the contact tier's ``surface_quantisation_sums``) then differs in its bytes between machines.
 
-The functions here use only operations IEEE 754 rounds correctly (``+``, ``-``, ``*``, ``rint``, ``ldexp``), each a
+The functions here use only operations IEEE 754 rounds correctly (``+``, ``-``, ``*``, ``/``, ``rint``, ``ldexp``,
+``frexp``), each a
 separate NumPy call so no compiler can fuse two of them, in one fixed order. Their bits are therefore the same on every
 CPU and every SIMD width. Measured against a 200-bit reference: ``portable_exp`` within 1.1 ulp over the float64 range, ``portable_expm1``
-within 4 ulps.
+within 4 ulps. ``portable_log`` (positive normal arguments) is within a few ulps of NumPy's.
 """
 import numpy as np
 
@@ -56,6 +57,46 @@ def portable_expm1(x):
         near = _expm1_reduced(np.where(small, x, 0.0))
         far = np.subtract(portable_exp(np.where(small, 0.0, x)), 1.0)
     return np.where(small, near, far)
+
+
+#: sqrt(1/2): the mantissa of a log argument is moved into [sqrt(1/2), sqrt(2)), where the series below converges fastest.
+_SQRT_HALF = 0.7071067811865476
+#: The atanh series' coefficients 1/(2n+1), n = 1..13: the truncation s^29 / 29 is below 1e-23 at |s| = 3 - 2 sqrt(2).
+_LOG_COEFFS = tuple(1.0 / (2 * n + 1) for n in range(1, 14))
+
+
+def portable_log(x):
+    """``log(x)`` in float64 with the same bits on every CPU (module docstring), for positive normal ``x`` (anything
+    else is refused by name): ``x = m 2^e`` by ``frexp`` (exact) with ``m`` in ``[sqrt(1/2), sqrt(2))``, then ``log m = 2
+    atanh(s)``, ``s = (m - 1) / (m + 1)``, by its series in Horner's form, and ``e ln 2`` by the Cody-Waite split."""
+    x = np.asarray(x, np.float64)
+    if not np.all(np.isfinite(x) & (x >= np.finfo(np.float64).tiny)):
+        raise ValueError("portable_log takes finite positive normal float64 arguments")
+    m, e = np.frexp(x)
+    low = m < _SQRT_HALF
+    m = np.where(low, np.multiply(m, 2.0), m)                     # exact: a power-of-two scaling
+    e = np.where(low, e - 1, e).astype(np.float64)
+    s = np.divide(np.subtract(m, 1.0), np.add(m, 1.0))
+    s2 = np.multiply(s, s)
+    p = np.full_like(s, _LOG_COEFFS[-1])
+    for c in reversed(_LOG_COEFFS[:-1]):
+        p = np.add(np.multiply(p, s2), c)
+    log_m = np.multiply(np.multiply(s, 2.0), np.add(np.multiply(p, s2), 1.0))
+    return np.add(np.multiply(e, _LN2_HI), np.add(np.multiply(e, _LN2_LO), log_m))
+
+
+def portable_geomspace(lo, hi, n):
+    """``n`` points from ``lo`` to ``hi`` (both positive), equally spaced in the logarithm, with the same bits on every
+    CPU (``np.geomspace``'s ``log`` / ``power`` move with NumPy's SIMD dispatch): ``lo exp(i / (n - 1) log(hi / lo))``
+    by :func:`portable_log` and :func:`portable_exp`, the two ends ``lo`` and ``hi`` exactly."""
+    lo, hi, n = float(lo), float(hi), int(n)
+    if n < 2:
+        raise ValueError(f"portable_geomspace needs at least two points; got {n}")
+    span = float(np.subtract(portable_log(np.float64(hi)), portable_log(np.float64(lo))))
+    t = np.divide(np.arange(n, dtype=np.float64), float(n - 1))
+    out = np.multiply(portable_exp(np.multiply(t, span)), lo)
+    out[0], out[-1] = lo, hi
+    return out
 
 
 def ordered_matmul(a, b):

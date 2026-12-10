@@ -3,7 +3,9 @@ from hashlib import sha256
 
 import numpy as np
 
-from dmipy_sim.math.portable import portable_exp, portable_expm1
+import pytest
+
+from dmipy_sim.math.portable import portable_exp, portable_expm1, portable_geomspace, portable_log
 
 
 def _inputs():
@@ -47,3 +49,25 @@ def test_portable_exp_edges():
     assert y[0] == 1.0 and y[1] == 0.0 and y[2] == np.inf and np.isnan(y[3]) and y[4] == np.inf and y[5] == 0.0
     z = portable_expm1(np.array([0.0, -np.inf, 1e-300, -1e-20]))
     assert z[0] == 0.0 and z[1] == -1.0 and z[2] == 1e-300 and z[3] == -1e-20
+
+
+def test_portable_log_is_within_three_ulps_of_numpy():
+    x = np.concatenate([np.ldexp(np.arange(1, 4097, dtype=np.float64), -6), np.ldexp(1.0, np.arange(-1022, 1024)),
+                        np.arange(1, 4001) * 1e-3, [np.finfo(np.float64).max, 1.0 + 2.0 ** -52, 1.0 - 2.0 ** -53]])
+    ref = np.log(x)
+    ok = ref != 0.0
+    assert portable_log(1.0) == 0.0
+    assert np.all(np.abs(portable_log(x)[ok] - ref[ok]) <= 3.0 * np.spacing(np.abs(ref[ok])))
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, np.inf, np.nan, 1e-310])
+def test_portable_log_refuses_what_it_does_not_take(bad):
+    with pytest.raises(ValueError, match="positive normal"):
+        portable_log(bad)
+
+
+def test_portable_geomspace_is_numpys_grid_to_rounding_with_exact_ends():
+    for hi in (2.0, 185.0, 1850.0, 1e6):
+        g = portable_geomspace(1.0, hi, 256)
+        assert g[0] == 1.0 and g[-1] == hi and np.all(np.diff(g) > 0)
+        np.testing.assert_allclose(g, np.geomspace(1.0, hi, 256), rtol=1e-14)
