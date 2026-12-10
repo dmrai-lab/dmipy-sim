@@ -254,7 +254,8 @@ def test_sparse_secondary_encoding_and_rewindow(tmp_path):
     with pytest.raises(ValueError, match=r"weighted_field_plan.*new plan"):
         window_of_pack(merged, 0, 4 * H, path_K=K - 1)
     out_path = tmp_path / "rewindowed.rpk"
-    rewindow_pack(merged, 4 * H, out_path=out_path)
+    from tests._envelope import without_relaxivity
+    rewindow_pack(merged, 4 * H, out_path=out_path, envelope=without_relaxivity(merged))
     rewindowed = read_rpk(out_path)
     for name in SHARED:
         assert_same_bits(rewindowed.arrays[name], merged.arrays[name], name)
@@ -424,7 +425,8 @@ def test_grouped_secondary_codec_rewindow_and_truncate(tmp_path):
     for name in parent.arrays:
         if is_weighted_tensor(name):
             assert_same_bits(stored.arrays[name], parent.arrays[name], name)
-    child = rewindow_pack(stored, 4 * H, out_path=tmp_path / "rewindowed.rpk")
+    from tests._envelope import without_relaxivity
+    child = rewindow_pack(stored, 4 * H, out_path=tmp_path / "rewindowed.rpk", envelope=without_relaxivity(stored))
     rec = descriptor(child.meta)
     assert rec["steps"] == descriptor(parent.meta)["steps"]
     assert rec["groups"] == descriptor(parent.meta)["groups"]

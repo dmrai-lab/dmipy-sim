@@ -57,3 +57,11 @@ def shard_containers(packs):
     if ch.get("susc_field_basis"):
         out["field_container"] = FieldCodec.of(ch["susc_field_basis"])
     return out
+
+
+def without_relaxivity(pack):
+    """The certificate settings a re-encoding of ``pack`` (a rewindowed pack) is certified under, its contact tier read
+    at no relaxivity: a re-encoding of the contact channel under a positive one is refused
+    (``contact_budget_uncertified``), since it carries neither the walk's contact layout nor its per-block sums."""
+    from dmipy_sim.replay.reencode import stated_envelope
+    return dict(stated_envelope(pack), rho2_list=[])

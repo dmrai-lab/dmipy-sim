@@ -1316,7 +1316,8 @@ def _pass1(state, place, path, grid, sub, moved):
     rec = dict(place=place, file=os.path.basename(path), sha256=sha, bytes=os.path.getsize(path), n_walkers=n, id=pk.meta.get("id"),
                seed=seed, identity=_canonical(ident), kinds=kinds, streams=streams,
                tensors={k: [dt, shape[1:] if kinds[k] == "row" else shape] for k, (dt, shape) in tensors.items()},
-               clamped=clamped, fidelity={k: (pk.meta.get("fidelity") or {}).get(k) for k in ("err_max", "floor_max")})
+               clamped=clamped, fidelity={k: (pk.meta.get("fidelity") or {}).get(k) for k in ("err_max", "floor_max")},
+               contact=_contact_record(pk.meta.get("fidelity") or {}))
     if "certificate" in kinds.values():
         rec["voxel_fidelity"] = pk.fidelity["per_voxel"]
     _atomic_npz(state.path("pass1", f"s{place:05d}.npz"), voxel=vox, key=key, **{f"events/{c}": v for c, v in counts.items()})
@@ -1532,11 +1533,26 @@ def _fidelity_of(recs, grid, n_v, stated):
     return fid
 
 
-def _certify_contact(fid, fids, *, where):
-    """The layout's contact quantisation certified from the shards' recorded sums (:func:`bank.certify_contact_assembly`)
-    against the floor the layout states (the largest shard ``floor_surface``), window by window for shards of several
-    storage windows, the windows' errors added (:func:`bank.combine_window_fidelity`'s rule). The shards' weights are
-    their own: the layout's union weights are a repair's, applied to whole cells."""
+#: The certificate keys of a shard's contact tier that the assembly reads (:func:`_certify_contact`).
+_CONTACT_KEYS = ("surface_quantisation_sums", "contact_layout", "err_surface_truncation", "err_surface_quadrature")
+
+
+def _contact_record(fid):
+    """The contact keys of a shard's certificate ``fid`` (:data:`_CONTACT_KEYS`, per window under ``windows`` for a
+    shard of several storage windows) that :func:`_certify_contact` reads; ``None`` when the shard records no sums."""
+    if fid.get("windows"):
+        wins = [{k: w_[k] for k in _CONTACT_KEYS if k in w_} for w_ in fid["windows"]]
+        return None if any("surface_quantisation_sums" not in w_ for w_ in wins) else dict(windows=wins)
+    if "surface_quantisation_sums" not in fid:
+        return None
+    return {k: fid[k] for k in _CONTACT_KEYS if k in fid}
+
+
+def _certify_contact(fid, fids, *, where, windows_key="windows"):
+    """The layout's contact quantisation certified from the shards' recorded per-block sums
+    (:func:`bank.certify_contact_assembly`, the shards' own weights: a layout keeps them), held to ``budget x
+    min(F_measured, F_planned)``; window by window for shards of several storage windows (the union's window records
+    under ``windows_key``), the windows' errors added (:func:`bank.combine_window_fidelity`'s rule)."""
     from .bank import certify_contact_assembly
     if all(f.get("windows") for f in fids):
         if len({len(f["windows"]) for f in fids}) != 1:
@@ -1545,10 +1561,10 @@ def _certify_contact(fid, fids, *, where):
         for i in range(len(fids[0]["windows"])):
             per = [f["windows"][i] for f in fids]
             union = dict(per[0])
-            if all(p.get("floor_surface") is not None for p in per):
+            if all(p.get("floor_surface") is not None for p in per):          # the recorded floor: the largest shard's
                 union["floor_surface"] = float(max(float(p["floor_surface"]) for p in per))
             windows.append(certify_contact_assembly(union, per, where=f"{where}, window {i}"))
-        fid["windows"] = windows
+        fid[windows_key] = windows
         if all(w_.get("err_surface_quantisation") is not None for w_ in windows):
             fid["err_surface_quantisation"] = float(sum(float(w_["err_surface_quantisation"]) for w_ in windows))
         return fid
@@ -1651,7 +1667,12 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     "largest_per_shard"``; no ``per_voxel.floor_median``, listed under ``fidelity.absent`` with its reason: the default
     measures no voxel), unless ``fidelity=`` states one for the union (a mapping with ``err_max``, ``floor_max`` and ``per_voxel``
     holding ``floor_median`` and the layout's ``grid``), which replaces it whole and is recorded with ``source:
-    "stated"``.
+    "stated"``. The default also CERTIFIES the contact container's quantisation from the shards' recorded per-block sums
+    (``surface_quantisation_sums``, :func:`bank.certify_contact_assembly` with the shards' own weights, which the layout
+    keeps): ``err_surface_quantisation``, ``err_surface``, ``contact_layout`` and ``contact_budget``, per window under
+    ``contact_windows`` for shards of several storage windows (their errors added at the top level), and refuses a set
+    over ``budget x min(F_measured, F_planned)`` by name (``contact_quantisation_over_budget``) after pass 1, before
+    any rows are moved.
 
     **Jobs.** ``jobs`` > 1 runs pass 2 in that many spawned worker processes, a shard per task; the layout is byte for
     byte the ``jobs=1`` one (each shard writes its own rows and records)."""
@@ -1681,6 +1702,11 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     # pass 1: per shard, the cells of its starts
     recs = [_pass1(state, i, p, grid, s3, moved) for i, p in enumerate(shards)]
     log.info("shard set: pass 1 of %d shards", len(recs))
+    contact = {}
+    if fidelity is None and all(r.get("contact") is not None for r in recs):
+        # the layout's contact term certified from the shards' sums before any row is moved
+        _certify_contact(contact, [r["contact"] for r in recs], where=f"the shard set of {len(recs)} shards",
+                         windows_key="contact_windows")
     plan, events, spec, flat = _layout_of(recs, grid, s3, state)
     n_events = {c: int(e["final_off"][-1]) for c, e in events.items()}
     cols, streams = _open_columns(out_dir, plan.voxel_start, n_events, spec, flat, cap_bytes, create=True)
@@ -1728,6 +1754,7 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     meta["id"] = id
     meta["walk_params"] = dict(meta["walk_params"], n_walkers=N, seed=[r["seed"] for r in recs])
     fid = _fidelity_of(recs, grid, np.diff(plan.voxel_start), fidelity)
+    fid.update(contact)
     meta["fidelity"] = fid
     meta.setdefault("compression", {})["precision_tiers"] = dict(walkers_shuffled=False)
     K = int(meta["compression"]["K"])

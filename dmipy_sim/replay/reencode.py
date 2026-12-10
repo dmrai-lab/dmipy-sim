@@ -70,7 +70,9 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
     (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`); a window outside ``tol`` times its floor is
     refused. ``provenance.rewindowed`` records the parent (id, sha256 of its file, certificate), ``T_seg``, the
     bands and ``time_dropped``. ``envelope`` is the certificate settings every window is certified under: by default
-    :func:`stated_envelope`, the parent's envelope on the default battery."""
+    :func:`stated_envelope`, the parent's envelope on the default battery. A pack with a contact channel under an envelope
+    with a positive relaxivity is refused by name (``contact_budget_uncertified``): the windows carry neither the walk's
+    contact layout nor the sums their quantisation is certified from."""
     import copy
     from .bank import window_of_pack, combine_window_fidelity, declare_whole_cell_fidelity, join_windows
     if pack.n_windows != 1:
@@ -86,6 +88,8 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
         raise ValueError(f"windows of {T_seg * 1e3:.3f} ms leave {dropped * 1e3:.3f} ms of the {T * 1e3:.3f} ms walk uncovered, "
                          f"more than {max_dropped_fraction:g} of it; give a T_seg that divides it, or a larger max_dropped_fraction")
     env = dict(envelope) if envelope is not None else stated_envelope(pack)
+    from .bank import refuse_uncertified_contact
+    refuse_uncertified_contact(pack, env, "rewindow_pack")
     K = max(2, int(np.ceil(pack.K * T_seg / T)))
     stamp = id or f"{pack.meta.get('id')}/seg{T_seg * 1e3:.0f}ms"
     packs, tried = [], []
@@ -125,7 +129,8 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
     meta["id"] = id if id is not None else stamp
     meta["license"], meta["citation"] = pack.license, pack.citation
     out = type(pack)(arrays, meta, source=None)
-    if out.has_surface:
+    # an envelope of zero relaxivity states no surface edge to restate; one that states none is refused there by name
+    if out.has_surface and (out.rho2_over_D_max is None or float(out.rho2_over_D_max) > 0.0):
         restate_surface_envelope(out, reference=pack, tol=tol)
     save_pack(out, out_path)
     return out
