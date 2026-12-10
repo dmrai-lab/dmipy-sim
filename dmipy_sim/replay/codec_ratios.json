@@ -100,7 +100,7 @@
    "file": "cylinder_k12.rpk",
    "id": "fixture/cylinder_k12",
    "n_walkers": 400,
-   "sha256": "f941eaf7a24182f1efb3f00d2ce489fe39dd77505742ed046f620249e3e6e67d",
+   "sha256": "00c111d156f8dcd85ed21dc0037f77d50295b269ce5ac9e8e3b7273afaf2d227",
    "tiers": {
     "contact": {
      "bands": 12,
@@ -337,7 +337,7 @@
    "file": "strands_field_k4.rpk",
    "id": "fixture/strands_field_k4",
    "n_walkers": 90,
-   "sha256": "e08026851529961cc4fa45cd07257300e0910a2d5728119d63a2d7645ab35246",
+   "sha256": "eb5b3ca60c1441096f8a9a3bf6839cd18393c27a60fcf052932e33073a41548f",
    "tiers": {
     "contact": {
      "bands": 4,

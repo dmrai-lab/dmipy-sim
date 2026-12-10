@@ -65,13 +65,22 @@ def test_replay_equals_direct_phase():
 
 
 def test_rpk_roundtrip(tmp_path):
-    arrays, meta, _ = _synth_pack()
+    from dmipy_replay.replay.replay import replay_coefficients
+    from dmipy_sim.replay.bank import declare_whole_cell_fidelity
+
+    arrays, meta, coeffs = _synth_pack()
+    waveform = compile_scheme(_pgse(0.05, 10e-3, 30e-3)[None], DT, K, GAMMA, T=meta["walk_params"]["T_max"])
+    coded = read_position_coeffs(arrays, dtype=np.float64)
+    raw, stored, even, odd = (replay_coefficients(c, np.ones(len(c)), waveform).item()
+                              for c in (coeffs, coded, coded[::2], coded[1::2]))
+    meta["walk_params"]["n_walkers"] = N_W
+    meta["fidelity"] = dict(floor_max=abs(even - odd) / 2, err_max=abs(raw - stored))
+    declare_whole_cell_fidelity(meta)
     p = tmp_path / "synth.rpk"
     write_rpk(p, arrays, meta)
     pk = read_rpk(p)
     assert pk.n_t == N_T and pk.K == K and pk.n_walkers == N_W
     npt.assert_allclose(pk.dt, DT)
-    from dmipy_replay.replay.compression import read_position_coeffs
     npt.assert_allclose(np.asarray(pk.position_coeffs), read_position_coeffs(arrays, dtype=np.float32))
 
 

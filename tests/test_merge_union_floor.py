@@ -105,7 +105,8 @@ def test_a_pack_of_one_shard_assembles_as_that_shard(whole):
         a, b = m.arrays[k], whole.arrays[k]
         a = np.concatenate(a) if isinstance(a, list) else np.asarray(a)
         b = np.concatenate(b) if isinstance(b, list) else np.asarray(b)
-        assert np.array_equal(a, b), k
+        assert a.dtype == b.dtype and a.shape == b.shape, k
+        assert a.tobytes() == b.tobytes(), k
     f, f0 = m.meta["fidelity"], whole.meta["fidelity"]
     assert f["floor_max"] == pytest.approx(f0["floor_max"], rel=RTOL) and f["err_max"] == f0["err_max"]
     assert f["floor_combined"] == "exact_union"

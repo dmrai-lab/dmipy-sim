@@ -37,6 +37,22 @@ TIER_KEYS = {"bands", "bit_packed_bytes", "coded_bytes", "ratio", "via", "range_
 _TIER_BASES = {"positions": ("pos_x", "pos_y", "pos_z"), "contact": ("blt",), "field": ("susc_path_dct",)}
 
 
+@pytest.mark.parametrize("path", FIXTURES, ids=[path.stem for path in FIXTURES])
+def test_pose_fixture_opens_with_its_recorded_fidelity(path):
+    """The committed fixtures passed to the device tests can be opened by the strict reader."""
+    from dmipy_replay import read_rpk
+
+    record = json.loads(RECORD.read_text())
+    entry = next(p for p in record["packs"] if p["file"] == path.name)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == entry["sha256"]
+    pack = read_rpk(path)
+    fid = pack.meta["fidelity"]
+    assert pack.n_walkers == entry["n_walkers"]
+    assert fid["per_voxel"]["scope"] == "whole_cell"
+    assert fid["per_voxel"]["floor_median"] == fid["floor_max"] > 0
+    assert fid["per_voxel"]["err_max"] == fid["err_max"]
+
+
 @pytest.fixture(scope="module")
 def tool():
     spec = importlib.util.spec_from_file_location("codec_ratio_record", ROOT / "tools" / "codec_ratio_record.py")

@@ -111,7 +111,8 @@ def test_every_walker_is_one_row_in_the_order_of_voxel_sub_cell_shard_index(shar
 def test_every_stored_byte_is_the_shards(shard_set, layout):
     out, manifest, index = layout
     rs = _column(out, manifest, con.ROW_SOURCE).astype(np.int64)
-    shards = [read_rpk(p).arrays for p in shard_set]
+    packs = [read_rpk(p) for p in shard_set]
+    shards = [p.arrays for p in packs]
     assert sorted(manifest["shards"][0]["tensors"]) == sorted(shards[0])            # every tensor kept and digested
     kept = 0
     for name, col in manifest["columns"].items():
@@ -142,8 +143,15 @@ def test_every_stored_byte_is_the_shards(shard_set, layout):
         assert lab[idx].tobytes() == np.asarray(a["bound_events_label"]).tobytes()
     # the manifest's digests are the shards' own, and the layout alone reproduces them
     for s, a in enumerate(shards):
+        shard = manifest["shards"][s]
+        certificate = shard["voxel_certificate"]
+        assert certificate["fidelity"] == packs[s].fidelity["per_voxel"]
+        assert set(certificate["tables"]) == {"voxel_ijk", "voxel_certificate"}
+        assert not certificate["tables"].keys() & manifest["columns"].keys()
+        for k, table in certificate["tables"].items():
+            np.testing.assert_array_equal(con._read_column(out, table), a[k])
         for k, v in a.items():
-            assert manifest["shards"][s]["tensors"][k] == con._sha(np.asarray(v)), k
+            assert shard["tensors"][k] == con._sha(np.asarray(v)), k
         assert manifest["shards"][s]["sha256"] == con._file_sha(shard_set[s])
     got = con.verify_shard_set(out)
     assert got["rows"] == sum(WALKERS) and got["shards"] == 3 and got["tensors"] == 3 * len(shards[0])

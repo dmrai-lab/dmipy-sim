@@ -7,6 +7,8 @@ from __future__ import annotations
 from tests._envelope import shard_containers, stated, walk_envelope
 import json
 import os
+from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -107,6 +109,23 @@ def _term(sigma2, floor):
     """The rounding's term on a voxel's signal: ``3 sigma`` times its Monte-Carlo floor (a random phase of rms ``sigma``
     per walker moves the mean by ``sigma`` times its own spread) plus the bias ``sigma^2 / 2``."""
     return 3.0 * np.sqrt(sigma2) * floor + 0.5 * sigma2
+
+
+def test_whole_cell_fidelity_cannot_choose_a_segment_layout_grid_or_floor(tmp_path):
+    from dmipy_replay import read_rpk
+    from dmipy_replay.phantom import Grid
+
+    path = Path(__file__).parent / "data" / "cylinder_k12.rpk"
+    assert sha256(path.read_bytes()).hexdigest() == "00c111d156f8dcd85ed21dc0037f77d50295b269ce5ac9e8e3b7273afaf2d227"
+    pack = read_rpk(path)
+    assert pack.fidelity["per_voxel"]["scope"] == "whole_cell"
+    parts = _partitions()
+    with pytest.raises(ValueError, match="no per-voxel grid: give grid="):
+        segment_rows(pack, parts, tmp_path)
+    whole_cell = Grid.from_meta(pack.meta["fidelity"]["per_voxel"]["grid"])
+    grid = whole_cell.with_voxel_size(np.asarray(whole_cell.voxel_size_m) / 2)
+    with pytest.raises(ValueError, match="give floor_target="):
+        segment_rows(pack, parts, tmp_path, grid=grid)
 
 
 def test_a_partition_is_read_from_its_sequence():

@@ -5,7 +5,9 @@ contract against bands the pack never stored, and the signal would come back smo
 predicate is walk-free: the free bridge's band variances at the walk's diffusivity give the phase the dropped
 bands carry, so a pack of walkers that never move (every band zero) judges a waveform by its band alone.
 """
-from tests._envelope import stated
+import json
+from hashlib import sha256
+
 import numpy as np
 import pytest
 
@@ -14,6 +16,7 @@ from dmipy_sim.coefficient_walk import CoefficientWalk
 from dmipy_sim.replay.bank import build_replay_pack
 from dmipy_sim.geometry import FreeDiffusion
 from dmipy_sim.spec import spec_of
+from tests._envelope import stated
 from tests.test_bank import _lean_env
 
 N_W, N_T, DT, D0 = 40, 201, 1e-4, 2e-9                       # a 20 ms grid
@@ -123,35 +126,44 @@ def test_the_estimate_is_the_free_tail_beyond_k_to_infinity_not_to_a_grid():
     assert pk.waveform_band(wf, tol=1e9)[2] == pytest.approx(0.5 * float((total - per_band.sum(axis=1)).max()), rel=1e-12)
 
 
-def _layout(K, *, cap, floor=0.02, other=None):
-    """A columnar layout's header: ``K`` bands of a free walk at ``D0`` over 20 ms, every stored band at the free variance."""
-    from dmipy_replay.replay.columnar import ColumnarPack
+def _layout(path, pack, *, cap, floor=0.02):
+    """Open a columnar planning fixture with the free bridge's stored-band variances and a bound certificate."""
+    from dmipy_replay.replay.columnar import open_columnar
     from dmipy_replay.replay.compression import band_variances
-    T = (N_T - 1) * DT
-    lay = ColumnarPack.__new__(ColumnarPack)
-    var = band_variances(K, T, D0)[:, None] * np.ones((1, 3))
-    fid = dict(target_floor=cap, **(other or {})) if cap is not None else {}
-    env = stated()["envelope"]                                         # the test's wide envelope: the stored K decides
-    lay.meta = dict(walk_params=dict(diffusivity=D0, windows=dict(n=1, T=T), T_max=T), fidelity=fid,
-                    replay_envelope=dict(acquisition=env.header_acquisition()),
-                    columnar=dict(band_variance=var.T.tolist(), band_variance_max=var.T.tolist()))
-    lay.K, lay.floor, lay.band_groups = K, floor, [K // 4, K // 2, K]
-    return lay
+
+    K = pack.K
+    var = band_variances(K, pack.T_window, pack.diffusivity)[:, None] * np.ones((1, 3))
+    per_voxel = dict(pack.meta["fidelity"]["per_voxel"], floor_median=floor, floor_max=floor)
+    fidelity = dict(per_voxel=per_voxel)
+    if cap is not None:
+        # This fixture assigns the entire cap to truncation, with no other error terms.
+        fidelity.update(target_floor=cap, err_max=cap)
+    meta = dict(pack.meta, fidelity=fidelity,
+                columnar=dict(band_variance=var.T.tolist(), band_variance_max=var.T.tolist()))
+    manifest = json.dumps(dict(meta=meta, columns={})).encode("utf-8")
+    path.mkdir()
+    (path / "manifest.json").write_bytes(manifest)
+    (path / "index.json").write_text(json.dumps(dict(n_rows=0, band_groups=[K // 4, K // 2, K])))
+    if cap is not None:
+        certificate = dict(object_manifest_sha256=sha256(manifest).hexdigest(), figures=dict(err_truncation=cap))
+        (path / "certificate.json").write_text(json.dumps(certificate))
+    return open_columnar(str(path))
 
 
-def test_a_columnar_layout_refuses_a_waveform_whose_tail_beyond_its_stored_bands_exceeds_its_budget():
+def test_a_columnar_layout_refuses_a_waveform_whose_tail_beyond_its_stored_bands_exceeds_its_budget(tmp_path):
     """``bands_for`` states the bands beyond ``K`` (never stored) at the free bridge's variance and refuses at the budget,
     where it used to return ``(K, 0)`` for any waveform."""
     wf = _ogse(750.0, 4e-3)
-    lay = _layout(20, cap=1e-3)
-    with pytest.raises(ValueError, match="temporal band.*fidelity.target_floor"):
+    pack = _static_pack(K=20)
+    lay = _layout(tmp_path / "capped", pack, cap=1e-3)
+    with pytest.raises(ValueError, match=r"replay_band_beyond_stored:.*fidelity\.target_floor"):
         lay.bands_for(wf)
-    tail = _static_pack(K=20).waveform_band(wf, tol=1e9)[2]
-    admits = _layout(20, cap=tail * 1.001)
+    tail = pack.waveform_band(wf, tol=1e9)[2]
+    admits = _layout(tmp_path / "cap_above_tail", pack, cap=tail * 1.001)
     Kp, err = admits.bands_for(wf)
     assert Kp == 20 and err == pytest.approx(tail, rel=1e-6)
-    with pytest.raises(ValueError, match="temporal band"):
-        _layout(20, cap=tail * 0.999).bands_for(wf)
-    assert _layout(20, cap=None, floor=tail * 1.5).bands_for(wf)[0] == 20          # no cap stated: held to the median floor
-    with pytest.raises(ValueError, match="per_voxel.floor_median"):
-        _layout(20, cap=None, floor=tail * 0.5).bands_for(wf)
+    with pytest.raises(ValueError, match=r"replay_band_beyond_stored:.*fidelity\.target_floor"):
+        _layout(tmp_path / "cap_below_tail", pack, cap=tail * 0.999).bands_for(wf)
+    assert _layout(tmp_path / "floor_above_tail", pack, cap=None, floor=tail * 1.5).bands_for(wf)[0] == 20
+    with pytest.raises(ValueError, match=r"replay_band_beyond_stored:.*fidelity\.per_voxel\.floor_median"):
+        _layout(tmp_path / "floor_below_tail", pack, cap=None, floor=tail * 0.5).bands_for(wf)
