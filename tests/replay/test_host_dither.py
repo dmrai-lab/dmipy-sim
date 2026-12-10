@@ -285,6 +285,72 @@ def test_t5_a_perturbed_channel_is_stored_and_the_others_link():
     assert pm["channels"] == ["iso_P_xx", "iso_P_yy", "iso_P_xy", "aniso_G_xx"]
 
 
+def _misread_walk(*, walker=7, seed=3, read_count=0.5):
+    """Plant a trapezoid-weighted read and move that walker's xx mode by a tenth of its channel maximum."""
+    walk = perturbed(walk_of("cell_walk").window(0), seed=seed)
+    fc = np.array(walk.field_coeffs, copy=True)
+    fc[walker, 0, 0, FULL.index("iso_local")] = read_count * walk.field_read_interval / (3 * np.sqrt(walk.T))
+    return dataclasses.replace(walk, field_coeffs=fc)
+
+
+def test_t5a_misread_only_break_links_and_records_both_classes(tmp_path):
+    from dmipy_sim.replay import host_dither as hd
+
+    walk = _misread_walk()
+    pack = build(walk, "native8", link_field=True)
+    pm = field_pm(pack)
+    assert pm["linked"] == hd.linked_declaration(PAIRS)
+    written = written_header(pack, tmp_path / "misread.rpk")
+    assert written["compression"]["channels"]["susc_field_basis"]["linked_check"] == pm["linked_check"]
+    fc = np.asarray(walk.field_coeffs, np.float64)
+    expected_time = 3 * np.sqrt(walk.T) * fc[7, 0, 0, FULL.index("iso_local")]
+    assert expected_time == pytest.approx(walk.field_read_interval / 2)
+    for record, (link, src) in zip(pm["linked_check"]["pairs"], PAIRS, strict=True):
+        assert (record["channel"], record["source"]) == (link, src)
+        assert record["misread_walkers"] == 1
+        assert record["misread_time_s"] == expected_time
+        assert 0.0 <= record["clean_max_abs_dev_over_step"] <= hd.LINK_TOL
+    xx = pm["linked_check"]["pairs"][0]
+    from dmipy_sim.replay.compression import field_step
+    target = fc[:, 0, :, FULL.index("aniso_G_xx")]
+    source = fc[:, 0, :, FULL.index("iso_P_xx")]
+    step = field_step(np.abs(target).max(axis=0), 8)
+    dev = np.abs(target + source / 6) / step
+    assert xx["clean_max_abs_dev_over_step"] == pytest.approx(np.delete(dev, 7, axis=0).max(), abs=1e-12)
+    assert xx["misread_max_abs_dev_over_step"] == pytest.approx(dev[7].max(), abs=1e-12)
+    assert xx["misread_max_abs_dev_over_step"] > hd.LINK_TOL
+
+
+def test_t5b_clean_break_is_stored_even_when_other_walkers_misread():
+    walk = _misread_walk(walker=8)
+    pm = field_pm(build(walk, "native8", link_field=True))
+    assert [(r["channel"], r["source"]) for r in pm["linked_refused"]] == [PAIRS[0]]
+    assert "aniso_G_xx" in pm["channels"]
+    assert pm["linked_check"]["pairs"][0]["clean_max_abs_dev_over_step"] > 0.05
+
+
+def test_t5c_shard_link_checks_keep_records_and_combine_the_measurements():
+    from dmipy_sim.replay import host_dither as hd
+    from dmipy_sim.replay.bank import merge_packs
+
+    a, b = _misread_walk(seed=3), _misread_walk(seed=4, read_count=1)
+    packs = []
+    for walk in (a, b):
+        times = hd.misread_times(walk)
+        fc = np.array(walk.field_coeffs, copy=True)
+        fc[..., FULL.index("iso_local")] = 0.0
+        packs.append(build(dataclasses.replace(walk, field_coeffs=fc), "native8", link_field=True,
+                           field_misread_times_s=times))
+    checks = [field_pm(p)["linked_check"] for p in packs]
+    merged = field_pm(merge_packs(packs, id="merged"))["linked_check"]
+    assert merged["shards"] == checks
+    for combined, left, right in zip(merged["pairs"], *(c["pairs"] for c in checks), strict=True):
+        assert combined["misread_walkers"] == 2
+        assert combined["misread_time_s"] == left["misread_time_s"] + right["misread_time_s"]
+        for key in ("clean_max_abs_dev_over_step", "misread_max_abs_dev_over_step"):
+            assert combined[key] == max(left[key], right[key])
+
+
 def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge():
     from dmipy_sim.replay import host_dither as hd
     from dmipy_sim.replay.bank import merge_packs

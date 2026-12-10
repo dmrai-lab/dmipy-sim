@@ -1404,12 +1404,14 @@ def _merge_host_field(pm, pms, n):
     """The merged field descriptor ``pm`` (changed in place) of shards with descriptors ``pms`` and walker counts ``n``:
     the dither's runs every shard's (:func:`host_dither.join_records`), the link check's deviation the largest
     shard's, each refused pair at its largest deviation."""
-    from .host_dither import join_records
+    from .host_dither import combine_link_checks, join_records
     if any(p.get("dither") is not None for p in pms):
         pm["dither"] = join_records([p.get("dither") for p in pms], n)
     if pm.get("linked_check") is not None:
-        pm["linked_check"] = dict(pm["linked_check"], max_abs_dev_over_step=float(max(
-            float(p["linked_check"]["max_abs_dev_over_step"]) for p in pms)))
+        checks = [p["linked_check"] for p in pms]
+        pm["linked_check"] = combine_link_checks(checks)
+        if "pairs" in pm["linked_check"]:
+            pm["linked_check"]["shards"] = [shard for c in checks for shard in c.get("shards", [c])]
     if pm.get("linked_refused") is not None:
         out = []
         for i, r in enumerate(pm["linked_refused"]):
@@ -2246,7 +2248,7 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
 
 # ------------------------------------------------------------------------------------------ the field channel (C3)
 def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace_residual=None, max_refocus_pulses=None,
-                           read_interval=None, device="numpy", dtype=np.float32, link=False, dither=None):
+                           read_interval=None, device="numpy", dtype=np.float32, link=False, dither=None, misread_time_s=None):
     """The field channel's tensors and descriptor from the modes a walk ACCUMULATED (``coeffs`` ``(n_w, K, n_ch)``, the
     window's orthonormal cosine modes ``c_k = int e_k b dt``, ``k = 0..K-1``, in the canonical channel order with
     ``names``: the twelve of :data:`~dmipy_sim.fields.hollow_cylinder.CHANNEL_NAMES`, or the six isotropic ones).
@@ -2263,7 +2265,8 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
     the field source measured, :attr:`~dmipy_sim.fields.susceptibility_field.FieldGrid.trace_residual`).
 
     ``link`` links the pairs of :data:`host_dither.LINKED_PAIRS` whose linked channel is stored, each only where the
-    float check holds (:func:`host_dither.check_links` on these float modes, against the step the linked channel
+    float check holds (:func:`host_dither.check_links` on the walkers whose ``misread_time_s`` is zero, or all walkers
+    when that input is None, against the step the linked channel
     would have had in the container derived without linking); a linked channel is not stored, the descriptor
     declares it (``linked``, ``linked_check``; a refused pair in ``linked_refused``) and a derived container is
     re-derived on the stored channels' effective weights. Under a :class:`FieldCodec` the pairs are the codec's.
@@ -2332,18 +2335,14 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
             for k0, k1, b in rr:
                 st[k0:k1] = (_hd.dither_step(a_c[k0:k1], b) if dither is not None else _cx.field_step(a_c[k0:k1], b))
             steps[c] = st
-        linked, refused, worst = _hd.check_links(coeffs, stored, candidates, steps)
-        if kept_by_layout:                     # pairs the stated layout stores (its first piece refused them): stored here
-            for c, s_ in kept_by_layout:
-                refused.append(dict(channel=c, source=s_, reason="stored by the stated layout, whose first piece refused the pair",
-                                    max_abs_dev_over_step=(None if s_ not in stored else _hd.link_deviation(coeffs, stored, c, s_, steps[c]))))
-            refused.sort(key=lambda r: _hd.LINKED_PAIRS.index((r["channel"], r["source"])))
+        linked, refused, check = _hd.check_links(coeffs, stored, candidates, steps, misread_time_s=misread_time_s,
+                                                kept_by_layout=kept_by_layout)
         gone = {c for c, _ in linked}
         kept = [i for i, n in enumerate(stored) if n not in gone]
         coeffs = np.ascontiguousarray(coeffs[:, kept, :])
         meta["channels"] = [stored[i] for i in kept]; meta["n_ch"] = len(kept)
         meta["linked"] = _hd.linked_declaration(linked)
-        meta["linked_check"] = dict(rule=_hd.LINK_RULE, max_abs_dev_over_step=float(worst), tol=_hd.LINK_TOL)
+        meta["linked_check"] = check
         if refused:
             meta["linked_refused"] = refused
     if isinstance(container, DerivedFieldContainer):
@@ -2728,7 +2727,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                       diffusivity=None, substrate_frame=None, out_path=None, verbose=False, fidelity=None, device="auto",
                       window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None,
                       expected_field_weights=None, sealed_lumen_field=None, weighted_field_plan=None, host_dither=False,
-                      link_field=False):
+                      link_field=False, field_misread_times_s=None):
     """Assemble a self-certifying replay pack from a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`: the bands
     stored as the walk accumulated them, at its ``K`` or a stated smaller band, window by window (RPK.md 4.3), in
     the builder's containers; the contact (C2) in the same form; the occupancy (C1) as the static label or the
@@ -2745,7 +2744,10 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     walk's seed, recorded in ``compression.dither`` and ``compression.channels.susc_field_basis.dither``).
     ``link_field=True`` links the field's ``aniso_G_{xx,yy,xy}`` to ``iso_P_{xx,yy,xy}`` at ``-1/6`` where the float
     check holds (``susc_field_basis.linked``; :func:`susc_path_encode_modes`). Both are off by default, and the pack
-    is then the one this builder wrote before they existed, byte for byte.
+    is then the one this builder wrote before they existed, byte for byte. For a structurally empty magnetic
+    sheath, the link check uses the walk's integrated ``iso_local`` before channel selection. If those modes were
+    already zeroed, pass ``field_misread_times_s`` (seconds, one value per walker and storage window) from
+    :func:`host_dither.misread_times` on the original walk.
     ``sealed_lumen_field`` checks supplied analytic neighbour fields against that matrix. It takes
     positions (m), owning source indices and compact field values, and requires the expected matrix.
 
@@ -2859,12 +2861,26 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
               fidelity=fidelity, device=device, pack_license=pack_license, pack_license_url=pack_license_url,
               host_dither=bool(host_dither), link_field=bool(link_field))
     n = int(cw.n_windows)
+    misread_times = None
+    if link_field and cw.field_coeffs is not None:
+        from .host_dither import combine_link_checks, misread_times as measure_misreads
+        misread_times = measure_misreads(cw)
+        if field_misread_times_s is not None:
+            supplied = np.asarray(field_misread_times_s, np.float64)
+            if (misread_times is None or supplied.shape != (cw.n_walkers, n)
+                    or not np.all(np.isfinite(supplied)) or np.any(supplied < misread_times)):
+                raise ValueError("field_misread_times_s needs a structurally empty magnetic sheath and finite times "
+                                 "for each walker and window, at least the times in the walk's field modes")
+            misread_times = supplied
+    elif field_misread_times_s is not None:
+        raise ValueError("field_misread_times_s requires a field walk built with link_field=True")
     with Run("build_replay_pack", params=dict(id=id, K=K, fidelity=fidelity, device=device, out_path=out_path,
                                               n_windows=n)) as run:
         if n == 1:
             pack, _ = _build_coefficient_window(cw, id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
                                                blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
-                                               field_container=field_container, voxel_grid=voxel_grid, run=run, **kw)
+                                               field_container=field_container, voxel_grid=voxel_grid, run=run,
+                                               misread_time_s=None if misread_times is None else misread_times[:, 0], **kw)
         else:
             packs = []
             voxel_reference = None
@@ -2874,7 +2890,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                 pk, rows = _build_coefficient_window(cw.window(i), id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
                                                     blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
                                                     field_container=field_container, voxel_grid=voxel_grid,
-                                                    voxel_reference=voxel_reference, run=run, **kw)
+                                                    voxel_reference=voxel_reference, run=run,
+                                                    misread_time_s=None if misread_times is None else misread_times[:, i],
+                                                    **kw)
                 if rows is not None:
                     voxel_rows.append(rows)
                 if i == 0:                                    # window 0's band, containers and channel bands are every window's
@@ -2911,6 +2929,16 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             if voxel_table is not None:
                 arrays["voxel_ijk"] = np.asarray(voxel_table[0]).astype(np.int32)
                 arrays["voxel_certificate"] = np.asarray(voxel_table[2]).astype(np.float32)
+            if link_field and cw.field_coeffs is not None:
+                pm = meta["compression"]["channels"]["susc_field_basis"]
+                checks = [pk.meta["compression"]["channels"]["susc_field_basis"]["linked_check"] for pk in packs]
+                check = combine_link_checks(checks)
+                check["windows"] = checks
+                if misread_times is not None:
+                    count = int(np.count_nonzero(np.any(misread_times > 0.0, axis=1)))
+                    for pair in check["pairs"]:
+                        pair["misread_walkers"] = count
+                pm["linked_check"] = check
             pack = ReplayPack(arrays, meta, source=out_path)
         if has_weighted:
             from .weighted_field import CHANNEL, encode_walk_groups
@@ -2958,7 +2986,8 @@ def _target_statements(fid, sigma_star, planned_floor):
 def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, battery, K, temporal_bandwidth_hz,
                               sigma_star, planned_floor, provenance, blt_temporal_K, blt_dtype, susc_path_K, field_container, voxel_grid,
                               position_container, blt_container, diffusivity, substrate_frame, verbose, fidelity, device,
-                              pack_license, pack_license_url, run, voxel_reference=None, host_dither=False, link_field=False):
+                              pack_license, pack_license_url, run, voxel_reference=None, host_dither=False, link_field=False,
+                              misread_time_s=None):
     """One window of :func:`build_replay_pack` as a pack of its own (``cw`` a one-window walk; its block record names
     the window's start on the walk's clock when it is a later window). With ``voxel_reference``, use its positions
     and pool labels at the walk's start for the window's summary and hand its certificate rows back for the joined
@@ -3054,7 +3083,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         _a, _pm = susc_path_encode_modes(np.asarray(cw.field_coeffs, np.float64)[:, 0, :K_f, :], names, T=T, container=fc,
                                          trace_residual=getattr(cw.field_basis, "trace_residual", None),
                                          max_refocus_pulses=env.get("max_refocus_pulses"), read_interval=cw.field_read_interval,
-                                         device=device, link=link_field, dither=dither_of)
+                                         device=device, link=link_field, dither=dither_of, misread_time_s=misread_time_s)
         _pm["band"] = dict(band) if band else dict(rule="given", K=K_f)
         _pm["read"] = {k: v for k, v in (cw.block.get("field_read") or {}).items()}
         if fr.get("floor") is None:

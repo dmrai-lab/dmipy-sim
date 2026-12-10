@@ -21,7 +21,8 @@ A later storage window ``w`` of one walk takes the seed of window 0 hashed with 
 (:mod:`dmipy_sim.fields.hollow_cylinder`). So ``aniso_G_xx = -iso_P_xx / 6``, ``aniso_G_yy = -iso_P_yy / 6`` and
 ``aniso_G_xy = -iso_P_xy / 6`` hold for every walker that reads the field outside every sheath. A pack can store the
 source channel alone and declare the link (``susc_field_basis.linked``). The writer checks each pair on the float
-coefficients before quantising: the pair is linked only if ``max |c_link - f c_src|`` over walkers and modes is at
+coefficients before quantising. Where the magnetic sheath is structurally empty, only walkers with zero sheath
+read time enter the check. The pair is linked only if ``max |c_link - f c_src|`` over those walkers and modes is at
 most :data:`LINK_TOL` of the step the linked channel would have had. Otherwise the channel is stored and the pair
 recorded in ``linked_refused``. A reader decodes a linked channel as ``f`` times the decoded, dither-subtracted source.
 
@@ -217,31 +218,102 @@ def canonical_order(names, full):
     return [c for c in full if c in names]
 
 
-def check_links(coeffs, names, candidates, link_steps):
-    """The float check (:data:`LINK_RULE`) of the ``candidates`` pairs on ``coeffs`` ``(n_w, n_ch, K)`` (float, before
-    quantising) with ``names`` its channels. ``link_steps[channel]`` ``(K,)`` is the step the linked channel would have
-    had. Returns ``(linked, refused, max_dev)``: the pairs that hold within :data:`LINK_TOL`, the refused ones as
-    ``{"channel", "source", "max_abs_dev_over_step", "reason"}``, and the largest deviation over the linked pairs (0
-    when none links)."""
-    linked, refused, worst = [], [], 0.0
-    for link, src in candidates:
-        if src not in names:
-            refused.append(dict(channel=link, source=src, max_abs_dev_over_step=None, reason="source not stored"))
+def misread_times(walk):
+    """Trapezoid-weighted sheath read time in seconds, per walker and storage window of a coefficient walk.
+
+    For a hollow-cylinder field with a structurally empty magnetic pool, the sheath indicator is three times
+    ``iso_local``. Its orthonormal constant mode is the integral divided by the square root of the window duration.
+    Returns None when the field or substrate cannot establish that sheath reads are misreads.
+    """
+    if not walk.has_field or walk.field_basis.meta.get("kind") != "hollow_cylinder":
+        return None
+    spec = walk.spec
+    if spec is None:
+        return None
+    pools = spec.field_source_pools
+    seeded = spec.seeding.pools
+    if len(pools) != 1 or seeded is None:
+        return None
+    pool = pools[0]
+    if pool.id in seeded or pool.D != 0.0:
+        return None
+    if any((w.inside_pool == pool.id and w.permeability.out_to_in != 0.0)
+           or (w.outside_pool == pool.id and w.permeability.in_to_out != 0.0) for w in spec.walls):
+        return None
+    local = list(walk.field_basis.channel_names).index("iso_local")
+    mode0 = np.asarray(walk.field_coeffs[:, :, 0, local], np.float64)
+    if not np.all(np.isfinite(mode0)):
+        raise ValueError("iso_local mode 0 must be finite to determine field misread time")
+    return 3.0 * np.sqrt(walk.T_window) * np.maximum(mode0, 0.0)
+
+
+def check_links(coeffs, names, candidates, link_steps, *, misread_time_s, kept_by_layout=()):
+    """Check float coefficients ``(walkers, channels, modes)`` against each pair's hypothetical storage step.
+
+    ``misread_time_s`` gives one time per walker for this window. None means that sheath reads cannot be
+    classified and every row is checked. Return linked pairs, refused pairs and their measured check record.
+    ``kept_by_layout`` names pairs that a stated layout requires to stay stored.
+    """
+    misread = np.zeros(len(coeffs), dtype=bool) if misread_time_s is None else misread_time_s > 0.0
+    count = int(misread.sum())
+    time = 0.0 if misread_time_s is None else float(misread_time_s.sum())
+    linked, refused, pairs = [], [], []
+    for link, src in LINKED_PAIRS:
+        pair = (link, src)
+        if pair not in candidates and pair not in kept_by_layout:
             continue
-        r = link_deviation(coeffs, names, link, src, link_steps[link])
-        if r <= LINK_TOL:
-            linked.append((link, src)); worst = max(worst, r)
+        clean_max, misread_max = None, None
+        if src in names:
+            dev = _link_deviations(coeffs, names, link, src, link_steps[link])
+            clean_max = float(np.max(dev, where=(~misread)[:, None], initial=0.0)) if count < len(coeffs) else None
+            misread_max = float(np.max(dev, where=misread[:, None], initial=0.0)) if count else None
+        pairs.append(dict(channel=link, source=src, clean_max_abs_dev_over_step=clean_max,
+                          misread_max_abs_dev_over_step=misread_max, misread_walkers=count, misread_time_s=time))
+        if pair in kept_by_layout:
+            reason = "stored by the stated layout, whose first piece refused the pair"
+        elif src not in names:
+            reason = "source not stored"
+        elif clean_max is None:
+            reason = "no clean walkers to check"
+        elif clean_max <= LINK_TOL:
+            linked.append(pair)
+            continue
         else:
-            refused.append(dict(channel=link, source=src, max_abs_dev_over_step=r,
-                                reason=f"max |c_link - f c_src| exceeds {LINK_TOL} of the linked channel's step"))
-    return linked, refused, worst
+            reason = f"max |c_link - f c_src| on clean walkers exceeds {LINK_TOL} of the linked channel's step"
+        refused.append(dict(channel=link, source=src, max_abs_dev_over_step=clean_max, reason=reason))
+    accepted = [p["clean_max_abs_dev_over_step"] for p in pairs if (p["channel"], p["source"]) in linked]
+    return linked, refused, dict(rule=LINK_RULE, max_abs_dev_over_step=max(accepted, default=0.0), tol=LINK_TOL,
+                                 pairs=pairs)
+
+
+def _link_deviations(coeffs, names, link, src, step):
+    dev = np.abs(coeffs[:, names.index(link)] - float(LINK_FACTOR) * coeffs[:, names.index(src)])
+    return dev / np.asarray(step, np.float64)[None]
 
 
 def link_deviation(coeffs, names, link, src, step):
-    """``max over walkers and modes of |c_link - f c_src| / step`` (``step`` ``(K,)`` the linked channel's) on the float
-    coefficients ``coeffs`` ``(n_w, n_ch, K)`` with channels ``names``."""
-    dev = np.abs(coeffs[:, names.index(link)] - float(LINK_FACTOR) * coeffs[:, names.index(src)])          # (n_w, K)
-    return float((dev / np.asarray(step, np.float64)[None]).max()) if dev.size else 0.0
+    """Maximum deviation in linked-channel steps over the float coefficients' walkers and modes."""
+    dev = _link_deviations(coeffs, names, link, src, step)
+    return float(dev.max()) if dev.size else 0.0
+
+
+def combine_link_checks(checks):
+    """Combine per-pair maxima, times and counts over independent pieces."""
+    first = checks[0]
+    merged = dict(first, max_abs_dev_over_step=max(c["max_abs_dev_over_step"] for c in checks))
+    if all("pairs" not in check for check in checks):
+        return merged
+    if any("pairs" not in check for check in checks):
+        raise ValueError("the shards differ in linked_check: rebuild them with the same link check")
+    pairs = []
+    for records in zip(*(c["pairs"] for c in checks), strict=True):
+        pair = dict(records[0])
+        for key in ("clean_max_abs_dev_over_step", "misread_max_abs_dev_over_step"):
+            pair[key] = max((r[key] for r in records if r[key] is not None), default=None)
+        for key in ("misread_walkers", "misread_time_s"):
+            pair[key] = sum(r[key] for r in records)
+        pairs.append(pair)
+    return dict(merged, pairs=pairs)
 
 
 def effective_weights(W, names, pairs):
