@@ -1806,7 +1806,8 @@ def combine_window_fidelity(fids):
     ``combined = "bound_over_windows"``, and ``certified = "measured"`` (every window certifies itself: walk-free terms,
     or the battery on its raw subset; RPK.md 9.4 rule 4). What a pack of several windows, a prefix of whole windows or
     an appended continuation carries. With per-voxel summaries for every window, their census agrees, the floors
-    take the maximum, the error adds and the fraction within twice the floor takes the minimum."""
+    take the maximum, the error adds and the fraction within twice the floor takes the minimum. The voxel table a
+    pack of several windows stores is bounded by the same rule, row by row (:func:`_combine_window_certificates`)."""
     fids = [dict(f) for f in fids]
     out = dict(metric=fids[0].get("metric"), combined="bound_over_windows", windows=fids, certified="measured")
     keys = sorted({k for f in fids for k in f if k.startswith(("err_", "floor_")) and k != "floor_estimator"})
@@ -1861,6 +1862,31 @@ def _combine_window_voxels(summaries):
         out["meets_target"] = all(s["meets_target"] for s in summaries)
     out["windows_combined"] = "worst over windows"
     return out
+
+
+def _combine_window_certificates(rows):
+    """The ONE per-voxel certificate table a multi-window pack stores, bounded over its windows by the summary's
+    own rule (:func:`_combine_window_voxels`): ``rows`` the windows' ``(ijk, pools, cert)`` with ``cert``
+    ``(n_voxels, n_pools, 3)`` (walkers, floor, error), each in window 0's voxel and pool order. The census agrees
+    or the combination is refused by name: the voxel rows and pools are window 0's, and the walkers of every row
+    one across the windows. Per (voxel, pool): the walkers are window 0's, the floor the largest over the windows
+    (``nan`` only where every window's is, the way :func:`per_voxel_summary` reads the column), the error the sum
+    over the windows (``nan`` where any window's is: the combined summary takes ``err_max`` as ``None`` when any
+    window's is, so an unmeasured error is unknown, never zero). Returns ``(ijk, pools, cert)``."""
+    ijk0, pools0, cert0 = rows[0]
+    ijk0, cert0 = np.asarray(ijk0), np.asarray(cert0, np.float64)
+    for i, (ijk, pools, cert) in enumerate(rows[1:], start=1):
+        if not np.array_equal(np.asarray(ijk), ijk0):
+            raise ValueError(f"window {i} hands its voxel rows in another order than window 0's voxel_ijk")
+        if list(pools) != list(pools0):
+            raise ValueError(f"window {i} disagrees with window 0 in the per-voxel pools: {list(pools)} != {list(pools0)}")
+        if not np.array_equal(np.asarray(cert, np.float64)[..., 0], cert0[..., 0]):
+            raise ValueError(f"window {i} disagrees with window 0 in the per-voxel walker census (voxel_certificate[..., 0])")
+    cert = np.stack([np.asarray(r[2], np.float64) for r in rows])
+    walkers = cert[0, :, :, 0]
+    floor = np.fmax.reduce(cert[:, :, :, 1])                # nan only where every window's floor is
+    err = cert[:, :, :, 2].sum(axis=0)                      # nan where any window's error is
+    return ijk0, pools0, np.stack([walkers, floor, err], axis=-1)
 
 
 def _round_sig(x, sig):
@@ -2763,7 +2789,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     scalar gates and on the vector-Bloch path (:func:`_susc_path_bloch_fidelity`) -- and is refused by name on a walk
     that kept none. ``voxel_grid`` (a :class:`~dmipy_replay.phantom.Grid`, substrate-attached) adds the per-voxel
     certificate a partition needs (:func:`voxel_floor_coded`). Each window is certified on the walk's starting
-    voxels and pools. The pack stores the first window's voxel table and a summary bounded over all windows.
+    voxels and pools, and the pack stores ONE voxel table bounded over all the windows
+    (:func:`_combine_window_certificates`): per (voxel, pool) the walkers of the one census, the largest floor over
+    the windows and the summed error, with ``fidelity.per_voxel`` the summary of that stored table.
     ``codec`` is how the band ranges of the integer containers
     are stored: ``None`` (the default), the fixed-width container, or ``"bitshuffle-zlib"``, every range as zigzag integers
     bit-transposed in blocks and deflated per chunk of ``chunk_walkers`` walkers (a power of two, REQUIRED with a codec and
@@ -2834,18 +2862,21 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     with Run("build_replay_pack", params=dict(id=id, K=K, fidelity=fidelity, device=device, out_path=out_path,
                                               n_windows=n)) as run:
         if n == 1:
-            pack = _build_coefficient_window(cw, id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
-                                             blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
-                                             field_container=field_container, voxel_grid=voxel_grid, run=run, **kw)
+            pack, _ = _build_coefficient_window(cw, id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
+                                               blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
+                                               field_container=field_container, voxel_grid=voxel_grid, run=run, **kw)
         else:
             packs = []
             voxel_reference = None
+            voxel_rows = []
             for i in range(n):
                 run.phase(f"window {i + 1} of {n}")
-                pk = _build_coefficient_window(cw.window(i), id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
-                                               blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
-                                               field_container=field_container, voxel_grid=voxel_grid,
-                                               voxel_reference=voxel_reference, run=run, **kw)
+                pk, rows = _build_coefficient_window(cw.window(i), id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
+                                                    blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
+                                                    field_container=field_container, voxel_grid=voxel_grid,
+                                                    voxel_reference=voxel_reference, run=run, **kw)
+                if rows is not None:
+                    voxel_rows.append(rows)
                 if i == 0:                                    # window 0's band, containers and channel bands are every window's
                     if voxel_grid is not None:
                         voxel_reference = (_r_compression.position_starts(pk.arrays), _start_pool(pk.arrays, pk.meta))
@@ -2862,12 +2893,24 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                         susc_path_K = int(ch0["susc_field_basis"]["K"])
                         field_container = FieldCodec.of(ch0["susc_field_basis"])
                 packs.append(pk)
-            fid = _round_certificate(combine_window_fidelity([pk.meta["fidelity"] for pk in packs]))
+            fid = combine_window_fidelity([pk.meta["fidelity"] for pk in packs])
+            voxel_table = None
+            if voxel_rows:
+                voxel_table = _combine_window_certificates(voxel_rows)
+                pv = per_voxel_summary(voxel_grid.to_meta(), voxel_table[1], voxel_table[2],
+                                       windows_combined="worst over windows")
+                if all("meets_target" in (w.get("per_voxel") or {}) for w in fid["windows"]):
+                    pv["meets_target"] = all(w["per_voxel"]["meets_target"] for w in fid["windows"])
+                fid["per_voxel"] = pv                       # the summary of the ONE table the pack stores
+            fid = _round_certificate(fid)
             if sigma_star is not None:
                 fid.update(_target_statements(fid, sigma_star, planned_floor))
             seed = seed_value(cw.seed)
             arrays, meta = join_windows(packs, fidelity=fid, walks=[dict(first=0, last=n - 1, seed=seed)],
                                         walkers_shuffled=True)
+            if voxel_table is not None:
+                arrays["voxel_ijk"] = np.asarray(voxel_table[0]).astype(np.int32)
+                arrays["voxel_certificate"] = np.asarray(voxel_table[2]).astype(np.float32)
             pack = ReplayPack(arrays, meta, source=out_path)
         if has_weighted:
             from .weighted_field import CHANNEL, encode_walk_groups
@@ -2918,7 +2961,10 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                               pack_license, pack_license_url, run, voxel_reference=None, host_dither=False, link_field=False):
     """One window of :func:`build_replay_pack` as a pack of its own (``cw`` a one-window walk; its block record names
     the window's start on the walk's clock when it is a later window). With ``voxel_reference``, use its positions
-    and pool labels at the walk's start for the window's summary and leave the shared voxel tensors to window 0."""
+    and pool labels at the walk's start for the window's summary and hand its certificate rows back for the joined
+    pack's bounded table (:func:`_combine_window_certificates`) instead of storing them as this window's arrays.
+    Returns ``(pack, rows)`` with ``rows`` the window's ``(ijk, pools, cert)`` when built with ``voxel_grid=``, else
+    ``None``."""
     T, h = float(cw.T), float(cw.h)
     t0 = _window_t0(cw.block)
     n_t = int(cw.n_blocks) + 1                                 # the battery's grid: the window's block ends
@@ -3133,6 +3179,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                        surface_measured_on=int(_sf["n_walkers"]), surface_rho2_list=_sf["rho2_list"])
         fid["err_max"] = max(float(fid["err_max"]), float(_sf["err"])); fid["floor_max"] = max(float(fid["floor_max"]), float(_sf["floor"]))
         fid["within_2x_floor"] = bool(fid["err_max"] <= 2.0 * float(fid["floor_max"]))
+    voxel_rows = None
     if voxel_grid is not None:
         from dmipy_replay.phantom.grid import Grid
         if not isinstance(voxel_grid, Grid) or voxel_grid.attach != "substrate":
@@ -3149,6 +3196,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         fid = dict(fid, per_voxel=per_voxel_summary(voxel_grid.to_meta(), pools, cert))
         if sigma_star is not None and np.isfinite(floors).any():
             fid["per_voxel"]["meets_target"] = bool(np.nanmax(floors) <= float(planned_floor))
+        voxel_rows = (ijk, pools, cert)                 # handed to the joined pack, not stored as this window's arrays
     if sigma_star is not None:
         fid.update(_target_statements(fid, sigma_star, planned_floor))
     comp_meta = dict(method=_r_compression.POSITION_METHOD, K=K, walker_preserving=True, container=pos_meta.get("container"),
@@ -3217,7 +3265,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
     susceptibility_field_of(sub, name=id, stores_field=bool(channels["susceptibility"]))
     from .host_dither import state_requires
     state_requires(meta)                          # a dithered or linked window names what a reader must implement
-    return ReplayPack(arrays, meta, source=None)
+    return ReplayPack(arrays, meta, source=None), voxel_rows
 
 
 def build_to_floor(make_model, *, id, envelope=None, sigma_star=1e-3, pilot_n=8000, safety=1.4, max_n=400000, verbose=True, **bp):
