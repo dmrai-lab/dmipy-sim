@@ -1,6 +1,6 @@
 """The host dither (positions and field) and the linked field channels of the writer (``replay/host_dither.py``).
 
-T1: off, the writer's bytes are the ones it wrote before the dither existed. T2: decoded minus float is uniform on
+T1: off, the writer's bytes match the reference writer without host dither. T2: decoded minus float is uniform on
 one step per value. T3: the attenuation the dither costs, corrected, against Monte Carlo, on a linked pair whose
 weights partly cancel. T4: any walker slice re-derives the full shard's dither, which is the stated stream. T5: the
 float check links what holds and refuses what does not; mixed shards are refused at merge. T7: the field, positions

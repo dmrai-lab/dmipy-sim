@@ -13,8 +13,8 @@ Two walks of a periodic cell of four myelinated cylinders along z, with the clos
   so those two pairs break at the constant mode alone; ``aniso_G_xy`` holds.
 
 ``baseline`` mode writes ``baseline.json``: the sha256 of every array and of the compression record (without its
-precision tiers) of the packs the writer builds from the two walks. It must be run at the writer's revision BEFORE
-the host dither existed; the test asserts that the writer with the dither off still writes those bytes.
+precision tiers) of the packs the writer builds from the two walks. Run it on the reference writer with the current
+compression metadata and without host dither; the test checks that disabling host dither writes those bytes.
 
 ``reader OUT_DIR`` writes the packs a reader of the host dither and the linked channels opens, each by the writer's
 own path (``build_replay_pack(out_path=)``) from the committed walks, with their sha256 in ``OUT_DIR/SHA256SUMS``:
