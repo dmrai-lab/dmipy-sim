@@ -243,11 +243,12 @@ def salted_hash_1_digests():
 
 
 def test_salted_hash_1_walks_match_recorded_bits():
-    """The bytes of salted-hash/1 walks (and a pack of one) as the producer wrote them before salted-hash/2."""
+    """Pin the historical salted-hash/1 tensors and the pack's added measured one-cell certificate tensors."""
     import jax
     import jaxlib
     from tests.recorded_bits import canary
 
+    # Measuring one-cell fidelity added voxel_ijk and voxel_certificate. All earlier tensor digests still match.
     baseline = json.loads((Path(__file__).parents[1] / "data" / "salted_hash_1_walk_baseline.json").read_text())
     if [jax.__version__, jaxlib.__version__] != baseline["jax"] or canary() != baseline["canary"]:
         pytest.skip("salted-hash/1 baseline is recorded for one JAX build and CPU arithmetic family")
