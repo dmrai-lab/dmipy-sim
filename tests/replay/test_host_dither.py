@@ -1,0 +1,353 @@
+"""The host dither (positions and field) and the linked field channels of the writer (``replay/host_dither.py``).
+
+T1: off, the writer's bytes are the ones it wrote before the dither existed. T2: decoded minus float is uniform on
+one step per value. T3: the attenuation the dither costs, corrected, against Monte Carlo, on a linked pair whose
+weights partly cancel. T4: any walker slice re-derives the full shard's dither, which is the stated stream. T5: the
+float check links what holds and refuses what does not; mixed shards are refused at merge. T7: the field, positions
+and surface streams are distinct and uncorrelated.
+
+The walks are ``tests/data/host_dither/`` (``make_fixtures.py`` beside them; their sha256 checked here).
+"""
+import dataclasses
+import json
+from functools import lru_cache
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+DATA = Path(__file__).resolve().parents[1] / "data" / "host_dither"
+WALK_SHA256 = {
+    "cell_walk": "061895e5525e4e743ab080b5f29262a79e5f02913407fb151973bda4b4a5b899",
+    "sheath_walk": "7f6b2bae08d746085d324444ef23f1b68176c6283de6c06e0f321ca579b373d2",
+    "lumen_walk": "fc17d055989182365211d50c63df395883575d8f08282cbc0da188e8a9827c77",
+}
+BUILDS = ("derived", "ranges", "native8")
+FULL = ['iso_local', 'iso_P_xx', 'iso_P_yy', 'iso_P_xy', 'iso_P_xz', 'iso_P_yz',
+        'aniso_G_xx', 'aniso_G_yy', 'aniso_G_zz', 'aniso_G_xy', 'aniso_G_xz', 'aniso_G_yz']
+PAIRS = (("aniso_G_xx", "iso_P_xx"), ("aniso_G_yy", "iso_P_yy"), ("aniso_G_xy", "iso_P_xy"))
+
+
+def _fixtures():
+    import sys
+    sys.path.insert(0, str(DATA))
+    import make_fixtures
+    return make_fixtures
+
+
+@lru_cache(maxsize=None)
+def walk_of(name):
+    from dmipy_sim.coefficient_walk import CoefficientWalk
+
+    path = DATA / f"{name}.safetensors"
+    assert sha256(path.read_bytes()).hexdigest() == WALK_SHA256[name], f"{path} is not the committed fixture"
+    return CoefficientWalk.load(str(path))
+
+
+def build(walk, name="derived", **kw):
+    return _fixtures().build(walk, name, **kw)
+
+
+@lru_cache(maxsize=None)
+def dithered(name="cell_walk", build_name="derived"):
+    return build(walk_of(name), build_name, host_dither=True, link_field=True)
+
+
+def field_pm(pack):
+    return pack.meta["compression"]["channels"]["susc_field_basis"]
+
+
+def ref_seed(walk_seed, label, window=0):
+    """The stream seed by the descriptor's stated rule, derived here without the module under test."""
+    from dmipy_sim.replay.bank import _splitmix64
+
+    key = int.from_bytes(sha256(label.encode()).digest()[:8], "little")
+    s = _splitmix64(_splitmix64(np.asarray([walk_seed], np.uint64)) ^ np.uint64(key))
+    if window:
+        s = _splitmix64(_splitmix64(s) ^ _splitmix64(np.asarray([window], np.uint64)))
+    return int(s[0])
+
+
+def window_arrays(pack, i):
+    if i == 0:
+        return {k: v for k, v in pack.arrays.items() if "/" not in k}
+    return {k.split("/", 1)[1]: v for k, v in pack.arrays.items() if k.startswith(f"s{i}/")}
+
+
+# ------------------------------------------------------------------------------------------------------------ T1
+@pytest.mark.parametrize("walk_name", ["cell_walk", "sheath_walk"])
+@pytest.mark.parametrize("build_name", BUILDS)
+def test_t1_dither_off_writes_the_base_bytes(walk_name, build_name):
+    """Off (the default, and stated), the pack's arrays and compression record are the base writer's, byte for byte."""
+    mf = _fixtures()
+    baseline = json.loads((DATA / "baseline.json").read_text())["packs"][f"{walk_name}/{build_name}"]
+    walk = walk_of(walk_name)
+    assert mf.pack_digests(build(walk, build_name)) == baseline
+    assert mf.pack_digests(build(walk, build_name, host_dither=False, link_field=False)) == baseline
+
+
+# ------------------------------------------------------------------------------------------------------------ T2
+def _uniform_checks(err, where):
+    """``err`` ``(n, m)`` in steps: per column, KS against U(-1/2, 1/2), mean 0 and variance 1/12 within MC."""
+    from scipy.stats import kstest
+
+    n = err.shape[0]
+    for j in range(err.shape[1]):
+        e = err[:, j]
+        assert np.abs(e).max() <= 0.5 + 1e-9, (where, j)
+        assert kstest(e, "uniform", args=(-0.5, 1.0)).pvalue > 1e-4, (where, j)
+        assert abs(e.mean()) < 5 * np.sqrt(1 / 12 / n), (where, j, e.mean())
+        se_var = np.sqrt((1 / 80 - 1 / 144) / n)
+        assert abs(e.var() - 1 / 12) < 5 * se_var, (where, j, e.var())
+
+
+def test_t2_field_round_trip_is_uniform_on_a_narrowed_fixture():
+    """Walkers within one step of one another: decoded minus float is uniform on +-step/2 per (channel, mode)."""
+    from dmipy_sim.replay.bank import susc_path_encode_modes
+    from dmipy_sim.replay.host_dither import decode_field
+
+    rng = np.random.default_rng(1)
+    n, K = 20_000, 4
+    c0 = np.zeros((K, 12)); c0[:, 1:4] = rng.uniform(0.5, 1.0, (K, 3)) * np.array([1, -1, 1]); c0[:, 6] = 0.3
+    coeffs = c0[None] * (1 + 2e-3 * rng.standard_normal((n, K, 12)))
+    arrays, pm = susc_path_encode_modes(coeffs, FULL, T=0.1, container=((2, 6), (K, 8)),
+                                        dither=dict(seed=11, first_walker=100, window=0))
+    C, names = decode_field(arrays, pm)
+    step = np.asarray(arrays["susc_path_scale"], np.float64)
+    assert (step.max(1) > 4 * 2e-3 * np.abs(c0.T[[FULL.index(c) for c in pm["channels"]]]).max(1)).all()   # narrowed
+    for i, ch in enumerate(pm["channels"]):
+        err = (C[:, names.index(ch)] - coeffs[:, :, FULL.index(ch)]) / step[i][None]
+        _uniform_checks(err, ch)
+
+
+def test_t2_positions_round_trip_is_uniform_on_a_narrowed_fixture():
+    from dmipy_sim.replay import host_dither as hd
+    from dmipy_sim.replay.compression import pack_position_arrays
+
+    rng = np.random.default_rng(2)
+    n, K = 20_000, 5
+    C = np.zeros((n, K + 2, 3)); C[:, :2] = rng.standard_normal((n, 2, 3)) * 1e-6
+    b0 = rng.uniform(0.5, 1.0, (K, 3)) * 1e-6
+    C[:, 2:] = b0[None] * (1 + 2e-3 * rng.standard_normal((n, K, 3)))
+    rec = hd.record(hd.POSITION_LABEL, 5, 7, n)
+    u = np.transpose(hd.descriptor_dither(rec, 0, n, 3, K), (0, 2, 1))
+    arrays = pack_position_arrays(C, container=((2, 6), (K, 10)), dither=u)
+    dec = hd.read_positions(arrays, dict(compression=dict(dither=rec)))
+    assert np.array_equal(dec[:, :2], C[:, :2].astype(np.float32).astype(np.float64))
+    step = np.asarray(arrays["pos_band_scale"], np.float64)[0]                       # (3, K)
+    err = (dec[:, 2:] - C[:, 2:]) / step.T[None]
+    _uniform_checks(err.reshape(n, -1), "positions")
+
+
+# ------------------------------------------------------------------------------------------------------------ T3
+def test_t3_linked_attenuation_against_monte_carlo():
+    """The corrected dequantised read (reference decode, the dither subtracted; divided by the attenuation with the
+    linked pair's effective weight ``w_src + f w_link``) against the float read: no bias within MC, and the per-walker
+    phase error's variance is the dither's ``sigma_q^2``. At B0 along (1, 1, 0) and ``chi_aniso = -3 chi_iso`` the
+    linked channel's weight ``f w_link`` is half of ``w_src`` and of the opposite sign."""
+    from dmipy_analytic.constants import GAMMA
+    from dmipy_replay.replay import compression as rc
+    from dmipy_sim.replay import host_dither as hd
+    from dmipy_sim.replay.bank import _battery_gates, field_channel_weights, stored_field_weights, susc_path_encode_modes
+
+    rng = np.random.default_rng(3)
+    n, K, T = 200_000, 4, 0.1
+    src = np.zeros((n, K, 12))
+    src[:, :, 1:4] = np.array([8e-3, -8e-3, 4e-3])[None, None] * (1 + 0.02 * rng.standard_normal((n, K, 3)))
+    for link, s in PAIRS:                                                       # the identity, exact in float64
+        src[:, :, FULL.index(link)] = -src[:, :, FULL.index(s)] / 6
+    arrays, pm = susc_path_encode_modes(src, FULL, T=T, container=((K, 4),), link=True,
+                                        dither=dict(seed=21, first_walker=0, window=0))
+    assert [(e["channel"], e["source"], e["factor"]) for e in pm["linked"]] == [(a, b, "-1/6") for a, b in PAIRS]
+    assert pm["channels"] == ["iso_P_xx", "iso_P_yy", "iso_P_xy"]
+    d = np.array([[1.0, 1.0, 0.0]]) / np.sqrt(2)
+    B0, chi_i = 7.0, 5e-6
+    chi_a = -3 * chi_i
+    W_full = field_channel_weights(FULL, B0=B0, chi_iso=chi_i, chi_aniso=chi_a, directions=d)[0]            # (12,)
+    w_src = W_full[[FULL.index(s) for _, s in PAIRS]]
+    w_link = W_full[[FULL.index(c) for c, _ in PAIRS]]
+    w_eff = w_src - w_link / 6                                                   # the physics, independent of the module
+    assert np.allclose(np.abs(w_eff), 0.5 * np.abs(w_src))
+    W_eff = stored_field_weights(pm["channels"], B0=B0, chi_iso=chi_i, chi_aniso=chi_a, linked=pm["linked"], directions=d)[0]
+    n_t = 401
+    g = rc.cosine_projection(np.stack(_battery_gates(n_t, 1))[1:2, :-1, None], T / (n_t - 1), T, K)[0, :, 0]   # the spin echo
+    C, names = hd.decode_field(arrays, pm)
+    assert names == FULL
+    phi_f = GAMMA * np.einsum("nkc,c,k->n", src, W_full, g)
+    phi_d = GAMMA * np.einsum("nck,c,k->n", C, W_full, g)
+    A = hd.field_attenuation(arrays, pm, g, W_eff)
+    step = np.asarray(arrays["susc_path_scale"], np.float64)                     # (3, K)
+    a_true = np.prod(np.sinc(GAMMA * np.abs(w_eff)[:, None] * np.abs(g)[None] * step / 2 / np.pi))
+    a_src = np.prod(np.sinc(GAMMA * np.abs(w_src)[:, None] * np.abs(g)[None] * step / 2 / np.pi))
+    assert 0.8 < a_true < 0.95 and a_src < a_true - 0.1, (a_true, a_src)              # the read is sensitive to both plants
+    diff = np.exp(1j * phi_d) / A - np.exp(1j * phi_f)
+    se = np.abs(diff).std() / np.sqrt(n)
+    bias = abs(hd.corrected_signal(phi_d, A) - np.exp(1j * phi_f).mean())
+    assert bias < 4 * se, (bias, se, float(A[0]), a_true)
+    eps = phi_d - phi_f
+    sigma_q2 = float(np.sum((GAMMA * W_eff[:, None] * g[None] * step) ** 2) / 12)
+    se_var = np.sqrt(np.var((eps - eps.mean()) ** 2) / n)
+    assert abs(eps.var() - sigma_q2) < 5 * se_var, (eps.var(), sigma_q2, se_var)
+
+
+# ------------------------------------------------------------------------------------------------------------ T4
+@pytest.mark.parametrize("rows", [(0, 64), (5, 23), (40, 64), (63, 64)])
+def test_t4_any_slice_rederives_the_shards_dither(rows):
+    """A walker slice's decode is the full shard's rows; its codes are the stated stream's (``surface_path_dither`` at
+    the label's seed, at the walkers' own indices), in each storage window."""
+    from dmipy_replay.replay.compression import read_position_coeffs
+    from dmipy_replay.replay.field import susc_path_coeffs
+    from dmipy_sim.replay import host_dither as hd
+    from dmipy_sim.replay.bank import surface_path_dither
+
+    walk, pack = walk_of("cell_walk"), dithered()
+    a, b = rows
+    pm = field_pm(pack)
+    assert np.array_equal(hd.decode_field(pack.arrays, pm, rows=rows)[0], hd.decode_field(pack.arrays, pm)[0][a:b])
+    assert np.array_equal(hd.read_positions(pack.arrays, pack.meta, rows=rows), hd.read_positions(pack.arrays, pack.meta)[a:b])
+    for w in range(pack.n_windows):
+        arr = window_arrays(pack, w)
+        # the field: the stored codes against the stated stream
+        names = list(pm["channels"]); n_ch = len(names)
+        seed = ref_seed(walk.seed, "host_field", w)
+        assert pm["dither"]["runs"] == [[ref_seed(walk.seed, "host_field"), int(walk.first_walker), 64]]
+        base = {k: v for k, v in pm.items() if k not in ("dither", "linked", "linked_check", "linked_refused")}
+        Q, full = susc_path_coeffs(arr, base)
+        step = np.asarray(arr["susc_path_scale"], np.float64)
+        q = np.rint(np.asarray(Q)[a:b][:, [full.index(c) for c in names]] / step[None])
+        c = np.transpose(np.asarray(walk.field_coeffs, np.float64)[a:b, w][:, :step.shape[1]], (0, 2, 1))[:, [FULL.index(x) for x in names]]
+        u = surface_path_dither(seed, int(walk.first_walker) + a, b - a, n_ch, step.shape[1])
+        assert np.array_equal(q, np.rint(c / step[None] + u)), w
+        # the positions
+        rec = pack.meta["compression"]["dither"]
+        assert rec["runs"] == [[ref_seed(walk.seed, "host_pos"), int(walk.first_walker), 64]]
+        P = read_position_coeffs(arr, dtype=np.float64)
+        scale = np.asarray(arr["pos_band_scale"], np.float64)[0]                          # (3, K)
+        K = scale.shape[1]
+        qp = np.rint(np.transpose(P[a:b, 2:], (0, 2, 1)) / scale[None])
+        cp = np.transpose(np.asarray(walk.position_coeffs, np.float64)[a:b, w, 2:K + 2], (0, 2, 1))
+        up = surface_path_dither(ref_seed(walk.seed, "host_pos", w), int(walk.first_walker) + a, b - a, 3, K)
+        assert np.array_equal(qp, np.rint(cp / scale[None] + up)), w
+
+
+# ------------------------------------------------------------------------------------------------------------ T5
+def test_t5_z_aligned_cell_links_all_three_pairs():
+    pack = dithered()
+    pm = field_pm(pack)
+    assert pm["channels"] == ["iso_P_xx", "iso_P_yy", "iso_P_xy"]
+    assert pm["linked"] == [{"channel": "aniso_G_xx", "source": "iso_P_xx", "factor": "-1/6"},
+                            {"channel": "aniso_G_yy", "source": "iso_P_yy", "factor": "-1/6"},
+                            {"channel": "aniso_G_xy", "source": "iso_P_xy", "factor": "-1/6"}]
+    assert pm["linked_check"]["rule"] == "float/1" and pm["linked_check"]["tol"] == 0.05
+    assert 0 <= pm["linked_check"]["max_abs_dev_over_step"] <= 0.05
+    assert "linked_refused" not in pm
+    assert not any(k.startswith("aniso") for k in pm["channels"])
+
+
+def test_t5_sheath_walkers_store_the_channels_and_record_why():
+    pack = build(walk_of("sheath_walk"), "derived", host_dither=True, link_field=True)
+    pm = field_pm(pack)
+    assert pm["linked"] == []
+    assert [(r["channel"], r["source"]) for r in pm["linked_refused"]] == list(PAIRS)
+    assert all(r["max_abs_dev_over_step"] > 0.05 for r in pm["linked_refused"])
+    assert {"iso_P_xx", "iso_P_yy", "iso_P_xy", "aniso_G_xx", "aniso_G_yy", "aniso_G_xy"} <= set(pm["channels"])
+
+
+def test_t5_sheathed_lumens_break_xx_and_yy_at_the_constant_mode_and_xy_links():
+    """A sheathed axon's lumen reads its sheath's uniform anisotropic field on ``aniso_G_xx`` and ``aniso_G_yy`` alike
+    (nothing on ``iso_P``): those two pairs are refused, ``aniso_G_xy`` links."""
+    walk = walk_of("lumen_walk")
+    pm = field_pm(build(walk, "derived", host_dither=True, link_field=True))
+    assert [e["channel"] for e in pm["linked"]] == ["aniso_G_xy"]
+    assert [(r["channel"], r["source"]) for r in pm["linked_refused"]] == list(PAIRS[:2])
+    fc = np.asarray(walk.field_coeffs, np.float64)
+    names = list(walk.field_basis.channel_names)
+    dev = np.abs(fc[..., names.index("aniso_G_xx")] + fc[..., names.index("iso_P_xx")] / 6).max(axis=(0, 1))   # (K,)
+    assert dev[0] > 1e3 * dev[1:].max()                                         # the constant mode alone
+
+
+def perturbed(walk, channel="aniso_G_xx", seed=None):
+    """``walk`` with one walker's ``channel`` moved off the linked identity by a tenth of the channel's largest value."""
+    fc = np.array(walk.field_coeffs, np.float32, copy=True)
+    i = list(walk.field_basis.channel_names).index(channel)
+    fc[7, :, 1, i] += 0.1 * np.abs(fc[..., i]).max()
+    return dataclasses.replace(walk, field_coeffs=fc, **({} if seed is None else dict(seed=seed)))
+
+
+def test_t5_a_perturbed_channel_is_stored_and_the_others_link():
+    pack = build(perturbed(walk_of("cell_walk")), "derived", host_dither=True, link_field=True)
+    pm = field_pm(pack)
+    assert [e["channel"] for e in pm["linked"]] == ["aniso_G_yy", "aniso_G_xy"]
+    assert [(r["channel"], r["source"]) for r in pm["linked_refused"]] == [("aniso_G_xx", "iso_P_xx")]
+    assert pm["channels"] == ["iso_P_xx", "iso_P_yy", "iso_P_xy", "aniso_G_xx"]
+
+
+def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge():
+    from dmipy_sim.replay import host_dither as hd
+    from dmipy_sim.replay.bank import merge_packs
+
+    walk = walk_of("cell_walk")
+    a = dithered("cell_walk", "native8")
+    mixed = build(perturbed(walk, seed=4), "native8", host_dither=True, link_field=True)
+    with pytest.raises(ValueError, match="host coding.*linked"):
+        merge_packs([a, mixed], id="mixed")
+    b = build(dataclasses.replace(walk, seed=4), "native8", host_dither=True, link_field=True)
+    m = merge_packs([a, b], id="merged")
+    pm = field_pm(m)
+    assert pm["dither"]["runs"] == field_pm(a)["dither"]["runs"] + field_pm(b)["dither"]["runs"]
+    assert m.meta["compression"]["dither"]["runs"] == a.meta["compression"]["dither"]["runs"] + b.meta["compression"]["dither"]["runs"]
+    C = hd.decode_field(m.arrays, pm)[0]
+    assert np.allclose(C, np.concatenate([hd.decode_field(p.arrays, field_pm(p))[0] for p in (a, b)]), rtol=0, atol=1e-12)
+    P = hd.read_positions(m.arrays, m.meta)
+    assert np.allclose(P, np.concatenate([hd.read_positions(p.arrays, p.meta) for p in (a, b)]), rtol=0, atol=1e-18)
+    rec = field_pm(a)["dither"]
+    with pytest.raises(ValueError, match="dither would repeat"):
+        hd.join_records([rec, rec], [64, 64])                  # one stream value never serves two walkers
+    with pytest.raises(ValueError, match="dithered and others do not|some shards"):
+        hd.join_records([rec, None], [64, 64])
+
+
+# ------------------------------------------------------------------------------------------------------------ T7
+def test_t7_streams_are_distinct_and_uncorrelated():
+    """For one walk seed the field's, the positions' and a surface pool's streams (which takes the seed as given)
+    differ and are uncorrelated; the pack records each at its own label's seed."""
+    from dmipy_sim.replay import host_dither as hd
+    from dmipy_sim.replay.bank import surface_path_dither
+
+    n, n_ch, K = 4000, 3, 8
+    walk, pack = walk_of("cell_walk"), dithered()
+    s = int(walk.seed)
+    u = {lab: surface_path_dither(ref_seed(s, lab), 0, n, n_ch, K).ravel() for lab in ("host_field", "host_pos")}
+    u["surface"] = surface_path_dither(s, 0, n, n_ch, K).ravel()
+    labs = list(u)
+    for i in range(3):
+        for j in range(i):
+            assert not np.array_equal(u[labs[i]], u[labs[j]])
+            r = np.corrcoef(u[labs[i]], u[labs[j]])[0, 1]
+            assert abs(r) < 4 / np.sqrt(u[labs[i]].size), (labs[i], labs[j], r)
+    f_seed = field_pm(pack)["dither"]["runs"][0][0]
+    p_seed = pack.meta["compression"]["dither"]["runs"][0][0]
+    assert f_seed == ref_seed(s, "host_field") and p_seed == ref_seed(s, "host_pos") and f_seed != p_seed != s
+    assert field_pm(pack)["dither"]["label"] == "host_field" and pack.meta["compression"]["dither"]["label"] == "host_pos"
+    assert hd.stream_seed(s, "host_field") == f_seed and hd.stream_seed(s, "host_pos") == p_seed
+
+
+# ------------------------------------------------------------------------------------------------------------ refusals
+def test_routes_that_do_not_subtract_refuse_a_dithered_pack():
+    from dmipy_sim.replay.bank import window_of_pack
+    from dmipy_sim.replay.continuation import append_windows
+
+    pack = dithered()
+    with pytest.raises(ValueError, match="subtractive dither"):
+        window_of_pack(pack, 0.0, 1e-4)
+    with pytest.raises(ValueError, match="subtractive dither"):
+        append_windows(pack, walk_of("cell_walk"), seed=5)
+
+
+def test_dither_and_link_need_an_integer_container_and_one_seed():
+    walk = walk_of("cell_walk")
+    with pytest.raises(ValueError, match="float container"):
+        build(walk, "derived", host_dither=True, field_container=None)
+    with pytest.raises(ValueError, match="ONE walk seed"):
+        build(dataclasses.replace(walk, seed=[3, 4]), "derived", host_dither=True)

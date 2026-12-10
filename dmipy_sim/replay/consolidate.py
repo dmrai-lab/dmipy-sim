@@ -432,6 +432,8 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     grid's meta: the layout's; None: the shard's own) and ordered by (voxel, pool), its band and mode variances summed
     over the walkers and maximised over its populated voxels, a walker range at a time. Everything here is the
     shard's own: shards prepare independently and in any order, and append in the layout's."""
+    from .host_dither import refuse_host_coding
+    refuse_host_coding(pk.meta, "the columnar consolidation (prepare_block)")
     from .bank import field_read_record, _MEASURED_CHANNEL_KEYS
     from .compression import SLICE_BYTES, slice_walkers
     from dmipy_replay.replay.compression import read_position_coeffs, walker_rows

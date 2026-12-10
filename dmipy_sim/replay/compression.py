@@ -340,21 +340,34 @@ def _store_range(q, bits):
     return np.stack([pack_bits(u[..., a], bits) for a in range(q.shape[2])], axis=2)
 
 
-def quantise_bands(B, container, key, scale_key):
+def quantise_bands(B, container, key, scale_key, dither=None):
     """The integer container of sine bands ``B`` (``(N_w, K)`` or ``(N_w, K, n_axes)``): per band (and axis) a
     scale ``max |B| / (2^(bits-1) - 1)`` and the rounded integers, one tensor per band range at its depth, under
     :func:`range_name` (a depth other than 8 or 16 is bit-packed, ``(N_w, ceil(m*bits/8)[, n_axes])`` ``uint8``);
     the scales under ``scale_key`` as ``(1, K)`` or ``(1, n_axes, K)`` float32 -- the leading axis is
     the walker BLOCK: a merged pack stacks its shards' scales there and carries ``band_block`` ``(N_w,)``, the
-    block of each walker (absent: block 0). Returns ``(arrays, meta)`` with ``meta["container"]`` the ranges."""
+    block of each walker (absent: block 0). Returns ``(arrays, meta)`` with ``meta["container"]`` the ranges.
+
+    ``dither`` (the shape of ``B``, uniform on ``[-1/2, 1/2)``) stores the bands with SUBTRACTIVE dither at the same
+    ranges and bits: ``q = rint(B / step + u)`` with the step ``max |B| / (2^(bits-1) - 3/2)`` rounded up to float32
+    (:func:`~dmipy_sim.replay.host_dither.dither_step`), so no value clips and the stored scale is the step used."""
     B = np.asarray(B, np.float64)
     K = B.shape[1]
     ranges = _band_ranges(container, K)
     amax = np.abs(B).max(axis=0)                                      # (K,) or (K, n_axes)
     arrays, cont = {}, []
     scale = np.zeros(amax.shape, np.float64)
+    if dither is not None and np.shape(dither) != B.shape:
+        raise ValueError(f"the dither's shape {np.shape(dither)} is not the bands' {B.shape}")
     for i, (k0, k1, bits) in enumerate(ranges):
         lim = 2 ** (bits - 1) - 1
+        if dither is not None:
+            from .host_dither import dither_step, quantise
+            scale[k0:k1] = dither_step(amax[k0:k1], bits)
+            q = quantise(B[:, k0:k1], scale[None, k0:k1], np.asarray(dither)[:, k0:k1], bits, key)
+            arrays[range_name(key, i, bits)] = _store_range(q, bits)
+            cont.append({"bands": [int(k0), int(k1)], "bits": int(bits)})
+            continue
         scale[k0:k1] = np.maximum(amax[k0:k1], 1e-300) / lim
         q = np.rint(B[:, k0:k1] / scale[None, k0:k1])
         arrays[range_name(key, i, bits)] = _store_range(q, bits)
@@ -606,16 +619,18 @@ def encode_events_occupancy(columns, *, t0=0.0):
 #
 
 
-def pack_position_arrays(C, dtype=np.float32, container=None):
+def pack_position_arrays(C, dtype=np.float32, container=None, dither=None):
     """(n_w, K+2, 3) coefficients -> the position tensors: the float container ``pos_x``, ``pos_y``, ``pos_z`` (each
     ``(n_w, K+2)``), or with ``container`` the integer one -- the two exact endpoints per axis under ``pos_x_ends``
     etc. (float32) and the bands quantised per band under ``pos_x_b<i>`` with the scales in ``pos_band_scale``
-    (:func:`quantise_bands`)."""
+    (:func:`quantise_bands`; ``dither`` ``(n_w, K, n_axes)`` stores the bands with subtractive dither)."""
     C = np.asarray(C)
     if container is None:
+        if dither is not None:
+            raise ValueError("the float position container has no quantisation to dither")
         return {POSITION_AXES[i]: np.ascontiguousarray(C[:, :, i]).astype(dtype) for i in range(C.shape[2])}
     out = {f"{POSITION_AXES[i]}_ends": np.ascontiguousarray(C[:, :2, i]).astype(np.float32) for i in range(C.shape[2])}
-    q, _ = quantise_bands(C[:, 2:, :], container, "pos", "pos_band_scale")
+    q, _ = quantise_bands(C[:, 2:, :], container, "pos", "pos_band_scale", dither=dither)
     for i in range(C.shape[2]):
         for k in [k for k in q if re.fullmatch("pos" + _RANGE_RE, k)]:
             out[f"{POSITION_AXES[i]}{k[3:]}"] = np.ascontiguousarray(q[k][:, :, i])

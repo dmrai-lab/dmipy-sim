@@ -339,6 +339,7 @@ def _union_floor(pks, w, env, *, device="auto"):
     (:func:`compression.measure_floor_coded`) of the union, exactly, over the battery of ``env``."""
     from .weighted_field import ordinary_tensors
     pieces = [ordinary_tensors(pk.arrays) for pk in pks]
+    dithers = [position_dither_of(pk) for pk in pks]
     bounds = np.cumsum([0] + [_r_compression.position_shape(p)[0] for p in pieces]); n_w = int(bounds[-1])
     dt, n_t = float(pks[0].dt), int(pks[0].n_t)
     G, meta = _cx.acquisition_battery(n_t, dt, env)
@@ -348,10 +349,16 @@ def _union_floor(pks, w, env, *, device="auto"):
     sums = None
     for i in range(0, n_w, chunk):
         j = min(i + chunk, n_w)
-        phi = _cx.coded_phases(_walker_coeffs(pieces, bounds, i, j), dt, G, n_t, device=device, projection=W2)
+        phi = _cx.coded_phases(_walker_coeffs(pieces, bounds, i, j, dithers), dt, G, n_t, device=device, projection=W2)
         part = _cx.floor_sums(phi, w[i:j])
         sums = part if sums is None else _cx.add_floor_sums(sums, part)
     return _cx.floor_from_sums(sums, meta)
+
+
+def position_dither_of(pk):
+    """``(record, window)`` of a pack's (or a window view's) host-dithered position bands, or ``None``."""
+    d = (pk.meta.get("compression") or {}).get("dither")
+    return None if d is None else (d, int(getattr(pk, "window", 0)))
 
 
 def _census_rows(ijk_all, inside):
@@ -367,18 +374,25 @@ def _census_rows(ijk_all, inside):
     return ijk, row
 
 
-def _walker_coeffs(pieces, bounds, start, stop):
+def _walker_coeffs(pieces, bounds, start, stop, dithers=None):
     """``(stop - start, K + 2, n_axes)`` float64: the coefficients of walkers ``start:stop`` of a walk held as
     consecutive ``pieces`` (position tensors; ``bounds`` their cumulative walker counts), decoded from each piece it
-    spans."""
+    spans; ``dithers`` per piece ``None`` or ``(record, window)`` of a piece whose bands carry the host dither, which
+    is subtracted (:func:`host_dither.subtract_position_dither`)."""
     out = []
-    for p, lo, hi in zip(pieces, bounds[:-1], bounds[1:]):
+    for i, (p, lo, hi) in enumerate(zip(pieces, bounds[:-1], bounds[1:])):
         if lo < stop and hi > start:
-            out.append(_r_compression.read_position_coeffs(_r_compression.walker_rows(p, max(start, lo) - lo, min(stop, hi) - lo), dtype=np.float64))
+            a, b = max(start, lo) - lo, min(stop, hi) - lo
+            C = _r_compression.read_position_coeffs(_r_compression.walker_rows(p, a, b), dtype=np.float64)
+            if dithers is not None and dithers[i] is not None:
+                from .host_dither import subtract_position_dither
+                C = subtract_position_dither(C, p, dithers[i][0], a, b, window=dithers[i][1])
+            out.append(C)
     return out[0] if len(out) == 1 else np.concatenate(out)
 
 
-def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="auto", chunk=None, start_positions=None):
+def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="auto", chunk=None, start_positions=None,
+                      dithers=None):
     """The per-(voxel, pool) Monte-Carlo floor of a walk meant to be partitioned, from its bridge coefficients over the
     window of ``n_t`` block ends ``dt`` apart (:func:`voxel_fidelity` without the dense oracle: the same binning by start position -- the exact first
     endpoint -- and pool (``comp`` a track, its first sample, or one label per walker), the phases by
@@ -388,6 +402,7 @@ def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="au
     list of them for a walk held in consecutive pieces (a merge's shards, in walker order). If given,
     ``start_positions`` (m, shape ``(n_walkers, 3)``) supplies the walk's first endpoints for binning later windows.
     ``chunk`` walkers are decoded at a time (default :func:`~dmipy_sim.replay.compression.slice_walkers`).
+    ``dithers`` per piece (``None`` or ``(record, window)``) subtracts the host dither of a piece's bands.
     Returns ``(ijk, pools, n, floor,
     err)`` with ``err`` all ``nan``: the codec error is the certifying pack's, or the walk-free certificate's."""
     from .weighted_field import ordinary_tensors
@@ -415,7 +430,7 @@ def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="au
         idx = np.arange(i, min(i + chunk, n_w)); idx = idx[row[idx] >= 0]
         if not len(idx):
             continue
-        C = _walker_coeffs(pieces, bounds, i, min(i + chunk, n_w))
+        C = _walker_coeffs(pieces, bounds, i, min(i + chunk, n_w), dithers)
         e = np.exp(1j * _cx.coded_phases(C if len(idx) == len(C) else C[idx - i], dt, G, n_t, device=device, projection=W2))
         r, c, wi = row[idx], col[idx], ww[idx]
         np.add.at(A, (r, c), e * wi[:, None]); np.add.at(B, (r, c), e * (wi ** 2)[:, None])
@@ -941,6 +956,24 @@ def field_channel_weights(stored, *, B0, chi_iso, chi_aniso=0.0, directions=FIEL
     return W[:, [full.index(c) for c in stored]]
 
 
+def stored_field_weights(stored, *, B0, chi_iso, chi_aniso=0.0, linked=None, directions=FIELD_DIRECTIONS):
+    """The weights ``(n_dir, n_stored)`` of the STORED channels of a field layout, ``linked`` its pairs (a
+    descriptor's ``linked`` entries, or ``(channel, source)`` tuples): with none, :func:`field_channel_weights`;
+    with some, the weights over the stored and linked channels, each source taking ``W_src + f W_link``
+    (:func:`host_dither.effective_weights`), since a linked channel's value IS ``f`` times its source's."""
+    from . import host_dither as _hd
+    if not linked:
+        return field_channel_weights(stored, B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso, directions=directions)
+    pairs = (_hd.declared_pairs(dict(linked=linked)) if isinstance(linked[0], dict)
+             else [(c, s_, float(_hd.LINK_FACTOR)) for c, s_ in linked])
+    from dmipy_replay.replay.field import CHANNEL_NAMES
+    names = _hd.canonical_order(list(stored) + [c for c, _, _ in pairs], CHANNEL_NAMES)
+    W = field_channel_weights(names, B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso, directions=directions)
+    Weff = _hd.effective_weights(W, names, pairs)
+    kept = [n for n in names if n not in {c for c, _, _ in pairs}]
+    return Weff[:, [kept.index(n) for n in stored]]
+
+
 def _contracted_modes(X, W):
     """``(n_dir, K)``: the amplitude per mode ``X`` ``(n_ch, K)`` of the stored channels (their maximum, or their
     quantisation step) as the contracted field sees it, the channels' weights ``W`` ``(n_dir, n_ch)`` added in
@@ -967,12 +1000,13 @@ class DerivedFieldContainer:
         d = dict(floor=self.floor, B0=self.B0, chi_iso=self.chi_iso, chi_aniso=self.chi_aniso, budget=self.budget); d.update(kw)
         return DerivedFieldContainer(**d)
 
-    def ranges(self, amax, stored, T):
-        """``[{"modes": [k0, k1], "bits": b}, ...]`` for the stored channels' per-mode maxima ``amax`` ``(n_ch, K)``."""
+    def ranges(self, amax, stored, T, linked=None):
+        """``[{"modes": [k0, k1], "bits": b}, ...]`` for the stored channels' per-mode maxima ``amax`` ``(n_ch, K)``;
+        with ``linked`` pairs, against the stored channels' effective weights (:func:`stored_field_weights`)."""
         if self.floor is None or self.B0 is None or self.chi_iso is None:
             raise ValueError("a derived field container needs the pack's floor and the field's B0 and chi; the builder supplies them")
         from dmipy_analytic.constants import GAMMA
-        W = field_channel_weights(stored, B0=self.B0, chi_iso=self.chi_iso, chi_aniso=self.chi_aniso)
+        W = stored_field_weights(stored, B0=self.B0, chi_iso=self.chi_iso, chi_aniso=self.chi_aniso, linked=linked)
         a = _contracted_modes(amax, W).max(axis=0)
         r = _cx.derive_container(a, a.shape[0], max(float(self.floor), 1e-300), phase=GAMMA ** 2 * float(T), budget=self.budget)
         return [{"modes": [int(x["bands"][0]), int(x["bands"][1])], "bits": int(x["bits"])} for x in r]
@@ -987,15 +1021,19 @@ class FieldCodec:
     tensors; built from a pack's descriptor ``compression.channels.susc_field_basis``
     (``build_replay_pack(field_container=descriptor)``)."""
 
-    def __init__(self, container, channels):
+    def __init__(self, container, channels, linked=None, linked_refused=None):
         self.container, self.channels = container, list(channels)
+        self.linked = None if linked is None else [(e["channel"], e["source"]) for e in linked]
+        self.linked_refused = [(r["channel"], r["source"]) for r in (linked_refused or [])]
 
     @classmethod
     def of(cls, pm):
-        return cls(path_codec_of(pm), pm["channels"])
+        from .host_dither import declared_pairs
+        declared_pairs(pm)                                     # a declaration this revision does not read is refused
+        return cls(path_codec_of(pm), pm["channels"], pm.get("linked"), pm.get("linked_refused"))
 
     def __repr__(self):
-        return f"FieldCodec({self.container!r}, channels={self.channels})"
+        return f"FieldCodec({self.container!r}, channels={self.channels}, linked={self.linked})"
 
 
 def _field_container(spec):
@@ -1034,7 +1072,7 @@ def field_quantisation(arrays, pm, env, *, T, h, B0, chi_iso, chi_aniso=0.0):
     K = int(pm["K"])
     table = np.asarray(arrays["susc_path_scale"], np.float64)
     table = table[None] if table.ndim == 2 else table
-    W = field_channel_weights(pm["channels"], B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso)
+    W = stored_field_weights(pm["channels"], B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso, linked=pm.get("linked"))
     n_t = int(round(float(T) / float(h))) + 1
     gates = np.stack(_battery_gates(n_t, max(1, int(pm.get("max_refocus_pulses") or K // 2))))
     g = _r_compression.cosine_projection(gates[:, :, None], float(h), float(T), K)[:, :, 0]               # (n_g, K)
@@ -1063,7 +1101,7 @@ def _merged_field_term(fids, pks, env):
 _ZERO_STEP = float(np.finfo(np.float32).tiny)
 
 
-def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
+def _quantise_susc_path(coeffs, meta, container, *, device="numpy", dither=None):
     """The integer container of the path-field coefficients: a per-(channel, mode) scale (the quantisation step; a
     mode that is zero in every walker has the smallest float32 for a step, which decodes it to zero) -- for a
     container of ranges (:func:`path_codec`), each range of modes at its own depth, bit-packed along the modes
@@ -1071,8 +1109,37 @@ def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
     with the ranges in ``meta["container"]``; or, for the single-depth form, one native depth over every mode. In the single-depth form the
     reduction (the scale's max-abs over every walker) and the round/clip run on the JAX device when ``device``
     resolves to one (float32: the container is already lossy, so this loses nothing the quantisation does not),
-    host numpy (float64, the reference) otherwise."""
+    host numpy (float64, the reference) otherwise.
+
+    ``dither`` ``(n_w, n_ch, K)`` (uniform on ``[-1/2, 1/2)``) stores the modes with SUBTRACTIVE dither at the same
+    container: ``q = rint(c / step + u)``, the step :func:`host_dither.dither_step` (``max |c| / (lim - 1/2)``
+    rounded up to float32), on the host in float64, so nothing clips."""
     bits = path_codec(container)
+    if dither is not None:
+        from .host_dither import dither_step, quantise
+        if np.shape(dither) != np.shape(coeffs):
+            raise ValueError(f"the field dither's shape {np.shape(dither)} is not the modes' {np.shape(coeffs)}")
+        coeffs = np.asarray(coeffs, np.float64)
+        K = coeffs.shape[2]
+        single = isinstance(bits, (int, np.integer))
+        ranges = [(0, K, int(bits))] if single else _r_compression._band_ranges(bits, K)
+        amax = np.abs(coeffs).max(axis=0)                            # (n_ch, K)
+        scale = np.ones(amax.shape, np.float64); arrays, cont = {}, []
+        for i, (k0, k1, b) in enumerate(ranges):
+            sc = dither_step(amax[:, k0:k1], b)
+            scale[:, k0:k1] = sc
+            q = quantise(coeffs[:, :, k0:k1], sc[None], np.asarray(dither)[:, :, k0:k1], b, "susc_path_dct")
+            if single:
+                arrays["susc_path_dct"] = q.astype(np.int8 if b == 8 else np.int16)
+                meta["bits"] = int(b); meta["dtype"] = np.dtype(np.int8 if b == 8 else np.int16).name
+                break
+            t = _cx._store_range(np.swapaxes(q, 1, 2), b)
+            arrays[_r_compression.range_name("susc_path_dct", i, b)] = np.ascontiguousarray(np.swapaxes(t, 1, 2))
+            cont.append({"modes": [int(k0), int(k1)], "bits": int(b)})
+        if not single:
+            meta["bits"] = None; meta["dtype"] = "bands"; meta["container"] = cont
+        arrays["susc_path_scale"] = np.asarray(scale, np.float32)
+        return arrays, meta
     if not isinstance(bits, (int, np.integer)):
         K = coeffs.shape[2]
         ranges = _r_compression._band_ranges(bits, K)
@@ -1249,15 +1316,48 @@ _MEASURED_CHANNEL_KEYS = ("trace_residual", "band")
 #: the field channel's read, which each pool of a bundle makes at its own interval: a record of the walk, not a codec
 #: parameter (:func:`charge_field_read` states the bundle's)
 _FIELD_READ_CHANNEL_KEYS = ("read", "read_interval")
+#: the field channel's host coding that each shard measures or numbers on its own walkers (the dither's runs, the link
+#: check's deviations); the shards agree in the rest (:func:`_host_coding`), and a merge states the union
+_HOST_MEASURED_KEYS = ("dither", "linked_check", "linked_refused")
+
+
+def _host_coding(meta):
+    """What the shards (or windows) of one pack must agree on in their host coding: whether the positions and the
+    field are dithered, which field channels are stored and which are linked or refused (the pairs, not the measured
+    deviations)."""
+    comp = meta.get("compression") or {}
+    pm = (comp.get("channels") or {}).get("susc_field_basis") or {}
+    return dict(positions_dithered=comp.get("dither") is not None, field_dithered=pm.get("dither") is not None,
+                channels=pm.get("channels"), linked=pm.get("linked"),
+                linked_refused=None if pm.get("linked_refused") is None else [(r["channel"], r["source"]) for r in pm["linked_refused"]])
+
+
+def _same_host_coding(metas, *, where):
+    """Refuse, by name, pieces of one pack that differ in their host coding (:func:`_host_coding`): a pair linked in one
+    shard and stored in another (the float check refused it there), or a dithered piece beside a plain one."""
+    a = _host_coding(metas[0])
+    for m in metas[1:]:
+        b = _host_coding(m)
+        if a != b:
+            diff = sorted(k for k in a if a[k] != b[k])
+            raise ValueError(f"{where} differ in their host coding ({', '.join(diff)}: {[a[k] for k in diff]} vs {[b[k] for k in diff]}): "
+                             "a pack's pieces link the same field channels (susc_field_basis.linked) and dither the same "
+                             "channels. Rebuild the pieces with one layout, or without linking (link_field=False)")
 
 
 def _codec_signature(comp):
     """The codec parameters of a pack's ``compression`` meta, without what is measured per pack (the precision tiers,
-    a channel's trace residual): what two shards of one fill must agree on."""
+    a channel's trace residual, the host dither's runs, the link check's deviations): what two shards of one fill must
+    agree on."""
     sig = {k: v for k, v in comp.items() if k != "precision_tiers"}
+    if isinstance(sig.get("dither"), dict):
+        sig["dither"] = {k: v for k, v in sig["dither"].items() if k != "runs"}
     if "channels" in sig:
-        sig["channels"] = {c: ({k: v for k, v in m.items() if k not in _MEASURED_CHANNEL_KEYS + _FIELD_READ_CHANNEL_KEYS} if isinstance(m, dict) else m)
+        sig["channels"] = {c: ({k: v for k, v in m.items() if k not in _MEASURED_CHANNEL_KEYS + _FIELD_READ_CHANNEL_KEYS + _HOST_MEASURED_KEYS} if isinstance(m, dict) else m)
                            for c, m in sig["channels"].items()}
+        pm = sig["channels"].get("susc_field_basis")
+        if isinstance(pm, dict) and isinstance(comp["channels"]["susc_field_basis"].get("dither"), dict):
+            pm["dither"] = {k: v for k, v in comp["channels"]["susc_field_basis"]["dither"].items() if k != "runs"}
         from .weighted_field import CHANNEL
         if CHANNEL in sig["channels"]:
             windows = sig["channels"][CHANNEL]["windows"]
@@ -1288,6 +1388,24 @@ def union_weights(w, shard, voxel, pool):
     fraction = np.bincount(cell_of_own, weights=fraction_own, minlength=len(n_union)) / shards_in_cell
     w[held] = fraction[cell] / n_union[cell]
     return w
+
+
+def _merge_host_field(pm, pms, n):
+    """The merged field descriptor ``pm`` (changed in place) of shards with descriptors ``pms`` and walker counts ``n``:
+    the dither's runs every shard's (:func:`host_dither.join_records`), the link check's deviation the largest
+    shard's, each refused pair at its largest deviation."""
+    from .host_dither import join_records
+    if any(p.get("dither") is not None for p in pms):
+        pm["dither"] = join_records([p.get("dither") for p in pms], n)
+    if pm.get("linked_check") is not None:
+        pm["linked_check"] = dict(pm["linked_check"], max_abs_dev_over_step=float(max(
+            float(p["linked_check"]["max_abs_dev_over_step"]) for p in pms)))
+    if pm.get("linked_refused") is not None:
+        out = []
+        for i, r in enumerate(pm["linked_refused"]):
+            devs = [p["linked_refused"][i].get("max_abs_dev_over_step") for p in pms]
+            out.append(dict(r, max_abs_dev_over_step=None if any(d is None for d in devs) else float(max(devs))))
+        pm["linked_refused"] = out
 
 
 def _walk_identity(wp):
@@ -1471,6 +1589,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                 if not _agree(v, vals[0]):
                     raise ValueError(f"the shards differ in {key}: {vals[0]!r} vs {v!r}")
             return vals[0]
+        _same_host_coding([pk.meta for pk in pks], where="the shards")
         comp = same("compression", lambda pk: _codec_signature(pk.meta["compression"]))
         wp = same("walk_params", lambda pk: _walk_identity(pk.meta["walk_params"]))
         same("substrate", lambda pk: _spec_identity(pk.meta.get("substrate")))
@@ -1564,7 +1683,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                     _w = union_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n), _key, _pid)
                     arrays["spin_weights"] = _w.astype(np.float32)
                 _ijk, _pools_r, _n, _floor, _err = voxel_floor_coded([pk.arrays for pk in pks], float(pks[0].dt), int(pks[0].n_t),
-                                                                     grid, comp, envelope or stated_envelope(pks[0]), w=_w, device=device)
+                                                                     grid, comp, envelope or stated_envelope(pks[0]), w=_w, device=device,
+                                                                     dithers=[position_dither_of(pk) for pk in pks])
                 if [int(p_) for p_ in _pools_r] != [int(p_) for p_ in pools]:
                     raise ValueError(f"the merged walkers' pools {list(_pools_r)} differ from the shards' certificate pools {pools}")
                 ijk, cert = _ijk, np.stack([_n.astype(np.float64), _floor, _err], axis=-1)
@@ -1617,7 +1737,12 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                             m[k] = float(max(vals)) if not isinstance(vals[0], dict) else vals[0]
             if weighted is not None and "ordinary_counter_runs" in chans[CHANNEL]:
                 chans[CHANNEL]["ordinary_counter_runs"] = join_counter_runs(descriptor(pk.meta) for pk in pks)
+            if isinstance(chans.get("susc_field_basis"), dict):
+                _merge_host_field(chans["susc_field_basis"], [pk.meta["compression"]["channels"]["susc_field_basis"] for pk in pks], n)
             comp_meta["channels"] = chans
+        if comp_meta.get("dither") is not None:
+            from .host_dither import join_records
+            comp_meta["dither"] = join_records([pk.meta["compression"].get("dither") for pk in pks], n)
         if comp_meta.get("walker_preserving"):
             comp_meta["precision_tiers"] = _precision_tiers(arrays, n_all, fid.get("floor_max"), False)
         meta = dict(pks[0].meta)
@@ -2038,6 +2163,7 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
     weighted = identity(packs[0].meta)
     for i, pk in enumerate(packs[1:], start=1):
         check_identity(weighted, identity(pk.meta), where=f"window {i}")
+        _same_host_coding([packs[0].meta, pk.meta], where=f"window {i} and window 0")
         if weighted is not None and descriptor(pk.meta).get("ordinary_counter_runs") != descriptor(packs[0].meta).get("ordinary_counter_runs"):
             raise ValueError(f"window {i} disagrees with window 0 in weighted_field.ordinary_counter_runs")
         for k, v in pk.arrays.items():
@@ -2080,7 +2206,7 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
 
 # ------------------------------------------------------------------------------------------ the field channel (C3)
 def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace_residual=None, max_refocus_pulses=None,
-                           read_interval=None, device="numpy", dtype=np.float32):
+                           read_interval=None, device="numpy", dtype=np.float32, link=False, dither=None):
     """The field channel's tensors and descriptor from the modes a walk ACCUMULATED (``coeffs`` ``(n_w, K, n_ch)``, the
     window's orthonormal cosine modes ``c_k = int e_k b dt``, ``k = 0..K-1``, in the canonical channel order with
     ``names``: the twelve of :data:`~dmipy_sim.fields.hollow_cylinder.CHANNEL_NAMES`, or the six isotropic ones).
@@ -2094,7 +2220,17 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
     the channels as well (the certifying pack's, which a shard of a fill takes), and a walk that carries a component
     the layout leaves out is refused by name. The descriptor carries ``K``, ``T`` (the window), the channels, the
     read interval, the refocusing depth the band serves and ``trace_residual`` (a diagnostic: the identity's residual
-    the field source measured, :attr:`~dmipy_sim.fields.susceptibility_field.FieldGrid.trace_residual`)."""
+    the field source measured, :attr:`~dmipy_sim.fields.susceptibility_field.FieldGrid.trace_residual`).
+
+    ``link`` links the pairs of :data:`host_dither.LINKED_PAIRS` whose linked channel is stored, each only where the
+    float check holds (:func:`host_dither.check_links` on these float modes, against the step the linked channel
+    would have had in the container derived without linking); a linked channel is not stored, the descriptor
+    declares it (``linked``, ``linked_check``; a refused pair in ``linked_refused``) and a derived container is
+    re-derived on the stored channels' effective weights. Under a :class:`FieldCodec` the pairs are the codec's.
+    ``dither`` (``dict(seed=, first_walker=, window=)``: the walk's seed, the walker index of the first row and the
+    storage window) stores the modes with subtractive dither (:mod:`~dmipy_sim.replay.host_dither`, the
+    ``host_field`` stream), recorded in the descriptor's ``dither``."""
+    from . import host_dither as _hd
     coeffs = np.transpose(np.asarray(coeffs, np.float64), (0, 2, 1))                   # (n_w, n_ch, K)
     names = list(names)
     n_w, n_ch, K = coeffs.shape
@@ -2104,11 +2240,19 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
     codec = container if isinstance(container, FieldCodec) else None
     if codec is not None:
         container = codec.container
+        if bool(link) != (codec.linked is not None):
+            raise ValueError("the stated field layout " + ("declares linked channels (susc_field_basis.linked) and this "
+                             "build does not link: build with link_field=True" if codec.linked is not None else
+                             "declares no linked channels and this build links: build with link_field=False"))
+    if (link or dither is not None) and container is None:
+        raise ValueError("linked field channels and the host dither are codings of an integer field container; the float "
+                         "container (field_container=None) has neither")
     amax = np.abs(coeffs).max(axis=(0, 2))
     zero = [n for i, n in enumerate(names) if amax[i] <= atol_zero * float(amax.max())]
     if codec is not None:
-        stored = list(codec.channels)
-        missing = [n for n in stored if n not in names]
+        want = list(codec.channels) + [c for c, _ in (codec.linked or [])]
+        stored = _hd.canonical_order(want, names)
+        missing = [n for n in want if n not in names]
         if missing:
             raise ValueError(f"the stated field layout stores {missing}, which the walk's channels do not carry")
         lost = [n for n in names if n not in stored and n not in zero]
@@ -2132,9 +2276,45 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
     if container is None:
         meta["bits"] = None; meta["dtype"] = np.dtype(dtype).name
         return {"susc_path_dct": np.asarray(coeffs, dtype)}, meta
+    linked = None
+    if link:
+        stored = list(meta["channels"])
+        candidates = (list(codec.linked) if codec is not None else [p for p in _hd.LINKED_PAIRS if p[0] in stored])
+        kept_by_layout = [] if codec is None else [p for p in codec.linked_refused if p[0] in stored]
+        pre = (container.ranges(np.abs(coeffs).max(axis=0), stored, T) if isinstance(container, DerivedFieldContainer)
+               else container)                                 # the container the channels would have had unlinked
+        bits = path_codec(pre)
+        rr = [(0, K, int(bits))] if isinstance(bits, (int, np.integer)) else _r_compression._band_ranges(bits, K)
+        steps = {}
+        for c, _ in candidates + kept_by_layout:
+            a_c = np.abs(coeffs[:, stored.index(c)]).max(axis=0)                     # (K,)
+            st = np.empty(K)
+            for k0, k1, b in rr:
+                st[k0:k1] = (_hd.dither_step(a_c[k0:k1], b) if dither is not None else _cx.field_step(a_c[k0:k1], b))
+            steps[c] = st
+        linked, refused, worst = _hd.check_links(coeffs, stored, candidates, steps)
+        if kept_by_layout:                     # pairs the stated layout stores (its first piece refused them): stored here
+            for c, s_ in kept_by_layout:
+                refused.append(dict(channel=c, source=s_, reason="stored by the stated layout, whose first piece refused the pair",
+                                    max_abs_dev_over_step=(None if s_ not in stored else _hd.link_deviation(coeffs, stored, c, s_, steps[c]))))
+            refused.sort(key=lambda r: _hd.LINKED_PAIRS.index((r["channel"], r["source"])))
+        gone = {c for c, _ in linked}
+        kept = [i for i, n in enumerate(stored) if n not in gone]
+        coeffs = np.ascontiguousarray(coeffs[:, kept, :])
+        meta["channels"] = [stored[i] for i in kept]; meta["n_ch"] = len(kept)
+        meta["linked"] = _hd.linked_declaration(linked)
+        meta["linked_check"] = dict(rule=_hd.LINK_RULE, max_abs_dev_over_step=float(worst), tol=_hd.LINK_TOL)
+        if refused:
+            meta["linked_refused"] = refused
     if isinstance(container, DerivedFieldContainer):
-        container = container.ranges(np.abs(coeffs).max(axis=0), meta["channels"], T)
-    return _quantise_susc_path(coeffs, meta, container, device=device)
+        container = container.ranges(np.abs(coeffs).max(axis=0), meta["channels"], T, linked=linked)
+    u = None
+    if dither is not None:
+        n_s = coeffs.shape[1]
+        seed_w = _hd.stream_seed(dither["seed"], _hd.FIELD_LABEL, dither["window"])
+        u = _hd.stream(seed_w, np.arange(int(dither["first_walker"]), int(dither["first_walker"]) + n_w), n_s, K)
+        meta["dither"] = _hd.record(_hd.FIELD_LABEL, dither["seed"], dither["first_walker"], n_w)
+    return _quantise_susc_path(coeffs, meta, container, device=device, dither=u)
 
 
 def _field_scale(env, spec=None):
@@ -2362,7 +2542,8 @@ def _window_view(pk, i, n_windows):
     ``i``'s under ``s{i}/``, the walk's shared tensors once), its block grid and its metadata."""
     base = {k: v for k, v in pk.arrays.items() if not re.match(r"s\d+/", k)}
     own = {k.split("/", 1)[1]: v for k, v in pk.arrays.items() if k.startswith(f"s{i}/")}
-    return types.SimpleNamespace(arrays=dict(base, **own), meta=pk.meta, substrate=pk.substrate, dt=pk.dt, n_t=(int(pk.n_t) - 1) // int(n_windows) + 1)
+    return types.SimpleNamespace(arrays=dict(base, **own), meta=pk.meta, substrate=pk.substrate, dt=pk.dt, n_t=(int(pk.n_t) - 1) // int(n_windows) + 1,
+                                 window=int(i))
 
 
 def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated):
@@ -2506,7 +2687,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                       susc_path_K=None, field_container="derived", voxel_grid=None, position_container="derived", blt_container="derived",
                       diffusivity=None, substrate_frame=None, out_path=None, verbose=False, fidelity=None, device="auto",
                       window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None,
-                      expected_field_weights=None, sealed_lumen_field=None, weighted_field_plan=None):
+                      expected_field_weights=None, sealed_lumen_field=None, weighted_field_plan=None, host_dither=False,
+                      link_field=False):
     """Assemble a self-certifying replay pack from a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`: the bands
     stored as the walk accumulated them, at its ``K`` or a stated smaller band, window by window (RPK.md 4.3), in
     the builder's containers; the contact (C2) in the same form; the occupancy (C1) as the static label or the
@@ -2517,6 +2699,13 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     :func:`~dmipy_sim.replay.weighted_field.plan_weighted_field` and shared by every shard and window.
     Pass the host container used by that plan as ``field_container``.
     ``expected_field_weights`` can verify the caller's re-derived matrix against the walk's digest.
+
+    ``host_dither=True`` stores the position bands and the field modes with SUBTRACTIVE dither at the same
+    containers and bits (:mod:`~dmipy_sim.replay.host_dither`: the ``host_pos`` and ``host_field`` streams of the
+    walk's seed, recorded in ``compression.dither`` and ``compression.channels.susc_field_basis.dither``).
+    ``link_field=True`` links the field's ``aniso_G_{xx,yy,xy}`` to ``iso_P_{xx,yy,xy}`` at ``-1/6`` where the float
+    check holds (``susc_field_basis.linked``; :func:`susc_path_encode_modes`). Both are off by default, and the pack
+    is then the one this builder wrote before they existed, byte for byte.
     ``sealed_lumen_field`` checks supplied analytic neighbour fields against that matrix. It takes
     positions (m), owning source indices and compact field values, and requires the expected matrix.
 
@@ -2625,7 +2814,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     kw = dict(license=license, citation=citation, weights=weights, envelope=envelope, battery=battery,
               sigma_star=sigma_star, planned_floor=planned_floor, provenance=provenance, blt_dtype=blt_dtype, position_container=position_container,
               blt_container=blt_container, diffusivity=diffusivity, substrate_frame=substrate_frame, verbose=verbose,
-              fidelity=fidelity, device=device, pack_license=pack_license, pack_license_url=pack_license_url)
+              fidelity=fidelity, device=device, pack_license=pack_license, pack_license_url=pack_license_url,
+              host_dither=bool(host_dither), link_field=bool(link_field))
     n = int(cw.n_windows)
     with Run("build_replay_pack", params=dict(id=id, K=K, fidelity=fidelity, device=device, out_path=out_path,
                                               n_windows=n)) as run:
@@ -2711,7 +2901,7 @@ def _target_statements(fid, sigma_star, planned_floor):
 def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, battery, K, temporal_bandwidth_hz,
                               sigma_star, planned_floor, provenance, blt_temporal_K, blt_dtype, susc_path_K, field_container, voxel_grid,
                               position_container, blt_container, diffusivity, substrate_frame, verbose, fidelity, device,
-                              pack_license, pack_license_url, run, voxel_reference=None):
+                              pack_license, pack_license_url, run, voxel_reference=None, host_dither=False, link_field=False):
     """One window of :func:`build_replay_pack` as a pack of its own (``cw`` a one-window walk; its block record names
     the window's start on the walk's clock when it is a later window). With ``voxel_reference``, use its positions
     and pool labels at the walk's start for the window's summary and leave the shared voxel tensors to window 0."""
@@ -2756,13 +2946,31 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
     if isinstance(pc, _cx.DerivedContainer):
         pc = pc.bound(floor=floor_t, dt=h, env=env)
     pos_meta = dict(method=_r_compression.POSITION_METHOD, K=K, T=T)
+    window = int((cw.block.get("window") or {}).get("index", 0))          # lab: fallback-ok a one-window walk is window 0
+    dither_of = None
+    if host_dither:
+        from . import host_dither as _hd
+        if pc is None:
+            raise ValueError("host_dither stores the position bands with subtractive dither at their integer container; "
+                             "position_container=None is the float container, which has no quantisation to dither")
+        dither_of = dict(seed=cw.seed, first_walker=int(cw.first_walker), window=window)
+        _hd.stream_seed(cw.seed, _hd.POSITION_LABEL)                        # a walk of no single seed is refused here
     if pc is None:
         pos_arrays = _cx.pack_position_arrays(C, np.float32)
     else:
         pc = _cx.resolve_container(pc, C[:, 2:, :], n_t)
-        pos_arrays = _cx.pack_position_arrays(C, np.float32, container=pc)
+        u_pos = None
+        if dither_of is not None:
+            u_pos = np.transpose(_hd.stream(_hd.stream_seed(cw.seed, _hd.POSITION_LABEL, window),
+                                            np.arange(int(cw.first_walker), int(cw.first_walker) + C.shape[0]), C.shape[2], K),
+                                 (0, 2, 1))                                     # (n_w, K, n_axes)
+            pos_meta["dither"] = _hd.record(_hd.POSITION_LABEL, cw.seed, int(cw.first_walker), C.shape[0])
+        pos_arrays = _cx.pack_position_arrays(C, np.float32, container=pc, dither=u_pos)
         pos_meta["container"] = [{"bands": [k0, k1], "bits": b} for k0, k1, b in _r_compression._band_ranges(pc, K)]
     Cq = _r_compression.read_position_coeffs(pos_arrays, dtype=np.float64)
+    pos_dither = None if pos_meta.get("dither") is None else (pos_meta["dither"], window)
+    if pos_dither is not None:
+        Cq = _hd.subtract_position_dither(Cq, pos_arrays, pos_meta["dither"], 0, Cq.shape[0], window=window)
     run.phase("certificate")
     scales = None if pc is None else _r_compression.band_scales(pos_arrays, "pos_band_scale", Cq.shape[0])
     qv_b = None if cw.qv_boundary is None else float(np.mean(cw.qv_boundary))
@@ -2786,7 +2994,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         _a, _pm = susc_path_encode_modes(np.asarray(cw.field_coeffs, np.float64)[:, 0, :K_f, :], names, T=T, container=fc,
                                          trace_residual=getattr(cw.field_basis, "trace_residual", None),
                                          max_refocus_pulses=env.get("max_refocus_pulses"), read_interval=cw.field_read_interval,
-                                         device=device)
+                                         device=device, link=link_field, dither=dither_of)
         _pm["band"] = dict(band) if band else dict(rule="given", K=K_f)
         _pm["read"] = {k: v for k, v in (cw.block.get("field_read") or {}).items()}
         if fr.get("floor") is None:
@@ -2851,9 +3059,13 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             run.phase("certificate path")
             series, edges = read_interval_means(cw.raw_field), cw.field_read_instants   # the walk's own reads, interval by interval
             wr = None if weights is None else np.asarray(weights, np.float64)[:series.shape[0]]
-            _pf = _susc_path_fidelity(series, arrays, _pm, chan_meta["susceptibility_grid"], env, K_band=K, edges=edges, w=wr, chi=chi_scale)
+            f_arrays, f_pm = arrays, _pm
+            if _pm.get("dither") is not None or _pm.get("linked"):              # the reference decode, in the float form
+                from .host_dither import float_field_view
+                f_arrays, f_pm = float_field_view(_a, _pm, window=window)
+            _pf = _susc_path_fidelity(series, f_arrays, f_pm, chan_meta["susceptibility_grid"], env, K_band=K, edges=edges, w=wr, chi=chi_scale)
             # the Bloch route on the block grid: the chord's exact block means (a block ends on a read)
-            _bf = _susc_path_bloch_fidelity(read_block_means(cw.raw_field, edges, cw.reads_per_block, h), arrays, _pm,
+            _bf = _susc_path_bloch_fidelity(read_block_means(cw.raw_field, edges, cw.reads_per_block, h), f_arrays, f_pm,
                                             chan_meta["susceptibility_grid"], env, h=h, w=wr, chi=chi_scale)
             fid.update(err_susc_path=_pf["err"], floor_susc_path=_pf["floor"], susc_path_worst=_pf["worst"],
                        susc_path_pulses_certified=_pf["n_pulses_certified"],
@@ -2914,7 +3126,8 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         _w = None if weights is None else np.asarray(weights, np.float64)
         starts, pools_at_start = (None, comp) if voxel_reference is None else voxel_reference
         ijk, pools, counts, floors, errors = voxel_floor_coded(pos_arrays, h, n_t, voxel_grid, pools_at_start, env,
-                                                             w=_w, device=device, start_positions=starts)
+                                                             w=_w, device=device, start_positions=starts,
+                                                             dithers=None if pos_dither is None else [pos_dither])
         cert = np.stack([counts, floors, errors], axis=-1)
         if voxel_reference is None:
             arrays["voxel_ijk"] = ijk.astype(np.int32)
@@ -2926,6 +3139,8 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         fid.update(_target_statements(fid, sigma_star, planned_floor))
     comp_meta = dict(method=_r_compression.POSITION_METHOD, K=K, walker_preserving=True, container=pos_meta.get("container"),
                      temporal_bandwidth_hz=float(K) / (2.0 * T))
+    if pos_meta.get("dither") is not None:
+        comp_meta["dither"] = pos_meta["dither"]
     fid["battery"] = {k: np.asarray(env[k]).tolist() for k in _cx.default_battery()}      # the battery the floor was read on
     fid = _round_certificate(fid)                                       # the tiers read the floor the pack states
     comp_meta["precision_tiers"] = _precision_tiers(arrays, cw.n_walkers, fid.get("floor_max"), True)
@@ -3093,6 +3308,8 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     ``t0``) against the child's, per channel -- recorded as ``err_reprojection`` and in ``err_max``. ``envelope`` is
     what it is certified under, the parent's (:meth:`~dmipy_replay.replay.replay.ReplayPack.stated_envelope`) by
     default."""
+    from .host_dither import refuse_host_coding
+    refuse_host_coding(pack.meta, "window_of_pack (a prefix or a re-windowing)")
     from dmipy_analytic.constants import GAMMA
     from dmipy_replay.replay.compression import (
         read_position_coeffs,

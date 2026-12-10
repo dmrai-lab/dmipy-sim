@@ -5,6 +5,15 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Subtractive dither for the host positions and field, and linked field channels (opt-in).**
+  `build_replay_pack(host_dither=True)` stores the position bands and the field modes with subtractive dither at
+  the same containers and bits (`dmipy_sim.replay.host_dither`): a splitmix64 stream per value at
+  `((walker * n_ch + channel) * K + mode)`, its seed derived from the walk's seed with the labels `host_field` and
+  `host_pos`, the step `max|c| / (2^(bits-1) - 3/2)` so nothing clips; recorded in `compression.dither` and
+  `compression.channels.susc_field_basis.dither`. `link_field=True` stores `iso_P_{xx,yy,xy}` alone and declares
+  `aniso_G_{xx,yy,xy} = -1/6` of them (`susc_field_basis.linked`) where a float check on the walk's coefficients holds
+  to 0.05 of a step; a pair that does not hold is stored and recorded in `linked_refused`, and shards that differ
+  are refused at merge. Both are off by default, and a pack is then the bytes the builder wrote before.
 - **A pool confined to a wall's surface: the CPU reference walk.** A pool may declare `"on_surface": {"wall": <name>,
   "instance": i}` and be seeded `uniform_by_area` (`dmipy_sim.spec.surface_pool.surface_pool_of`, reading a spec DICT:
   the substrate spec's dataclasses do not carry either key yet, and a `SubstrateSpec` is refused by name). Only a
