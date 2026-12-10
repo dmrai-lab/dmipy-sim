@@ -373,6 +373,33 @@ def test_t5c_merge_shards_combines_distinct_link_check_measurements():
             assert combined[key] == max(left[key], right[key])
 
 
+def test_t5d_link_check_uses_each_windows_misread_times():
+    from dmipy_sim.replay.host_dither import LINK_TOL
+
+    walk = walk_of("cell_walk")
+    fc = np.array(perturbed(walk).field_coeffs, copy=True)
+    fc[:, :1] = _misread_walk().field_coeffs
+    target, source = PAIRS[0]
+    xx = FULL.index(target)
+    # Keep the pair stored in the shared layout with a clean break in window 0.
+    # Walker 7 misreads there and carries the clean break in window 1.
+    fc[8, 0, 1, xx] += fc[7, 0, 1, xx] - walk.field_coeffs[7, 0, 1, xx]
+    fc[7, 0, 1, xx] = walk.field_coeffs[7, 0, 1, xx]
+    pack = build(dataclasses.replace(walk, field_coeffs=fc), "native8", link_field=True)
+    assert pack.n_windows == 2
+    pm = field_pm(pack)
+    assert [(r["channel"], r["source"]) for r in pm["linked_refused"]] == [(target, source)]
+    assert target in pm["channels"]
+    assert all(r["channel"] != target for r in pm["linked"])
+
+    first, second = (next(r for r in check["pairs"] if (r["channel"], r["source"]) == (target, source))
+                     for check in pm["linked_check"]["windows"])
+    assert first["misread_walkers"] == 1
+    assert second["clean_max_abs_dev_over_step"] > LINK_TOL, "window 1 must count the link break as clean"
+    assert second["misread_walkers"] == 0
+    assert second["misread_time_s"] == 0.0
+
+
 def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge():
     from dmipy_sim.replay import host_dither as hd
     from dmipy_sim.replay.bank import merge_packs
