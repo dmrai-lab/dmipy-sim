@@ -356,9 +356,19 @@ def _union_floor(pks, w, env, *, device="auto"):
 
 
 def position_dither_of(pk):
-    """``(record, window)`` of a pack's (or a window view's) host-dithered position bands, or ``None``."""
+    """Return ``(record, window)`` for host-dithered position bands, or ``None`` for undithered bands.
+
+    A window view supplies its zero-based index. A whole dithered pack must declare exactly one window.
+    """
     d = (pk.meta.get("compression") or {}).get("dither")
-    return None if d is None else (d, int(getattr(pk, "window", 0)))
+    if d is None:
+        return None
+    window = getattr(pk, "window", None)
+    if window is not None and not callable(window):
+        return d, int(window)
+    if int(pk.meta["walk_params"]["windows"]["n"]) != 1:
+        raise ValueError("position_dither_of: read a multi-window pack's position dither per window view")
+    return d, 0
 
 
 def _census_rows(ijk_all, inside):

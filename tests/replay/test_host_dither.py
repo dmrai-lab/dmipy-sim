@@ -375,6 +375,28 @@ def one_window(name="cell_walk", **kw):
     return pack
 
 
+def test_position_dither_of_uses_the_only_window_or_the_view_index():
+    from dmipy_sim.replay.bank import _window_view, position_dither_of
+
+    single = one_window(host_dither=True)
+    assert position_dither_of(single) == (single.meta["compression"]["dither"], 0)
+
+    pack = dithered()
+    view = _window_view(pack, 1, pack.n_windows)
+    assert position_dither_of(view) == (pack.meta["compression"]["dither"], 1)
+
+
+def test_position_dither_of_refuses_a_whole_multi_window_pack():
+    from types import SimpleNamespace
+
+    from dmipy_sim.replay.bank import position_dither_of
+
+    pack = dithered()
+    for whole_pack in (SimpleNamespace(meta=pack.meta), pack):
+        with pytest.raises(ValueError, match="position_dither_of: .*multi-window pack.*per window view"):
+            position_dither_of(whole_pack)
+
+
 def test_requires_a_dithered_pack_lists_host_dither(tmp_path):
     walk = walk_of("cell_walk")
     pack = build(walk, "derived", host_dither=True)
