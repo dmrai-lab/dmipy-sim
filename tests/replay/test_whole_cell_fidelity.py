@@ -1,4 +1,4 @@
-"""Whole-cell declarations, strict read-backs and byte stability on explicit grids."""
+"""Cell-wide per-pool measurements, pooled declarations and strict reads."""
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -29,22 +29,82 @@ def assert_whole_cell_certificate(pack):
     assert "voxel_certificate" not in pack.arrays
 
 
+def cell_grid_for(walk):
+    from dmipy_replay.phantom import Grid
+
+    lo, hi = walk.spec.domain.box_min, walk.spec.domain.box_max
+    return Grid(shape=(1, 1, 1), voxel_size_m=tuple(b - a for a, b in zip(lo, hi, strict=True)),
+                origin_m=tuple((a + b) / 2 for a, b in zip(lo, hi, strict=True)), attach="substrate")
+
+
 @pytest.mark.parametrize("single_window", [True, False], ids=["one-window", "multiple-windows"])
-def test_gridless_build_declares_and_opens_its_whole_cell(tmp_path, single_window):
+def test_gridless_walk_matches_explicit_cell_grid(tmp_path, single_window):
     from dmipy_replay import read_rpk
     from dmipy_sim.replay.container import save_pack
 
     walk = load_walk()
-    path = tmp_path / "whole-cell.rpk"
-    built = build_pack(walk.window(0) if single_window else walk, out_path=str(path))
-    assert_whole_cell_certificate(built)
-    reopened = read_rpk(path)
-    assert_whole_cell_certificate(reopened)
+    if single_window:
+        walk = walk.window(0)
+    path = tmp_path / "cell.rpk"
+    explicit = tmp_path / "explicit.rpk"
+    built = build_pack(walk, out_path=str(path))
+    build_pack(walk, voxel_grid=cell_grid_for(walk), out_path=str(explicit))
+    reopened, reference = read_rpk(path), read_rpk(explicit)
+    fid = reopened.fidelity
+    pv = fid["per_voxel"]
+    assert pv == reference.fidelity["per_voxel"]
+    assert "scope" not in pv
+    labels, counts = np.unique(walk.compartment, return_counts=True)
+    assert pv["pools"] == labels.tolist() and pv["n_voxels"] == 1
+    assert pv["walkers_min"] == counts.min()
+    np.testing.assert_array_equal(reopened.arrays["voxel_certificate"], reference.arrays["voxel_certificate"])
+    np.testing.assert_array_equal(reopened.arrays["voxel_certificate"][0, :, 0], counts)
+    assert np.isnan(reopened.arrays["voxel_certificate"][..., 2]).all()
+    np.testing.assert_array_equal(reopened.arrays["voxel_ijk"], [[0, 0, 0]])
     assert reopened.digest == built.digest
     if not single_window:
         window_path = tmp_path / "window.rpk"
         save_pack(reopened.window(1), window_path)
-        assert_whole_cell_certificate(read_rpk(window_path))
+        window = read_rpk(window_path)
+        assert window.fidelity["per_voxel"] == reference.fidelity["windows"][1]["per_voxel"]
+        assert window.fidelity["per_voxel"]["floor_max"] >= window.fidelity["floor_max"]
+
+
+@pytest.fixture
+def thin_cell(tmp_path):
+    """Two identical paths in the main pool and a single distinct path in the thin pool."""
+    from dmipy_replay import read_rpk
+
+    original = load_walk().window(0)
+    labs = np.asarray(original.compartment)
+    common, rare = np.unique(labs)
+    ids = np.r_[np.flatnonzero(labs == common)[:2], np.flatnonzero(labs == rare)[:1]]
+    walk = original.take(ids)
+    position = np.array(walk.position_coeffs)
+    # Pool means have distinct phases, but the two paths within the main pool have identical phases.
+    position[1] = position[0]
+    walk = replace(walk, position_coeffs=position)
+    path = tmp_path / "thin.rpk"
+    build_pack(walk, position_container=None, out_path=str(path))
+    return read_rpk(path)
+
+
+def test_one_walker_pool_is_flagged_thin(thin_cell):
+    pv = thin_cell.fidelity["per_voxel"]
+    rows = thin_cell.arrays["voxel_certificate"]
+    np.testing.assert_array_equal(rows[0, :, 0], [2, 1])
+    assert np.isnan(rows[0, 1, 1])
+    assert pv["walkers_min"] == pv["thin_voxels"] == 1
+
+
+def test_low_pool_floors_cannot_understate_pack_floor(thin_cell):
+    fid = thin_cell.fidelity
+    pv = fid["per_voxel"]
+    measured = np.nanmax(thin_cell.arrays["voxel_certificate"][..., 1])
+    assert measured < fid["floor_max"]
+    assert pv["floor_max"] == fid["floor_max"]
+    assert pv["floor_max_measured"] == pytest.approx(measured, rel=5e-6)
+    assert pv["floor_median"] == pv["floor_max_measured"]
 
 
 def test_gridded_pack_preserves_reference_bytes(tmp_path):
@@ -54,15 +114,22 @@ def test_gridded_pack_preserves_reference_bytes(tmp_path):
     assert sha256(path.read_bytes()).hexdigest() == expected
 
 
-def test_gridless_merge_out_path_opens_strictly(tmp_path):
+@pytest.mark.parametrize("different_pools", [False, True], ids=["same-pools", "different-pools"])
+def test_gridless_merge_out_path_opens_strictly(tmp_path, different_pools):
     from dmipy_replay import read_rpk
     from dmipy_sim.replay.bank import merge_packs
     from tests._envelope import shard_containers
 
     walk = load_walk()
-    middle = walk.n_walkers // 2
-    pieces = (walk.take(np.arange(middle)),
-              replace(walk.take(np.arange(middle, walk.n_walkers)), first_walker=walk.first_walker + middle))
+    labels = np.asarray(walk.compartment)
+    by_pool = [np.flatnonzero(labels == label) for label in np.unique(labels)]
+    if different_pools:
+        indices = by_pool
+    else:
+        splits = [np.array_split(pool, 2) for pool in by_pool]
+        indices = [np.sort(np.concatenate(part)) for part in zip(*splits, strict=True)]
+    first, second = map(walk.take, indices)
+    pieces = (first, replace(second, first_walker=walk.first_walker + first.n_walkers))
     paths = [tmp_path / f"shard-{i}.rpk" for i in range(len(pieces))]
     packs = []
     for path, piece in zip(paths, pieces):
@@ -73,5 +140,12 @@ def test_gridless_merge_out_path_opens_strictly(tmp_path):
     reopened = read_rpk(path)
     assert merged.n_walkers == reopened.n_walkers == walk.n_walkers
     assert merged.source == str(path)
-    assert_whole_cell_certificate(reopened)
+    if different_pools:
+        assert_whole_cell_certificate(reopened)
+        assert "voxel_ijk" not in reopened.arrays
+    else:
+        pv = reopened.fidelity["per_voxel"]
+        assert "scope" not in pv and pv["shards"] == 2 and pv["recertified"]
+        assert pv["floor_max"] >= reopened.fidelity["floor_max"]
+        np.testing.assert_array_equal(reopened.arrays["voxel_certificate"][0, :, 0], [len(i) for i in by_pool])
     assert reopened.digest == merged.digest

@@ -25,7 +25,7 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     nothing is re-encoded (RPK.md 8.3). The windows keep their certificates and the whole's is the bound
     over them (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
     import copy
-    from .bank import combine_window_fidelity, declare_whole_cell_fidelity
+    from .bank import combine_window_fidelity, recertify_voxel_windows, spatial_voxel_summary
     from .weighted_field import CHANNEL, descriptors
     seg = pack.windows; n = int(seg["n"]); n_keep = int(n_keep)
     if n_keep < 1 or n_keep > n:
@@ -48,8 +48,8 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     if id is not None:
         meta["id"] = id
     restate_one_maximum(meta)
-    declare_whole_cell_fidelity(meta)
     out = type(pack)(keep, meta, source=None)
+    recertify_voxel_windows(out, spatial_voxel_summary(pack.meta))
     if out_path is not None:
         save_pack(out, out_path)
     return out
@@ -161,7 +161,8 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
     ``out_path`` writes the pack with its tensors as they are. ``provenance.surface_envelope_restated`` records
     the edges, the battery's top and the reference."""
     import copy
-    from .bank import surface_envelope, restate_maxima, combine_window_fidelity, declare_whole_cell_fidelity
+    from .bank import (bound_cell_floor, combine_window_fidelity, declare_whole_cell_fidelity,
+                       is_cell_grid, restate_maxima, spatial_voxel_summary, surface_envelope)
     from dmipy_replay.replay.compression import local_time_at
     if not pack.has_surface:
         raise ValueError("this pack carries no contact channel (C2): there is no surface envelope to state")
@@ -195,11 +196,15 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
                 for ell, ref in reads]
     del reads
     fid = copy.deepcopy(pack.meta.get("fidelity") or {})
+    summary = spatial_voxel_summary(pack.meta)
     segs = fid.get("windows")
     if segs:
         for f_i, (e, f) in zip(segs, restated):
             f_i.update(err_surface=e, floor_surface=f, surface_rho2_over_D_max=edge)
             restate_maxima(f_i)
+            pv = spatial_voxel_summary({"fidelity": f_i})
+            if pv is not None and is_cell_grid(pv["grid"], pack.meta["substrate"]["domain"]):
+                bound_cell_floor(pv, f_i["floor_max"])
         if fid.get("combined") == "bound_over_windows":
             fid = combine_window_fidelity(segs)
         else:
@@ -208,6 +213,10 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
     else:
         fid.update(err_surface=restated[0][0], floor_surface=restated[0][1])
         restate_maxima(fid)
+    if summary is not None:
+        fid["per_voxel"] = dict(summary)
+        if is_cell_grid(summary["grid"], pack.meta["substrate"]["domain"]):
+            bound_cell_floor(fid["per_voxel"], fid["floor_max"])
     fid["surface_rho2_over_D_max"] = edge
     pack.meta["fidelity"] = fid
     declare_whole_cell_fidelity(pack.meta)

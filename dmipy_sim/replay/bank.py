@@ -400,7 +400,7 @@ def _walker_coeffs(pieces, bounds, start, stop, dithers=None):
 
 
 def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="auto", chunk=None, start_positions=None,
-                      dithers=None):
+                      dithers=None, cell_wide=False):
     """The per-(voxel, pool) Monte-Carlo floor of a walk meant to be partitioned, from its bridge coefficients over the
     window of ``n_t`` block ends ``dt`` apart (:func:`voxel_fidelity` without the dense oracle: the same binning by start position -- the exact first
     endpoint -- and pool (``comp`` a track, its first sample, or one label per walker), the phases by
@@ -411,6 +411,7 @@ def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="au
     ``start_positions`` (m, shape ``(n_walkers, 3)``) supplies the walk's first endpoints for binning later windows.
     ``chunk`` walkers are decoded at a time (default :func:`~dmipy_sim.replay.compression.slice_walkers`).
     ``dithers`` per piece (``None`` or ``(record, window)``) subtracts the host dither of a piece's bands.
+    With ``cell_wide=True``, one domain voxel counts every walker, including starts outside an open face.
     Returns ``(ijk, pools, n, floor,
     err)`` with ``err`` all ``nan``: the codec error is the certifying pack's, or the walk-free certificate's."""
     from .weighted_field import ordinary_tensors
@@ -420,11 +421,14 @@ def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="au
     chunk = _cx.slice_walkers(pieces[0]) if chunk is None else int(chunk)
     G, _ = _cx.acquisition_battery(int(n_t), float(dt), env); n_m = G.shape[0]
     W2 = _cx.coded_projection(dt, G, n_t, _r_compression.position_shape(pieces[0])[1] - 2)
-    if start_positions is None:
+    if cell_wide:
+        ijk_all, inside = np.zeros((n_w, 3), np.int64), np.ones(n_w, bool)
+    elif start_positions is None:
         start_positions = np.concatenate([_r_compression.position_starts(p) for p in pieces])
     elif np.shape(start_positions) != (n_w, 3):
         raise ValueError(f"start_positions must have shape ({n_w}, 3), one xyz position per walker")
-    ijk_all, inside = grid.bin(start_positions)
+    if not cell_wide:
+        ijk_all, inside = grid.bin(start_positions)
     pid = None if comp is None else (np.asarray(comp) if np.ndim(comp) == 1 else np.asarray(comp)[:, 0]).astype(np.int64)
     pools = sorted(set(np.unique(pid).tolist())) if pid is not None else [0]
     pid = pid if pid is not None else np.zeros(n_w, np.int64)
@@ -470,7 +474,8 @@ def _start_pool(arrays, meta):
 def per_voxel_summary(grid_meta, pools, cert, **extra):
     """``fidelity.per_voxel`` for the certificate rows ``cert`` ``(n_voxels, n_pools, 3)`` (walkers, floor, error per
     voxel and pool) on the grid ``grid_meta``: the counts and the floors' and errors' extremes, with ``extra`` keys
-    (``shards``, ``recertified``) beside them."""
+    (``shards``, ``recertified``) beside them. ``thin_voxels`` counts occupied (voxel, pool) pairs with fewer
+    than two walkers, the minimum needed to estimate a floor."""
     c = np.asarray(cert, np.float64)
     n, floor, err = c[:, :, 0], c[:, :, 1], c[:, :, 2]; ok = np.isfinite(floor)
     return dict(grid=grid_meta, pools=[int(p) for p in pools], n_voxels=int(c.shape[0]),
@@ -489,21 +494,97 @@ def spatial_voxel_summary(meta):
     return None if summary is None or summary.get("scope") == "whole_cell" else summary
 
 
-def declare_whole_cell_fidelity(meta):
-    """State the pack-wide certificate on one substrate-attached voxel spanning the domain in metres.
+def cell_grid(domain):
+    """The substrate-attached grid of one voxel spanning the domain's box in metres."""
+    from dmipy_replay.phantom.grid import Grid
 
-    In a ``scope="whole_cell"`` row, label 0 represents all pools pooled. The row carries the census,
-    floor and error of the pack or window. The declaration has no voxel-table tensors. A certificate
-    measured on an explicit grid takes precedence.
+    lo, hi = domain["box_min"], domain["box_max"]
+    return Grid(shape=(1, 1, 1), voxel_size_m=tuple(b - a for a, b in zip(lo, hi, strict=True)),
+                origin_m=tuple((a + b) / 2 for a, b in zip(lo, hi, strict=True)), attach="substrate")
+
+
+def is_cell_grid(grid_meta, domain):
+    """Whether a grid record spans the entire substrate as one cell."""
+    reference = cell_grid(domain).to_meta()
+    return grid_meta == reference or grid_meta == _round_floats(reference, 6)
+
+
+def measure_voxel_rows(packs, grid, comp, envelope, *, weights, device, start_positions=None, cell_wide=False):
+    """Measure rows from one window's coefficient packs in walker order, using the supplied starting census."""
+    first = packs[0]
+    ijk, pools, counts, floors, errors = voxel_floor_coded(
+        [pk.arrays for pk in packs], float(first.dt), int(first.n_t), grid, comp, envelope,
+        w=weights, device=device, start_positions=start_positions, cell_wide=cell_wide,
+        dithers=[position_dither_of(pk) for pk in packs])
+    return ijk, pools, np.stack([counts, floors, errors], axis=-1)
+
+
+def store_voxel_rows(arrays, fidelity, grid, rows, *, cell_wide=False, **extra):
+    """Store one tensor of measured rows and its summary, with an optional cell-wide floor bound."""
+    ijk, pools, cert = rows
+    arrays["voxel_ijk"] = ijk.astype(np.int32)
+    arrays["voxel_certificate"] = cert.astype(np.float32)
+    summary = per_voxel_summary(grid.to_meta(), pools, cert, **extra)
+    if cell_wide:
+        bound_cell_floor(summary, fidelity["floor_max"])
+    fidelity["per_voxel"] = summary
+
+
+def bound_cell_floor(summary, pooled_floor):
+    """Keep the one-cell summary at least as conservative as the pack-wide floor.
+
+    Keep the largest measured pool floor separately when the pack-wide floor is higher or every pool is thin.
+    The tensor and its median continue to describe the actual pool measurements.
+    """
+    measured = summary.get("floor_max_measured", summary["floor_max"])
+    if measured is None or measured < pooled_floor:
+        summary.update(floor_max=pooled_floor, floor_max_measured=measured)
+    else:
+        summary["floor_max"] = measured
+        summary.pop("floor_max_measured", None)
+
+
+def recertify_voxel_windows(pack, previous_summary, *, device="auto"):
+    """Measure retained windows on the walk's original starting census and store their combined table.
+
+    Use the previous measured grid when available. With no per-walker labels or measured table, retain the
+    pack-wide pooled declaration. The pack's arrays and metadata are updated in place.
     """
     from dmipy_replay.phantom.grid import Grid
 
+    domain = pack.meta["substrate"]["domain"]
+    comp = _start_pool(pack.arrays, pack.meta)
+    if comp is None and previous_summary is None:
+        declare_whole_cell_fidelity(pack.meta)
+        return
+    cell_wide = previous_summary is None or is_cell_grid(previous_summary["grid"], domain)
+    grid = cell_grid(domain) if cell_wide else Grid.from_meta(previous_summary["grid"])
+    starts = _r_compression.position_starts(pack.arrays)
+    weights = np.asarray(pack.spin_weights, np.float64)
+    fidelity = pack.meta["fidelity"]
+    fids = fidelity.get("windows") or [fidelity]
+    views = [_window_view(pack, i, pack.n_windows) for i in range(pack.n_windows)]
+    envelope = stated_envelope(pack)
+    rows = []
+    for view, fid in zip(views, fids, strict=True):
+        settings = dict(envelope, **(fid.get("battery") or {}))
+        table = measure_voxel_rows([view], grid, comp, settings, weights=weights, device=device,
+                                   start_positions=starts, cell_wide=cell_wide)
+        rows.append(table)
+        store_voxel_rows({}, fid, grid, table, cell_wide=cell_wide)
+    store_voxel_rows(pack.arrays, fidelity, grid, _combine_window_certificates(rows), cell_wide=cell_wide,
+                     **({"windows_combined": "worst over windows"} if len(rows) > 1 else {}))
+
+
+def declare_whole_cell_fidelity(meta):
+    """State the pack-wide certificate when no comparable per-pool table is available.
+
+    In a ``scope="whole_cell"`` row, label 0 represents all pools pooled. The row carries the census,
+    floor and error of the pack or window, with no voxel-table tensors. A measured certificate takes precedence.
+    """
     if spatial_voxel_summary(meta) is not None:
         return
-    domain = meta["substrate"]["domain"]
-    lo = np.asarray(domain["box_min"], np.float64)
-    hi = np.asarray(domain["box_max"], np.float64)
-    grid = Grid(shape=(1, 1, 1), voxel_size_m=hi - lo, origin_m=(hi + lo) / 2, attach="substrate")
+    grid = cell_grid(meta["substrate"]["domain"])
     fidelity = meta["fidelity"]
     n = meta["walk_params"]["n_walkers"]
     for fid in (fidelity, *fidelity.get("windows", ())):
@@ -1600,7 +1681,9 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     declared unshuffled (the walkers are ordered by shard). Provenance lists the shards and the field read interval
     of each. The shards of a pool bundle read the field at the intervals of their own rounds, so the interval is not
     an identity key: the merged pack states the coarsest and the term charged at it (:func:`charge_field_read`).
-    Shards that carry no per-voxel certificate (a walker's shards) keep their walkers' ``voxel_ijk`` ``(n, 3)``, by
+    Domain-wide shards with matching starting pool sets are measured on one cell, including across windows.
+    Shards with differing cell-wide pool sets or with no comparable starting pool census declare only
+    the pooled ``scope="whole_cell"`` row. Shards that carry no per-voxel certificate (a walker's shards) keep their walkers' ``voxel_ijk`` ``(n, 3)``, by
     which a recertifying merge renormalises their weights to the union. ``packs`` are :class:`ReplayPack` objects
     or paths. The merged walk is never decoded whole: the floors are read a walker range at a time from the shards'
     own tensors. With ``out_path`` the merged tensors are streamed from the shards' to the file
@@ -1634,8 +1717,19 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         wp = same("walk_params", lambda pk: _walk_identity(pk.meta["walk_params"]))
         same("substrate", lambda pk: _spec_identity(pk.meta.get("substrate")))
         same("replay_envelope", lambda pk: _envelope_identity(pk.meta.get("replay_envelope")))
-        pv0 = same("per-voxel grid", lambda pk: (spatial_voxel_summary(pk.meta) or {}).get("grid"))
-        same("array names", lambda pk: sorted(pk.arrays))
+        domain = pks[0].meta["substrate"]["domain"]
+        summaries = [spatial_voxel_summary(pk.meta) for pk in pks]
+        cell_wide = all(pv is None or is_cell_grid(pv["grid"], domain) for pv in summaries)
+        pv0 = None if cell_wide else same("per-voxel grid", lambda pk: (spatial_voxel_summary(pk.meta) or {}).get("grid"))
+
+        def walker_keys(pk):
+            """Stored arrays other than the shared voxel rows and certificate table."""
+            keys = set(pk.arrays)
+            if "voxel_certificate" in keys or spatial_voxel_summary(pk.meta) is not None:
+                keys.difference_update(("voxel_ijk", "voxel_certificate"))
+            return sorted(keys)
+
+        names = same("array names", walker_keys)
         n = [int(pk.meta["walk_params"]["n_walkers"]) for pk in pks]
         reads = [field_read_record(pk.meta) for pk in pks]
         arrays = {}
@@ -1662,10 +1756,9 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             arrays["band_block"] = np.concatenate(blocks).astype(np.uint16 if off < 65536 else np.int32)
             for k in scale_keys:
                 arrays[k] = np.concatenate([table(pk, k) for pk in pks])
-        for k in pks[0].arrays:
-            if (k in ("voxel_certificate", "band_block") or (k == "voxel_ijk" and pv0 is not None)
-                    or k in scale_keys or is_weighted_tensor(k)):
-                continue                                                      # (without a certificate ``voxel_ijk`` is the walkers' own)
+        for k in names:
+            if k == "band_block" or k in scale_keys or is_weighted_tensor(k):
+                continue
             if k.startswith("susc_grid_"):                                    # the substrate's field grid: one table, every shard's
                 for pk in pks[1:]:
                     if not np.array_equal(np.asarray(pk.arrays[k]), np.asarray(pks[0].arrays[k])):
@@ -1741,6 +1834,12 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             arrays["voxel_ijk"] = ijk[rows].astype(np.int32); c = cert[rows]
             arrays["voxel_certificate"] = c.astype(np.float32)
             fid["per_voxel"] = per_voxel_summary(pv0, pools, c, shards=len(pks), recertified=bool(overlap == "recertify"))
+        elif overlap == "recertify" and "spin_weights" in arrays and any(pv is not None for pv in summaries):
+            comp_start = _merged_start_pool(pks)
+            keys = np.zeros(sum(n), np.int64)
+            pools_start = keys if comp_start is None else comp_start[:, 0]
+            arrays["spin_weights"] = union_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64),
+                                                   np.repeat(np.arange(len(pks)), n), keys, pools_start).astype(np.float32)
         elif overlap == "recertify" and "spin_weights" in arrays and "voxel_ijk" in arrays:
             # shards without a certificate (a writer that measures no floor) carry their walkers' own voxels: the union's
             # weights need no grid, a voxel is a row of ``voxel_ijk``
@@ -1755,12 +1854,29 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         env_ = stated_envelope(pks[0]) if envelope is None else envelope
         n_win = int(pks[0].meta["walk_params"]["windows"]["n"])          # every replay pack states its window table
         ids_ = [pk.meta.get("id") for pk in pks]
-        if n_win > 1:                                                       # a windowed walk: each window certifies itself, the whole is their bound
-            views = [[_window_view(pk, i, n_win) for pk in pks] for i in range(n_win)]
-            fid.update(_round_certificate(combine_window_fidelity([
-                _union_window_fidelity([(pk.meta["fidelity"])["windows"][i] for pk in pks], views[i], w_final, n, env_, device, ids=ids_, stated=envelope is not None) for i in range(n_win)])))
-        else:
-            fid.update({k: v for k, v in _union_window_fidelity(fids, pks, w_final, n, env_, device, ids=ids_, stated=envelope is not None).items() if k != "per_voxel"})   # (the merged pack's own, above)
+        views = [[_window_view(pk, i, n_win) for pk in pks] for i in range(n_win)] if n_win > 1 else [pks]
+        window_fids = [[pk.meta["fidelity"]["windows"][i] for pk in pks] for i in range(n_win)] if n_win > 1 else [fids]
+        unions = [_union_window_fidelity(f_i, v_i, w_final, n, env_, device, ids=ids_, stated=envelope is not None)
+                  for f_i, v_i in zip(window_fids, views)]
+        cell_rows = []
+        if cell_wide and "voxel_ijk" not in names:
+            labels = [_start_pool(pk.arrays, pk.meta) for pk in pks]
+            pool_sets = [tuple(np.unique(c)) if c is not None else (tuple(pv["pools"]) if pv is not None else None)
+                         for c, pv in zip(labels, summaries)]
+            if pool_sets[0] is not None and all(p == pool_sets[0] for p in pool_sets):
+                comp_start = None if all(c is None for c in labels) else np.concatenate(labels)
+                grid = cell_grid(domain)
+                for f_i, v_i, union in zip(window_fids, views, unions):
+                    settings = _floor_envelope(f_i, env_, ids_, stated=envelope is not None)
+                    rows = measure_voxel_rows(v_i, grid, comp_start, settings, weights=w_final, device=device, cell_wide=True)
+                    cell_rows.append(rows)
+                    store_voxel_rows({}, union, grid, rows, cell_wide=True, shards=len(pks), recertified=True)
+        fid.update(_round_certificate(combine_window_fidelity(unions)) if n_win > 1 else unions[0])
+        if cell_rows:
+            rows = _combine_window_certificates(cell_rows)
+            store_voxel_rows(arrays, fid, grid, rows, cell_wide=True, shards=len(pks), recertified=True)
+            for union in fid.get("windows", ()):
+                union["per_voxel"]["grid"] = grid.to_meta()
         if "planned_floor" in fid:
             fid["meets_planned_floor"] = bool(fid["floor_max"] <= float(fid["planned_floor"]))
             if "target_floor" in fid:
@@ -2232,6 +2348,19 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
     and the precision tiers read from it. The metadata is window 0's otherwise."""
     from .weighted_field import CHANNEL, check_identity, descriptor, descriptors, identity
     arrays = dict(packs[0].arrays)
+    voxel_keys = ("voxel_ijk", "voxel_certificate")
+    separate_tables = all("voxel_certificate" in pk.arrays for pk in packs)
+    if separate_tables:
+        from dmipy_replay.phantom.grid import Grid
+
+        summaries = [pk.meta["fidelity"]["per_voxel"] for pk in packs]
+        grid = Grid.from_meta(summaries[0]["grid"])
+        rows = _combine_window_certificates([
+            (pk.arrays["voxel_ijk"], pv["pools"], pk.arrays["voxel_certificate"])
+            for pk, pv in zip(packs, summaries)
+        ])
+        cell_wide = is_cell_grid(grid.to_meta(), packs[0].meta["substrate"]["domain"])
+        store_voxel_rows(arrays, fidelity, grid, rows, cell_wide=cell_wide, windows_combined="worst over windows")
     weighted = identity(packs[0].meta)
     for i, pk in enumerate(packs[1:], start=1):
         check_identity(weighted, identity(pk.meta), where=f"window {i}")
@@ -2239,6 +2368,8 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
         if weighted is not None and descriptor(pk.meta).get("ordinary_counter_runs") != descriptor(packs[0].meta).get("ordinary_counter_runs"):
             raise ValueError(f"window {i} disagrees with window 0 in weighted_field.ordinary_counter_runs")
         for k, v in pk.arrays.items():
+            if separate_tables and k in voxel_keys:
+                continue
             if _is_shared_key(k):
                 if not np.array_equal(np.asarray(v), np.asarray(arrays[k])):
                     raise ValueError(f"window {i} disagrees with window 0 in the shared tensor {k!r}")
@@ -2828,8 +2959,12 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     voxels and pools, and the pack stores ONE voxel table bounded over all the windows
     (:func:`_combine_window_certificates`): per (voxel, pool) the walkers of the one census, the largest floor over
     the windows and the summed error, with ``fidelity.per_voxel`` the summary of that stored table. If
-    ``voxel_grid`` is omitted, the header declares the pack-wide certificate on a single voxel spanning
-    the substrate's domain, with ``scope="whole_cell"``. Label 0 in that row represents all pools pooled.
+    ``voxel_grid`` is omitted, the same measurement uses one substrate-attached voxel spanning the domain.
+    It stores the real starting pool labels and a ``voxel_certificate`` tensor, without ``scope``. An occupied
+    row with fewer than two walkers is counted in ``thin_voxels`` and has no measured floor. The coded measurement
+    leaves the per-pool codec-error column unknown. The cell summary uses the pack-wide floor when it exceeds the measured maximum, which is then stated in
+    ``floor_max_measured``. The separate ``scope="whole_cell"`` declaration is for pack operations without a
+    comparable per-pool table. Its label 0 represents all pools pooled.
     ``codec`` is how the band ranges of the integer containers
     are stored: ``None`` (the default), the fixed-width container, or ``"bitshuffle-zlib"``, every range as zigzag integers
     bit-transposed in blocks and deflated per chunk of ``chunk_walkers`` walkers (a power of two, REQUIRED with a codec and
@@ -2885,6 +3020,13 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                          "walk it with _walk_geometry(raw_subset=n), or build with fidelity='derived'")
     if cw.spec is None:
         raise ValueError("a pack embeds the substrate spec its walk was driven by, and this walk carries none")
+    from dmipy_replay.phantom.grid import Grid
+
+    whole_grid = cell_grid(cw.spec.to_dict()["domain"])
+    voxel_grid = whole_grid if voxel_grid is None else voxel_grid
+    if not isinstance(voxel_grid, Grid) or voxel_grid.attach != "substrate":
+        raise TypeError("voxel_grid must be a dmipy_replay.phantom.Grid attached to the substrate")
+    cell_wide = voxel_grid == whole_grid
     T_win = float(cw.T_window)
     if window_T is not None and abs(T_win - float(window_T)) > 1e-9 * T_win and T_win > float(window_T):
         raise ValueError(f"this walk was accumulated in windows of {T_win * 1e3:.4g} ms and a pack stores windows of "
@@ -2915,7 +3057,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
         if n == 1:
             pack, _ = _build_coefficient_window(cw, id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
                                                blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
-                                               field_container=field_container, voxel_grid=voxel_grid, run=run,
+                                               field_container=field_container, voxel_grid=voxel_grid, cell_wide=cell_wide, run=run,
                                                misread_time_s=None if misread_times is None else misread_times[:, 0], **kw)
         else:
             packs = []
@@ -2925,15 +3067,14 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                 run.phase(f"window {i + 1} of {n}")
                 pk, rows = _build_coefficient_window(cw.window(i), id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
                                                     blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
-                                                    field_container=field_container, voxel_grid=voxel_grid,
+                                                    field_container=field_container, voxel_grid=voxel_grid, cell_wide=cell_wide,
                                                     voxel_reference=voxel_reference, run=run,
                                                     misread_time_s=None if misread_times is None else misread_times[:, i],
                                                     **kw)
-                if rows is not None:
-                    voxel_rows.append(rows)
+                voxel_rows.append(rows)
                 if i == 0:                                    # window 0's band, containers and channel bands are every window's
-                    if voxel_grid is not None:
-                        voxel_reference = (_r_compression.position_starts(pk.arrays), _start_pool(pk.arrays, pk.meta))
+                    starts = None if cell_wide else _r_compression.position_starts(pk.arrays)
+                    voxel_reference = starts, cw.compartment
                     cm0 = pk.meta["compression"]
                     K, temporal_bandwidth_hz = int(pk.K), None
                     if cm0.get("container"):
@@ -2948,23 +3089,25 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                         field_container = FieldCodec.of(ch0["susc_field_basis"])
                 packs.append(pk)
             fid = combine_window_fidelity([pk.meta["fidelity"] for pk in packs])
-            voxel_table = None
-            if voxel_rows:
-                voxel_table = _combine_window_certificates(voxel_rows)
-                pv = per_voxel_summary(voxel_grid.to_meta(), voxel_table[1], voxel_table[2],
-                                       windows_combined="worst over windows")
-                if all("meets_target" in (w.get("per_voxel") or {}) for w in fid["windows"]):
-                    pv["meets_target"] = all(w["per_voxel"]["meets_target"] for w in fid["windows"])
-                fid["per_voxel"] = pv                       # the summary of the ONE table the pack stores
+            voxel_table = _combine_window_certificates(voxel_rows)
+            pv = per_voxel_summary(voxel_grid.to_meta(), voxel_table[1], voxel_table[2],
+                                   windows_combined="worst over windows")
+            if cell_wide:
+                bound_cell_floor(pv, fid["floor_max"])
+            if all("meets_target" in w["per_voxel"] for w in fid["windows"]):
+                pv["meets_target"] = pv["floor_max"] <= float(planned_floor)
+            fid["per_voxel"] = pv                              # the summary of the one table the pack stores
             fid = _round_certificate(fid)
+            if cell_wide:
+                for record in (fid, *fid["windows"]):
+                    record["per_voxel"]["grid"] = voxel_grid.to_meta()
             if sigma_star is not None:
                 fid.update(_target_statements(fid, sigma_star, planned_floor))
             seed = seed_value(cw.seed)
             arrays, meta = join_windows(packs, fidelity=fid, walks=[dict(first=0, last=n - 1, seed=seed)],
                                         walkers_shuffled=True)
-            if voxel_table is not None:
-                arrays["voxel_ijk"] = np.asarray(voxel_table[0]).astype(np.int32)
-                arrays["voxel_certificate"] = np.asarray(voxel_table[2]).astype(np.float32)
+            arrays["voxel_ijk"] = voxel_table[0].astype(np.int32)
+            arrays["voxel_certificate"] = voxel_table[2].astype(np.float32)
             if link_field and cw.field_coeffs is not None:
                 pm = meta["compression"]["channels"]["susc_field_basis"]
                 checks = [pk.meta["compression"]["channels"]["susc_field_basis"]["linked_check"] for pk in packs]
@@ -2992,7 +3135,6 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
         dropped = (_work or {}).get("dropped_pool_change")
         if dropped is not None:                       # the walkers the walk excluded, stated in the certificate
             pack.meta["fidelity"]["dropped_pool_change"] = dropped
-        declare_whole_cell_fidelity(pack.meta)
         stored = {k: v for k, v in pack.arrays.items() if v is not None}
         stored_meta = pack.meta
         if codec is not None:
@@ -3021,7 +3163,7 @@ def _target_statements(fid, sigma_star, planned_floor):
 
 
 def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, battery, K, temporal_bandwidth_hz,
-                              sigma_star, planned_floor, provenance, blt_temporal_K, blt_dtype, susc_path_K, field_container, voxel_grid,
+                              sigma_star, planned_floor, provenance, blt_temporal_K, blt_dtype, susc_path_K, field_container, voxel_grid, cell_wide,
                               position_container, blt_container, diffusivity, substrate_frame, verbose, fidelity, device,
                               pack_license, pack_license_url, run, voxel_reference=None, host_dither=False, link_field=False,
                               misread_time_s=None):
@@ -3029,8 +3171,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
     the window's start on the walk's clock when it is a later window). With ``voxel_reference``, use its positions
     and pool labels at the walk's start for the window's summary and hand its certificate rows back for the joined
     pack's bounded table (:func:`_combine_window_certificates`) instead of storing them as this window's arrays.
-    Returns ``(pack, rows)`` with ``rows`` the window's ``(ijk, pools, cert)`` when built with ``voxel_grid=``, else
-    ``None``."""
+    Returns ``(pack, rows)`` with ``rows`` the window's ``(ijk, pools, cert)`` on ``voxel_grid``."""
     T, h = float(cw.T), float(cw.h)
     t0 = _window_t0(cw.block)
     n_t = int(cw.n_blocks) + 1                                 # the battery's grid: the window's block ends
@@ -3245,24 +3386,23 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                        surface_measured_on=int(_sf["n_walkers"]), surface_rho2_list=_sf["rho2_list"])
         fid["err_max"] = max(float(fid["err_max"]), float(_sf["err"])); fid["floor_max"] = max(float(fid["floor_max"]), float(_sf["floor"]))
         fid["within_2x_floor"] = bool(fid["err_max"] <= 2.0 * float(fid["floor_max"]))
-    voxel_rows = None
-    if voxel_grid is not None:
-        from dmipy_replay.phantom.grid import Grid
-        if not isinstance(voxel_grid, Grid) or voxel_grid.attach != "substrate":
-            raise TypeError("voxel_grid must be a dmipy_replay.phantom.Grid attached to the substrate")
-        _w = None if weights is None else np.asarray(weights, np.float64)
-        starts, pools_at_start = (None, comp) if voxel_reference is None else voxel_reference
-        ijk, pools, counts, floors, errors = voxel_floor_coded(pos_arrays, h, n_t, voxel_grid, pools_at_start, env,
-                                                             w=_w, device=device, start_positions=starts,
-                                                             dithers=None if pos_dither is None else [pos_dither])
-        cert = np.stack([counts, floors, errors], axis=-1)
-        if voxel_reference is None:
-            arrays["voxel_ijk"] = ijk.astype(np.int32)
-            arrays["voxel_certificate"] = cert.astype(np.float32)
-        fid = dict(fid, per_voxel=per_voxel_summary(voxel_grid.to_meta(), pools, cert))
-        if sigma_star is not None and np.isfinite(floors).any():
-            fid["per_voxel"]["meets_target"] = bool(np.nanmax(floors) <= float(planned_floor))
-        voxel_rows = (ijk, pools, cert)                 # handed to the joined pack, not stored as this window's arrays
+    _w = None if weights is None else np.asarray(weights, np.float64)
+    starts, pools_at_start = (None, comp) if voxel_reference is None else voxel_reference
+    ijk, pools, counts, floors, errors = voxel_floor_coded(pos_arrays, h, n_t, voxel_grid, pools_at_start, env,
+                                                         w=_w, device=device, start_positions=starts,
+                                                         dithers=None if pos_dither is None else [pos_dither],
+                                                         cell_wide=cell_wide)
+    cert = np.stack([counts, floors, errors], axis=-1)
+    if voxel_reference is None:
+        arrays["voxel_ijk"] = ijk.astype(np.int32)
+        arrays["voxel_certificate"] = cert.astype(np.float32)
+    fid = dict(fid, per_voxel=per_voxel_summary(voxel_grid.to_meta(), pools, cert))
+    pv = fid["per_voxel"]
+    if cell_wide:
+        bound_cell_floor(pv, fid["floor_max"])
+    if sigma_star is not None and pv["floor_max"] is not None:
+        pv["meets_target"] = pv["floor_max"] <= float(planned_floor)
+    voxel_rows = ijk, pools, cert
     if sigma_star is not None:
         fid.update(_target_statements(fid, sigma_star, planned_floor))
     comp_meta = dict(method=_r_compression.POSITION_METHOD, K=K, walker_preserving=True, container=pos_meta.get("container"),
@@ -3271,6 +3411,8 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         comp_meta["dither"] = pos_meta["dither"]
     fid["battery"] = {k: np.asarray(env[k]).tolist() for k in _cx.default_battery()}      # the battery the floor was read on
     fid = _round_certificate(fid)                                       # the tiers read the floor the pack states
+    if cell_wide:
+        fid["per_voxel"]["grid"] = voxel_grid.to_meta()
     comp_meta["precision_tiers"] = _precision_tiers(arrays, cw.n_walkers, fid.get("floor_max"), True)
     if chan_meta:
         comp_meta["channels"] = chan_meta
@@ -3436,7 +3578,8 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     ``t0``) against the child's, per channel -- recorded as ``err_reprojection`` and in ``err_max``. ``envelope`` is
     what it is certified under, the parent's (:meth:`~dmipy_replay.replay.replay.ReplayPack.stated_envelope`) by
     default. The child declares stored contact separately and serves surface relaxivity exactly when its
-    ``rho2_over_D_max`` is positive."""
+    ``rho2_over_D_max`` is positive. Its voxel floors are measured on the parent's starting census if available.
+    Without that census or a measured table it declares the pooled ``scope="whole_cell"`` row."""
     from .host_dither import refuse_host_coding
     refuse_host_coding(pack.meta, "window_of_pack (a prefix or a re-windowing)")
     from dmipy_analytic.constants import GAMMA
@@ -3641,8 +3784,22 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     for key in ("pack_license", "pack_license_url"):
         if pack.meta.get(key):
             meta[key] = pack.meta[key]
+    meta["fidelity"]["battery"] = {k: np.asarray(env[k]).tolist() for k in _cx.default_battery()}
     _cx.restate_one_maximum(meta)
-    declare_whole_cell_fidelity(meta)
+    comp_start = _start_pool(pack.arrays, pack.meta)
+    parent_summary = spatial_voxel_summary(pack.meta)
+    if comp_start is not None or parent_summary is not None:
+        from dmipy_replay.phantom.grid import Grid
+
+        domain = meta["substrate"]["domain"]
+        cell_wide = parent_summary is None or is_cell_grid(parent_summary["grid"], domain)
+        grid = cell_grid(domain) if cell_wide else Grid.from_meta(parent_summary["grid"])
+        view = ReplayPack(arrays, meta, source=None)
+        rows = measure_voxel_rows([view], grid, comp_start, env, weights=w, device=device,
+                                  start_positions=C[:, 0, :], cell_wide=cell_wide)
+        store_voxel_rows(arrays, meta["fidelity"], grid, rows, cell_wide=cell_wide, shards=1, recertified=True)
+    else:
+        declare_whole_cell_fidelity(meta)
     return ReplayPack(arrays, meta, source=None)
 
 

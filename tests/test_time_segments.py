@@ -7,6 +7,8 @@ from __future__ import annotations
 from tests._envelope import shard_containers, stated, walk_envelope
 import json
 import os
+from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -110,10 +112,13 @@ def _term(sigma2, floor):
 
 
 def test_whole_cell_fidelity_cannot_choose_a_segment_layout_grid_or_floor(tmp_path):
+    from dmipy_replay import read_rpk
     from dmipy_replay.phantom import Grid
-    from tests.data.replay_fidelity.make_fixture import build_pack, load_walk
 
-    pack = build_pack(load_walk())
+    path = Path(__file__).parent / "data" / "cylinder_k12.rpk"
+    assert sha256(path.read_bytes()).hexdigest() == "00c111d156f8dcd85ed21dc0037f77d50295b269ce5ac9e8e3b7273afaf2d227"
+    pack = read_rpk(path)
+    assert pack.fidelity["per_voxel"]["scope"] == "whole_cell"
     parts = _partitions()
     with pytest.raises(ValueError, match="no per-voxel grid: give grid="):
         segment_rows(pack, parts, tmp_path)

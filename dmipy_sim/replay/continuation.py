@@ -132,10 +132,11 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     """``pack`` with ``walk`` appended as its next windows: the walk (a continuation in the pack's walker order,
     :func:`continue_walk`) built as a pack with the pack's own codec, band, containers and window length, its
     windows stored under the next ``s{i}/`` keys, the table's ``walks`` gaining the continuation with its ``seed``,
-    and the whole's certificate the bound over every window (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
+    and the whole's certificate the bound over every window on the original starting census
+    (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
     from .host_dither import refuse_host_coding
     refuse_host_coding(pack.meta, "append_windows (a continuation)")
-    from .bank import (FieldCodec, build_replay_pack, combine_window_fidelity, declare_whole_cell_fidelity,
+    from .bank import (FieldCodec, build_replay_pack, combine_window_fidelity, recertify_voxel_windows, spatial_voxel_summary,
                        _is_shared_key, _precision_tiers, _MEASURED_CHANNEL_KEYS)
     from ..coefficient_walk import CoefficientWalk
     if not isinstance(walk, CoefficientWalk):
@@ -162,13 +163,16 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     S0 = int(seg["n"])
     walk = walk.shift_time(S0 * float(seg["T"]))                      # its events on the pack's clock (RPK.md 9.5.7)
     new = build_replay_pack(walk, id=f"{pack.id}", **kw)
-    if sorted(k for k in new.window(0).arrays) != sorted(k for k in pack.window(0).arrays):
+    voxel_keys = {"voxel_ijk", "voxel_certificate"}
+    if set(new.window(0).arrays) - voxel_keys != set(pack.window(0).arrays) - voxel_keys:
         raise ValueError(f"the continuation stores {sorted(new.window(0).arrays)} where the pack stores {sorted(pack.window(0).arrays)}; "
                          "a continuation carries the channels of the pack and no others")
     S1 = int(new.n_windows)
     arrays = dict(pack.arrays)
     for i in range(S1):
         for k, v in new.window(i).arrays.items():
+            if k in voxel_keys:
+                continue
             if _is_shared_key(k):
                 if not np.array_equal(np.asarray(v), np.asarray(arrays[k])):
                     raise ValueError(f"the continuation disagrees with the pack in the shared tensor {k!r}")
@@ -178,7 +182,9 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     fid_old = pack.meta.get("fidelity") or {}
     per = list(fid_old.get("windows") or [dict((k, v) for k, v in fid_old.items() if k != "windows")])
     per_new = list((new.meta.get("fidelity") or {}).get("windows") or [dict((k, v) for k, v in new.meta["fidelity"].items() if k != "windows")])
-    meta["fidelity"] = combine_window_fidelity(per + per_new)
+    # The continuation's standalone certificate uses its own start. The combined walk uses the parent's.
+    meta["fidelity"] = combine_window_fidelity([{k: v for k, v in f.items() if k != "per_voxel"}
+                                                for f in per + per_new])
     meta["walk_params"]["block"]["n_blocks"] = int(pack.block["n_blocks"]) + int(new.block["n_blocks"])
     meta["walk_params"].update(T_max=(S0 + S1) * float(seg["T"]),
                                windows=dict(seg, n=S0 + S1, walks=list(seg.get("walks") or []) + [dict(first=S0, last=S0 + S1 - 1, seed=int(seed))]))
@@ -195,8 +201,8 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     prov = meta.setdefault("provenance", {})
     prov["continuations"] = list(prov.get("continuations") or []) + [dict(first=S0, last=S0 + S1 - 1, seed=int(seed))]
     restate_one_maximum(meta)
-    declare_whole_cell_fidelity(meta)
     out = ReplayPack(arrays, meta, source=out_path)
+    recertify_voxel_windows(out, spatial_voxel_summary(pack.meta), device=device)
     if out_path is not None:
         write_rpk(out_path, {k: v for k, v in arrays.items() if v is not None}, meta)
     return out

@@ -291,21 +291,23 @@ def _no_grid(name):
 
 
 def certify_voxels(name, pk, grid):
-    """``pk.meta`` of a shard on the recipe's ``grid``. An existing spatial certificate must use that grid.
+    """``pk.meta`` of a shard on the recipe's ``grid``. A measured partition must agree with the recipe.
 
-    A shard with only a whole-cell declaration is certified on the recipe's grid. The walker-leading
+    A shard with a cell-wide certificate is measured on the recipe's partition when it supplies one.
+    A shard with only a pooled declaration needs the recipe's grid. The walker-leading
     ``voxel_ijk``, when present, is checked against the binning of its starts.
     """
-    from .bank import _agree, spatial_voxel_summary, voxel_certificate
+    from .bank import _agree, is_cell_grid, spatial_voxel_summary, voxel_certificate
     from dmipy_replay.phantom.grid import Grid
     meta = pk.meta; pv = spatial_voxel_summary(meta)
     if pv is not None:
-        if grid is not None and not _agree(Grid.from_meta(pv["grid"]).to_meta(), grid.to_meta()):
+        if grid is None or _agree(Grid.from_meta(pv["grid"]).to_meta(), grid.to_meta()):
+            return meta
+        if not is_cell_grid(pv["grid"], meta["substrate"]["domain"]):
             raise ValueError(f"shard {name}: its per-voxel grid {pv['grid']!r} is not the recipe's {grid.to_meta()!r}")
-        return meta
     if grid is None:
         raise _no_grid(name)
-    stated = pk.arrays.get("voxel_ijk")
+    stated = pk.arrays.get("voxel_ijk") if pv is None else None
     arrays, pv = voxel_certificate(pk, grid)
     if stated is not None and np.asarray(stated).shape == (int(meta["walk_params"]["n_walkers"]), 3):
         ijk, _ = grid.bin(pk.r0)
@@ -441,10 +443,8 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     from dmipy_replay.replay.compression import read_position_coeffs, walker_rows
     from dmipy_replay.phantom.grid import Grid
     meta = pk.meta; n = int(meta["walk_params"]["n_walkers"])
-    ident = shard_identity(pk, grid)
-    if ident["grid"] is None:
-        raise _no_grid(name)
     meta = certify_voxels(name, pk, grid)
+    ident = shard_identity(pk, grid)
     layout_grid = ident["grid"] if layout_grid is None else layout_grid
     band_groups = band_groups_of(int(meta["compression"]["K"]), meta["compression"].get("container") or [])
     pm = (meta["compression"].get("channels") or {}).get("susc_field_basis")
@@ -675,7 +675,7 @@ class Consolidator:
     # ---- the end
     def finish(self, id):
         from safetensors.numpy import save_file
-        from .bank import charge_field_read, per_voxel_summary
+        from .bank import bound_cell_floor, charge_field_read, is_cell_grid, per_voxel_summary
         for c in self.columns.values():
             c.close_part()
         tables = {k: np.concatenate(v) for k, v in self.scales.items()}
@@ -728,6 +728,8 @@ class Consolidator:
             fid["within_2x_floor"] = bool(all(f["within_2x_floor"] for f in self.fid))
         fid.pop("per_family", None)
         fid["per_voxel"] = per_voxel_summary(self.ident0["grid"], pools, c, shards=len(self.done), recertified=bool(rep))
+        if is_cell_grid(self.ident0["grid"], self.meta0["substrate"]["domain"]):
+            bound_cell_floor(fid["per_voxel"], fid["floor_max"])
         comp_meta = json.loads(json.dumps(self.meta0["compression"]))
         for c_, m in (comp_meta.get("channels") or {}).items():
             if isinstance(m, dict):
