@@ -656,25 +656,42 @@ def voxel_floor(pack, grid, waveform, *, shells=None, **replay_knobs):
     return floors, counts
 
 
-def voxel_fidelity_volumes(pack):
-    """The per-voxel certificate of a pack built with ``voxel_grid=`` as dense volumes on that grid:
-    ``(grid, {pool name: floor volume}, {pool name: walker-count volume})``, the pools named by the pack's
-    embedded spec -- the input of :func:`dmipy_sim.spec.seeding.plan_seeding`."""
+def voxel_fidelity_volumes(pack, *, grid=None):
+    """Return the measured per-pool certificate as ``(grid, floors, counts)`` of dense volumes.
+
+    With ``grid``, require a certificate on that seeding grid for :func:`dmipy_sim.spec.seeding.plan_seeding`.
+    When omitted, return volumes on the certified grid. Floor and walker-count volumes are keyed by pool
+    name from the embedded spec. A pooled whole-cell declaration has no per-pool volumes.
+    """
     from dmipy_replay.phantom.grid import Grid
     pv = (pack.meta.get("fidelity") or {}).get("per_voxel")
+    if pv is not None and pv.get("scope") == "whole_cell":
+        raise ValueError("whole_cell: the pooled certificate cannot supply per-pool seeding volumes; build with voxel_grid=")
     if pv is None or "voxel_certificate" not in pack.arrays:
         raise ValueError("this pack carries no per-voxel certificate; build it with voxel_grid=")
+    certified = Grid.from_meta(pv["grid"])
+    if grid is not None:
+        requested = grid.to_meta()
+        stored = certified.to_meta()
+        if not (_agree(stored, requested) or _agree(stored, _round_certificate(requested))):
+            finer = grid.n_voxels > certified.n_voxels or any(
+                want < have and not _agree(want, have)
+                for want, have in zip(grid.voxel_size_m, certified.voxel_size_m, strict=True)
+            )
+            reason = "voxel_finer_than_certified" if finer else "voxel_grid_mismatch"
+            raise ValueError(f"{reason}: seeding grid {requested!r} differs from certified grid {stored!r}; "
+                             "build with voxel_grid= on the seeding grid")
     if pack.substrate is None:
         raise ValueError("this pack embeds no spec, so its pools have no names")
     names = {p.id: p.name for p in pack.substrate.pools}
-    grid = Grid.from_meta(pv["grid"]); ijk = np.asarray(pack.arrays["voxel_ijk"], np.int64)
+    ijk = np.asarray(pack.arrays["voxel_ijk"], np.int64)
     cert = np.asarray(pack.arrays["voxel_certificate"], np.float64)              # (n_v, n_pools, 3): n, floor, err
     floors, counts = {}, {}
     for j, pid in enumerate(pv["pools"]):
-        fl = np.zeros(grid.shape); n = np.zeros(grid.shape)
+        fl = np.zeros(certified.shape); n = np.zeros(certified.shape)
         fl[tuple(ijk.T)] = np.nan_to_num(cert[:, j, 1], nan=0.0); n[tuple(ijk.T)] = cert[:, j, 0]
         floors[names[int(pid)]] = fl; counts[names[int(pid)]] = n
-    return grid, floors, counts
+    return certified, floors, counts
 
 
 _ISO_P_NAMES = ("xx", "yy", "zz", "xy", "xz", "yz")

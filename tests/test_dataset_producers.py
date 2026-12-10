@@ -3,8 +3,10 @@ strand lists (CACTUS / DiSCo, sphere-swept polylines). The specs validate, round
 pool through `walk` and are embedded in the pack."""
 from tests._envelope import stated, walk_envelope
 import dataclasses
+from hashlib import sha256
 import json
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -355,18 +357,30 @@ def test_the_curved_tubes_record_surface_time_and_the_straight_limit_is_the_cyli
     assert pk.replay(wf, tissue=Tissue(rho2=rho2, D=D))[0] < 0.99 * pk.replay(wf)[0]
 
 
-def test_stratified_seeding_fills_every_occupied_voxel_and_keeps_the_volumes(disco_files):
-    """Seeded per voxel: every voxel a pool occupies holds the asked count (or all a sliver allows), the weights
-    make the per-voxel pool volumes right (against a rejection census), and the pack's per-voxel certificate
-    reads back on the grid."""
-    from dmipy_sim.spec import StratifiedByVoxel, plan_seeding
+@pytest.fixture(scope="module")
+def stratified_walk(disco_files):
+    from dmipy_sim.spec import StratifiedByVoxel
     from dmipy_replay.phantom import Grid
-    from dmipy_sim.replay.bank import build_replay_pack, voxel_fidelity_volumes
+
     spec = disco_spec(*disco_files, side_m=20e-6)
     spec_nf = spec_without_source(spec)      # seeding mechanics, not the field tier
     grid = Grid(shape=(4, 4, 4), voxel_size_m=(5e-6,) * 3, origin_m=(2.5e-6,) * 3)
     w = walk(spec_nf, T_max=8e-4, block_h=2e-4, seed=0, require_gpu=False, K=4,
                   seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": 12, "intra": 8}, census_draws=5000), envelope=walk_envelope(of=spec_nf))
+    return spec, grid, w
+
+
+def test_stratified_seeding_fills_every_occupied_voxel_and_keeps_the_volumes(stratified_walk):
+    """Each occupied voxel holds the requested count or all a sliver allows, with the right pool volumes.
+
+    A measured cell-wide certificate cannot supply the finer grid's seeding volumes.
+    """
+    from dmipy_replay.phantom import Grid
+    from dmipy_sim.replay.bank import voxel_fidelity_volumes
+    from dmipy_sim.spec import StratifiedByVoxel
+
+    spec, grid, w = stratified_walk
+    spec_nf = w.spec
     with pytest.raises(TypeError, match="not both"):
         walk(spec_nf, 50, 8e-4, 2e-4, seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel=4), envelope=walk_envelope(of=spec_nf))
     # the field sampled by the walk: every walker has a series, the pack encodes it and replays the field
@@ -401,20 +415,53 @@ def test_stratified_seeding_fills_every_occupied_voxel_and_keeps_the_volumes(dis
     wsum_in = np.bincount(flat[ids == 1], weights=wt[ids == 1], minlength=64)
     wf_in = spec.pool("intra").water_fraction
     assert np.abs(wsum_in - f_in * wf_in).max() < 0.03 * wf_in, (wsum_in, f_in * wf_in)
+    plain = build_replay_pack(w, id="t/plain", license="x", citation="x", K=4, **stated(of=w))
+    pv = plain.meta["fidelity"]["per_voxel"]
+    assert pv["grid"]["shape"] == [1, 1, 1] and "scope" not in pv and pv["pools"] == [0, 1]
+    with pytest.raises(ValueError, match="voxel_finer_than_certified"):
+        voxel_fidelity_volumes(plain, grid=grid)
+    cell = Grid.from_meta(pv["grid"])
+    _, _, cell_counts = voxel_fidelity_volumes(plain, grid=cell)
+    assert cell_counts["extra"].item() == (ids == 0).sum()
+
+
+def test_matching_voxel_certificate_plans_stratified_seeding(stratified_walk):
+    from dmipy_sim.replay.bank import voxel_fidelity_volumes, voxel_floor
+    from dmipy_sim.spec import plan_seeding
+
+    _, grid, w = stratified_walk
+    ids = np.asarray(w.compartment)
     # a K = 4 pack over 0.8 ms is lean by design: it states the budget its band is held to (the band gate reads it)
     pk = build_replay_pack(w, id="t/strat", license="x", citation="x", K=4, voxel_grid=grid, sigma_star=0.1, planned_floor=0.1, **stated(of=w))
     pv = pk.meta["fidelity"]["per_voxel"]
     assert pv["n_voxels"] == 64 and pv["pools"] == [0, 1] and pv["floor_max"] > 0 and pk.arrays["voxel_certificate"].shape == (64, 2, 3)
-    g2, floors, counts = voxel_fidelity_volumes(pk)
-    assert g2.shape == grid.shape and counts["extra"].sum() == (ids == 0).sum() and (floors["extra"][counts["extra"] > 1] > 0).all()
+    g2, floors, counts = voxel_fidelity_volumes(pk, grid=grid)
+    assert g2 == grid and counts["extra"].sum() == (ids == 0).sum() and (floors["extra"][counts["extra"] > 1] > 0).all()
     plan = plan_seeding({"extra": floors["extra"]}, {"extra": counts["extra"]}, target_floor=floors["extra"].max() / 2, grid=grid)
+    assert plan.grid == grid
     want = plan.count_for("extra")
     assert want.max() == 4 * 12 and want.min() >= 2                     # halving the floor quadruples the count
-    with pytest.raises(ValueError, match="no per-voxel certificate"):
-        voxel_fidelity_volumes(build_replay_pack(w, id="t/plain", license="x", citation="x", K=4, **stated(of=w)))
+    narrower = dataclasses.replace(grid, voxel_size_m=(2.5e-6, *grid.voxel_size_m[1:]))
+    with pytest.raises(ValueError, match="voxel_finer_than_certified"):
+        voxel_fidelity_volumes(pk, grid=narrower)
+    shifted = dataclasses.replace(grid, origin_m=(3e-6, *grid.origin_m[1:]))
+    with pytest.raises(ValueError, match="voxel_grid_mismatch"):
+        voxel_fidelity_volumes(pk, grid=shifted)
     # the floor on the acquisition the pack is meant for (per shell), from the pack alone
-    from dmipy_sim.replay.bank import voxel_floor
     seq = dr.set_b(dr.pgse(np.eye(3), 0.1e-3, 0.4e-3, gradient_strengths=[0.1] * 3, n_t=100, slew_rate=np.inf), [1e9, 1e9, 2e9])
     fl, cnt = voxel_floor(pk, grid, seq, shells={"b1": [0, 1], "b2": [2]})
     assert set(fl) == {"extra", "intra", "myelin"} and cnt["extra"].sum() == (ids == 0).sum()
     assert fl["extra"]["b1"].shape == grid.shape and (fl["extra"]["b1"][cnt["extra"] > 1] > 0).all() and (fl["myelin"]["b2"] < 1e-6).all()
+
+
+def test_pooled_whole_cell_certificate_cannot_plan_stratified_seeding():
+    from dmipy_replay.phantom import Grid
+    from dmipy_sim.replay.bank import voxel_fidelity_volumes
+
+    path = Path(__file__).parent / "data" / "cylinder_k12.rpk"
+    assert sha256(path.read_bytes()).hexdigest() == "00c111d156f8dcd85ed21dc0037f77d50295b269ce5ac9e8e3b7273afaf2d227"
+    pack = dr.read_rpk(path)
+    pv = pack.fidelity["per_voxel"]
+    assert pv["scope"] == "whole_cell"
+    with pytest.raises(ValueError, match="whole_cell"):
+        voxel_fidelity_volumes(pack, grid=Grid.from_meta(pv["grid"]))
