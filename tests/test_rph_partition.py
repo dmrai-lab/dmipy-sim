@@ -26,15 +26,16 @@ def walk():
 def pack_paths(walk, tmp_path_factory):
     """The same walk at two K, plus the same walk split into its two pools by weight."""
     root = tmp_path_factory.mktemp("pk")
+    grid = Grid(shape=(2, 2, 2), voxel_size_m=(5e-6,) * 3, origin_m=(-5e-6,) * 3)
     out = {}
     for K in (2, 8):
         p = root / f"k{K}.rpk"
-        build_replay_pack(walk, id=f"test/k{K}", license="x", citation="x", K=K, sigma_star=5e-2, planned_floor=5e-2, out_path=str(p), **stated(of=walk, G_max=8.0))
+        build_replay_pack(walk, id=f"test/k{K}", license="x", citation="x", K=K, sigma_star=5e-2, planned_floor=5e-2, out_path=str(p), voxel_grid=grid, **stated(of=walk, G_max=8.0))
         out[K] = str(p)
     comp = np.asarray(walk.compartment)                                     # one label per walker
     for name, sel in (("intra", comp == 0), ("extra", comp != 0)):
         p = root / f"{name}.rpk"
-        build_replay_pack(walk, id=f"test/{name}", license="x", citation="x", K=4, weights=sel.astype(float), out_path=str(p), **stated(of=walk, G_max=8.0))
+        build_replay_pack(walk, id=f"test/{name}", license="x", citation="x", K=4, weights=sel.astype(float), out_path=str(p), voxel_grid=grid, **stated(of=walk, G_max=8.0))
         out[name] = str(p)
     out["comp"] = comp
     return out

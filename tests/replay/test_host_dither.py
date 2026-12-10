@@ -400,7 +400,8 @@ def test_t5d_link_check_uses_each_windows_misread_times():
     assert second["misread_time_s"] == 0.0
 
 
-def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge():
+def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge(tmp_path):
+    from dmipy_replay import read_rpk
     from dmipy_sim.replay import host_dither as hd
     from dmipy_sim.replay.bank import merge_packs
 
@@ -410,11 +411,14 @@ def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge():
     with pytest.raises(ValueError, match="host coding.*linked"):
         merge_packs([a, mixed], id="mixed")
     b = build(dataclasses.replace(walk, seed=4), "native8", host_dither=True, link_field=True)
-    m = merge_packs([a, b], id="merged")
+    path = tmp_path / "merged.rpk"
+    m = merge_packs([a, b], id="merged", out_path=str(path))
     pm = field_pm(m)
     assert pm["dither"]["runs"] == field_pm(a)["dither"]["runs"] + field_pm(b)["dither"]["runs"]
     assert m.meta["compression"]["dither"]["runs"] == a.meta["compression"]["dither"]["runs"] + b.meta["compression"]["dither"]["runs"]
     assert m.meta["requires"] == ["host_dither/1", "linked_channels/1"]
+    with pytest.raises(ValueError, match="feature_not_supported.*host_dither/1.*linked_channels/1"):
+        read_rpk(path)
     C = hd.decode_field(m.arrays, pm)[0]
     assert np.allclose(C, np.concatenate([hd.decode_field(p.arrays, field_pm(p))[0] for p in (a, b)]), rtol=0, atol=1e-12)
     P = hd.read_positions(m.arrays, m.meta)
@@ -635,5 +639,5 @@ def test_consolidate_shard_set_refuses_a_dithered_shard(tmp_path):
     path = tmp_path / "shard.rpk"
     write_rpk(str(path), {k: v for k, v in pack.arrays.items() if v is not None}, pack.meta)
     grid = Grid(shape=(1, 1, 1), voxel_size_m=(1.0, 1.0, 1.0), origin_m=(-0.5, -0.5, -0.5))
-    with pytest.raises(ValueError, match="consolidate_shard_set.*subtractive dither"):
+    with pytest.raises(ValueError, match="feature_not_supported.*host_dither/1"):
         consolidate_shard_set([path], tmp_path / "out", grid=grid, id="c")

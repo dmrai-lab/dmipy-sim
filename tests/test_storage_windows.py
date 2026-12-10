@@ -91,7 +91,10 @@ def test_the_layout_and_the_table(packs):
     assert {"pos_x", "pos_y", "pos_z", "blt_bridge_dst", "blt_start", "blt_endpoint", "comp_events_offsets", "comp_events_t",
             "comp_events_label", "susc_path_dct", "susc_path_scale"} <= per_window
     shared = {k for k in two.arrays if "/" not in k and k not in per_window}
-    assert shared == set()                                                  # the field is the path channel's: no grid; both pools weigh 1
+    assert shared == {"voxel_ijk", "voxel_certificate"}
+    assert "scope" not in two.fidelity["per_voxel"]
+    np.testing.assert_array_equal(two.arrays["voxel_certificate"][0, :, 0],
+                                  np.unique(w2.compartment, return_counts=True)[1])
     assert "comp_static" not in two.arrays                                  # a walk that crosses stores events
     assert two.meta["compression"]["channels"]["compartment"]["columns"][0]["kind"] == "events"
     f = two.fidelity
@@ -107,8 +110,14 @@ def test_a_window_is_the_pack_a_fresh_walk_of_it_would_be(packs):
     npt.assert_array_equal(two.window(0).r0, np.asarray(w2.raw_positions)[:, 0])
     # the window's own walk object packs to the same tensors
     p1 = _float_pack(w2.window(1), id="t/two", K=19, blt_temporal_K=19, susc_path_K=16, window_T=0.01, **_kw())
-    for k in p1.arrays:
+    voxel_tables = {"voxel_ijk", "voxel_certificate"}
+    for k in p1.arrays.keys() - voxel_tables:
         npt.assert_array_equal(s1.arrays[k], p1.arrays[k], err_msg=k)
+    # A window view shares the parent's table. A standalone walk starts a new census.
+    for k in voxel_tables:
+        npt.assert_array_equal(s1.arrays[k], two.arrays[k], err_msg=k)
+    npt.assert_array_equal(p1.arrays["voxel_certificate"][0, :, 0],
+                           np.unique(w2.window(1).compartment, return_counts=True)[1])
     # the events of window 1 are the walk's within it, timed on the walk's clock, opened by the label at its start
     from dmipy_replay.replay.events import events_within
     ev, lab0 = events_within(w2.comp_events, w2.compartment, 0.01, 0.02)

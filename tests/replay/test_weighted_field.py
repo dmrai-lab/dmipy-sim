@@ -528,7 +528,12 @@ def test_no_weights_matches_main_bits(weighted_field_baseline):
     if [jax.__version__, jaxlib.__version__] != baseline["jax"] or canary() != baseline["canary"]:
         pytest.skip("weighted field baseline is recorded for one JAX build and CPU arithmetic family")
     walk, env = ordinary()
-    assert array_digests(walk, make_pack(walk, env)) == baseline["digests"]
+    pack = make_pack(walk, env)
+    actual = array_digests(walk, pack)
+    certificate_keys = {"pack.voxel_certificate", "pack.voxel_ijk"}
+    assert actual.keys() - baseline["digests"].keys() == certificate_keys
+    assert {k: v for k, v in actual.items() if k not in certificate_keys} == baseline["digests"]
+    assert pack.arrays["voxel_certificate"][..., 0].sum() == walk.n_walkers
 
 
 def test_public_walk_uses_stratified_start_labels():

@@ -1,4 +1,4 @@
-"""Shards a walker wrote (dmipy-sim#756): packs with no per-voxel certificate and their walkers' own ``voxel_ijk``
+"""Shards a walker wrote (dmipy-sim#756): packs with whole-cell fidelity and their walkers' own ``voxel_ijk``
 (n, 3), from several rounds that read the field at their own intervals. The grid is the recipe's: the consolidator
 certifies them on it, and the layout it writes is the layout of shards packed with ``voxel_grid=``."""
 from __future__ import annotations
@@ -13,7 +13,8 @@ from dmipy_sim.replay.consolidate import consolidate
 from dmipy_sim.replay.consolidate import manifest_grid
 from dmipy_replay.phantom import Grid
 from dmipy_sim.replay import bank
-from dmipy_sim.replay.bank import build_replay_pack, combine_window_fidelity, merge_packs, voxel_certificate
+from dmipy_sim.replay.bank import (build_replay_pack, combine_window_fidelity, declare_whole_cell_fidelity, merge_packs,
+                                   voxel_certificate)
 from dmipy_replay import ReplayPack, read_rpk
 from dmipy_sim.replay.container import write_rpk
 from dmipy_sim.spec import StratifiedByVoxel
@@ -24,11 +25,12 @@ from tests._envelope import walk_envelope
 
 
 def as_written_by_a_walker(pack, path):
-    """``pack`` as a walker writes a shard: no per-voxel certificate, each walker's own voxel."""
+    """``pack`` as a walker writes a shard: whole-cell fidelity and each walker's own voxel."""
     ijk, _ = Grid.from_meta(pack.meta["fidelity"]["per_voxel"]["grid"]).bin(pack.r0)
     arrays = {k: v for k, v in pack.arrays.items() if k != "voxel_certificate"}
     arrays["voxel_ijk"] = ijk.astype(np.int32)
     meta = json.loads(json.dumps(pack.meta)); del meta["fidelity"]["per_voxel"]
+    declare_whole_cell_fidelity(meta)
     write_rpk(path, arrays, meta)
     return read_rpk(path)
 
@@ -65,7 +67,8 @@ def test_a_walkers_shards_merge_with_the_union_weights_of_their_voxels(rounds):
     b = merge_packs(written[:2], id="t/b", overlap="recertify")
     np.testing.assert_allclose(np.asarray(b.spin_weights), np.asarray(a.spin_weights), rtol=1e-6)
     assert not np.allclose(np.asarray(b.spin_weights), np.concatenate([np.asarray(p.spin_weights) for p in written[:2]]))
-    assert np.asarray(b.arrays["voxel_ijk"]).shape == (b.n_walkers, 3) and "per_voxel" not in b.meta["fidelity"]
+    assert np.asarray(b.arrays["voxel_ijk"]).shape == (b.n_walkers, 3)
+    assert b.meta["fidelity"]["per_voxel"]["scope"] == "whole_cell"
     np.testing.assert_array_equal(np.asarray(b.arrays["voxel_ijk"]), np.concatenate([np.asarray(p.arrays["voxel_ijk"]) for p in written[:2]]))
 
 
