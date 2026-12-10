@@ -1297,6 +1297,8 @@ def _pass1(state, place, path, grid, sub, moved):
     from dmipy_replay import read_rpk
     sha = _file_sha(path)
     pk = read_rpk(path)
+    from .host_dither import refuse_host_coding
+    refuse_host_coding(pk.meta, "consolidate_shard_set (rows reordered by voxel, the dither's runs by walker)")
     n = int(pk.meta["walk_params"]["n_walkers"])
     tensors = {k: (str(np.asarray(v).dtype), list(np.shape(v))) for k, v in pk.arrays.items()}
     kinds, streams = _channel_kinds(os.path.basename(path), tensors, n, moved)

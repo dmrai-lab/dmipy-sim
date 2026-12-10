@@ -1757,6 +1757,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                         dict(id=pk.meta.get("id"), n_walkers=int(m), **({} if r is None else dict(field_read_interval=r["interval"])))
                         for pk, m, r in zip(pks, n, reads)]))
         _cx.restate_one_maximum(meta)
+        from .host_dither import state_requires
+        state_requires(meta, [pk.meta.get("requires") for pk in pks[1:]])  # every shard's features, shard 0's first
         charge_field_read(meta, reads)                                   # each shard read the field at its own interval; the pack states the coarsest
         ReplayPack(arrays, meta).susceptibility_field                    # the merged pack holds the equivalence
         if out_path is None:
@@ -2201,6 +2203,8 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
         meta["walk_params"]["qv"] = {k: (float(sum(q[k] for q in qvs)) if not isinstance(qvs[0][k], list)
                                          else [float(sum(x)) for x in zip(*[q[k] for q in qvs])]) for k in qvs[0]}
     meta["fidelity"] = fidelity
+    from .host_dither import state_requires
+    state_requires(meta, [pk.meta.get("requires") for pk in packs[1:]])     # every window's features, window 0's first
     return arrays, meta
 
 
@@ -3201,6 +3205,8 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         if pack_license_url:
             meta["pack_license_url"] = str(pack_license_url)
     susceptibility_field_of(sub, name=id, stores_field=bool(channels["susceptibility"]))
+    from .host_dither import state_requires
+    state_requires(meta)                          # a dithered or linked window names what a reader must implement
     return ReplayPack(arrays, meta, source=None)
 
 

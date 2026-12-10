@@ -4,7 +4,9 @@ T1: off, the writer's bytes are the ones it wrote before the dither existed. T2:
 one step per value. T3: the attenuation the dither costs, corrected, against Monte Carlo, on a linked pair whose
 weights partly cancel. T4: any walker slice re-derives the full shard's dither, which is the stated stream. T5: the
 float check links what holds and refuses what does not; mixed shards are refused at merge. T7: the field, positions
-and surface streams are distinct and uncorrelated.
+and surface streams are distinct and uncorrelated. Requires: a dithered or linked pack names the features a reader
+must implement in its header's ``requires`` (one window, the windows joined, the shards merged, the file written); a
+pack with neither carries none.
 
 The walks are ``tests/data/host_dither/`` (``make_fixtures.py`` beside them; their sha256 checked here).
 """
@@ -297,6 +299,7 @@ def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge():
     pm = field_pm(m)
     assert pm["dither"]["runs"] == field_pm(a)["dither"]["runs"] + field_pm(b)["dither"]["runs"]
     assert m.meta["compression"]["dither"]["runs"] == a.meta["compression"]["dither"]["runs"] + b.meta["compression"]["dither"]["runs"]
+    assert m.meta["requires"] == ["host_dither/1", "linked_channels/1"]
     C = hd.decode_field(m.arrays, pm)[0]
     assert np.allclose(C, np.concatenate([hd.decode_field(p.arrays, field_pm(p))[0] for p in (a, b)]), rtol=0, atol=1e-12)
     P = hd.read_positions(m.arrays, m.meta)
@@ -351,3 +354,108 @@ def test_dither_and_link_need_an_integer_container_and_one_seed():
         build(walk, "derived", host_dither=True, field_container=None)
     with pytest.raises(ValueError, match="ONE walk seed"):
         build(dataclasses.replace(walk, seed=[3, 4]), "derived", host_dither=True)
+
+
+# ------------------------------------------------------------------------------------------------------------ requires
+def written_header(pack, path):
+    """The ``rpk`` header a pack is written with, read from the file's bytes (no reader in between)."""
+    import struct
+    from dmipy_sim.replay.container import write_rpk
+
+    write_rpk(str(path), {k: v for k, v in pack.arrays.items() if v is not None}, pack.meta)
+    raw = Path(path).read_bytes()
+    (n,) = struct.unpack("<Q", raw[:8])
+    return json.loads(json.loads(raw[8:8 + n])["__metadata__"]["rpk"])
+
+
+@lru_cache(maxsize=None)
+def one_window(name="cell_walk", **kw):
+    pack = build(walk_of(name).window(0), "derived", **dict(kw))
+    assert pack.n_windows == 1
+    return pack
+
+
+def test_requires_a_dithered_pack_lists_host_dither(tmp_path):
+    walk = walk_of("cell_walk")
+    pack = build(walk, "derived", host_dither=True)
+    assert pack.n_windows == 2 and "linked" not in field_pm(pack)
+    assert pack.meta["requires"] == ["host_dither/1"]
+    assert one_window(host_dither=True).meta["requires"] == ["host_dither/1"]
+    assert written_header(pack, tmp_path / "d.rpk")["requires"] == ["host_dither/1"]
+
+
+def test_requires_a_linked_pack_lists_linked_channels(tmp_path):
+    pack = build(walk_of("cell_walk"), "derived", link_field=True)
+    assert "dither" not in field_pm(pack) and "dither" not in pack.meta["compression"]
+    assert len(field_pm(pack)["linked"]) == 3
+    assert pack.meta["requires"] == ["linked_channels/1"]
+    assert one_window(link_field=True).meta["requires"] == ["linked_channels/1"]
+    assert written_header(pack, tmp_path / "l.rpk")["requires"] == ["linked_channels/1"]
+
+
+def test_requires_a_dithered_and_linked_pack_lists_both(tmp_path):
+    pack = dithered()
+    assert pack.meta["requires"] == ["host_dither/1", "linked_channels/1"]
+    assert one_window(host_dither=True, link_field=True).meta["requires"] == ["host_dither/1", "linked_channels/1"]
+    assert written_header(pack, tmp_path / "b.rpk")["requires"] == ["host_dither/1", "linked_channels/1"]
+
+
+@pytest.mark.parametrize("build_name", BUILDS)
+def test_requires_neither_lists_nothing(build_name, tmp_path):
+    """Neither feature: no ``requires`` key, in memory or in the written header (the base header's keys); a link asked
+    for that the float check refuses on every pair links nothing and requires nothing."""
+    walk = walk_of("cell_walk")
+    for pack in (build(walk, build_name), build(walk, build_name, host_dither=False, link_field=False),
+                 build(walk.window(0), build_name)):
+        assert "requires" not in pack.meta
+        assert "requires" not in written_header(pack, tmp_path / "n.rpk")
+    pm = field_pm(build(walk_of("sheath_walk"), build_name, link_field=True))
+    assert pm["linked"] == [] and len(pm["linked_refused"]) == 3
+    assert "requires" not in build(walk_of("sheath_walk"), build_name, link_field=True).meta
+
+
+def test_requires_a_multi_window_dithered_pack_keeps_the_list():
+    """The join of the windows states the features of every window, each window's own header stating them too."""
+    from dmipy_sim.replay.bank import join_windows
+
+    walk = walk_of("cell_walk")
+    pack = build(walk, "native8", host_dither=True)
+    assert pack.n_windows == 2 and pack.meta["walk_params"]["windows"]["n"] == 2
+    assert pack.meta["requires"] == ["host_dither/1"]
+    w0, w1 = (build(walk.window(i), "native8", host_dither=True) for i in range(2))
+    assert w0.meta["requires"] == w1.meta["requires"] == ["host_dither/1"]
+    _, meta = join_windows([w0, w1], fidelity=w0.meta["fidelity"], walks=[dict(first=0, last=1, seed=3)],
+                           walkers_shuffled=True)
+    assert meta["requires"] == ["host_dither/1"]
+
+
+def test_state_requires_merges_in_order_without_duplicates():
+    from dmipy_sim.replay import host_dither as hd
+
+    plain = {"compression": {}}
+    assert "requires" not in hd.state_requires(dict(plain))
+    assert hd.state_requires(dict(plain, requires=[]))["requires"] == []           # a stated empty list is kept
+    shared = ["other/2"]
+    meta = dict(compression={"dither": {}, "channels": {"susc_field_basis": {"linked": [{}]}}}, requires=shared)
+    out = hd.state_requires(meta, [["linked_channels/1", "x/1"], None])
+    assert out["requires"] == ["other/2", "linked_channels/1", "x/1", "host_dither/1"]
+    assert shared == ["other/2"]                                                    # a piece's list is never changed
+    assert hd.state_requires(dict(plain), [["x/1"], ["x/1"]])["requires"] == ["x/1"]
+    with pytest.raises(ValueError, match="requires is a list of strings"):
+        hd.state_requires(dict(plain, requires="host_dither/1"))
+    with pytest.raises(ValueError, match="piece 0.*requires is a list of strings"):
+        hd.state_requires(dict(plain), [[1]])
+    assert (hd.FEATURE_HOST_DITHER, hd.FEATURE_LINKED_CHANNELS) == ("host_dither/1", "linked_channels/1")
+
+
+def test_consolidate_shard_set_refuses_a_dithered_shard(tmp_path):
+    from dmipy_replay.phantom.grid import Grid
+    from dmipy_sim.replay.consolidate import consolidate_shard_set
+    from dmipy_sim.replay.container import write_rpk
+
+    pack = dithered()
+    path = tmp_path / "shard.rpk"
+    write_rpk(str(path), {k: v for k, v in pack.arrays.items() if v is not None}, pack.meta)
+    grid = Grid(shape=(1, 1, 1), voxel_size_m=(1.0, 1.0, 1.0), origin_m=(-0.5, -0.5, -0.5))
+    with pytest.raises(ValueError, match="consolidate_shard_set.*subtractive dither"):
+        consolidate_shard_set([path], tmp_path / "out", grid=grid, id="c")

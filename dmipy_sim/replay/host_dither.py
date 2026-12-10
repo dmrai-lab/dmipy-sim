@@ -27,6 +27,12 @@ recorded in ``linked_refused``. A reader decodes a linked channel as ``f`` times
 
 :func:`decode_field` and :func:`subtract_position_dither` are this package's reference decodes. A route of this
 package that decodes a pack without them refuses a dithered or linked pack by name (:func:`refuse_host_coding`).
+
+**What a reader must implement.** A reader that does not know these records reads such a pack wrong, not with an error:
+it decodes the dithered codes without subtracting ``u`` and drops the linked channels. So a dithered or linked pack
+names the feature in its header's ``requires`` list (:data:`FEATURE_HOST_DITHER`, :data:`FEATURE_LINKED_CHANNELS`;
+:func:`state_requires`), and a reader that does not implement a listed feature refuses the pack by name. A pack with
+neither carries no ``requires`` of its own.
 """
 from __future__ import annotations
 
@@ -55,7 +61,13 @@ ERROR = ("uniform on [-step/2, step/2] per value, independent of it: mean 0, var
 #: The dithered step: no value clips, since ``|c / step| <= lim - 1/2`` and ``|u| <= 1/2``.
 STEP_RULE = "max |c| / (2^(bits-1) - 3/2) per (channel, mode, block), rounded up to float32; a zero mode the float32 tiny"
 
-#: The pairs a pack may link: ``(linked channel, source channel)``. The same index on both, and a NEGATIVE factor.
+#: The feature a pack whose host positions or field are dithered requires (its header's ``requires``). To implement it
+#: a reader reads the ``dither`` record of ``compression`` and of ``compression.channels.susc_field_basis`` (kind
+#: :data:`HOST_DITHER`, the stream :data:`STREAM` at :data:`INDEX` from the runs' seeds, :data:`SEED_RULE` for a later
+#: window) and decodes every stored value as ``(q - u) step``, as :func:`decode_field` and :func:`read_positions` do.
+FEATURE_HOST_DITHER = "host_dither/1"
+
+#: The pairs a pack may link:``(linked channel, source channel)``. The same index on both, and a NEGATIVE factor.
 LINKED_PAIRS = (("aniso_G_xx", "iso_P_xx"), ("aniso_G_yy", "iso_P_yy"), ("aniso_G_xy", "iso_P_xy"))
 #: The factor of every pair: ``c_link = LINK_FACTOR * c_src`` outside every sheath.
 LINK_FACTOR = Fraction(-1, 6)
@@ -63,6 +75,13 @@ LINK_FACTOR = Fraction(-1, 6)
 LINK_TOL = 0.05
 #: The rule of the link check: on the FLOAT coefficients, before quantising, once per shard (version 1).
 LINK_RULE = "float/1"
+#: The feature a pack that declares a linked field channel requires (its header's ``requires``). To implement it a
+#: reader reads ``compression.channels.susc_field_basis.linked`` (each entry one of :data:`LINKED_PAIRS` at
+#: :data:`LINK_FACTOR`, written as an exact rational string) and decodes each linked channel, which is not stored, as
+#: the factor times its decoded source, as :func:`decode_field` does.
+FEATURE_LINKED_CHANNELS = "linked_channels/1"
+#: The header field that lists the features a reader must implement.
+REQUIRES = "requires"
 
 _M64 = 0xFFFFFFFFFFFFFFFF
 _ZERO_STEP = float(np.finfo(np.float32).tiny)
@@ -259,6 +278,39 @@ def refuse_host_coding(meta, route):
                          "or linked field channels (compression.dither, susc_field_basis.dither / linked): it would decode "
                          "them without the dither subtracted. Build the pack with host_dither=False and link_field=False "
                          "for this route")
+
+
+def required_features(meta):
+    """The features of this module a pack's header ``meta`` must list in ``requires``, in this order:
+    :data:`FEATURE_HOST_DITHER` when its positions or field are dithered, :data:`FEATURE_LINKED_CHANNELS` when its field
+    declares a linked channel (a ``linked`` list that is empty links nothing and requires nothing)."""
+    return ([FEATURE_HOST_DITHER] if is_host_dithered(meta) else []) + ([FEATURE_LINKED_CHANNELS] if is_linked(meta) else [])
+
+
+def _requires_list(value, where):
+    """A ``requires`` value as a list of strings; ``None`` (absent) is the empty list; anything else refused by name."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(f, str) for f in value):
+        raise ValueError(f"{where}: {REQUIRES} is a list of strings (the features a reader must implement); got {value!r}")
+    return value
+
+
+def state_requires(meta, carried=()):
+    """``meta`` with ``meta["requires"]`` stating every feature a reader must implement, changed in place and returned:
+    the list ``meta`` already carries, then each list in ``carried`` (the pieces' a pack is joined from: its windows, its
+    shards), then :func:`required_features` of ``meta``, in that order and without duplicates. A new list is assigned,
+    so a list ``meta`` shares with a piece's header is never changed. When the result is empty and ``meta`` carried no
+    ``requires``, none is added: a pack with neither feature keeps its header as it was."""
+    had = REQUIRES in meta
+    out = list(_requires_list(meta.get(REQUIRES), "the pack's header"))
+    for i, lst in enumerate(carried):
+        out.extend(_requires_list(lst, f"piece {i}'s header"))
+    out.extend(required_features(meta))
+    out = list(dict.fromkeys(out))
+    if out or had:
+        meta[REQUIRES] = out
+    return meta
 
 
 def field_step_table(arrays, key="susc_path_scale"):
