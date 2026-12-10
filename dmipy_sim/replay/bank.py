@@ -2841,13 +2841,59 @@ def _union_surface_floor(pks, w, rhos, D):
     return float(floor)
 
 
-def _contact_floor(endpoint, bands, env, *, T, h, D, w=None):
-    """The floor the contact channel's container is derived against: the coded split-half floor of the surface reading
-    of the walk's float bands (:func:`_surface_terms_walk_free`), which the container barely moves."""
-    n = int(np.asarray(endpoint).shape[0])
-    a, m = _cx.encode_boundary_bands(np.zeros(n, np.float32), np.asarray(endpoint, np.float32), np.asarray(bands, np.float64),
-                                     T=float(T), dtype=np.float64, container=None)
-    return float(_surface_terms_walk_free(endpoint, bands, a, m, env, T=T, h=h, D=D, w=w)["floor"])
+def _encode_contact(endpoint, bands, container, *, T, h, D, env, w, floor, dtype):
+    """Encode the contact bridge (endpoint in m, window and block interval in s). A derived layout meets its
+    signal budget against the pack floor and both float and coded surface split-half floors. The surface
+    battery reads the retained bands at each relaxivity in ``env`` (m/s), with optional walker weights ``w``."""
+    endpoint = np.asarray(endpoint, np.float32)
+    start = np.zeros_like(endpoint)
+    if not isinstance(container, _cx.DerivedContainer):
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=container)
+
+    rhos = np.asarray(_cx.envelope_rho2_list(env), np.float64) / D
+    bands = np.asarray(bands, np.float64)
+    n, K = bands.shape
+    if not np.any(rhos) or K == 0:
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=((None, _cx.MIN_BITS),))
+
+    # Integrate the held gate against dB. The sine bridge is pinned at the ends, so only gate jumps
+    # contribute to its bands. The linear part reads the gate's mean on-time.
+    gates = np.asarray(_surface_gates(int(round(T / h)) + 1))[:, :-1]
+    dt = np.diff(np.minimum(h * np.arange(gates.shape[1] + 1), T))
+    jumps = np.diff(gates, axis=1)
+    edges = np.flatnonzero(np.any(jumps, axis=0))
+    omega = np.pi * np.arange(1, K + 1) / T
+    projection = -np.sqrt(2.0 / T) * jumps[:, edges] @ np.sin(np.outer((edges + 1) * h, omega))
+    endpoints = endpoint[:, None] * (gates @ dt / T)
+    contact = endpoints + bands @ projection.T
+    exact = np.exp(contact[:, :, None] * rhos)
+    ungated = np.exp(endpoint.astype(np.float64)[:, None] * rhos)
+
+    w = np.ones(n) if w is None else np.asarray(w, np.float64)
+    A, B = _split_halves(n)
+    if np.sum(w[A]) == 0 or np.sum(w[B]) == 0:
+        raise ValueError("the derived contact container needs nonzero weight in both halves of the surface floor")
+
+    def spread(signal):
+        return float(np.max(np.abs(np.average(signal[A], axis=0, weights=w[A]) -
+                                   np.average(signal[B], axis=0, weights=w[B]))))
+
+    endpoint_floor = spread(ungated)
+    target_floor = min(floor, max(endpoint_floor, spread(exact)))
+    sensitivity = np.abs(bands).max(axis=0) * np.abs(projection).max(axis=0) * rhos.max()
+    for ranges in _cx.contact_band_containers(sensitivity):
+        arrays, meta = _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=ranges)
+        decoded = _r_compression.bridge_bands(arrays, meta)
+        shift = ((decoded - bands) @ projection.T)[:, :, None] * rhos
+        # Rounding contributes at first order to the mean of exp(log-weight). The signed residuals
+        # can reinforce or cancel, so test each layout's actual mean change before spending more bits.
+        change = np.expm1(shift)
+        error = float(np.max(np.abs(np.average(exact * change, axis=0, weights=w))))
+        coded_floor = max(endpoint_floor, spread(exact * (1.0 + change)))
+        if error <= container.budget * min(target_floor, coded_floor):
+            return arrays, meta
+    raise ValueError(f"the derived contact container cannot meet its surface quantisation budget at 16 bits "
+                     f"(error {error:g}, budget {container.budget * min(target_floor, coded_floor):g})")
 
 
 def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
@@ -2950,7 +2996,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
 
     ``position_container``, ``blt_container`` and ``field_container`` are the band containers of the position,
     contact and field channels: ``"derived"`` (the default) is :data:`compression.BAND_CONTAINER` for the first two and
-    :class:`DerivedFieldContainer` for the field, each derived per pack against the pack's floor; ``None`` the float
+    :class:`DerivedFieldContainer` for the field, each derived per pack against the pack's floor. Contact also
+    budgets against its gated surface split-half floor. ``None`` selects the float
     container; an explicit ``((upto, bits), ...)`` or :func:`compression.band_curve` list is taken as given.
 
     ``battery`` is where the certificate's floors and truncation are read (:func:`compression.default_battery` when
@@ -3376,14 +3423,8 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         Kb = K if blt_temporal_K is None else int(blt_temporal_K)
         if Kb > cw.K:
             raise ValueError(f"the walk accumulated {cw.K} contact bands; blt_temporal_K={Kb} asks for more")
-        bc = _container(blt_container)
-        if isinstance(bc, _cx.DerivedContainer):
-            # held to the contact's own floor (the surface reading's split-half spread) where it is the tighter
-            bc = bc.bound(floor=min(floor_t, _contact_floor(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0, :Kb],
-                                                            env, T=T, h=h, D=D, w=weights)),
-                          dt=h, env=env, weight=_cx.envelope_rho2_max(env) / D)
-        a_, cm_ = _cx.encode_boundary_bands(np.zeros(cw.n_walkers, np.float32), np.asarray(cw.boundary_endpoint)[:, 0],
-                                            np.asarray(cw.boundary_bands)[:, 0, :Kb], T=T, dtype=blt_dtype, container=bc)
+        a_, cm_ = _encode_contact(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0, :Kb],
+                                  _container(blt_container), T=T, h=h, D=D, env=env, w=weights, floor=floor_t, dtype=blt_dtype)
         arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the contact tier's own certificate (``err_surface`` / ``floor_surface``, what a family's contact tier reads):
         # walk-free from the stored bridge against every band the walk accumulated -- the container's quantisation of
@@ -3671,11 +3712,8 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         vn = vec @ Mb.T
         a_new, e_new = vn[:, 0], vn[:, 0] + vn[:, 1]
         bc = _container(blt_container if blt_container is not None else _container_of_meta(bm.get("container")))
-        if isinstance(bc, _cx.DerivedContainer):
-            bc = bc.bound(floor=min(floor_t, _contact_floor((e_new - a_new).astype(np.float32), vn[:, 2:], env, T=T_new, h=h_new, D=D, w=w)),
-                          dt=h_new, env=env, weight=rho)
-        a_, cm_ = _cx.encode_boundary_bands(np.zeros_like(a_new, dtype=np.float32), (e_new - a_new).astype(np.float32),
-                                            vn[:, 2:], T=T_new, dtype=blt_dtype, container=bc)
+        a_, cm_ = _encode_contact(e_new - a_new, vn[:, 2:], bc, T=T_new, h=h_new, D=D, env=env, w=w,
+                                  floor=floor_t, dtype=blt_dtype)
         arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the re-projection's error on the contact: the gated contact of the battery's gates, parent at t0 vs child
         gates = np.stack(_battery_gates(n_t_new, 1))
