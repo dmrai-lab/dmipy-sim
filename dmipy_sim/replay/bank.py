@@ -216,13 +216,11 @@ def _envelope_summary(envelope, env, T, stored_band_hz):
 
 
 def _envelope_tissue(env, D, *, contact, field):
-    """``replay_envelope.tissue`` of a pack certified under ``env``: the largest ``rho2 / D`` its contact tier serves
-    (``rho2_over_D_max``, over the walk's ``D``) when it stores the contact, and the susceptibility scale
-    ``chi_max`` its field tier is certified at when it stores the field (RPK.md 6.8, 8.7). A replay beyond either is
-    refused."""
-    out = {}
-    if contact:
-        out["rho2_over_D_max"] = _cx.envelope_rho2_max(env) / float(D)
+    """The served surface bound ``rho2_over_D_max`` (m⁻¹) and, when stored, the field scale ``chi_max``.
+
+    A pack without contact storage serves zero surface relaxivity.
+    """
+    out = {"rho2_over_D_max": _cx.envelope_rho2_max(env) / float(D) if contact else 0.0}  # lab: fallback-ok no contact tier
     if field:
         out["chi_max"] = _cx.envelope_chi_max(env)
     return out
@@ -2558,7 +2556,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     searched on the walk: the certificate measures whether the band holds, it does not choose it. The header states the
     envelope (``replay_envelope.acquisition``: ``bound = "envelope"``, ``name``, ``band_hz``, ``G_max``, ``B0_list``, one entry;
     ``replay_envelope.tissue``: ``rho2_over_D_max``, ``chi_max``). A contact channel under an envelope with no
-    ``rho2_max`` is certified at no surface relaxivity (its ``rho2_over_D_max`` is 0); a field channel under one with no
+    ``rho2_max`` is stored but serves no surface relaxivity. The flag ``surface_relaxivity`` is true exactly when
+    ``rho2_over_D_max`` is positive. Stored contact arrays are declared separately as
+    ``compression.channels.boundary_local_time.declared = "present"``. A field channel under an envelope with no
     ``chi_max`` or ``B0_list`` is refused by name.
 
     ``position_container``, ``blt_container`` and ``field_container`` are the band containers of the position,
@@ -2934,7 +2934,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                           dt=h, env=env, weight=_cx.envelope_rho2_max(env) / D)
         a_, cm_ = _cx.encode_boundary_bands(np.zeros(cw.n_walkers, np.float32), np.asarray(cw.boundary_endpoint)[:, 0],
                                             np.asarray(cw.boundary_bands)[:, 0, :Kb], T=T, dtype=blt_dtype, container=bc)
-        arrays.update(a_); chan_meta["boundary_local_time"] = cm_; channels["rho2"] = True
+        arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the contact tier's own certificate (``err_surface`` / ``floor_surface``, what a family's contact tier reads):
         # walk-free from the stored bridge against every band the walk accumulated -- the container's quantisation of
         # the surface rows and the truncation of the bands beyond the stored Kb beside the local time's quadrature
@@ -3001,12 +3001,10 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         fr = cw.block.get("field_read") or {}
         env_acq["field_modes"] = int(chan_meta["susc_field_basis"]["K"])
         env_acq["max_refocusing_pulses"] = int(chan_meta["susc_field_basis"]["max_refocus_pulses"])
-    replay_env = dict(gradient=True, bulk_relaxation=channels["T1T2"], surface_relaxivity=channels["rho2"],
+    tissue = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
+    replay_env = dict(gradient=True, bulk_relaxation=channels["T1T2"], surface_relaxivity=tissue["rho2_over_D_max"] > 0,
                       field=channels["susceptibility"], magnetization_transfer=channels["mt"], diffusivity_fixed=True,
-                      acquisition=env_acq)
-    replay_env["tissue"] = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
-    if not replay_env["tissue"]:
-        del replay_env["tissue"]
+                      acquisition=env_acq, tissue=tissue)
     if channels["susceptibility"]:
         fr = cw.block.get("field_read") or {}
         # RPK.md 9.4 rule 5: a read at the step narrows the pack's reach, stated in the envelope, never hidden in fidelity
@@ -3140,7 +3138,8 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     truncation measured on the battery -- the parent's exact replay of the window (its bands with the waveform at
     ``t0``) against the child's, per channel -- recorded as ``err_reprojection`` and in ``err_max``. ``envelope`` is
     what it is certified under, the parent's (:meth:`~dmipy_replay.replay.replay.ReplayPack.stated_envelope`) by
-    default."""
+    default. The child declares stored contact separately and serves surface relaxivity exactly when its
+    ``rho2_over_D_max`` is positive."""
     from dmipy_analytic.constants import GAMMA
     from dmipy_replay.replay.compression import (
         read_position_coeffs,
@@ -3218,7 +3217,7 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
                           dt=h_new, env=env, weight=rho)
         a_, cm_ = _cx.encode_boundary_bands(np.zeros_like(a_new, dtype=np.float32), (e_new - a_new).astype(np.float32),
                                             vn[:, 2:], T=T_new, dtype=blt_dtype, container=bc)
-        arrays.update(a_); chan_meta["boundary_local_time"] = cm_; channels["rho2"] = True
+        arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the re-projection's error on the contact: the gated contact of the battery's gates, parent at t0 vs child
         gates = np.stack(_battery_gates(n_t_new, 1))
         lw_par = np.stack([surface_logweight_bridge(pack.arrays, bm, rho, gt, h_new, t0=-t0) for gt in gates])
@@ -3318,15 +3317,14 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
                                                     bool(pack.meta["compression"].get("precision_tiers", {}).get("walkers_shuffled", True)))
     comp_meta["channels"] = chan_meta
     env_out = dict(pack.meta.get("replay_envelope") or {})
-    env_out.update(bulk_relaxation=channels["T1T2"], surface_relaxivity=channels["rho2"], field=channels["susceptibility"],
+    tissue = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
+    env_out.update(bulk_relaxation=channels["T1T2"], surface_relaxivity=tissue["rho2_over_D_max"] > 0,
+                   field=channels["susceptibility"], tissue=tissue,
                    magnetization_transfer=channels["mt"], acquisition=dict(env_out.get("acquisition")
                                                                       or _envelope_summary(_cx.read_envelope(pack), env, T_new, float(K_new) / (2.0 * T_new))))
     if pm is not None:
         env_out["acquisition"]["field_modes"] = int(chan_meta["susc_field_basis"]["K"])
         env_out["acquisition"]["max_refocusing_pulses"] = int(chan_meta["susc_field_basis"]["max_refocus_pulses"])
-    env_out["tissue"] = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
-    if not env_out["tissue"]:
-        del env_out["tissue"]
     wp_new = dict(wp, T_max=T_new, windows=dict(n=1, T=T_new, walks=[dict(first=0, last=0, seed=wp.get("seed"))]),
                   block=dict(blk, n_blocks=n_new), qv={k: v for k, v in dict(positions=(None if qv_pos is None else [float(x) for x in qv_pos]),
                                                                               local_time=qv_b, field=(None if pm is None or qv.get("field") is None else [float(x) for x in np.asarray(qv["field"]) * (T_new / T)]),
