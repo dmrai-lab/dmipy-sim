@@ -17,9 +17,11 @@ SLOW_WORD = "sl" "ow"
 RESTORE = "actions/cache/restore@v4"
 SAVE = "actions/cache/save@v4"
 COMBINED = "actions/cache@v4"
+CONSTRAINTS_HASH = "${{ hashFiles('ci/constraints.txt') }}"
 KEY_LINE = ("key: jax-${{ matrix.python-version }}-g${{ matrix.group }}"
-            "-e${{ env.JAX_CACHE_EPOCH }}-${{ hashFiles('dmipy_sim/**/*.py') }}")
-RESTORE_KEYS_LINE = "jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-"
+            "-e${{ env.JAX_CACHE_EPOCH }}-" + CONSTRAINTS_HASH + "-${{ hashFiles('dmipy_sim/**/*.py') }}")
+RESTORE_KEYS_LINE = ("jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-"
+                     + CONSTRAINTS_HASH + "-")
 
 # the cache step of the base workflow, before this change: the combined action, one key per Python
 # version and source hash, no group anywhere, no save step of its own
@@ -106,8 +108,10 @@ def _problems(text):
             problems.append("primary key without the group: " + k)
         if "JAX_CACHE_EPOCH" not in k:
             problems.append("primary key without the epoch: " + k)
-        if "hashFiles(" not in k:
+        if "hashFiles('dmipy_sim/" not in k:
             problems.append("primary key without the source hash: " + k)
+        if CONSTRAINTS_HASH not in k:
+            problems.append("primary key without the constraints hash: " + k)
     if len(keys) == 2 and keys[0] != keys[1]:
         problems.append("keys differ: the restore and the save do not use the same key")
 
@@ -122,6 +126,8 @@ def _problems(text):
                         break
                     if "matrix.group" not in follower:
                         problems.append("restore-keys without the group: " + follower.strip())
+                    if CONSTRAINTS_HASH not in follower:
+                        problems.append("restore-keys without the constraints hash: " + follower.strip())
 
     for st in save:
         cond = _field(st, "if:")
@@ -187,6 +193,12 @@ def test_each_planted_fault_is_found():
         ("restore-keys without the group",
          "            " + RESTORE_KEYS_LINE,
          "            " + restore_keys_without_group),
+        ("primary key without the constraints hash",
+         KEY_LINE + "\n\n      - name: Collect the whole suite",
+         KEY_LINE.replace(CONSTRAINTS_HASH + "-", "") + "\n\n      - name: Collect the whole suite"),
+        ("restore-keys without the constraints hash",
+         "            " + RESTORE_KEYS_LINE,
+         "            " + RESTORE_KEYS_LINE.replace(CONSTRAINTS_HASH + "-", "")),
         ("combined cache action", "uses: " + SAVE, "uses: " + COMBINED),
         ("combined cache action",
          "      - name: Save JAX compilation cache",
