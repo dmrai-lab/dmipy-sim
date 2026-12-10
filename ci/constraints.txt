@@ -1,0 +1,7 @@
+# Numeric stack for the CPU CI jobs. To bump it, resolve on every matrix Python,
+# keep the CPU Torch build, and revalidate the recorded bits if JAX changes.
+jax==0.10.2
+jaxlib==0.10.2
+numpy==2.4.6
+scipy==1.17.1
+torch==2.15.0+cpu
