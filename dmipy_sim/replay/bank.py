@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 import numpy as np
 
 from ..run import Run, _code
+from ..math.portable import ordered_matmul, portable_exp, portable_expm1
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
 
@@ -258,11 +259,13 @@ def surface_envelope(ell, w, *, rho2_over_D_hi, reference=None, tol=2.0, n_grid=
     edge = err = floor = 0.0
     with np.errstate(over="ignore", invalid="ignore"):
         for rd in np.geomspace(1.0, float(rho2_over_D_hi), int(n_grid)):
-            a_ref = np.exp(rd * s_ref)
-            m_ref = float(p @ a_ref)
-            fl = 2.0 * float(np.sqrt(p @ (a_ref - m_ref) ** 2)) / np.sqrt(n_eff)
-            gain = float(p @ np.expm1(rd * rise))
-            e = max(abs(m_ref - float(p @ np.exp(rd * s))), gain)
+            # the readings and their means in CPU-independent bits (portable exp, NumPy's fixed pairwise sum in place of
+            # a BLAS dot), so the edge this decides is every machine's
+            a_ref = portable_exp(rd * s_ref)
+            m_ref = float(np.sum(p * a_ref))
+            fl = 2.0 * float(np.sqrt(np.sum(p * (a_ref - m_ref) ** 2))) / np.sqrt(n_eff)
+            gain = float(np.sum(p * portable_expm1(rd * rise)))
+            e = max(abs(m_ref - float(np.sum(p * portable_exp(rd * s)))), gain)
             if not (np.isfinite(fl) and np.isfinite(e)) or e > tol * fl or gain > fl:
                 break
             edge, err, floor = float(rd), max(err, e), max(floor, fl)
@@ -2717,6 +2720,28 @@ def _split_half_spread(s, w, A, B):
     return abs(wmean(A) - wmean(B))
 
 
+def _surface_reading(arrays, meta, rho2_over_D, gate=None, dt_gate=None):
+    """The gated surface log-weight of every walker, :func:`~dmipy_sim.replay.compression.surface_logweight_bridge`'s
+    formula (the reader's, ``(rho2 / D) ((e - a) <chi>_T + sum_k beta_k W_k)``) with the band sum taken in a fixed order
+    (:func:`~dmipy_sim.math.portable.ordered_matmul`) in place of a BLAS product, whose bits move with the CPU's kernel.
+    The certificate's per-walker sums and the contact layout read it, so their bits are every machine's; it is the
+    reader's reading to the last few bits."""
+    a = np.asarray(arrays["blt_start"], np.float64); e = np.asarray(arrays["blt_endpoint"], np.float64)
+    if gate is None:
+        return float(rho2_over_D) * (e - a)
+    T = float(meta["T"])
+    chi = np.asarray(gate, np.float64).reshape(-1)
+    if chi.size < 2:
+        raise ValueError(f"a gate needs at least two samples (the last is the readout, held over nothing); got {chi.size}")
+    Gc, lo, hi, _ = _r_compression._window_pieces(chi[None, :-1, None], dt_gate, T, 0.0)
+    g = Gc[0, :, 0]
+    C = _r_compression.bridge_bands(arrays, meta); K = C.shape[1]
+    om = np.pi * np.arange(1, K + 1) / T
+    mid, half = 0.5 * (lo + hi), 0.5 * (hi - lo)
+    Wc = np.sqrt(2.0 / T) * (g[:, None] * 2.0 * np.cos(np.outer(mid, om)) * np.sin(np.outer(half, om))).sum(axis=0)
+    return float(rho2_over_D) * ((e - a) * float((g * (hi - lo)).sum()) / T + ordered_matmul(C, Wc))
+
+
 def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=None, quadrature=0.0, gates=None, blocks=None):
     """The contact tier's WALK-FREE certificate (RPK.md 9.4 rule 4, 9.5.5): the surface-weighted signal ``<exp((rho2 /
     D) int chi dB)>`` at every ``rho2`` of the envelope's ``rho2_list`` under the transverse on-time gates ``gates``
@@ -2750,14 +2775,14 @@ def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=N
     for rho in rhos:
         r = rho / float(D)
         for g_i, gate in enumerate(gate_list):
-            s_dec = np.exp(np.asarray(_r_compression.surface_logweight_bridge(arrays, meta, r, gate, h), np.float64))
-            s_x = np.exp(np.asarray(_r_compression.surface_logweight_bridge(exact, meta_x, r, gate, h), np.float64))
+            s_dec = portable_exp(np.asarray(_surface_reading(arrays, meta, r, gate, h), np.float64))
+            s_x = portable_exp(np.asarray(_surface_reading(exact, meta_x, r, gate, h), np.float64))
             residuals.append(s_dec - s_x)                     # the container's change of each walker's surface reading
             readings.append(s_x)                              # the walk's float reading
             stored.append(s_dec)                              # the pack's stored reading, what its floor is of
             rows.append(dict(rho2=float(rho), gate=g_i))
             if full is not None:
-                s_f = np.exp(np.asarray(_r_compression.surface_logweight_bridge(full[0], full[1], r, gate, h), np.float64))
+                s_f = portable_exp(np.asarray(_surface_reading(full[0], full[1], r, gate, h), np.float64))
                 trunc = max(trunc, abs(wmean(s_x, slice(None)) - wmean(s_f, slice(None))))
             floor = max(floor, _split_half_spread(s_dec, w, A, B))
     stack = lambda xs: np.stack(xs, axis=1) if xs else np.zeros((n, 0))
@@ -2824,7 +2849,10 @@ def contact_quantisation_sums(residual, signal, w, rows, *, keys=None, index=Non
 
 
 def _block_sum(v, index, B):
-    """``v`` (per walker, first axis) summed into the ``B`` blocks of ``index``."""
+    """``v`` (per walker, first axis) summed into the ``B`` blocks of ``index``, in float64 one walker at a time in walker
+    order (``np.add.at`` is an unbuffered sequential loop): the order is fixed and no SIMD width changes it. The terms are
+    the contact readings of :func:`portable_exp`, whose bits are the CPU's own nowhere, so the record is the same bytes on
+    every machine."""
     v = np.asarray(v, np.float64)
     out = np.zeros((B,) + v.shape[1:])
     np.add.at(out, index, v)
@@ -3055,19 +3083,22 @@ def _union_surface_floor(pks, w, rhos, D):
     for rho in rhos:
         r = float(rho) / float(D)
         for gate in [None] + _surface_gates(n_s):
-            s_ = np.concatenate([np.exp(np.asarray(_r_compression.surface_logweight_bridge(
+            s_ = np.concatenate([portable_exp(np.asarray(_surface_reading(
                 pk.arrays, pk.meta["compression"]["channels"]["boundary_local_time"], r, gate, h), np.float64)) for pk in pks])
             floor = max(floor, _split_half_spread(s_, w, A, B))
     return float(floor)
 
 
-def _encode_contact(endpoint, bands, container, *, T, h, D, env, w, floor, dtype):
+def _encode_contact(endpoint, bands, container, *, T, h, D, env, w, floor, dtype, trace=None):
     """Encode the contact bridge (endpoint in m, window and block interval in s). A :class:`ContactLayout` (the walk's,
     fixed by :func:`plan_contact_container`) is encoded as it is, never re-selected; an explicit container likewise. A
     derived layout (a standalone pack) meets its signal budget against the contact tier's OWN floor -- the float and
     the coded surface split-half floors, and ``floor`` (the numerical cap ``sigma_star``) when one is given; never the
     position channel's floor, which a contact reading does not share (it is exactly 0 under a b = 0 envelope). The
-    surface battery reads the retained bands at each relaxivity in ``env`` (m/s), with optional walker weights ``w``."""
+    surface battery reads the retained bands at each relaxivity in ``env`` (m/s), with optional walker weights ``w``.
+    Every number the derived decision compares is computed in CPU-independent arithmetic (:mod:`dmipy_sim.math.portable`),
+    so the layout it chooses is the same on every machine. ``trace``, a list when given, receives one record per layout
+    tried (``ranges``, ``error``, ``limit``: the comparison as made) and changes nothing else."""
     endpoint = np.asarray(endpoint, np.float32)
     start = np.zeros_like(endpoint)
     if isinstance(container, ContactLayout):
@@ -3087,10 +3118,13 @@ def _encode_contact(endpoint, bands, container, *, T, h, D, env, w, floor, dtype
     # Integrate the held gate against dB: the gate's jumps read the bands, its mean on-time the linear part.
     gates, projection = _contact_projection(T, h, K)
     dt = np.diff(np.minimum(h * np.arange(gates.shape[1] + 1), T))
-    endpoints = endpoint[:, None] * (gates @ dt / T)
-    contact = endpoints + bands @ projection.T
-    exact = np.exp(contact[:, :, None] * rhos)
-    ungated = np.exp(endpoint.astype(np.float64)[:, None] * rhos)
+    # every product of the layout decision in a fixed order (dmipy_sim.math.portable): its bits, and so the bits it
+    # chooses, are the same on every CPU and BLAS
+    endpoints = endpoint[:, None] * (ordered_matmul(gates, dt) / T)
+    contact = endpoints + ordered_matmul(bands, projection.T)
+    # the contact readings in CPU-independent bits (dmipy_sim.math.portable), so the chosen layout is too
+    exact = portable_exp(contact[:, :, None] * rhos)
+    ungated = portable_exp(endpoint.astype(np.float64)[:, None] * rhos)
 
     w = np.ones(n) if w is None else np.asarray(w, np.float64)
     A, B = _split_halves(n)
@@ -3108,16 +3142,19 @@ def _encode_contact(endpoint, bands, container, *, T, h, D, env, w, floor, dtype
     for ranges in _cx.contact_band_containers(sensitivity):
         arrays, meta = _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=ranges)
         decoded = _r_compression.bridge_bands(arrays, meta)
-        shift = ((decoded - bands) @ projection.T)[:, :, None] * rhos
+        shift = ordered_matmul(decoded - bands, projection.T)[:, :, None] * rhos
         # Rounding contributes at first order to the mean of exp(log-weight). The signed residuals
         # can reinforce or cancel, so test each layout's actual mean change before spending more bits.
-        change = np.expm1(shift)
+        change = portable_expm1(shift)
         error = float(np.max(np.abs(np.average(exact * change, axis=0, weights=w))))
         coded_floor = max(endpoint_floor, spread(exact * (1.0 + change)))
-        if error <= container.budget * min(target_floor, coded_floor):
+        limit = container.budget * min(target_floor, coded_floor)
+        if trace is not None:
+            trace.append(dict(ranges=[dict(r) for r in ranges], error=error, limit=float(limit)))
+        if error <= limit:
             return arrays, meta
     raise ValueError(f"the derived contact container cannot meet its surface quantisation budget at 16 bits "
-                     f"(error {error:g}, budget {container.budget * min(target_floor, coded_floor):g})")
+                     f"(error {error:g}, budget {limit:g})")
 
 
 class ContactLayout:
@@ -3172,7 +3209,7 @@ def _contact_projection(T, h, K):
     jumps = np.diff(gates, axis=1)
     edges = np.flatnonzero(np.any(jumps, axis=0))
     omega = np.pi * np.arange(1, K + 1) / T
-    return gates, -np.sqrt(2.0 / T) * jumps[:, edges] @ np.sin(np.outer((edges + 1) * h, omega))
+    return gates, -np.sqrt(2.0 / T) * ordered_matmul(jumps[:, edges], np.sin(np.outer((edges + 1) * h, omega)))
 
 
 def plan_contact_container(pilot, *, floor=None, n_walkers=None, envelope=None, battery=None, weights=None,
@@ -3364,9 +3401,9 @@ def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
     for rho in rhos:
         r = rho / float(D)
         for gate in [None] + _surface_gates(n_s):
-            lw_dec = np.asarray(_r_compression.surface_logweight_bridge(arrays, meta, r, gate, h), np.float64)[:n_raw]
+            lw_dec = np.asarray(_surface_reading(arrays, meta, r, gate, h), np.float64)[:n_raw]
             lw_raw = r * (raw[:, 1:].sum(1) if gate is None else raw[:, 1:] @ np.asarray(gate, np.float64)[:-1])
-            s_dec, s_raw = np.exp(lw_dec), np.exp(lw_raw)
+            s_dec, s_raw = portable_exp(lw_dec), portable_exp(lw_raw)
             err = max(err, abs(wmean(s_dec, slice(None)) - wmean(s_raw, slice(None))))
             floor = max(floor, abs(wmean(s_raw, A) - wmean(s_raw, B)))
     return dict(err=float(err), floor=float(floor), n_walkers=int(n_raw), rho2_list=rhos)

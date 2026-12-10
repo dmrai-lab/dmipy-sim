@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -23,8 +24,10 @@ from dmipy_sim.engine.core import _walk_geometry
 from dmipy_sim.replay import compression as cx
 from dmipy_sim.replay.bank import (ContactLayout, _surface_gates, build_replay_pack, contact_quantisation_stats,
                                    contact_signal_se, merge_packs, plan_contact_container)
+from tests._arithmetic import ARITHMETIC_SETTINGS, run_under
 from tests._envelope import stated
 
+DATA = Path(__file__).resolve().parents[1] / "data" / "replay_fidelity"
 D0 = 2e-9
 N = 400
 
@@ -416,3 +419,37 @@ def test_a_zero_gradient_envelope_derives_a_contact_layout_against_the_contact_f
     assert fid["floor_max"] >= fid["floor_surface"] > 0.0
     assert fid["err_surface_quantisation"] <= 0.1 * fid["floor_surface"]
     assert 0.0 < float(pk.replay(seq, tissue=Tissue(rho2=rho))[0]) < 1.0
+
+
+@pytest.mark.parametrize("setting", sorted(ARITHMETIC_SETTINGS))
+def test_layout_decision_is_the_recorded_bits_on_every_cpu_arithmetic(setting):
+    """Every number the contact layout decision compares -- a derived pack's error and limit per layout tried, on 64
+    bands where a BLAS kernel and NumPy's SIMD exp both move last bits, and a walk's planned criterion -- is the
+    recorded bits under every arithmetic setting, so no machine chooses another layout at the threshold."""
+    expected = (DATA / "layout_decision.sha256").read_text().split()[0]
+    assert run_under(setting, DATA / "layout_decision.py") == expected, ARITHMETIC_SETTINGS[setting]
+
+
+def test_layout_decision_in_process_is_the_recorded_bits():
+    from tests.data.replay_fidelity.layout_decision import decision_digest, decision_records
+
+    records = decision_records()
+    tried = records["synthetic"]
+    assert len(tried) == 6 and max(r["bits"] for r in tried[-1]["ranges"]) == 8      # five refused, the sixth holds
+    assert all(t["error"] > t["limit"] for t in tried[:-1]) and tried[-1]["error"] <= tried[-1]["limit"]
+    assert decision_digest(records) == (DATA / "layout_decision.sha256").read_text().split()[0]
+
+
+def test_surface_reading_is_the_readers_to_rounding():
+    """The writer's fixed-order contact reading is the reader's formula: the same log-weights to the last bits."""
+    from dmipy_sim.replay.bank import _surface_reading
+    from tests.data.replay_fidelity.layout_decision import synthetic_contact
+
+    endpoint, bands = synthetic_contact()
+    T = 0.01
+    arrays, meta = cx.encode_boundary_bands(np.zeros(len(endpoint), np.float32), endpoint.astype(np.float32), bands, T=T,
+                                            dtype=np.float64, container=None)
+    for gate in [None] + _surface_gates(129):
+        ours = _surface_reading(arrays, meta, 2.5e4, gate, T / 128)
+        theirs = rc.surface_logweight_bridge(arrays, meta, 2.5e4, gate, T / 128)
+        np.testing.assert_allclose(ours, theirs, rtol=1e-12, atol=1e-15)

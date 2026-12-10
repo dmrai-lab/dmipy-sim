@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from tests._arithmetic import ARITHMETIC_SETTINGS, run_under
 from tests.data.replay_fidelity.make_fixture import build_pack, load_walk, write_gridded
 
 DATA = Path(__file__).resolve().parents[1] / "data" / "replay_fidelity"
@@ -112,6 +113,16 @@ def test_gridded_pack_preserves_reference_bytes(tmp_path):
     write_gridded(path)
     expected = (DATA / "gridded.sha256").read_text().split()[0]
     assert sha256(path.read_bytes()).hexdigest() == expected
+
+
+@pytest.mark.parametrize("setting", sorted(ARITHMETIC_SETTINGS))
+def test_gridded_pack_bytes_do_not_depend_on_the_cpu_arithmetic(tmp_path, setting):
+    """The gridded pack is the recorded bytes under every arithmetic setting: its header's per-walker float sums are of
+    readings whose bits no CPU feature moves, summed in a fixed order, and its contact layout is chosen from them."""
+    path = tmp_path / "gridded.rpk"
+    run_under(setting, DATA / "make_fixture.py", "gridded", path)
+    expected = (DATA / "gridded.sha256").read_text().split()[0]
+    assert sha256(path.read_bytes()).hexdigest() == expected, f"{setting}: {ARITHMETIC_SETTINGS[setting]}"
 
 
 @pytest.mark.parametrize("different_pools", [False, True], ids=["same-pools", "different-pools"])

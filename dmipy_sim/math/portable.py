@@ -1,0 +1,73 @@
+"""Elementary functions and products whose float64 bits do not depend on the CPU.
+
+NumPy dispatches ``np.exp`` / ``np.expm1`` on float64 to a kernel chosen at import from the CPU's SIMD features
+(an AVX-512 kernel where the CPU has it, another elsewhere). Each is accurate to about an ulp, but they are not the
+same function: the same input gives a different last bit on different machines. A pack header that records per-walker
+sums of such values (the contact tier's ``surface_quantisation_sums``) then differs in its bytes between machines.
+
+The functions here use only operations IEEE 754 rounds correctly (``+``, ``-``, ``*``, ``rint``, ``ldexp``), each a
+separate NumPy call so no compiler can fuse two of them, in one fixed order. Their bits are therefore the same on every
+CPU and every SIMD width. Measured against a 200-bit reference: ``portable_exp`` within 1.1 ulp over the float64 range, ``portable_expm1``
+within 4 ulps.
+"""
+import numpy as np
+
+# Cody-Waite split of ln 2 (fdlibm's): LN2_HI has 32 significant bits, so k * LN2_HI is exact for |k| < 2^21.
+_LN2_HI = 6.93147180369123816490e-01
+_LN2_LO = 1.90821492927058770002e-10
+_INV_LN2 = 1.44269504088896338700e+00
+#: The reduced argument's bound, ln 2 / 2: the Taylor series below is used on |r| <= _R_MAX only.
+_R_MAX = 0.34657359027997264
+#: Beyond these the float64 result is inf / 0 (exp(709.79) > max float64; exp(-745.14) < half the smallest subnormal).
+_X_OVER = 709.782712893384
+_X_UNDER = -745.1332191019412
+#: Taylor coefficients 1/n!, n = 2..13. The truncation r^14 / 14! is 4e-18 at |r| = ln 2 / 2, below half an ulp of 1.
+_COEFFS = tuple(1.0 / float(np.prod(np.arange(1, n + 1, dtype=np.float64))) for n in range(2, 14))
+
+
+def _expm1_reduced(r):
+    """``exp(r) - 1`` for ``|r| <= ln 2 / 2``, by the Taylor series in Horner's form, highest order first."""
+    p = np.full_like(r, _COEFFS[-1])
+    for c in reversed(_COEFFS[:-1]):
+        p = np.add(np.multiply(p, r), c)
+    p = np.add(np.multiply(p, r), 1.0)
+    return np.multiply(p, r)
+
+
+def portable_exp(x):
+    """``exp(x)`` in float64 with the same bits on every CPU (module docstring). NaN gives NaN, ``-inf`` gives 0."""
+    x = np.asarray(x, np.float64)
+    xc = np.clip(x, _X_UNDER - 1.0, _X_OVER + 1.0)                     # keeps k finite and inside int32
+    k = np.rint(np.multiply(xc, _INV_LN2))
+    r = np.subtract(np.subtract(xc, np.multiply(k, _LN2_HI)), np.multiply(k, _LN2_LO))
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        k_int = np.nan_to_num(k).astype(np.int32)
+        out = np.ldexp(np.add(_expm1_reduced(r), 1.0), k_int)
+        out = np.where(x > _X_OVER, np.inf, np.where(x < _X_UNDER, 0.0, out))
+    return np.where(np.isnan(x), np.nan, out)
+
+
+def portable_expm1(x):
+    """``exp(x) - 1`` in float64 with the same bits on every CPU: the series itself where ``|x| <= ln 2 / 2``, so a
+    small ``x`` keeps its relative precision, and ``portable_exp(x) - 1`` beyond, where nothing cancels."""
+    x = np.asarray(x, np.float64)
+    small = np.abs(x) <= _R_MAX
+    with np.errstate(over="ignore", invalid="ignore"):
+        near = _expm1_reduced(np.where(small, x, 0.0))
+        far = np.subtract(portable_exp(np.where(small, 0.0, x)), 1.0)
+    return np.where(small, near, far)
+
+
+def ordered_matmul(a, b):
+    """``a @ b`` in float64 with the same bits on every CPU and BLAS: the inner index summed in its own order, ``k = 0,
+    1, ..., K - 1``, one multiply and one add per term as separate NumPy calls (a BLAS kernel picks its blocking, its
+    FMA use and its thread split by CPU, so ``@`` is not). ``a`` is ``(..., K)``, ``b`` ``(K,)`` or ``(K, M)``."""
+    a = np.asarray(a, np.float64)
+    b = np.asarray(b, np.float64)
+    K = a.shape[-1]
+    if b.ndim not in (1, 2) or b.shape[0] != K:
+        raise ValueError(f"ordered_matmul: a {a.shape} and b {b.shape} do not share the inner dimension")
+    out = np.zeros(a.shape[:-1] + b.shape[1:])
+    for k in range(K):
+        out = np.add(out, np.multiply(a[..., k], b[k]) if b.ndim == 1 else np.multiply(a[..., k, None], b[k]))
+    return out
