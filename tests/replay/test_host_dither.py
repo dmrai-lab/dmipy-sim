@@ -329,11 +329,24 @@ def test_t5b_clean_break_is_stored_even_when_other_walkers_misread():
     assert pm["linked_check"]["pairs"][0]["clean_max_abs_dev_over_step"] > 0.05
 
 
-def test_t5c_shard_link_checks_keep_records_and_combine_the_measurements():
+def test_t5c_merge_shards_combines_distinct_link_check_measurements():
     from dmipy_sim.replay import host_dither as hd
     from dmipy_sim.replay.bank import merge_packs
+    from dmipy_sim.replay.compression import field_step
 
     a, b = _misread_walk(seed=3), _misread_walk(seed=4, read_count=1)
+    fc = np.array(a.field_coeffs, copy=True)
+    xx = FULL.index("aniso_G_xx")
+    step = field_step(np.abs(fc[:, 0, 1, xx]).max(), 8)
+    fc[8, 0, 1, xx] += 0.02 * step  # a larger clean deviation still within the link tolerance
+    a = dataclasses.replace(a, field_coeffs=fc)
+
+    fc = np.array(b.field_coeffs, copy=True)
+    local = FULL.index("iso_local")
+    fc[8, 0, 0, local] = fc[7, 0, 0, local]
+    fc[7, 0, 1, xx] += 0.1 * np.abs(fc[..., xx]).max()  # b has the larger misread deviation
+    b = dataclasses.replace(b, field_coeffs=fc)
+
     packs = []
     for walk in (a, b):
         times = hd.misread_times(walk)
@@ -342,10 +355,19 @@ def test_t5c_shard_link_checks_keep_records_and_combine_the_measurements():
         packs.append(build(dataclasses.replace(walk, field_coeffs=fc), "native8", link_field=True,
                            field_misread_times_s=times))
     checks = [field_pm(p)["linked_check"] for p in packs]
+    left_xx, right_xx = (c["pairs"][0] for c in checks)
+    assert left_xx["channel"] == right_xx["channel"] == "aniso_G_xx"
+    assert left_xx["clean_max_abs_dev_over_step"] > right_xx["clean_max_abs_dev_over_step"]
+    assert left_xx["misread_max_abs_dev_over_step"] < right_xx["misread_max_abs_dev_over_step"]
+    assert (left_xx["misread_walkers"], right_xx["misread_walkers"]) == (1, 2)
+    assert left_xx["misread_time_s"] < right_xx["misread_time_s"]
+    assert checks[0]["max_abs_dev_over_step"] > checks[1]["max_abs_dev_over_step"]
+
     merged = field_pm(merge_packs(packs, id="merged"))["linked_check"]
     assert merged["shards"] == checks
+    assert merged["max_abs_dev_over_step"] == max(c["max_abs_dev_over_step"] for c in checks)
     for combined, left, right in zip(merged["pairs"], *(c["pairs"] for c in checks), strict=True):
-        assert combined["misread_walkers"] == 2
+        assert combined["misread_walkers"] == left["misread_walkers"] + right["misread_walkers"]
         assert combined["misread_time_s"] == left["misread_time_s"] + right["misread_time_s"]
         for key in ("clean_max_abs_dev_over_step", "misread_max_abs_dev_over_step"):
             assert combined[key] == max(left[key], right[key])
