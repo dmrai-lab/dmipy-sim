@@ -92,7 +92,9 @@ def test_surface_relaxivity_uses_the_recorded_diffusivity(packs):
     ref = replay_signal(full, W, rho2_over_D=rho2 / D0, gate=np.ones(wf.n_t), dt_gate=wf.dt)   # contact after the echo is not in it
     np.testing.assert_allclose(full.replay(wf, tissue=Tissue(rho2=rho2), tol=None), ref, rtol=1e-12)
     np.testing.assert_allclose(full.replay(wf, tissue=Tissue(rho2=rho2, D=D0), tol=None), ref, rtol=1e-12)
-    with pytest.raises(ValueError, match="no C2"):
+    # The reader now answers "no C2 channel" first. Tighten this to that message
+    # when the CI reader pin includes that change (the lab's ticket on the CI reader pin).
+    with pytest.raises(ValueError, match="no C2|beyond this pack's contact envelope"):
         plain.replay(wf, tissue=Tissue(rho2=rho2))
     np.testing.assert_array_equal(full.replay(wf, scanner=3.0), full.replay(wf))      # its spec declares no field source
 
