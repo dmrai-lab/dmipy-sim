@@ -57,6 +57,12 @@ jobs:
           # goes unverified, so CI installs it even though [dev] deliberately does not.
           pip install -c ci/constraints.txt -e ".[dev,interop]"
 
+      - name: Verify pinned installs
+        run: >-
+          python -I ci/check_pinned_installs.py
+          "dmipy-analytic=${DMIPY_ANALYTIC_REF}"
+          "dmipy-replay=${DMIPY_REPLAY_REF}"
+
       # The suite is COMPILE-bound, not compute-bound: every jax.jit in the package is built
       # inside a function body over a fresh closure, so jit's in-memory cache can never hit
       # and the same programs are recompiled all run (#91, #93). JAX's persistent cache keys
@@ -156,6 +162,11 @@ jobs:
           pip install -c ci/constraints.txt "dmipy-analytic[special,jax] @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"
           pip install -c ci/constraints.txt "dmipy-replay @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
           pip install -c ci/constraints.txt -e .
+      - name: Verify pinned installs
+        run: >-
+          python -I ci/check_pinned_installs.py
+          "dmipy-analytic=${DMIPY_ANALYTIC_REF}"
+          "dmipy-replay=${DMIPY_REPLAY_REF}"
       - name: The runner's CPU and canary
         id: runner
         run: |
@@ -242,6 +253,11 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install "dmipy-replay[torch] @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
           pip install -e .
+      - name: Verify pinned installs
+        run: >-
+          python -I ci/check_pinned_installs.py
+          "dmipy-analytic=${DMIPY_ANALYTIC_REF}"
+          "dmipy-replay=${DMIPY_REPLAY_REF}"
       - name: Report numeric dependency drift
         run: |
           python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
