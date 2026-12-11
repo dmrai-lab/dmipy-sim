@@ -5,6 +5,8 @@ from hashlib import sha256
 
 import numpy as np
 
+from ..math.portable import complex_abs, complex_mul
+
 
 MAP_SAMPLE_WALKERS = 4
 FLOAT_RTOL = 2.0 ** -12
@@ -238,16 +240,18 @@ def check_sealed_lumen_field(field, positions, source_indices, weights, actual):
             offsets = ((offsets + field.L / 2) % field.L) - field.L / 2
         z = offsets[..., 0] + 1j * offsets[..., 1]
         own = np.arange(len(centers)) == sources[rows, None]
-        if np.any(np.abs(z[own]) >= a[sources[rows]]) or np.any((np.abs(z) < b) & ~own):
+        radius = complex_abs(z)
+        if np.any(radius[own] >= a[sources[rows]]) or np.any((radius < b) & ~own):
             raise ValueError("weighted_field_pore: each point must be in its stated lumen and outside all neighbours")
-        neighbour = np.where(own, 0., 1 / np.where(own, 1., z)**2)
-        magnitude = np.abs(neighbour)
+        safe_z = np.where(own, 1., z)
+        neighbour = np.where(own, 0., 1 / complex_mul(safe_z, safe_z))
+        magnitude = complex_abs(neighbour)
         if field.L is not None:
             with jax.enable_x64(True), jax.default_device(jax.devices("cpu")[0]):
                 tail = np.asarray(lattice_regular_part(jnp.asarray(z), jnp.float64(field.L)))
             neighbour += tail
             # The regular lattice part itself can cancel to zero at a symmetry point.
-            magnitude += np.abs(tail) + field.L ** -2
+            magnitude += complex_abs(tail) + field.L ** -2
         sums = neighbour @ weighted_area
         expected = np.stack((sums.real, sums.imag), axis=-1)
         scale = magnitude @ magnitudes

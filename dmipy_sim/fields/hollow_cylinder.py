@@ -28,6 +28,8 @@ from threading import Lock
 import numpy as np
 from dmipy_replay.replay.field import CHANNEL_NAMES
 
+from ..math.portable import complex_abs
+
 #: The rows ``j = 1 .. LATTICE_ROWS`` either side of the real axis that :func:`lattice_regular_part` sums. A row pair
 #: contributes at most ``8 e^pi e^(-2 pi j)`` times the ``j = 0`` row's scale ``(pi / L)^2`` anywhere in the cell
 #: (``|Im x| <= pi / 2``); the first omitted pair, ``j = 7``, is ``1.4e-17``, below float64's unit roundoff ``2^-53``
@@ -641,7 +643,7 @@ def _build_near_far(field):
     # the explicit poles: every image c_k + (m + i n) L, |m|, |n| <= 1, within NEAR_FAR_EXPLICIT_RADIUS L of the centre
     shifts = np.array([[m, k] for m in (-1, 0, 1) for k in (-1, 0, 1)])
     img = cz[:, None] + (shifts[None, :, 0] + 1j * shifts[None, :, 1]) * L          # (n, 9)
-    inS = np.abs(img) < NEAR_FAR_EXPLICIT_RADIUS * L
+    inS = complex_abs(img) < NEAR_FAR_EXPLICIT_RADIUS * L
     pole_index = np.full((n, 9), -1, np.int64)
     pole_index[inS] = np.arange(int(inS.sum()))
     poles, pole_w = img[inS], np.broadcast_to(w[:, None], img.shape)[inS]
