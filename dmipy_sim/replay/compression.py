@@ -54,6 +54,7 @@ def _idst(x, **kw):
     return _scipy_idst(x, workers=FFT_WORKERS, **kw)
 
 from dmipy_analytic.constants import GAMMA
+from ..math.portable import ordered_matmul
 
 
 _F16, _F32 = 2, 4
@@ -473,7 +474,7 @@ def coded_phases(C, dt, G, n_t, *, device="auto", chunk_bytes=None, projection=N
     W2 = coded_projection(dt, G, n_t, K) if projection is None else projection                      # ((K+2)*3, n_meas)
     Cf = C.reshape(C.shape[0], -1)
     if resolve_device(device) == "numpy":
-        return np.asarray(Cf, np.float64) @ W2
+        return ordered_matmul(Cf, W2)
     import jax
     import jax.numpy as jnp
     Wd = jnp.asarray(W2, jnp.float32)
@@ -892,7 +893,8 @@ def acquisition_battery(n_t, dt, env):
 
     def add(prof, fam, d, bs, **extra):
         q = GAMMA * dt * np.cumsum(prof); b_unit = dt * np.sum(q ** 2)
-        dv = np.asarray(d, float); dv = dv / np.linalg.norm(dv)
+        dv = np.asarray(d, float)
+        dv = dv / np.sqrt(ordered_matmul(dv, dv))
         top = None if G_max is None else float(G_max) / float(np.abs(dv).max() * np.abs(prof).max())
         amps = [0.0 if b <= 0 else float(np.sqrt(b / b_unit)) for b in bs]
         if top is not None:
@@ -926,8 +928,7 @@ def _walker_phases(pos, dt, G):
     from dmipy_replay.replay._replay_kernel import effective_gradient
     pos = np.asarray(pos, np.float64); G = np.asarray(G, np.float64)
     W = effective_gradient(G, dt, pos.shape[1], dt)                           # (n_meas, n_t, 3)
-    # one GEMM over the flattened (block end, axis) index, on BLAS's threads
-    return (GAMMA * dt) * (pos.reshape(pos.shape[0], -1) @ W.reshape(W.shape[0], -1).T)
+    return (GAMMA * dt) * ordered_matmul(pos.reshape(pos.shape[0], -1), W.reshape(W.shape[0], -1).T)
 
 
 def _phases_by_chunk(pos, dt, G, shape=None):

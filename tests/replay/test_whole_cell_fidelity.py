@@ -1,7 +1,9 @@
 """Cell-wide per-pool measurements, pooled declarations and strict reads."""
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
+import sys
 
 import numpy as np
 import pytest
@@ -136,6 +138,50 @@ def test_gridded_pack_bytes_do_not_depend_on_the_cpu_arithmetic(tmp_path, settin
     run_under(setting, DATA / "make_fixture.py", mode, path)
     expected = (DATA / GRIDDED_MODES[mode]).read_text().split()[0]
     assert sha256(path.read_bytes()).hexdigest() == expected, f"{setting}: {ARITHMETIC_SETTINGS[setting]}"
+
+
+def certificate_product_digests(path):
+    """Record the float64 results read by the fixture's writer before certificate rounding."""
+    portable_callers = {"add", "coded_phases", "_walker_phases", "_certificate_field_samples",
+                        "_certificate_field", "_echo_errors"}
+    certificate_functions = {"_frame_eigenpairs", "_echo_errors", "field_channel_weights"}
+    digests = {}
+
+    def record(frame, event, result):
+        if event != "return" or result is None:
+            return
+        name = frame.f_code.co_name
+        module = frame.f_globals["__name__"]
+        if module == "dmipy_sim.math.portable" and name == "ordered_matmul":
+            caller = frame.f_back.f_code.co_name
+            if caller not in portable_callers:
+                return
+            name = f"{caller}.ordered_matmul"
+        elif module != "dmipy_sim.replay.bank" or name not in certificate_functions:
+            return
+        outputs = result if isinstance(result, tuple) else (result,)
+        digests.setdefault(name, []).append([sha256(np.asarray(x).tobytes()).hexdigest() for x in outputs])
+
+    previous = sys.getprofile()
+    sys.setprofile(record)
+    try:
+        write_gridded(path, fidelity="measured")
+    finally:
+        sys.setprofile(previous)
+    return digests
+
+
+@pytest.mark.parametrize("setting", ["openblas-skylakex", "openblas-haswell"])
+def test_certificate_products_are_bitwise_portable(tmp_path, setting):
+    script = ("import json, sys; from tests.replay.test_whole_cell_fidelity import certificate_product_digests; "
+              "print(json.dumps(certificate_product_digests(sys.argv[1])))")
+    baseline = json.loads(run_under("default", "-c", script, tmp_path / "default.rpk"))
+    changed = json.loads(run_under(setting, "-c", script, tmp_path / "changed.rpk"))
+    expected = {"add.ordered_matmul", "coded_phases.ordered_matmul", "_walker_phases.ordered_matmul",
+                "_certificate_field_samples.ordered_matmul", "_certificate_field.ordered_matmul",
+                "_echo_errors.ordered_matmul", "_frame_eigenpairs", "_echo_errors", "field_channel_weights"}
+    assert baseline.keys() == expected
+    assert changed == baseline
 
 
 @pytest.mark.parametrize("different_pools", [False, True], ids=["same-pools", "different-pools"])

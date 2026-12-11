@@ -2,6 +2,7 @@
 under each setting: NumPy's SIMD dispatch (a CPU without AVX-512 or AVX2 takes other float64 kernels; NumPy reads
 NPY_DISABLE_CPU_FEATURES at import only), OpenBLAS's kernel family and the thread counts."""
 import os
+import platform
 import subprocess
 import sys
 from pathlib import Path
@@ -22,8 +23,22 @@ ARITHMETIC_SETTINGS = {
 
 def run_under(setting, *args):
     """Run ``python *args`` from the checkout's root under the arithmetic ``setting``; its stdout's last line."""
-    env = dict(os.environ, JAX_PLATFORMS="cpu", **ARITHMETIC_SETTINGS[setting])
+    env = dict(os.environ, JAX_PLATFORMS="cpu")
+    env.pop("OPENBLAS_CORETYPE", None)
+    if setting == "openblas-skylakex":
+        # A forced OpenBLAS kernel can execute instructions outside the host ISA.
+        required = {"avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl"}
+        features = []
+        if sys.platform == "linux" and platform.machine() == "x86_64":
+            features = [line.partition(":")[2].split() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                        if line.startswith("flags")]
+        if not features or not all(required.issubset(flags) for flags in features):
+            import pytest
+
+            pytest.skip("forcing OpenBLAS SkylakeX needs OS-enabled AVX-512 on the host")
+    if setting != "default":
+        env.update(ARITHMETIC_SETTINGS[setting])
     env["PYTHONPATH"] = os.pathsep.join([str(ROOT)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     done = subprocess.run([sys.executable, *map(str, args)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
-    assert done.returncode == 0, f"{setting}: {done.stderr[-4000:]}"
+    assert done.returncode == 0, f"{setting}: child exited with {done.returncode}\n{done.stderr[-4000:]}"
     return done.stdout.strip().splitlines()[-1]

@@ -26,7 +26,9 @@ import re
 import types
 import logging
 from typing import NamedTuple
-from dmipy_replay.replay.field import _refuse_trace_component, frame_from_axis, susc_path_coeffs, susc_path_decode, susc_path_field
+from dmipy_replay.replay.field import (
+    _refuse_trace_component, frame_from_axis, iso_weights, q_of_H, susc_path_coeffs, susc_path_field,
+)
 from dmipy_replay.replay.storage import mode_count
 
 log = logging.getLogger(__name__)
@@ -74,6 +76,37 @@ def frame_of_spec(spec):
     return frame_from_axis(fr.axis, in_plane=getattr(fr, "in_plane", None))
 
 
+def _frame_eigenpairs(covariance):
+    """Ascending eigenvalues and corresponding column eigenvectors of a symmetric, unit-trace 3×3 covariance."""
+    # The lower triangle is authoritative, as it is for eigh. Cyclic Jacobi rotations avoid LAPACK dispatch
+    # when the eigenvalue ratio is used to decide whether to reject the frame.
+    A = np.tril(covariance) + np.tril(covariance, -1).T
+    V = np.eye(3)
+    for _ in range(8):
+        for i, j, k in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+            off = A[i, j]
+            if off == 0.0:
+                continue
+            gap = (A[j, j] - A[i, i]) / 2.0
+            scale = max(abs(gap), abs(off))
+            u, v = gap / scale, off / scale
+            t = np.copysign(1.0, u) * v / (abs(u) + np.sqrt(u * u + v * v))
+            c = 1.0 / np.sqrt(1.0 + t * t)
+            s = t * c
+            A[i, i] -= t * off
+            A[j, j] += t * off
+            A[i, j] = A[j, i] = 0.0
+            aki, akj = A[k, i], A[k, j]
+            A[k, i] = A[i, k] = c * aki - s * akj
+            A[k, j] = A[j, k] = s * aki + c * akj
+            vi, vj = V[:, i].copy(), V[:, j].copy()
+            V[:, i] = c * vi - s * vj
+            V[:, j] = s * vi + c * vj
+    values = A.diagonal()
+    order = np.argsort(values, kind="stable")
+    return values[order], V[:, order]
+
+
 def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, anisotropy=1.1):
     """Refuse a HAND-DECLARED substrate frame the walk contradicts (RPK.md 4.2, dmipy-sim#194): the principal axis
     of the walkers' end-to-end displacements must lie within ``tol_deg`` of the span of the declared bundle
@@ -96,12 +129,13 @@ def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, 
     if d.shape[0] < 4:
         return 0.0
     d = d - (w[:, None] * d).sum(0) / w.sum()
-    C = (d * w[:, None]).T @ d / w.sum()
+    weighted = d * w[:, None]
+    C = (weighted[:, :, None] * d[:, None, :]).sum(axis=0) / w.sum()
     tr = float(np.trace(C))
     if tr <= 0:
         return 0.0                                                # nobody moved
-    lam, V = np.linalg.eigh(C / tr)                               # ascending; unit trace keeps LAPACK away from
-    lam, V = lam[::-1], V[:, ::-1]                                # its tolerance floor at 1e-12 m^2
+    lam, V = _frame_eigenpairs(C / tr)
+    lam, V = lam[::-1], V[:, ::-1]
     n_eff = float(w.sum() ** 2 / (w ** 2).sum())
     dominant = max(float(anisotropy), 1.0 + 10.0 / np.sqrt(max(n_eff, 1.0)))
     if lam[1] <= 0 or lam[0] / lam[1] < dominant:
@@ -118,7 +152,7 @@ def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, 
     worst = 0.0
     for k in range(probe.shape[1]):
         v = probe[:, k]
-        r = v - Q @ (Q.T @ v)
+        r = v - ordered_matmul(Q, ordered_matmul(Q.T, v))
         worst = max(worst, float(np.degrees(np.arcsin(min(1.0, np.linalg.norm(r))))))
     # the principal axis of n_eff samples is itself uncertain by ~ sqrt(l1 l2) / (l1 - l2) / sqrt(n_eff) radians
     # (Anderson): a small walk is refused only beyond four of those, never for its own sampling noise
@@ -162,15 +196,15 @@ def check_frame_against_geometry(sub, F, *, tol_deg=5.0):
         if not ok.any():
             continue
         u = t[ok] / length[ok, None]
-        D += (u * length[ok, None]).T @ u                             # sum_i length_i * outer(u_i, u_i)
+        D += ((u * length[ok, None])[:, :, None] * u[:, None, :]).sum(axis=0)
     tr = float(np.trace(D))
     if tr <= 0:
         return 0.0                                                    # no swept_polyline wall: nothing to check
-    lam, V = np.linalg.eigh(D / tr)
+    _, V = _frame_eigenpairs(D / tr)
     axis = V[:, -1]
     z = np.asarray(F, np.float64).reshape(3, 3)[:, 2]
     z = z / np.linalg.norm(z)
-    angle = float(np.degrees(np.arccos(np.clip(abs(float(axis @ z)), 0.0, 1.0))))
+    angle = float(np.degrees(np.arccos(np.clip(abs(float(ordered_matmul(axis, z))), 0.0, 1.0))))
     if angle > float(tol_deg):
         raise ValueError(f"the substrate's own length-weighted tangent axis {np.round(axis, 3).tolist()} is "
                          f"{angle:.1f} deg from the declared structural frame (axis {np.round(z, 3).tolist()}): "
@@ -766,8 +800,9 @@ def _echo_errors(f_raw, f_dec, dt, gre, se, w):
         return np.concatenate([F[:, gre - 1], 2.0 * F[:, se // 2 - 1] - F[:, se - 1]], axis=1)
 
     z_raw, z_dec = np.exp(1j * phases(f_raw)), np.exp(1j * phases(f_dec))
-    S_raw, S_dec = W @ z_raw, W @ z_dec
-    return np.abs(S_raw - S_dec), np.sqrt((W ** 2) @ (np.abs(z_raw - S_raw[None, :]) ** 2))
+    S_raw = np.sum(W[:, None] * z_raw, axis=0)
+    S_dec = np.sum(W[:, None] * z_dec, axis=0)
+    return np.abs(S_raw - S_dec), np.sqrt(ordered_matmul(W ** 2, np.abs(z_raw - S_raw[None, :]) ** 2))
 
 
 def _echo_name(i, gre, se, dt_s):
@@ -1082,16 +1117,18 @@ FIELD_DIRECTIONS = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, -1,
 
 def field_channel_weights(stored, *, B0, chi_iso, chi_aniso=0.0, directions=FIELD_DIRECTIONS):
     """The weight of each STORED channel in the field ``dB`` (T) a replay contracts, per direction: ``(n_dir,
-    n_stored)`` (:func:`~dmipy_sim.fields.hollow_cylinder.contract` on unit channels of the canonical order, twelve
+    n_stored)`` (the contraction weights in canonical order, twelve
     with an ``aniso_G`` channel stored, else six; ``iso_P_zz`` is formed from the trace inside the contraction, so its
     weight is already carried by ``iso_local``, ``iso_P_xx`` and ``iso_P_yy``). A component the pack leaves out has
     no weight to carry."""
-    from dmipy_replay.replay.field import contract
     stored = list(stored)
     full = list(_PATH_CHANNELS if any(n.startswith("aniso_G") for n in stored) else _ISO_PATH_CHANNELS)
-    n = len(full)
-    ca = float(chi_aniso) if n >= 12 else 0.0
-    W = np.stack([contract(np.eye(n), d, B0=B0, chi_iso=chi_iso, chi_aniso=ca, axis=-1) for d in np.asarray(directions, np.float64)])
+    directions = np.asarray(directions, np.float64)
+    W = np.stack([iso_weights(d) for d in directions]) * float(chi_iso)
+    if full == list(_PATH_CHANNELS):
+        aniso = np.stack([q_of_H(d) for d in directions]) * float(chi_aniso)
+        W = np.concatenate([W, aniso], axis=1)
+    W *= float(B0)
     return W[:, [full.index(c) for c in stored]]
 
 
@@ -2599,6 +2636,33 @@ def read_block_means(reads, edges, reads_per_block, h):
     return np.concatenate([b[:, :1], blocks], axis=1)
 
 
+def _certificate_field_samples(arrays, pm, n_t, n_w, edges=None):
+    """Canonical field channels (walker, sample, channel) at the origin and averaged over each certificate interval."""
+    modes, _ = susc_path_coeffs(arrays, pm)
+    T, K = float(pm["T"]), modes.shape[-1]
+    edges = np.arange(n_t) * (T / (n_t - 1)) if edges is None else np.asarray(edges, np.float64)
+    scale = _r_compression.cosine_mode_scale(K - 1, T)
+    omega = (np.pi * np.arange(1, K) / T)[:, None]
+    samples = np.empty((K, n_t))
+    samples[0] = scale[0]
+    samples[:, 0] = scale
+    integrals = np.diff(np.sin(omega * edges), axis=1)
+    samples[1:, 1:] = scale[1:, None] * integrals / omega / np.diff(edges)
+    return np.swapaxes(ordered_matmul(modes[:n_w], samples), 1, 2)
+
+
+def _certificate_field(channels, direction, B0, chi_iso, chi_aniso):
+    """Field in tesla on the certificate intervals, from canonical susceptibility channels along the last axis."""
+    field = np.zeros(channels.shape[:-1])
+    if chi_iso:
+        field += float(chi_iso) * ordered_matmul(channels[..., :6], iso_weights(direction))
+    if chi_aniso:
+        if channels.shape[-1] < 12:
+            raise ValueError("the certificate's field channels carry no anisotropic basis")
+        field += float(chi_aniso) * ordered_matmul(channels[..., 6:12], q_of_H(direction))
+    return field * float(B0)
+
+
 def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edges=None, w=None, chi=None):
     """Certify the field channel AT ITS DECLARED CAPABILITY on a raw subset's reads: the stored (truncated, quantised)
     modes decoded on the walk's read intervals (``edges`` the read instants, ``series_raw`` the chord's mean over each
@@ -2612,7 +2676,7 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     series_raw = np.asarray(series_raw, np.float64)                                    # (n_w, n_t, n_ch), sample 0 the start's
     n_w, n_t = series_raw.shape[0], series_raw.shape[1]
     w = np.ones(n_w) if w is None else np.asarray(w, np.float64)
-    b_dec, _ = susc_path_decode(arrays, pm, n_t=n_t, n_w=n_w, edges=edges)
+    b_dec = _certificate_field_samples(arrays, pm, n_t, n_w, edges)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2627,12 +2691,11 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     perm = np.random.RandomState(0).permutation(n_w); A, B = perm[:n_w // 2], perm[n_w // 2:]
     err = floor = 0.0
     worst = None
-    from dmipy_replay.replay.field import contract
     B0 = _cx.envelope_B0_max(env)
     for th in (env.get("theta_deg") or [0, 90]):
         t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-        f_raw = contract(series_raw, d, B0=B0, chi_iso=chi_i, chi_aniso=ca)
-        f_dec = susc_path_field(b_dec, d, B0=B0, chi_iso=chi_i, chi_aniso=ca, has_aniso=bool(gm.get("has_aniso")))
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0)
         e, f = _gate_battery(f_raw, f_dec, gates, w, A, B, dt)
         ee, se = _echo_errors(f_raw[:, 1:], f_dec[:, 1:], dt[1:], gre, se_t, w)
         fl_e = 2.0 * se
@@ -2669,7 +2732,7 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
     pos = np.broadcast_to(np.zeros((1, 1, 3)), (k, n_t, 3))  # no gradient: the positions are never read
     dt = float(h); TE = (n_t - 1) * dt
     w = np.ones(k) if w is None else np.asarray(w, np.float64)[:k]
-    b_dec, _ = susc_path_decode(arrays, pm, n_t=n_t, n_w=k)
+    b_dec = _certificate_field_samples(arrays, pm, n_t, k)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2693,12 +2756,11 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
 
     perm = np.random.RandomState(0).permutation(k); A, B = perm[:k // 2], perm[k // 2:]
     err = floor = 0.0
-    from dmipy_replay.replay.field import contract
     B0 = _cx.envelope_B0_max(env)           # one field strength, the certified largest: the tier scales linearly in B0
     for th in (env.get("theta_deg") or [90]):
         t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-        f_raw = contract(series_raw, d, B0=B0, chi_iso=chi_i, chi_aniso=ca)
-        f_dec = susc_path_field(b_dec, d, B0=B0, chi_iso=chi_i, chi_aniso=ca, has_aniso=bool(gm.get("has_aniso")))
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0)
         for npul in (1, n_p):
             rf = rf_train(npul)
             sr = sig(f_raw, rf)
