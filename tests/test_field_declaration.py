@@ -277,11 +277,14 @@ def test_the_writers_refuse_every_mismatch_on_every_surface_kind(kind, surface_s
 
 
 def _columnar_dir(tmp, base, spec, stored):
-    """A columnar layout's manifest and index around ``base``'s meta under ``spec``, with or without field modes."""
+    """A contact-free layout under ``spec``, with or without field modes."""
     import json
     from dmipy_sim.replay.bank import declare_whole_cell_fidelity
 
     meta = copy.deepcopy(base.meta); meta["substrate"] = spec
+    meta["compression"]["channels"].pop("boundary_local_time", None)
+    meta["replay_envelope"]["surface_relaxivity"] = False
+    meta["replay_envelope"]["tissue"]["rho2_over_D_max"] = 0.0
     declare_whole_cell_fidelity(meta)
     tmp.mkdir(parents=True, exist_ok=True)
     (tmp / "manifest.json").write_text(json.dumps(dict(meta=meta, columns={})))

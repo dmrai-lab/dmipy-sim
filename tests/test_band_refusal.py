@@ -138,7 +138,9 @@ def _layout(path, pack, *, cap, floor=0.02):
     if cap is not None:
         # This fixture assigns the entire cap to truncation, with no other error terms.
         fidelity.update(target_floor=cap, err_max=cap)
-    meta = dict(pack.meta, fidelity=fidelity,
+    # State the empty channel table explicitly so this fixture only exercises band planning.
+    compression = dict(pack.meta["compression"], channels={})
+    meta = dict(pack.meta, compression=compression, fidelity=fidelity,
                 columnar=dict(band_variance=var.T.tolist(), band_variance_max=var.T.tolist()))
     manifest = json.dumps(dict(meta=meta, columns={})).encode("utf-8")
     path.mkdir()

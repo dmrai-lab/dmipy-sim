@@ -708,7 +708,9 @@ def test_no_reader_indexes_a_band_by_a_save_count():
     """Every band reader is handed a window's DURATION (``T_window``, a window table's ``T``, the walk's ``T``), never
     one rebuilt from a count of saves (``(n_t - 1) * dt``): a band is a projection over an interval, and the interval is
     what the pack states. The readers' windows are ``(pack, t0, T)``; ``ReplayPack`` keeps no per-window save count;
-    no reader reads ``compression.basis`` (only the refusal names it)."""
+    no reader reads ``compression.basis`` (only the refusal names it). The ``surface_ladder/1`` document's
+    ``basis.N_b`` states the angular harmonic order checked against each rung. It is separate from replay pack
+    compression and from the time basis of the stored bands."""
     from dmipy_replay import ReplayPack
     calls = _band_reader_T_args()
     assert len(calls) >= 8, calls                                         # the scan sees the readers
@@ -719,6 +721,8 @@ def test_no_reader_indexes_a_band_by_a_save_count():
     for root in (_SRC, _REPLAY_SRC):                        # the moved readers are held to it in dmipy-replay
         for f in sorted(root.rglob("*.py")):
             for i, line in enumerate(f.read_text().splitlines(), 1):
+                if f == _REPLAY_SRC / "replay/reuse.py":
+                    line = line.replace('doc["basis"]["N_b"]', "", 1)
                 if re.search(r"""(?:\[|get\()\s*["']basis["']""", line) and "REFUSED" not in line:
                     reads.append(f"{root.name}/{f.relative_to(root)}:{i}")
     assert not reads, f"compression.basis is read in {reads}"
