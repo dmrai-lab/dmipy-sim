@@ -132,6 +132,43 @@ def test_each_origin_run_uses_its_source_link_declaration(coded):
     assert verify_shard_set(out)["shards"] == 2
 
 
+def test_origin_layout_uses_the_smaller_refocusing_limit(coded, tmp_path):
+    from dmipy_replay.replay.container import read_safetensors
+    from dmipy_sim.replay.container import write_rpk
+
+    _, paths, _, _, grid = coded
+    arrays, header = read_safetensors(paths[1])
+    meta = json.loads(header["rpk"])
+    pm = meta["compression"]["channels"]["susc_field_basis"]
+    assert pm["max_refocus_pulses"] == 2
+    pm["max_refocus_pulses"] = 1
+    limited = tmp_path / "limited.rpk"
+    write_rpk(limited, arrays, meta)
+
+    manifest, _ = consolidate_shard_set([paths[0], limited], tmp_path / "layout", grid=grid, id="refocusing")
+    meta = manifest["meta"]
+    assert [s["susc_field_basis"]["max_refocus_pulses"] for s in meta["columnar"]["origin_shards"]] == [2, 1]
+    assert meta["compression"]["channels"]["susc_field_basis"]["max_refocus_pulses"] == 1
+
+
+def test_mixed_coded_and_plain_shards_are_refused_by_name(maker, tmp_path):
+    from dataclasses import replace
+    from tests.replay.test_host_dither import build, walk_of
+
+    walk = walk_of("cell_walk")
+    paths = [tmp_path / "dithered.rpk", tmp_path / "plain.rpk"]
+    for path, rows, coded in zip(paths, np.array_split(np.arange(walk.n_walkers), 2), (True, False), strict=True):
+        shard = replace(walk.take(rows), first_walker=walk.first_walker + int(rows[0]))
+        pack = build(shard, "native8", host_dither=coded, blt_container=None, out_path=str(path))
+        assert ("dither" in pack.meta["compression"]) == coded
+    grid = maker["grid_for"](pack)
+
+    # Dither only, so the linked-field declaration check cannot mask this refusal.
+    match = r"the shards differ in host coding \(compression\.dither, susc_field_basis\.dither / linked\)"
+    with pytest.raises(ValueError, match=match):
+        consolidate_shard_set(paths, tmp_path / "layout", grid=grid, id="mixed-coding")
+
+
 @pytest.mark.parametrize("damage", ["missing", "unknown_target"])
 def test_malformed_origin_link_declaration_is_refused_by_name(coded, tmp_path, damage):
     from dmipy_replay.replay.container import read_safetensors
