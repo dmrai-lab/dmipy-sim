@@ -6,10 +6,10 @@ same function: the same input gives a different last bit on different machines. 
 sums of such values (the contact tier's ``surface_quantisation_sums``) then differs in its bytes between machines.
 
 The functions here use only operations IEEE 754 rounds correctly (``+``, ``-``, ``*``, ``/``, ``rint``, ``ldexp``,
-``frexp``), each a
-separate NumPy call so no compiler can fuse two of them, in one fixed order. Their bits are therefore the same on every
-CPU and every SIMD width. Measured against a 200-bit reference: ``portable_exp`` within 1.1 ulp over the float64 range, ``portable_expm1``
-within 4 ulps. ``portable_log`` (positive normal arguments) is within a few ulps of NumPy's.
+``frexp``, ``sqrt``), in one fixed order, each a separate NumPy call so no compiler can fuse two of them. Their bits
+are therefore the same on every CPU and every SIMD width. Measured against a 200-bit reference: ``portable_exp``
+within 1.1 ulp over the float64 range, ``portable_expm1`` within 4 ulps. ``portable_log`` (positive normal arguments)
+is within a few ulps of NumPy's.
 """
 import numpy as np
 
@@ -97,6 +97,54 @@ def portable_geomspace(lo, hi, n):
     out = np.multiply(portable_exp(np.multiply(t, span)), lo)
     out[0], out[-1] = lo, hi
     return out
+
+
+def complex_mul(a, b):
+    """Multiply broadcastable complex inputs as complex128 with fixed IEEE 754 rounding.
+
+    The real and imaginary parts are ar*br - ai*bi and ar*bi + ai*br. Each product
+    rounds separately before the sum or difference, preventing fused multiply-add.
+    Overflow and nonfinite inputs follow the componentwise real operations.
+    """
+    a = np.asarray(a, np.complex128)
+    b = np.asarray(b, np.complex128)
+    real = np.subtract(np.multiply(a.real, b.real), np.multiply(a.imag, b.imag))
+    imag = np.add(np.multiply(a.real, b.imag), np.multiply(a.imag, b.real))
+    out = np.empty(np.shape(real), np.complex128)
+    out.real = real
+    out.imag = imag
+    return out[()]
+
+
+def abs2(z):
+    """Return the squared magnitude in float64, with two rounded squares followed by a rounded sum.
+
+    The fixed operation order gives the same bits across SIMD settings. The input
+    range is subject to float64 overflow and underflow of the squares and sum.
+    """
+    z = np.asarray(z, np.complex128)
+    return np.add(np.multiply(z.real, z.real), np.multiply(z.imag, z.imag))
+
+
+def complex_abs(z):
+    """Return the float64 magnitude using a scaled, correctly rounded real square root.
+
+    A power of two brings the larger component into [0.5, 1) for finite nonzero
+    inputs so its square and the sum stay normal. A much smaller component may
+    underflow during scaling or squaring below the precision of the sum.
+    Scaling back preserves the float64 range of the magnitude. The separate real
+    operations give fixed rounding across SIMD settings. Infinity takes precedence
+    over NaN, and zero returns positive zero.
+    """
+    z = np.asarray(z, np.complex128)
+    real, imag = np.abs(z.real), np.abs(z.imag)
+    _, exponent = np.frexp(np.maximum(real, imag))
+    with np.errstate(over="ignore", under="ignore"):
+        real_scaled = np.ldexp(real, -exponent)
+        imag_scaled = np.ldexp(imag, -exponent)
+        squared = np.add(np.multiply(real_scaled, real_scaled), np.multiply(imag_scaled, imag_scaled))
+        magnitude = np.ldexp(np.sqrt(squared), exponent)
+    return np.where(np.isinf(real) | np.isinf(imag), np.inf, magnitude)[()]
 
 
 def ordered_sum(values, axis=0):

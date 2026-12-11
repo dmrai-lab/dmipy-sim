@@ -54,7 +54,7 @@ def _idst(x, **kw):
     return _scipy_idst(x, workers=FFT_WORKERS, **kw)
 
 from dmipy_analytic.constants import GAMMA
-from ..math.portable import ordered_matmul
+from ..math.portable import abs2, complex_mul, ordered_matmul
 
 
 _F16, _F32 = 2, 4
@@ -512,7 +512,7 @@ def floor_sums(phi, w=None, logw=None):
     s = np.exp(lw[:, None] + 1j * phi)
     w2 = ww ** 2
     return dict(n=int(nw), W=float(ww.sum()), Q=float(w2.sum()), A=(s * ww[:, None]).sum(0), B=(s * w2[:, None]).sum(0),
-                Qs=((np.abs(s) ** 2) * w2[:, None]).sum(0))
+                Qs=(abs2(s) * w2[:, None]).sum(0))
 
 
 def add_floor_sums(a, b):
@@ -528,7 +528,7 @@ def floor_from_sums(sums, meta):
     ``floor_max`` (the battery maximum of ``SE_m``), ``per_family`` (the same per family), ``floor_estimator``,
     ``noise_floor`` ``1 / sqrt(N_w)`` and the walkers' effective count ``n_eff = (sum w)^2 / sum w^2``."""
     S = sums["A"] / sums["W"]
-    var = sums["Qs"] - 2.0 * np.real(np.conj(S) * sums["B"]) + (np.abs(S) ** 2) * sums["Q"]
+    var = sums["Qs"] - 2.0 * complex_mul(np.conj(S), sums["B"]).real + abs2(S) * sums["Q"]
     se = np.sqrt(np.clip(var, 0.0, None)) / sums["W"]
     fams = sorted({m["fam"] for m in meta})
     per_fam = {f: float(se[[i for i, m in enumerate(meta) if m["fam"] == f]].max()) for f in fams}

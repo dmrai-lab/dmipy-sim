@@ -5,7 +5,9 @@ import numpy as np
 
 import pytest
 
-from dmipy_sim.math.portable import ordered_sum, portable_exp, portable_expm1, portable_geomspace, portable_log
+from dmipy_sim.math.portable import (
+    abs2, complex_abs, complex_mul, ordered_sum, portable_exp, portable_expm1, portable_geomspace, portable_log,
+)
 
 
 def _inputs():
@@ -79,3 +81,56 @@ def test_ordered_sum_pairs_adjacent_values_and_keeps_an_odd_tail():
     np.testing.assert_array_equal(ordered_sum(values), [9.0, 28.0])
     np.testing.assert_array_equal(ordered_sum(values.T, axis=1), [9.0, 28.0])
     np.testing.assert_array_equal(ordered_sum(values[:0]), [0.0, 0.0])
+
+
+def test_complex_mul_matches_numpy_on_random_components():
+    rng = np.random.default_rng(128)
+    # Dominant products keep the componentwise ULP comparison meaningful even
+    # when NumPy's kernel contracts a product and the sum or difference.
+    a = rng.uniform(1, 2, (1024, 1)) + 1j * rng.uniform(1, 2, (1024, 1))
+    b = rng.uniform(1, 2, (1, 4)) + 1j * rng.uniform(-0.0625, 0.0625, (1, 4))
+    actual, expected = complex_mul(a, b), np.multiply(a, b)
+    np.testing.assert_array_max_ulp(actual.real, expected.real, maxulp=1)
+    np.testing.assert_array_max_ulp(actual.imag, expected.imag, maxulp=1)
+
+
+def test_complex_mul_rounds_products_before_cancellation():
+    # The exact real part is -2**-54. Rounding (1 + e)*(1 - e) first makes it zero.
+    e = 2.0 ** -27
+    assert complex_mul(complex(1 + e, 1), complex(1 - e, 1)) == 2j
+    rng = np.random.default_rng(129)
+    parts = rng.integers(-(2**24), 2**24, size=(4, 4096)) * 2.0 ** -24
+    a, b = parts[0] + 1j * parts[1], parts[2] + 1j * parts[3]
+    # The products and sums of these dyadic inputs all fit in 53 bits.
+    np.testing.assert_array_equal(complex_mul(a, b), np.multiply(a, b))
+
+
+def test_abs2_matches_numpy_real_squares_and_sum():
+    rng = np.random.default_rng(130)
+    components = rng.uniform(-2, 2, size=(4096, 2))
+    z = components[:, 0] + 1j * components[:, 1]
+    expected = np.square(components).sum(axis=-1)
+    np.testing.assert_array_equal(abs2(z), expected)
+    np.testing.assert_array_equal(abs2([3 + 4j, -1j, 0]), [25, 1, 0])
+
+
+def test_complex_abs_is_within_one_ulp_of_numpy():
+    rng = np.random.default_rng(131)
+    exponent = rng.integers(-1020, 1020, size=8192)
+    real, imag = np.ldexp(rng.uniform(-1, 1, size=(2, exponent.size)), exponent)
+    z = real + 1j * imag
+    # NumPy's complex abs kernel can be two ulps from the reference magnitude.
+    np.testing.assert_array_max_ulp(complex_abs(z), np.hypot(real, imag), maxulp=1)
+
+
+def test_complex_abs_scales_at_float64_limits():
+    unit = np.ldexp(1.0, [-1074, -1022, -600, 0, 600, 1020])
+    z = np.empty(unit.shape, dtype=np.complex128)
+    z.real, z.imag = 3 * unit, 4 * unit
+    np.testing.assert_array_equal(complex_abs(z), 5 * unit)
+    maximum = np.finfo(np.float64).max
+    assert complex_abs(complex(maximum, np.nextafter(0.0, 1.0))) == maximum
+    assert complex_abs(complex(maximum, maximum)) == np.inf
+    assert complex_abs(complex(np.inf, np.nan)) == np.inf
+    assert np.isnan(complex_abs(complex(np.nan, 0.0)))
+    assert not np.signbit(complex_abs(complex(-0.0, -0.0)))

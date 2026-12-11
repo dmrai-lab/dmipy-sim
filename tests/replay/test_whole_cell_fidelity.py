@@ -194,9 +194,14 @@ def test_certificate_field_refuses_noncanonical_channel_order(monkeypatch):
 
 
 def certificate_product_digests(path):
-    """Record the float64 results read by the fixture's writer before certificate rounding."""
-    portable_callers = {"add", "coded_phases", "_walker_phases", "_certificate_field_samples",
-                        "_certificate_field", "_echo_errors"}
+    """Record the results of portable arithmetic before the certificate reduces them."""
+    portable_callers = {
+        "ordered_matmul": {"add", "coded_phases", "_walker_phases", "_certificate_field_samples",
+                           "_certificate_field", "_echo_errors"},
+        "complex_mul": {"floor_from_sums", "voxel_floor_coded"},
+        "abs2": {"floor_sums", "floor_from_sums", "voxel_floor_coded", "_echo_errors"},
+        "complex_abs": {"_build_coefficient_window", "_echo_errors", "sig"},
+    }
     certificate_functions = {"_frame_eigenpairs", "_echo_errors", "field_channel_weights"}
     digests = {}
 
@@ -205,11 +210,15 @@ def certificate_product_digests(path):
             return
         name = frame.f_code.co_name
         module = frame.f_globals["__name__"]
-        if module == "dmipy_sim.math.portable" and name == "ordered_matmul":
+        if module == "dmipy_sim.math.portable" and name in portable_callers:
             caller = frame.f_back.f_code.co_name
-            if caller not in portable_callers:
+            if caller not in portable_callers[name]:
                 return
-            name = f"{caller}.ordered_matmul"
+            if name == "complex_mul":
+                # The variance uses only the real component. Empty voxels
+                # can produce different NaN sign bits in the imaginary part.
+                result = result.real
+            name = f"{caller}.{name}"
         elif module != "dmipy_sim.replay.bank" or name not in certificate_functions:
             return
         outputs = result if isinstance(result, tuple) else (result,)
@@ -224,7 +233,7 @@ def certificate_product_digests(path):
     return digests
 
 
-@pytest.mark.parametrize("setting", ["openblas-skylakex", "openblas-haswell"])
+@pytest.mark.parametrize("setting", ["openblas-skylakex", "openblas-haswell", "numpy-without-avx2-or-avx512"])
 def test_certificate_products_are_bitwise_portable(tmp_path, setting):
     script = ("import json, sys; from tests.replay.test_whole_cell_fidelity import certificate_product_digests; "
               "print(json.dumps(certificate_product_digests(sys.argv[1])))")
@@ -232,7 +241,10 @@ def test_certificate_products_are_bitwise_portable(tmp_path, setting):
     changed = json.loads(run_under(setting, "-c", script, tmp_path / "changed.rpk"))
     expected = {"add.ordered_matmul", "coded_phases.ordered_matmul", "_walker_phases.ordered_matmul",
                 "_certificate_field_samples.ordered_matmul", "_certificate_field.ordered_matmul",
-                "_echo_errors.ordered_matmul", "_frame_eigenpairs", "_echo_errors", "field_channel_weights"}
+                "_echo_errors.ordered_matmul", "_frame_eigenpairs", "_echo_errors", "field_channel_weights",
+                "floor_from_sums.complex_mul", "voxel_floor_coded.complex_mul",
+                "floor_sums.abs2", "floor_from_sums.abs2", "voxel_floor_coded.abs2", "_echo_errors.abs2",
+                "_build_coefficient_window.complex_abs", "_echo_errors.complex_abs", "sig.complex_abs"}
     assert baseline.keys() == expected
     assert changed == baseline
 

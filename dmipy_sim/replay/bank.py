@@ -36,7 +36,9 @@ log = logging.getLogger(__name__)
 import numpy as np
 
 from ..run import Run, _code
-from ..math.portable import ordered_matmul, ordered_sum, portable_exp, portable_expm1, portable_geomspace
+from ..math.portable import (
+    abs2, complex_abs, complex_mul, ordered_matmul, ordered_sum, portable_exp, portable_expm1, portable_geomspace,
+)
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
 
@@ -487,7 +489,7 @@ def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="au
         np.add.at(W, (r, c), wi); np.add.at(Q, (r, c), wi ** 2); np.add.at(N, (r, c), 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         S = A / W[..., None]                                       # sum_w w^2 |s - S|^2, |s| = 1
-        var = Q[..., None] * (1.0 + np.abs(S) ** 2) - 2.0 * np.real(np.conj(S) * B)
+        var = Q[..., None] * (1.0 + abs2(S)) - 2.0 * complex_mul(np.conj(S), B).real
         floor = (np.sqrt(np.clip(var, 0.0, None)) / W[..., None]).max(-1)
     floor[N < 2] = np.nan
     return ijk, pools, N, floor, np.full_like(floor, np.nan)
@@ -699,7 +701,7 @@ def voxel_floor(pack, grid, waveform, *, shells=None, **replay_knobs):
         np.add.at(S_a, flat[ma], ew[ma, None] * E[ma]); np.add.at(W_a, flat[ma], w[ma])
         np.add.at(S_b, flat[mb], ew[mb, None] * E[mb]); np.add.at(W_b, flat[mb], w[mb])
         with np.errstate(invalid="ignore", divide="ignore"):
-            diff = 0.5 * np.abs(S_a / W_a[:, None] - S_b / W_b[:, None])
+            diff = 0.5 * complex_abs(S_a / W_a[:, None] - S_b / W_b[:, None])
         diff[(W_a == 0) | (W_b == 0)] = np.nan
         for sh, idx in shells.items():
             floors[name][sh] = (np.nan_to_num(np.sqrt(np.nanmean(diff[:, np.asarray(idx)] ** 2, axis=1)), nan=0.0).reshape(grid.shape)
@@ -815,16 +817,8 @@ def _echo_errors(f_raw, f_dec, dt, gre, se, w):
     z_raw, z_dec = np.exp(1j * phases(f_raw)), np.exp(1j * phases(f_dec))
     S_raw = np.sum(W[:, None] * z_raw, axis=0)
     S_dec = np.sum(W[:, None] * z_dec, axis=0)
-    # NumPy's complex magnitude dispatches to CPU-specific hypot kernels. Scale the error before squaring
-    # so small differences survive. The variance only needs squared residuals from unit-magnitude phasors.
-    delta = S_raw - S_dec
-    real, imag = np.abs(delta.real), np.abs(delta.imag)
-    major, minor = np.maximum(real, imag), np.minimum(real, imag)
-    ratio = np.divide(minor, major, out=np.zeros_like(major), where=major != 0.0)
-    err = major * np.sqrt(1.0 + ratio * ratio)
-    residual = z_raw - S_raw[None, :]
-    residual_sq = residual.real * residual.real + residual.imag * residual.imag
-    return err, np.sqrt(ordered_matmul(W * W, residual_sq))
+    err = complex_abs(S_raw - S_dec)
+    return err, np.sqrt(ordered_matmul(W * W, abs2(z_raw - S_raw[None, :])))
 
 
 def _echo_name(i, gre, se, dt_s):
@@ -841,21 +835,25 @@ def _field_signal_bound(raw, decoded, weights, scale, target_floor, absolute_flo
     if not np.all(np.isfinite(raw)) or not np.all(np.isfinite(decoded)):
         raise ValueError("field confidence signals must be finite")
     W = weights / weights.sum()
-    mean = W @ raw
-    residual = np.abs(raw - mean) ** 2
-    Q = W ** 2 / np.sum(W ** 2)
-    variance = Q @ residual
+    centered = raw - (W[:, None] * raw).sum(axis=0)
+    residual = abs2(centered)
+    W2 = W * W
+    sum_W2 = W2.sum()
+    Q = W2 / sum_W2
+    variance = ordered_matmul(Q, residual)
     influence = Q[:, None] * (residual - variance)
-    influence -= 2 * np.real(np.conj(Q @ (raw - mean)) * W[:, None] * (raw - mean))
+    weighted_center = (Q[:, None] * centered).sum(axis=0)
+    influence -= 2 * complex_mul(np.conj(weighted_center) * W[:, None], centered).real
     variance_se = np.sqrt(np.sum(influence ** 2, axis=0))
     relative_se = np.divide(variance_se, variance, out=np.zeros_like(variance), where=variance > 0)
     lower_variance = variance * np.exp(-z * relative_se)
     delta = raw - decoded
-    error = np.abs(W @ delta)
-    error_se = np.sqrt((W ** 2) @ np.abs(delta - W @ delta) ** 2)
+    mean_delta = (W[:, None] * delta).sum(axis=0)
+    error = complex_abs(mean_delta)
+    error_se = np.sqrt(ordered_matmul(W2, abs2(delta - mean_delta)))
     if target_floor is None:
-        threshold = 2 * scale * np.sqrt((W ** 2) @ residual)
-        lower = 2 * scale * np.sqrt(lower_variance * np.sum(W ** 2))
+        threshold = 2 * scale * np.sqrt(ordered_matmul(W2, residual))
+        lower = 2 * scale * np.sqrt(lower_variance * sum_W2)
         terms = np.where(threshold > absolute_floor, "mc", "absolute")
         threshold = np.maximum(threshold, absolute_floor)
         lower = np.maximum(lower, absolute_floor)
@@ -2783,7 +2781,7 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, raw_names, h, 
         ww = w if idx is None else w[idx]
         out = replay_bloch(p, dt, G0, dt, rf, T2=None, T1=None, extra_phase_per_step=GAMMA * dt * f, weights=ww)
         a = np.asarray(out[0] if isinstance(out, tuple) else out)
-        return float(np.abs(np.atleast_1d(a.ravel())[-1]))
+        return float(complex_abs(a.ravel()[-1]))
 
     perm = np.random.RandomState(0).permutation(k); A, B = perm[:k // 2], perm[k // 2:]
     err = floor = 0.0
@@ -3954,7 +3952,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         phi_raw = _cx._phases_by_chunk(raw, h, G)
         phi_dec = _cx.coded_phases(Cq[:n_raw], h, G, n_t, device=device)
         wr = None if weights is None else np.asarray(weights, np.float64)[:n_raw]
-        err = np.abs(_cx._mean_signal(phi_dec, w=wr) - _cx._mean_signal(phi_raw, w=wr))
+        err = complex_abs(_cx._mean_signal(phi_dec, w=wr) - _cx._mean_signal(phi_raw, w=wr))
         per = {f: dict(err_max=float(err[[i for i, x in enumerate(gmeta) if x["fam"] == f]].max()),
                        floor_max=fid["per_family"][f]["floor_max"]) for f in fid["per_family"]}
         fid.update(certified="measured", measured_by="raw_subset", measured_on=int(n_raw), err_derived=fid["err_max"], err_max=float(err.max()),
@@ -4296,7 +4294,7 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     phi_par = GAMMA * np.einsum("wkc,mkc->wm", C, W_par)
     phi_chi = GAMMA * np.einsum("wkc,mkc->wm", Cn, W_chi)
     w = np.asarray(pack.spin_weights, np.float64)
-    err_pos = float(np.abs(_cx._mean_signal(phi_chi, w=w) - _cx._mean_signal(phi_par, w=w)).max())
+    err_pos = float(complex_abs(_cx._mean_signal(phi_chi, w=w) - _cx._mean_signal(phi_par, w=w)).max())
     floor = _cx.measure_floor_coded(Cn, h_new, n_t_new, env, w=w, device=device)
     floor_t = float(floor["floor_max"])
     pc = _container(position_container if position_container is not None else _container_of_meta(pack.meta["compression"].get("container")))
@@ -4384,7 +4382,7 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
             f_chi = susc_path_field(np.einsum("gk,wck->wcg", g_chi, Cq_new), d, B0=B0, chi_iso=chi_i, chi_aniso=(ca if gm.get("has_aniso") else 0.0), has_aniso=bool(gm.get("has_aniso")))
             S_par = (w[:, None] * np.exp(1j * GAMMA * f_par)).sum(0) / w.sum()
             S_chi = (w[:, None] * np.exp(1j * GAMMA * f_chi)).sum(0) / w.sum()
-            e_rep = max(e_rep, float(np.abs(S_chi - S_par).max()))
+            e_rep = max(e_rep, float(complex_abs(S_chi - S_par).max()))
         err_rep["field"] = e_rep
         qv_f = None if qv.get("field") is None else np.asarray(qv["field"], np.float64) * (T_new / T)
         if qv.get("field_increments") is None:
