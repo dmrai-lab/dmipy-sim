@@ -169,6 +169,41 @@ def test_mixed_coded_and_plain_shards_are_refused_by_name(maker, tmp_path):
         consolidate_shard_set(paths, tmp_path / "layout", grid=grid, id="mixed-coding")
 
 
+@pytest.mark.parametrize("coding", ["coded", "float"])
+def test_multi_window_event_columns_preserve_each_windows_records(maker, tmp_path, coding):
+    packs, paths = maker["build_shards"](tmp_path / "shards", coding)
+    out = tmp_path / "layout"
+    manifest, index = consolidate_shard_set(paths, out, grid=maker["grid_for"](packs[0]), id="events")
+    columns = manifest["columns"]
+    rows = _rows(out, manifest)
+    assert manifest["meta"]["walk_params"]["windows"]["n"] == 2
+    event_times = []
+    for prefix in ("", "s1/"):
+        stream = prefix + "comp_events"
+        count = stream + "_count"
+        offsets = [pack.arrays[stream + "_offsets"] for pack in packs]
+        want_counts = [offsets[s][i + 1] - offsets[s][i] for s, i in rows]
+        np.testing.assert_array_equal(_column(out, columns[count], count), want_counts)
+        final_offsets = np.r_[0, np.cumsum(want_counts)]
+        assert final_offsets[-1] > 0
+        for voxel in index["rows"]:
+            np.testing.assert_array_equal(voxel["events"][prefix + "comp"], final_offsets[voxel["sub"]])
+        for name in (count, stream + "_t", stream + "_label"):
+            assert all(Path(part["file"]).parent == Path("columns", prefix) for part in columns[name]["parts"])
+        for suffix in ("_t", "_label"):
+            name = stream + suffix
+            column = columns[name]
+            assert column["count"] == count
+            records = [pack.arrays[name] for pack in packs]
+            want = np.concatenate([records[s][offsets[s][i]:offsets[s][i + 1]] for s, i in rows])
+            actual = _column(out, column, name)
+            np.testing.assert_array_equal(actual, want)
+            if suffix == "_t":
+                event_times.append(actual)
+    assert not np.array_equal(*event_times)
+    assert verify_shard_set(out)["shards"] == len(packs)
+
+
 @pytest.mark.parametrize("damage", ["missing", "unknown_target"])
 def test_malformed_origin_link_declaration_is_refused_by_name(coded, tmp_path, damage):
     from dmipy_replay.replay.container import read_safetensors
