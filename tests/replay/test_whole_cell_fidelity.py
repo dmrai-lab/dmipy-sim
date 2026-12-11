@@ -1,11 +1,14 @@
 """Cell-wide per-pool measurements, pooled declarations and strict reads."""
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
+import sys
 
 import numpy as np
 import pytest
 
+from tests._arithmetic import ARITHMETIC_SETTINGS, run_under
 from tests.data.replay_fidelity.make_fixture import build_pack, load_walk, write_gridded
 
 DATA = Path(__file__).resolve().parents[1] / "data" / "replay_fidelity"
@@ -112,6 +115,126 @@ def test_gridded_pack_preserves_reference_bytes(tmp_path):
     write_gridded(path)
     expected = (DATA / "gridded.sha256").read_text().split()[0]
     assert sha256(path.read_bytes()).hexdigest() == expected
+
+
+def test_gridded_measured_pack_preserves_reference_bytes(tmp_path):
+    """The same pack with the measured certificate (read on the walk's raw subset) is its recorded bytes."""
+    path = tmp_path / "gridded-measured.rpk"
+    write_gridded(path, fidelity="measured")
+    assert sha256(path.read_bytes()).hexdigest() == (DATA / "gridded_measured.sha256").read_text().split()[0]
+
+
+#: the fixture maker's mode and the file its digest is recorded in
+GRIDDED_MODES = {"gridded": "gridded.sha256", "gridded-measured": "gridded_measured.sha256"}
+
+
+@pytest.mark.parametrize("mode", sorted(GRIDDED_MODES))
+@pytest.mark.parametrize("setting", sorted(ARITHMETIC_SETTINGS))
+def test_gridded_pack_bytes_do_not_depend_on_the_cpu_arithmetic(tmp_path, setting, mode):
+    """The gridded pack is the recorded bytes under every arithmetic setting: its header's per-walker float sums are of
+    readings whose bits no CPU feature moves, summed in a fixed order, and its contact layout is chosen from them;
+    with the measured certificate too, whose raw subset's gated contact is summed in a fixed order."""
+    path = tmp_path / "gridded.rpk"
+    run_under(setting, DATA / "make_fixture.py", mode, path)
+    expected = (DATA / GRIDDED_MODES[mode]).read_text().split()[0]
+    assert sha256(path.read_bytes()).hexdigest() == expected, f"{setting}: {ARITHMETIC_SETTINGS[setting]}"
+
+
+@pytest.mark.parametrize("coding", ["canonical", "dithered", "linked"])
+def test_certificate_field_is_the_readers_to_rounding(coding):
+    from dmipy_replay.replay.field import CHANNEL_NAMES, susc_path_decode, susc_path_field
+    from dmipy_sim.replay.bank import _certificate_field, _certificate_field_samples
+    from dmipy_sim.replay.host_dither import float_field_view
+    from tests.replay.test_host_dither import build, field_pm, walk_of, window_arrays
+
+    pack = build(walk_of("sheath_walk" if coding == "canonical" else "cell_walk"),
+                 host_dither=(coding != "canonical"), link_field=(coding == "linked"))
+    pm, arrays = field_pm(pack), window_arrays(pack, 0)
+    assert bool(pm.get("linked")) == (coding == "linked")
+    assert (pm.get("dither") is not None) == (coding != "canonical")
+    if coding != "canonical":
+        # The pinned reader's sampling API takes its float container here. This is the writer's
+        # reference view of the actual dithered codes and restored links.
+        arrays, pm = float_field_view(arrays, pm)
+
+    n_t, n_w = 17, pack.n_walkers - 1
+    B0, chi_iso, chi_aniso = 7.0, 2e-7, -1e-7
+    eps = np.finfo(np.float64).eps
+    edges = pm["T"] * np.linspace(0.0, 1.0, n_t) ** 2
+    for grid in (None, edges):
+        samples, names = _certificate_field_samples(arrays, pm, n_t, n_w, grid)
+        reference, reader_names = susc_path_decode(arrays, pm, n_t=n_t, n_w=n_w, edges=grid)
+        assert tuple(names) == tuple(reader_names) == CHANNEL_NAMES
+        # The two products have different addition orders. Use absolute scales so cancellation at
+        # field zeros does not spuriously demand relative accuracy there.
+        np.testing.assert_allclose(samples, reference.swapaxes(1, 2), rtol=0, atol=16 * eps * np.max(np.abs(reference)))
+        for direction in ([1, 2, -2], [0, 0, 1]):
+            actual = _certificate_field(samples, direction, B0, chi_iso, chi_aniso, names=names)
+            expected = susc_path_field(reference, direction, B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso,
+                                       has_aniso=True)
+            scale = B0 * (abs(chi_iso) + abs(chi_aniso)) * np.max(np.abs(reference))
+            np.testing.assert_allclose(actual, expected, rtol=0, atol=32 * eps * scale)
+
+
+def test_certificate_field_refuses_noncanonical_channel_order(monkeypatch):
+    from dmipy_replay.replay.field import ISO_CHANNEL_NAMES
+    from dmipy_sim.replay import bank
+
+    channels = np.zeros((2, 4, 6), np.float64)
+    np.testing.assert_array_equal(
+        bank._certificate_field(channels, [0, 0, 1], 3.0, 1e-7, 0.0, names=ISO_CHANNEL_NAMES), np.zeros((2, 4))
+    )
+    names = (ISO_CHANNEL_NAMES[1], ISO_CHANNEL_NAMES[0], *ISO_CHANNEL_NAMES[2:])
+    match = r"susc_field_basis\.channels: .*got \('iso_P_xx', 'iso_local'"
+    with pytest.raises(ValueError, match=match):
+        bank._certificate_field(channels, [0, 0, 1], 3.0, 1e-7, 0.0, names=names)
+    monkeypatch.setattr(bank, "susc_path_coeffs", lambda *_: (channels.swapaxes(1, 2), names))
+    with pytest.raises(ValueError, match=match):
+        bank._certificate_field_samples({}, {"T": 0.01}, 4, 2)
+
+
+def certificate_product_digests(path):
+    """Record the float64 results read by the fixture's writer before certificate rounding."""
+    portable_callers = {"add", "coded_phases", "_walker_phases", "_certificate_field_samples",
+                        "_certificate_field", "_echo_errors"}
+    certificate_functions = {"_frame_eigenpairs", "_echo_errors", "field_channel_weights"}
+    digests = {}
+
+    def record(frame, event, result):
+        if event != "return" or result is None:
+            return
+        name = frame.f_code.co_name
+        module = frame.f_globals["__name__"]
+        if module == "dmipy_sim.math.portable" and name == "ordered_matmul":
+            caller = frame.f_back.f_code.co_name
+            if caller not in portable_callers:
+                return
+            name = f"{caller}.ordered_matmul"
+        elif module != "dmipy_sim.replay.bank" or name not in certificate_functions:
+            return
+        outputs = result if isinstance(result, tuple) else (result,)
+        digests.setdefault(name, []).append([sha256(np.asarray(x).tobytes()).hexdigest() for x in outputs])
+
+    previous = sys.getprofile()
+    sys.setprofile(record)
+    try:
+        write_gridded(path, fidelity="measured")
+    finally:
+        sys.setprofile(previous)
+    return digests
+
+
+@pytest.mark.parametrize("setting", ["openblas-skylakex", "openblas-haswell"])
+def test_certificate_products_are_bitwise_portable(tmp_path, setting):
+    script = ("import json, sys; from tests.replay.test_whole_cell_fidelity import certificate_product_digests; "
+              "print(json.dumps(certificate_product_digests(sys.argv[1])))")
+    baseline = json.loads(run_under("default", "-c", script, tmp_path / "default.rpk"))
+    changed = json.loads(run_under(setting, "-c", script, tmp_path / "changed.rpk"))
+    expected = {"add.ordered_matmul", "coded_phases.ordered_matmul", "_walker_phases.ordered_matmul",
+                "_certificate_field_samples.ordered_matmul", "_certificate_field.ordered_matmul",
+                "_echo_errors.ordered_matmul", "_frame_eigenpairs", "_echo_errors", "field_channel_weights"}
+    assert baseline.keys() == expected
+    assert changed == baseline
 
 
 @pytest.mark.parametrize("different_pools", [False, True], ids=["same-pools", "different-pools"])

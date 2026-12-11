@@ -7,7 +7,9 @@ coefficient-space replay of #242 and the dense oracles read either container ali
 """
 from __future__ import annotations
 
-from tests._envelope import stated
+from dataclasses import replace
+
+from tests._envelope import stated, walk_envelope
 import dmipy_replay.replay.compression as _r_compression
 import dmipy_replay.replay.field as _r_field
 import numpy as np
@@ -19,7 +21,7 @@ import dmipy_replay as dr
 from dmipy_sim.engine.core import _walk_geometry
 from dmipy_replay import sequences as _seqmod
 from dmipy_sim.replay import compression as _cx
-from dmipy_sim.replay.bank import build_replay_pack, merge_packs
+from dmipy_sim.replay.bank import _encode_contact, _surface_gates, build_replay_pack, merge_packs
 from dmipy_replay.spec.tissue import Tissue
 from tests.conftest import dense_relaxation_logweight
 from dmipy_sim.replay.reencode import prefix_pack
@@ -97,12 +99,16 @@ def test_a_pack_in_the_integer_containers_replays_every_knob_like_the_float_one(
     back = read_rpk(str(tmp / "bands.rpk"))
     np.testing.assert_allclose(back.replay(seq), b.replay(seq), rtol=1e-12)
     assert back.arrays["pos_x_b1"].dtype == np.int8
-    from dmipy_replay import ReplayPack
-    wp = back.meta["walk_params"]                                                           # the same walkers under another seed: two walks to count once each
-    other = ReplayPack(dict(back.arrays), dict(back.meta, walk_params=dict(wp, seed=int(wp["seed"]) + 1)))
-    m = merge_packs([b, other], id="t/merged")                                             # two blocks, each with its scales
-    assert m.n_walkers == 2 * b.n_walkers and m.arrays["pos_band_scale"].shape[0] == 2 and m.arrays["band_block"][-1] == 1
-    np.testing.assert_allclose(m.positions()[b.n_walkers:], Xb, rtol=0, atol=1e-15)
+    # two shards of one walk (two seeds), the contact layout the walk's, fixed on the first: each block keeps its scales.
+    # A copy of the same walkers is no union to certify the contact on: their quantisation adds coherently.
+    from dmipy_sim.replay.bank import plan_contact_container
+    walks = [_walk_geometry(300, D0, d.Cylinder(2e-6, (0, 0, 1)), 0.01, 5e-4, seed=s, require_gpu=False) for s in (0, 1)]
+    layout = plan_contact_container(walks[0], n_walkers=600, blt_temporal_K=8, K=8, **stated(G_max=3.0, of=walks[0]))
+    shards = [build_replay_pack(w, id=f"t/shard{i}", K=8, license="x", citation="x", blt_temporal_K=8, blt_container=layout,
+                                position_container=((4, 16), (None, 8)), **stated(G_max=3.0, of=w)) for i, w in enumerate(walks)]
+    m = merge_packs(shards, id="t/merged")
+    assert m.n_walkers == 600 and m.arrays["pos_band_scale"].shape[0] == 2 and m.arrays["band_block"][-1] == 1
+    np.testing.assert_allclose(m.positions()[300:], shards[1].positions(), rtol=0, atol=1e-15)
 
 
 def test_a_prefix_of_a_banded_pack_replays(packs):
@@ -436,23 +442,112 @@ def test_the_contact_container_is_held_to_the_contacts_own_floor():
     """The contact's container is derived against the tighter of the pack's floor and the surface reading's own
     split-half floor (``floor_surface``): more bits than the pack's floor alone asks for, and a quantisation, read
     back walk-free, well inside that floor."""
-    from dmipy_sim.replay import bank
     walk = _walk_geometry(2000, D0, d.Cylinder(2e-6, (0, 0, 1)), 0.01, 5e-4, seed=0, require_gpu=False)
-    p = build_replay_pack(walk, id="t/c", K=16, license="x", citation="x", blt_temporal_K=16, sigma_star=5e-2, planned_floor=5e-2, **stated(G_max=3.0, of=walk))
+    kw = dict(K=16, license="x", citation="x", blt_temporal_K=16, planned_floor=5e-2, **stated(G_max=3.0, of=walk))
+    p = build_replay_pack(walk, id="t/c", sigma_star=5e-2, **kw)
     f = p.meta["fidelity"]
-    assert f["floor_surface"] > 0 and f["err_surface_quantisation"] <= 0.5 * f["floor_surface"] and f["err_surface"] <= f["floor_surface"]
-    c2 = np.asarray(walk.boundary_endpoint)[:, 0]; bands = np.asarray(walk.boundary_bands)[:, 0, :16]
-    env = _cx.certificate_settings(p.envelope)                          # the settings the pack was certified under
-    assert bank._contact_floor(c2, bands, env, T=walk.T, h=walk.h, D=D0) == pytest.approx(f["floor_surface"], rel=0.2)
-    # the container follows that floor: a tighter one asks for more bits than the pack's floor alone
-    bits = lambda q: sum(r["bits"] * (r["bands"][1] - r["bands"][0]) for r in q.meta["compression"]["channels"]["boundary_local_time"]["container"])
-    real = bank._contact_floor
-    bank._contact_floor = lambda *a, **k: 1e-6
-    try:
-        tight = build_replay_pack(walk, id="t/c2", K=16, license="x", citation="x", blt_temporal_K=16, sigma_star=5e-2, planned_floor=5e-2, **stated(G_max=3.0, of=walk))
-    finally:
-        bank._contact_floor = real
-    assert bits(tight) > bits(p)
+    assert 0 < f["err_surface_quantisation"] <= _cx.BUDGET * f["floor_surface"]
+    assert f["err_surface"] <= f["floor_surface"]
+    cap = f["err_surface_quantisation"] / (2 * _cx.BUDGET)
+    tight = build_replay_pack(walk, id="t/c2", sigma_star=cap, **kw)
+    assert tight.meta["fidelity"]["err_surface_quantisation"] <= _cx.BUDGET * cap
+    assert _cx.packed_row_bytes(_contact_ranges(tight)) > _cx.packed_row_bytes(_contact_ranges(p))
+
+
+def _contact_ranges(pack):
+    return pack.meta["compression"]["channels"]["boundary_local_time"]["container"]
+
+
+@pytest.fixture(scope="module")
+def small_contact_walk():
+    geometry = d.Cylinder(2e-6, (0, 0, 1))
+    envelope = walk_envelope(rho2_max=3.7e-6)
+    return _walk_geometry(128, D0, geometry, 0.01, 5e-4, seed=0, require_gpu=False, K=24, envelope=envelope)
+
+
+def test_derived_contact_meets_surface_budget_with_at_most_one_extra_bit(small_contact_walk):
+    walk = small_contact_walk
+    kw = dict(id="test/contact", K=24, blt_temporal_K=24, license="x", citation="x", device="numpy",
+              **stated(dict(rho2_list=[3.7e-6]), G_max=3.0, of=walk))
+    minimum = build_replay_pack(walk, blt_container=((None, 3),), **kw)
+    derived = build_replay_pack(walk, **kw)
+    for pack in (minimum, derived):
+        assert pack.meta["fidelity"]["floor_surface"] > 0
+    minimum_fid = minimum.meta["fidelity"]
+    assert minimum_fid["err_surface_quantisation"] > _cx.BUDGET * minimum_fid["floor_surface"]
+    derived_fid = derived.meta["fidelity"]
+    assert derived_fid["err_surface_quantisation"] <= _cx.BUDGET * derived_fid["floor_surface"]
+    # Three bits per band is the format minimum. The target needs at least one upgrade,
+    # and the derived layout uses at most one extra bit on any band.
+    ranges = _contact_ranges(derived)
+    assert max(r["bits"] for r in ranges) <= 4
+    # One byte is the smallest possible increase over the insufficient minimum layout.
+    assert _cx.packed_row_bytes(ranges) == _cx.packed_row_bytes(_contact_ranges(minimum)) + 1
+
+
+def test_derived_contact_selects_layout_against_the_whole_surface_battery():
+    """The stimulated echo projects the second sine band to 8 / sqrt(s) for this window.
+
+    Two walkers' coefficients are 2/7 and 5/7 of the band maximum. At three bits they round
+    inward by one contact unit each, and their exact gated contacts differ by nine units.
+    The second walker has weight exp(-8/21), which cancels the two signed signal changes
+    at the larger rho2 where one contact unit contributes 1/21 to the log-weight.
+    At the smaller rho2 the same weights leave a positive mean change above budget.
+    Full-window reads see only the exact endpoints, and four bits represent both coefficients.
+    """
+    T = 0.125
+    h = T / 8
+    contact_unit = 2.0**-21  # m, one three-bit residual after the stimulated-echo projection
+    endpoint = -contact_unit * np.array([105, 105, 105, 168], dtype=np.float32)
+    bands = np.zeros((4, 8))
+    bands[:, 1] = (contact_unit / 8) * np.array([6, 15, 21, 0])
+    rho2 = D0 / (21 * contact_unit) * np.array([0.5, 1.0])
+    weights = np.array([1.0, np.exp(-8 / 21), 1.0, 1.0])
+    gates = _surface_gates(int(T / h) + 1)
+    budget = 1e-5
+    # The endpoint split-half spread exceeds this pack floor for both layouts.
+    floor = budget / _cx.BUDGET
+
+    def logweights(encoded):
+        arrays, meta = encoded
+        return np.array([
+            [_r_compression.surface_logweight_bridge(arrays, meta, rho / D0, gate, h)
+             for rho in rho2]
+            for gate in gates
+        ])
+
+    start = np.zeros_like(endpoint)
+    exact = logweights(_cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=np.float64))
+    minimum = _cx.encode_boundary_bands(start, endpoint, bands, T=T, container=((None, 3),))
+    selected = _encode_contact(endpoint, bands, _cx.BAND_CONTAINER, T=T, h=h, D=D0,
+                               env={"rho2_list": rho2}, w=weights, floor=floor, dtype=np.float32)
+    exact_signal = np.exp(exact)
+    refused_change = np.average(np.exp(logweights(minimum)) - exact_signal, axis=-1, weights=weights)
+    selected_change = np.average(np.exp(logweights(selected)) - exact_signal, axis=-1, weights=weights)
+
+    assert abs(refused_change[0, 0]) <= budget
+    assert abs(refused_change[-1, -1]) <= budget
+    assert refused_change[-1, 0] > budget
+    selected_error = np.abs(selected_change)
+    assert np.all(selected_error <= budget), selected_error
+    assert selected[1]["container"] == [{"bands": [0, 8], "bits": 4}]
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded-contact", "no-contact"])
+def test_zero_surface_envelope_preserves_pack_bytes(small_contact_walk, tmp_path, recorded):
+    walk = small_contact_walk
+    if not recorded:
+        walk = replace(walk, boundary_endpoint=None, boundary_bands=None)
+    kw = dict(id="test/contact", K=24, blt_temporal_K=24, license="x", citation="x", device="numpy",
+              **stated(dict(rho2_list=[]), G_max=3.0, of=walk))
+    derived_path = tmp_path / "derived.rpk"
+    base_path = tmp_path / "fixed.rpk"
+    derived = build_replay_pack(walk, out_path=str(derived_path), **kw)
+    if recorded:
+        assert derived.meta["fidelity"]["surface_rho2_list"] == []
+    assert derived.has_surface is recorded
+    build_replay_pack(walk, blt_container=((None, 3),), out_path=str(base_path), **kw)
+    assert derived_path.read_bytes() == base_path.read_bytes()
 
 
 def test_quantisation_bias_is_numerical_and_its_random_part_rides_with_the_floor():

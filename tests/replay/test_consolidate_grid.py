@@ -14,6 +14,7 @@ from dmipy_sim.replay.consolidate import manifest_grid
 from dmipy_replay.phantom import Grid
 from dmipy_sim.replay import bank
 from dmipy_sim.replay.bank import (build_replay_pack, combine_window_fidelity, declare_whole_cell_fidelity, merge_packs,
+                                   plan_contact_container,
                                    voxel_certificate)
 from dmipy_replay import ReplayPack, read_rpk
 from dmipy_sim.replay.container import write_rpk
@@ -49,12 +50,16 @@ def rounds(spec_grid):
     spec = spec_without_source(spec)
     tmp = tmp / "walker"; os.makedirs(str(tmp / "certified"), exist_ok=True); os.makedirs(str(tmp / "written"), exist_ok=True)
     plan = [("block-0000.p1.a.r0", 0, 4, 100), ("block-0000.p1.a.r1", 0, 12, 200), ("block-0001.p1", 1, 12, 300)]
-    cert, written = [], []
+    cert, written, walks = [], [], []
     for name, block, per, seed in plan:
         want = np.zeros(grid.shape, np.int64); want[block] = per
-        w = walk(spec, T_max=8e-4, block_h=2e-4, seed=seed, require_gpu=False, K=3,
-                      seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": want, "intra": want}), envelope=walk_envelope(of=spec))
-        pk = build_replay_pack(w, id=f"t/{name}", license="x", citation="x", K=3, voxel_grid=grid, out_path=str(tmp / "certified" / f"{name}.rpk"))
+        walks.append(walk(spec, T_max=8e-4, block_h=2e-4, seed=seed, require_gpu=False, K=3,
+                          seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": want, "intra": want}), envelope=walk_envelope(of=spec)))
+    # the shards of one walk share the contact layout, fixed once (on its first block, planned for the whole walk)
+    layout = plan_contact_container(walks[0], n_walkers=sum(w_.n_walkers for w_ in walks), K=3)
+    for (name, *_), w in zip(plan, walks):
+        pk = build_replay_pack(w, id=f"t/{name}", license="x", citation="x", K=3, voxel_grid=grid, blt_container=layout,
+                               out_path=str(tmp / "certified" / f"{name}.rpk"))
         cert.append(pk); written.append(as_written_by_a_walker(pk, str(tmp / "written" / f"{name}.rpk")))
     return grid, str(tmp / "certified"), str(tmp / "written"), cert, written, tmp
 
@@ -76,13 +81,14 @@ def test_multi_window_build_and_merge_keep_the_pack_voxel_certificate(spec_grid,
     spec, grid, _ = spec_grid
     spec = spec_without_source(spec)
     paths = []
-    for seed in (100, 200):
-        counts = np.full(grid.shape, 4)
-        cw = walk(spec, T_max=8e-4, window_T=4e-4, block_h=2e-4, seed=seed, require_gpu=False, K=3,
-                  seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": counts, "intra": counts}),
-                  envelope=walk_envelope(of=spec))
+    counts = np.full(grid.shape, 4)
+    walks = {seed: walk(spec, T_max=8e-4, window_T=4e-4, block_h=2e-4, seed=seed, require_gpu=False, K=3,
+                        seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": counts, "intra": counts}),
+                        envelope=walk_envelope(of=spec)) for seed in (100, 200)}
+    layout = plan_contact_container(walks[100], n_walkers=sum(w_.n_walkers for w_ in walks.values()), K=3)
+    for seed, cw in walks.items():
         path = tmp_path / f"shard-{seed}.rpk"
-        build_replay_pack(cw, id="t/shard", license="x", citation="x", K=3, voxel_grid=grid, out_path=str(path))
+        build_replay_pack(cw, id="t/shard", license="x", citation="x", K=3, voxel_grid=grid, blt_container=layout, out_path=str(path))
         pk = read_rpk(path)
         assert pk.n_windows == 2
         fid = pk.meta["fidelity"]

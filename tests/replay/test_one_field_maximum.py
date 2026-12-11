@@ -118,7 +118,9 @@ def test_prefix_of_a_published_pack_states_the_one_maximum(published_pack):
 def test_rewindow_of_a_published_pack_states_the_one_maximum(published_pack, tmp_path):
     """B2: a re-windowed pack from a pack whose header lists 3 T and 7 T states [7.0]."""
     from dmipy_sim.replay.reencode import rewindow_pack
-    assert _states_one(rewindow_pack(published_pack, 4e-4, out_path=str(tmp_path / "rw.rpk")))
+    from tests._envelope import without_relaxivity
+    assert _states_one(rewindow_pack(published_pack, 4e-4, out_path=str(tmp_path / "rw.rpk"),
+                                     envelope=without_relaxivity(published_pack)))
 
 
 def test_truncate_of_a_published_pack_states_the_one_maximum(published_pack, tmp_path):
@@ -126,7 +128,8 @@ def test_truncate_of_a_published_pack_states_the_one_maximum(published_pack, tmp
     from dmipy_sim.replay.reencode import rewindow_pack, truncate_pack
     import copy
     from dmipy_replay import ReplayPack
-    rw = rewindow_pack(published_pack, 4e-4, out_path=str(tmp_path / "rw2.rpk"))
+    from tests._envelope import without_relaxivity
+    rw = rewindow_pack(published_pack, 4e-4, out_path=str(tmp_path / "rw2.rpk"), envelope=without_relaxivity(published_pack))
     meta = copy.deepcopy(rw.meta)
     meta["replay_envelope"]["acquisition"]["B0_list"] = [3.0, 7.0]
     assert _states_one(truncate_pack(ReplayPack(dict(rw.arrays), meta), 1))
@@ -148,10 +151,12 @@ def test_append_to_a_published_pack_states_the_one_maximum():
     from dmipy_replay import ReplayPack
     from dmipy_sim.engine.core import _walk_geometry
     from dmipy_sim.replay.continuation import append_windows, continue_walk
+    from tests._envelope import TEST_BAND_HZ, battery_reach, walk_envelope
     from tests.test_storage_windows import _float_pack
     g = d.Cylinder(2e-6, (0, 0, 1))
     one = _float_pack(_walk_geometry(200, 2e-9, g, 0.01, 5e-4, seed=0, require_gpu=False, K=16, window_T=0.01),
-                      id="t/one", license="x", citation="x", blt_temporal_K=16, window_T=0.01)
+                      id="t/one", license="x", citation="x", blt_temporal_K=16, window_T=0.01,   # a continuation of a contact
+                      envelope=walk_envelope(G_max=battery_reach(0.01), band_hz=TEST_BAND_HZ, rho2_max=None, of=g))  # tier under a relaxivity is refused
     assert _states_one(one)
     meta = copy.deepcopy(one.meta)
     meta["replay_envelope"]["acquisition"]["B0_list"] = [3.0, 7.0]

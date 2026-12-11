@@ -54,6 +54,7 @@ def _idst(x, **kw):
     return _scipy_idst(x, workers=FFT_WORKERS, **kw)
 
 from dmipy_analytic.constants import GAMMA
+from ..math.portable import ordered_matmul
 
 
 _F16, _F32 = 2, 4
@@ -158,22 +159,21 @@ radian of rms quantisation phase noise (:func:`derive_container`)."""
 
 
 class DerivedContainer:
-    """The default container, derived per pack by :func:`derive_container` from the band scales the encoder measures
-    and the floor the pack is ordered at. ``floor`` None is filled by the builder (``sigma_star``, else the walk's own
-    measured floor); ``dt`` the battery grid's interval and ``env`` the acquisition envelope the phase weights are read on;
-    ``weight`` the contact channel's ``rho2 / D`` ceiling (None: positions, weighted by the envelope's waveforms)."""
+    """The derived bridge container. For positions, ``floor``, ``dt`` (seconds) and ``env`` specify the target
+    and acquisition grid for :func:`derive_container`. For contact, the builder uses ``budget`` with the gated
+    surface signal and its split-half floor."""
 
-    def __init__(self, floor=None, dt=None, env=None, budget=BUDGET, weight=None):
-        self.floor, self.dt, self.env, self.budget, self.weight = floor, dt, env, float(budget), weight
+    def __init__(self, floor=None, dt=None, env=None, budget=BUDGET):
+        self.floor, self.dt, self.env, self.budget = floor, dt, env, float(budget)
 
     def bound(self, **kw):
-        d = dict(floor=self.floor, dt=self.dt, env=self.env, budget=self.budget, weight=self.weight); d.update(kw)
+        d = dict(floor=self.floor, dt=self.dt, env=self.env, budget=self.budget); d.update(kw)
         return DerivedContainer(**d)
 
     def ranges(self, K, scales, n_t):
-        if self.floor is None or (self.weight is None and self.dt is None):
+        if self.floor is None or self.dt is None:
             raise ValueError("a derived container needs the pack's floor target and battery grid; the builder supplies them")
-        return derive_container(scales, K, self.floor, n_t=n_t, dt=self.dt, env=self.env, budget=self.budget, weight=self.weight)
+        return derive_container(scales, K, self.floor, n_t=n_t, dt=self.dt, env=self.env, budget=self.budget)
 
     def __repr__(self):
         return f"DerivedContainer(floor={self.floor}, budget={self.budget:g})"
@@ -207,14 +207,14 @@ def container_eps(floor_target, *, budget=BUDGET, kappa=KAPPA):
 
 
 def derive_container(scales, K, floor_target, *, n_t=None, dt=None, env=None, budget=BUDGET, kappa=KAPPA, b_min=3,
-                     b_max=16, weight=None, phase=None):
+                     b_max=16, phase=None):
     """The ranges ``[{"bands": [k0, k1], "bits": b}, ...]`` of one common quantisation step across the bands.
 
     A band quantised at ``b`` bits against its scale ``a_k`` (the block's maximum) has step ``a_k / (2^(b-1) - 1)``
     and noise ``step^2 / 12``. The noise is a random phase per walker with variance
     ``eps^2 = S step^2 / 12`` for one step common to the bands, ``S`` the phase variance per unit step variance of
-    the envelope's worst waveform (:func:`_phase_weight`; a contact channel: ``weight^2 K``; a channel that states its
-    own, such as the field's ``gamma^2 T``: ``phase``). It costs the mean signal
+    the envelope's worst waveform (:func:`_phase_weight` or an explicit ``phase``, such as the field's
+    ``gamma^2 T``). It costs the mean signal
     two ways: a random term, ``kappa * eps`` times the walkers' standard-error floor, which does not depend on the number
     of walkers, and a bias ``eps^2 / 2``, which does not fall with them while the floor does. Holding both under
     ``budget`` x ``floor_target`` (each at its share, so that the two sum in quadrature to at most ``budget``)::
@@ -223,17 +223,33 @@ def derive_container(scales, K, floor_target, *, n_t=None, dt=None, env=None, bu
         b_k  = ceil(log2(a_k / step)) + 1,    clipped to [b_min, b_max].
 
     A band below the step keeps ``b_min`` (an empty range is not carried), and so does every band of a channel no
-    waveform of the envelope weighs (``S = 0``: a contact certified at no relaxivity). Equal-bit runs form ranges grown forward
+    waveform of the envelope weighs (``S = 0``). Equal-bit runs form ranges grown forward
     to whole bytes, the last taking the remainder, as :func:`band_curve`."""
     scales = np.asarray(scales, np.float64).ravel()[:int(K)]
     eps = container_eps(floor_target, budget=budget, kappa=kappa)
-    S = (float(phase) if phase is not None else float(weight) ** 2 * int(K) if weight is not None
-         else _phase_weight(int(K), int(n_t), float(dt), _env_key(env)))
-    if not S > 0.0:                    # no waveform of the envelope reads the channel (an empty rho2_list): any depth
+    S = float(phase) if phase is not None else _phase_weight(int(K), int(n_t), float(dt), _env_key(env))
+    if not S > 0.0:
         return _group_bits(np.full(scales.shape, int(b_min)))
     step = float(np.sqrt(12.0) * eps / np.sqrt(S))
     bits = np.clip(np.ceil(np.log2(np.maximum(scales, 1e-300) / step)) + 1, b_min, b_max).astype(int)
     return _group_bits(bits)
+
+
+def contact_band_containers(sensitivity):
+    """Yield byte-aligned contact layouts from 3 bits per band, raising depths one bit at a time as the
+    maximum permitted projected step halves. ``sensitivity[k]`` is the maximum absolute contribution of
+    band ``k`` to the gated log-weight before quantisation, dimensionless. Groups of eight bands share
+    the depth needed by their largest contribution. A band group with zero contribution stays at 3 bits."""
+    K = len(sensitivity)
+    bits = np.full(K, MIN_BITS, dtype=int)
+    yield _group_bits(bits)
+    groups = np.maximum.reduceat(sensitivity, np.arange(0, K, 8))
+    active = groups > 0
+    exponents = np.frexp(groups)[1]
+    increments = np.arange(16 - MIN_BITS)
+    for level in np.unique(exponents[active, None] - increments)[::-1]:
+        group_bits = np.where(active, MIN_BITS + np.clip(exponents - level + 1, 0, 16 - MIN_BITS), MIN_BITS)
+        yield _group_bits(np.repeat(group_bits, 8)[:K])
 
 
 def _env_key(env):
@@ -458,7 +474,7 @@ def coded_phases(C, dt, G, n_t, *, device="auto", chunk_bytes=None, projection=N
     W2 = coded_projection(dt, G, n_t, K) if projection is None else projection                      # ((K+2)*3, n_meas)
     Cf = C.reshape(C.shape[0], -1)
     if resolve_device(device) == "numpy":
-        return np.asarray(Cf, np.float64) @ W2
+        return ordered_matmul(Cf, W2)
     import jax
     import jax.numpy as jnp
     Wd = jnp.asarray(W2, jnp.float32)
@@ -877,7 +893,8 @@ def acquisition_battery(n_t, dt, env):
 
     def add(prof, fam, d, bs, **extra):
         q = GAMMA * dt * np.cumsum(prof); b_unit = dt * np.sum(q ** 2)
-        dv = np.asarray(d, float); dv = dv / np.linalg.norm(dv)
+        dv = np.asarray(d, float)
+        dv = dv / np.sqrt(ordered_matmul(dv, dv))
         top = None if G_max is None else float(G_max) / float(np.abs(dv).max() * np.abs(prof).max())
         amps = [0.0 if b <= 0 else float(np.sqrt(b / b_unit)) for b in bs]
         if top is not None:
@@ -911,8 +928,7 @@ def _walker_phases(pos, dt, G):
     from dmipy_replay.replay._replay_kernel import effective_gradient
     pos = np.asarray(pos, np.float64); G = np.asarray(G, np.float64)
     W = effective_gradient(G, dt, pos.shape[1], dt)                           # (n_meas, n_t, 3)
-    # one GEMM over the flattened (block end, axis) index, on BLAS's threads
-    return (GAMMA * dt) * (pos.reshape(pos.shape[0], -1) @ W.reshape(W.shape[0], -1).T)
+    return (GAMMA * dt) * ordered_matmul(pos.reshape(pos.shape[0], -1), W.reshape(W.shape[0], -1).T)
 
 
 def _phases_by_chunk(pos, dt, G, shape=None):

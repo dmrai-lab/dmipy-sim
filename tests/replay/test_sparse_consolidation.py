@@ -22,6 +22,13 @@ def assembly_walks():
     return ordinary, sparse, dense, env, weights
 
 
+def walk_layout(walk, env):
+    """The contact layout of the walk ``walk`` its shards share, fixed once on the walk itself."""
+    from dmipy_sim.replay.bank import plan_contact_container
+
+    return plan_contact_container(walk, n_walkers=walk.n_walkers, envelope=env)
+
+
 @lru_cache(maxsize=1)
 def assembly_plan():
     from dmipy_sim.replay.bank import mode_window_matrix
@@ -52,6 +59,7 @@ def assembly_shards(which, **kw):
     halves = (np.arange(N // 2), np.arange(N // 2, N))
     if which != "ordinary":
         kw["weighted_field_plan"] = assembly_plan()
+    kw.setdefault("blt_container", walk_layout(walk, env))
     shards = [make_pack(replace(walk.take(rows), first_walker=int(rows[0])), env,
                         fidelity="derived", voxel_grid=grid, **kw) for rows in halves]
     return grid, shards
@@ -152,14 +160,16 @@ def test_sparse_layout_rebases_rows_after_an_empty_block(tmp_path):
     second = np.flatnonzero(ijk[:, 0] == 1)
     assert len(first)
     con = Consolidator(tmp_path, grid=grid)
-    pack = make_pack(walk.take(first), env, fidelity="derived", voxel_grid=grid, weighted_field_plan=assembly_plan())
+    layout = walk_layout(walk, env)
+    pack = make_pack(walk.take(first), env, fidelity="derived", voxel_grid=grid, weighted_field_plan=assembly_plan(),
+                     blt_container=layout)
     prepared = prepare_block("empty", pack, grid).save(str(tmp_path / "empty.prepared"))
     con.append(prepared)
     con.checkpoint()
     con = Consolidator(tmp_path, grid=grid)
     con.resume()
     con.add("next", make_pack(walk.take(second), env, fidelity="derived", voxel_grid=grid,
-                              weighted_field_plan=assembly_plan()))
+                              weighted_field_plan=assembly_plan(), blt_container=layout))
     manifest, index = con.finish("sparse")
     selected = np.flatnonzero(np.isin(second, walk.weighted_field_rows))
     assert len(selected)
@@ -244,7 +254,8 @@ def test_sparse_secondary_encoding_and_rewindow(tmp_path):
     with pytest.raises(ValueError, match=r"weighted_field_plan.*new plan"):
         window_of_pack(merged, 0, 4 * H, path_K=K - 1)
     out_path = tmp_path / "rewindowed.rpk"
-    rewindow_pack(merged, 4 * H, out_path=out_path)
+    from tests._envelope import without_relaxivity
+    rewindow_pack(merged, 4 * H, out_path=out_path, envelope=without_relaxivity(merged))
     rewindowed = read_rpk(out_path)
     for name in SHARED:
         assert_same_bits(rewindowed.arrays[name], merged.arrays[name], name)
@@ -346,8 +357,9 @@ def test_grouped_layout_sorts_dense_codes_with_ordinary_rows(tmp_path):
     grid = grouped_grid(walk, 4)
     ijk, inside = grid.bin(np.asarray(walk.position_coeffs[:, 0, 0]))
     assert inside.all()
+    layout = walk_layout(walk, env)
     shards = [make_pack(walk.take(np.flatnonzero(ijk[:, 0] % 2 == parity)), env, voxel_grid=grid,
-                        weighted_field_plan=plan) for parity in range(2)]
+                        weighted_field_plan=plan, blt_container=layout) for parity in range(2)]
     path = tmp_path / "layout"
     con = Consolidator(path, grid=grid, cap_bytes=200)
     orders = []
@@ -413,7 +425,8 @@ def test_grouped_secondary_codec_rewindow_and_truncate(tmp_path):
     for name in parent.arrays:
         if is_weighted_tensor(name):
             assert_same_bits(stored.arrays[name], parent.arrays[name], name)
-    child = rewindow_pack(stored, 4 * H, out_path=tmp_path / "rewindowed.rpk")
+    from tests._envelope import without_relaxivity
+    child = rewindow_pack(stored, 4 * H, out_path=tmp_path / "rewindowed.rpk", envelope=without_relaxivity(stored))
     rec = descriptor(child.meta)
     assert rec["steps"] == descriptor(parent.meta)["steps"]
     assert rec["groups"] == descriptor(parent.meta)["groups"]

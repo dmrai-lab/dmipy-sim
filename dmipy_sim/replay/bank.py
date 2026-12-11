@@ -26,7 +26,9 @@ import re
 import types
 import logging
 from typing import NamedTuple
-from dmipy_replay.replay.field import _refuse_trace_component, frame_from_axis, susc_path_coeffs, susc_path_decode, susc_path_field
+from dmipy_replay.replay.field import (
+    _refuse_trace_component, frame_from_axis, iso_weights, q_of_H, susc_path_coeffs, susc_path_field,
+)
 from dmipy_replay.replay.storage import mode_count
 
 log = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ log = logging.getLogger(__name__)
 import numpy as np
 
 from ..run import Run, _code
+from ..math.portable import ordered_matmul, ordered_sum, portable_exp, portable_expm1, portable_geomspace
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
 
@@ -73,6 +76,37 @@ def frame_of_spec(spec):
     return frame_from_axis(fr.axis, in_plane=getattr(fr, "in_plane", None))
 
 
+def _frame_eigenpairs(covariance):
+    """Ascending eigenvalues and corresponding column eigenvectors of a symmetric, unit-trace 3×3 covariance."""
+    # The lower triangle is authoritative, as it is for eigh. Cyclic Jacobi rotations avoid LAPACK dispatch
+    # when the eigenvalue ratio is used to decide whether to reject the frame.
+    A = np.tril(covariance) + np.tril(covariance, -1).T
+    V = np.eye(3)
+    for _ in range(8):
+        for i, j, k in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+            off = A[i, j]
+            if off == 0.0:
+                continue
+            gap = (A[j, j] - A[i, i]) / 2.0
+            scale = max(abs(gap), abs(off))
+            u, v = gap / scale, off / scale
+            t = np.copysign(1.0, u) * v / (abs(u) + np.sqrt(u * u + v * v))
+            c = 1.0 / np.sqrt(1.0 + t * t)
+            s = t * c
+            A[i, i] -= t * off
+            A[j, j] += t * off
+            A[i, j] = A[j, i] = 0.0
+            aki, akj = A[k, i], A[k, j]
+            A[k, i] = A[i, k] = c * aki - s * akj
+            A[k, j] = A[j, k] = s * aki + c * akj
+            vi, vj = V[:, i].copy(), V[:, j].copy()
+            V[:, i] = c * vi - s * vj
+            V[:, j] = s * vi + c * vj
+    values = A.diagonal()
+    order = np.argsort(values, kind="stable")
+    return values[order], V[:, order]
+
+
 def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, anisotropy=1.1):
     """Refuse a HAND-DECLARED substrate frame the walk contradicts (RPK.md 4.2, dmipy-sim#194): the principal axis
     of the walkers' end-to-end displacements must lie within ``tol_deg`` of the span of the declared bundle
@@ -95,12 +129,13 @@ def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, 
     if d.shape[0] < 4:
         return 0.0
     d = d - (w[:, None] * d).sum(0) / w.sum()
-    C = (d * w[:, None]).T @ d / w.sum()
+    weighted = d * w[:, None]
+    C = (weighted[:, :, None] * d[:, None, :]).sum(axis=0) / w.sum()
     tr = float(np.trace(C))
     if tr <= 0:
         return 0.0                                                # nobody moved
-    lam, V = np.linalg.eigh(C / tr)                               # ascending; unit trace keeps LAPACK away from
-    lam, V = lam[::-1], V[:, ::-1]                                # its tolerance floor at 1e-12 m^2
+    lam, V = _frame_eigenpairs(C / tr)
+    lam, V = lam[::-1], V[:, ::-1]
     n_eff = float(w.sum() ** 2 / (w ** 2).sum())
     dominant = max(float(anisotropy), 1.0 + 10.0 / np.sqrt(max(n_eff, 1.0)))
     if lam[1] <= 0 or lam[0] / lam[1] < dominant:
@@ -117,7 +152,7 @@ def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, 
     worst = 0.0
     for k in range(probe.shape[1]):
         v = probe[:, k]
-        r = v - Q @ (Q.T @ v)
+        r = v - ordered_matmul(Q, ordered_matmul(Q.T, v))
         worst = max(worst, float(np.degrees(np.arcsin(min(1.0, np.linalg.norm(r))))))
     # the principal axis of n_eff samples is itself uncertain by ~ sqrt(l1 l2) / (l1 - l2) / sqrt(n_eff) radians
     # (Anderson): a small walk is refused only beyond four of those, never for its own sampling noise
@@ -161,15 +196,15 @@ def check_frame_against_geometry(sub, F, *, tol_deg=5.0):
         if not ok.any():
             continue
         u = t[ok] / length[ok, None]
-        D += (u * length[ok, None]).T @ u                             # sum_i length_i * outer(u_i, u_i)
+        D += ((u * length[ok, None])[:, :, None] * u[:, None, :]).sum(axis=0)
     tr = float(np.trace(D))
     if tr <= 0:
         return 0.0                                                    # no swept_polyline wall: nothing to check
-    lam, V = np.linalg.eigh(D / tr)
+    _, V = _frame_eigenpairs(D / tr)
     axis = V[:, -1]
     z = np.asarray(F, np.float64).reshape(3, 3)[:, 2]
     z = z / np.linalg.norm(z)
-    angle = float(np.degrees(np.arccos(np.clip(abs(float(axis @ z)), 0.0, 1.0))))
+    angle = float(np.degrees(np.arccos(np.clip(abs(float(ordered_matmul(axis, z))), 0.0, 1.0))))
     if angle > float(tol_deg):
         raise ValueError(f"the substrate's own length-weighted tangent axis {np.round(axis, 3).tolist()} is "
                          f"{angle:.1f} deg from the declared structural frame (axis {np.round(z, 3).tolist()}): "
@@ -244,7 +279,8 @@ def surface_envelope(ell, w, *, rho2_over_D_hi, reference=None, tol=2.0, n_grid=
     ever lowers the weight, so a rise is band ripple, and it is what a gate over that stretch would turn into a
     weight above one. The edge is the largest grid point below which every point is finite, has its error within
     ``tol`` floors and its gain within one floor; ``err`` and ``floor`` are the largest of each up to it. 0 when
-    even the first point fails."""
+    even the first point fails. The grid is :func:`~dmipy_sim.math.portable.portable_geomspace`, so the edge it
+    returns is the same number on every CPU."""
     ell = np.asarray(ell, np.float64)
     w = np.asarray(w, np.float64)
     n_w = ell.shape[0]
@@ -257,12 +293,14 @@ def surface_envelope(ell, w, *, rho2_over_D_hi, reference=None, tol=2.0, n_grid=
     n_eff = 1.0 / float(np.sum(p ** 2))
     edge = err = floor = 0.0
     with np.errstate(over="ignore", invalid="ignore"):
-        for rd in np.geomspace(1.0, float(rho2_over_D_hi), int(n_grid)):
-            a_ref = np.exp(rd * s_ref)
-            m_ref = float(p @ a_ref)
-            fl = 2.0 * float(np.sqrt(p @ (a_ref - m_ref) ** 2)) / np.sqrt(n_eff)
-            gain = float(p @ np.expm1(rd * rise))
-            e = max(abs(m_ref - float(p @ np.exp(rd * s))), gain)
+        for rd in portable_geomspace(1.0, float(rho2_over_D_hi), int(n_grid)):
+            # the readings and their means in CPU-independent bits (portable exp, NumPy's fixed pairwise sum in place of
+            # a BLAS dot), so the edge this decides is every machine's
+            a_ref = portable_exp(rd * s_ref)
+            m_ref = float(np.sum(p * a_ref))
+            fl = 2.0 * float(np.sqrt(np.sum(p * (a_ref - m_ref) ** 2))) / np.sqrt(n_eff)
+            gain = float(np.sum(p * portable_expm1(rd * rise)))
+            e = max(abs(m_ref - float(np.sum(p * portable_exp(rd * s)))), gain)
             if not (np.isfinite(fl) and np.isfinite(e)) or e > tol * fl or gain > fl:
                 break
             edge, err, floor = float(rd), max(err, e), max(floor, fl)
@@ -762,8 +800,18 @@ def _echo_errors(f_raw, f_dec, dt, gre, se, w):
         return np.concatenate([F[:, gre - 1], 2.0 * F[:, se // 2 - 1] - F[:, se - 1]], axis=1)
 
     z_raw, z_dec = np.exp(1j * phases(f_raw)), np.exp(1j * phases(f_dec))
-    S_raw, S_dec = W @ z_raw, W @ z_dec
-    return np.abs(S_raw - S_dec), np.sqrt((W ** 2) @ (np.abs(z_raw - S_raw[None, :]) ** 2))
+    S_raw = np.sum(W[:, None] * z_raw, axis=0)
+    S_dec = np.sum(W[:, None] * z_dec, axis=0)
+    # NumPy's complex magnitude dispatches to CPU-specific hypot kernels. Scale the error before squaring
+    # so small differences survive. The variance only needs squared residuals from unit-magnitude phasors.
+    delta = S_raw - S_dec
+    real, imag = np.abs(delta.real), np.abs(delta.imag)
+    major, minor = np.maximum(real, imag), np.minimum(real, imag)
+    ratio = np.divide(minor, major, out=np.zeros_like(major), where=major != 0.0)
+    err = major * np.sqrt(1.0 + ratio * ratio)
+    residual = z_raw - S_raw[None, :]
+    residual_sq = residual.real * residual.real + residual.imag * residual.imag
+    return err, np.sqrt(ordered_matmul(W * W, residual_sq))
 
 
 def _echo_name(i, gre, se, dt_s):
@@ -1078,16 +1126,18 @@ FIELD_DIRECTIONS = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, -1,
 
 def field_channel_weights(stored, *, B0, chi_iso, chi_aniso=0.0, directions=FIELD_DIRECTIONS):
     """The weight of each STORED channel in the field ``dB`` (T) a replay contracts, per direction: ``(n_dir,
-    n_stored)`` (:func:`~dmipy_sim.fields.hollow_cylinder.contract` on unit channels of the canonical order, twelve
+    n_stored)`` (the contraction weights in canonical order, twelve
     with an ``aniso_G`` channel stored, else six; ``iso_P_zz`` is formed from the trace inside the contraction, so its
     weight is already carried by ``iso_local``, ``iso_P_xx`` and ``iso_P_yy``). A component the pack leaves out has
     no weight to carry."""
-    from dmipy_replay.replay.field import contract
     stored = list(stored)
     full = list(_PATH_CHANNELS if any(n.startswith("aniso_G") for n in stored) else _ISO_PATH_CHANNELS)
-    n = len(full)
-    ca = float(chi_aniso) if n >= 12 else 0.0
-    W = np.stack([contract(np.eye(n), d, B0=B0, chi_iso=chi_iso, chi_aniso=ca, axis=-1) for d in np.asarray(directions, np.float64)])
+    directions = np.asarray(directions, np.float64)
+    W = np.stack([iso_weights(d) for d in directions]) * float(chi_iso)
+    if full == list(_PATH_CHANNELS):
+        aniso = np.stack([q_of_H(d) for d in directions]) * float(chi_aniso)
+        W = np.concatenate([W, aniso], axis=1)
+    W *= float(B0)
     return W[:, [full.index(c) for c in stored]]
 
 
@@ -1692,7 +1742,13 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     pack; the contact tier's walk-free ``floor_surface`` is read from the union's stored reading (:func:`_union_surface_floor`);
     the floors a build reads off a raw subset (a measured ``floor_surface``, ``floor_susc_path``, ``floor_susc_bloch``) are
     not functions of the shards' coefficients and keep the largest shard's. ``floor_max`` is the maximum of these with the
-    union's coefficient floor. The floor is read on the battery the shards state (``fidelity.battery``); a shard that states none is
+    union's coefficient floor. The contact container's quantisation is the union's OWN: each shard's per-(voxel, pool)
+    block sums (``surface_quantisation_sums``) scaled by the merge's factor for the block's walkers and added
+    (:func:`certify_contact_assembly`, exact since a merge weights a block's walkers alike; a block weighted unalike is
+    refused, ``contact_sums_inexact``), ``err_surface_quantisation`` / ``err_surface`` restated on it and held to
+    ``budget x min(F_measured, F_planned)`` (``contact_budget``); ``err_max`` stays the largest shard's, which already
+    holds each shard's own quantisation term and so bounds the union's (conservative: the shards' noise in that term is
+    not averaged down). The floor is read on the battery the shards state (``fidelity.battery``); a shard that states none is
     refused by name, unless the caller states the settings (``envelope``). The stated floors are rounded as a built pack's are (:func:`_round_certificate`). The
     ``within_2x_floor`` and the target statements are restated from the merged values; the precision tiers are recomputed and
     declared unshuffled (the walkers are ordered by shard). Provenance lists the shards and the field read interval
@@ -1873,7 +1929,11 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         ids_ = [pk.meta.get("id") for pk in pks]
         views = [[_window_view(pk, i, n_win) for pk in pks] for i in range(n_win)] if n_win > 1 else [pks]
         window_fids = [[pk.meta["fidelity"]["windows"][i] for pk in pks] for i in range(n_win)] if n_win > 1 else [fids]
-        unions = [_union_window_fidelity(f_i, v_i, w_final, n, env_, device, ids=ids_, stated=envelope is not None)
+        # each shard's walkers' contact blocks, from its window 0 (the walk's starts and start pools): every window's
+        contact_index = ([_contact_block_index(pk, f_["surface_quantisation_sums"]) for pk, f_ in zip(pks, window_fids[0])]
+                         if all(f_.get("surface_quantisation_sums") is not None for f_ in window_fids[0]) else None)
+        unions = [_union_window_fidelity(f_i, v_i, w_final, n, env_, device, ids=ids_, stated=envelope is not None,
+                                         contact_index=contact_index)
                   for f_i, v_i in zip(window_fids, views)]
         cell_rows = []
         if cell_wide and "voxel_ijk" not in names:
@@ -2063,15 +2123,23 @@ def _round_sig(x, sig):
     return float(f"{x:.{sig - 1}e}")
 
 
+#: Records of SUMS that an assembly adds and divides (the contact certificate's per-block sums): rounded to
+#: :data:`SUM_SIG` significant digits, not the statistics' ``sig``, so the union's mean and its standard error -- a
+#: difference of sums -- keep their digits while a float64 reduction's last digit still rounds away.
+_SUM_RECORDS = ("surface_quantisation_sums",)
+SUM_SIG = 15
+
+
 def _round_floats(x, sig):
     """``x`` with every float leaf rounded to ``sig`` significant digits, recursing through dicts, lists and
-    tuples; bools and ints (and everything else) pass through unchanged."""
+    tuples; bools and ints (and everything else) pass through unchanged. A record named in :data:`_SUM_RECORDS` is
+    rounded to :data:`SUM_SIG` digits."""
     if isinstance(x, bool):
         return x
     if isinstance(x, float):
         return _round_sig(x, sig)
     if isinstance(x, dict):
-        return {k: _round_floats(v, sig) for k, v in x.items()}
+        return {k: _round_floats(v, max(sig, SUM_SIG) if k in _SUM_RECORDS else sig) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
         return type(x)(_round_floats(v, sig) for v in x)
     return x
@@ -2160,7 +2228,7 @@ def _container(spec):
     ``[{"bands", "bits"}, ...]`` of :func:`compression.band_curve`."""
     if spec is None:
         return None
-    if isinstance(spec, (_cx.BandCurve, _cx.DerivedContainer)):
+    if isinstance(spec, (_cx.BandCurve, _cx.DerivedContainer, ContactLayout)):
         return spec
     if isinstance(spec, str):
         if spec != "derived":
@@ -2577,7 +2645,43 @@ def read_block_means(reads, edges, reads_per_block, h):
     return np.concatenate([b[:, :1], blocks], axis=1)
 
 
-def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edges=None, w=None, chi=None):
+def _certificate_field_samples(arrays, pm, n_t, n_w, edges=None):
+    """Canonical (walker, sample, channel) field readings and their names, at the origin and over each interval."""
+    modes, names = susc_path_coeffs(arrays, pm)
+    _require_certificate_field_channels(names, modes.shape[1])
+    T, K = float(pm["T"]), modes.shape[-1]
+    edges = np.arange(n_t) * (T / (n_t - 1)) if edges is None else np.asarray(edges, np.float64)
+    scale = _r_compression.cosine_mode_scale(K - 1, T)
+    omega = (np.pi * np.arange(1, K) / T)[:, None]
+    samples = np.empty((K, n_t))
+    samples[0] = scale[0]
+    samples[:, 0] = scale
+    integrals = np.diff(np.sin(omega * edges), axis=1)
+    samples[1:, 1:] = scale[1:, None] * integrals / omega / np.diff(edges)
+    return np.swapaxes(ordered_matmul(modes[:n_w], samples), 1, 2), names
+
+
+def _require_certificate_field_channels(names, n_channels):
+    """Require the reader's six or twelve canonical names in the order of the field tensor's channel axis."""
+    if len(names) != n_channels or tuple(names) not in (_ISO_PATH_CHANNELS, _PATH_CHANNELS):
+        raise ValueError(f"susc_field_basis.channels: expected the canonical field channel order "
+                         f"{_ISO_PATH_CHANNELS!r} or {_PATH_CHANNELS!r} for {n_channels} channels, got {tuple(names)!r}")
+
+
+def _certificate_field(channels, direction, B0, chi_iso, chi_aniso, *, names):
+    """Field in tesla on the certificate intervals, from canonical susceptibility channels along the last axis."""
+    _require_certificate_field_channels(names, channels.shape[-1])
+    field = np.zeros(channels.shape[:-1])
+    if chi_iso:
+        field += float(chi_iso) * ordered_matmul(channels[..., :6], iso_weights(direction))
+    if chi_aniso:
+        if channels.shape[-1] < 12:
+            raise ValueError("the certificate's field channels carry no anisotropic basis")
+        field += float(chi_aniso) * ordered_matmul(channels[..., 6:12], q_of_H(direction))
+    return field * float(B0)
+
+
+def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, raw_names, K_band, h=None, edges=None, w=None, chi=None):
     """Certify the field channel AT ITS DECLARED CAPABILITY on a raw subset's reads: the stored (truncated, quantised)
     modes decoded on the walk's read intervals (``edges`` the read instants, ``series_raw`` the chord's mean over each
     interval, :func:`read_interval_means`; or ``h`` a uniform interval) against the walk's own reads, each interval
@@ -2590,7 +2694,7 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     series_raw = np.asarray(series_raw, np.float64)                                    # (n_w, n_t, n_ch), sample 0 the start's
     n_w, n_t = series_raw.shape[0], series_raw.shape[1]
     w = np.ones(n_w) if w is None else np.asarray(w, np.float64)
-    b_dec, _ = susc_path_decode(arrays, pm, n_t=n_t, n_w=n_w, edges=edges)
+    b_dec, decoded_names = _certificate_field_samples(arrays, pm, n_t, n_w, edges)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2605,12 +2709,11 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     perm = np.random.RandomState(0).permutation(n_w); A, B = perm[:n_w // 2], perm[n_w // 2:]
     err = floor = 0.0
     worst = None
-    from dmipy_replay.replay.field import contract
     B0 = _cx.envelope_B0_max(env)
     for th in (env.get("theta_deg") or [0, 90]):
         t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-        f_raw = contract(series_raw, d, B0=B0, chi_iso=chi_i, chi_aniso=ca)
-        f_dec = susc_path_field(b_dec, d, B0=B0, chi_iso=chi_i, chi_aniso=ca, has_aniso=bool(gm.get("has_aniso")))
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca, names=raw_names)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0, names=decoded_names)
         e, f = _gate_battery(f_raw, f_dec, gates, w, A, B, dt)
         ee, se = _echo_errors(f_raw[:, 1:], f_dec[:, 1:], dt[1:], gre, se_t, w)
         fl_e = 2.0 * se
@@ -2631,7 +2734,7 @@ def _battery_pulses(pm):
     return 1 if depth is None else max(1, int(depth))
 
 
-def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi=None, n_sub=8000):
+def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, raw_names, h, w=None, chi=None, n_sub=8000):
     """Certify the field channel ON THE VECTOR-BLOCH PATH -- the primary consumer -- on a raw subset: the scalar gate in
     :func:`_susc_path_fidelity` integrates the right quantity but does not exercise the Bloch operator, where the RF
     rotations do NOT commute with the field's z-precession and relaxation interleaves between pulses. This drives
@@ -2647,7 +2750,7 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
     pos = np.broadcast_to(np.zeros((1, 1, 3)), (k, n_t, 3))  # no gradient: the positions are never read
     dt = float(h); TE = (n_t - 1) * dt
     w = np.ones(k) if w is None else np.asarray(w, np.float64)[:k]
-    b_dec, _ = susc_path_decode(arrays, pm, n_t=n_t, n_w=k)
+    b_dec, decoded_names = _certificate_field_samples(arrays, pm, n_t, k)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2671,12 +2774,11 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
 
     perm = np.random.RandomState(0).permutation(k); A, B = perm[:k // 2], perm[k // 2:]
     err = floor = 0.0
-    from dmipy_replay.replay.field import contract
     B0 = _cx.envelope_B0_max(env)           # one field strength, the certified largest: the tier scales linearly in B0
     for th in (env.get("theta_deg") or [90]):
         t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-        f_raw = contract(series_raw, d, B0=B0, chi_iso=chi_i, chi_aniso=ca)
-        f_dec = susc_path_field(b_dec, d, B0=B0, chi_iso=chi_i, chi_aniso=ca, has_aniso=bool(gm.get("has_aniso")))
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca, names=raw_names)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0, names=decoded_names)
         for npul in (1, n_p):
             rf = rf_train(npul)
             sr = sig(f_raw, rf)
@@ -2699,7 +2801,29 @@ def _split_half_spread(s, w, A, B):
     return abs(wmean(A) - wmean(B))
 
 
-def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=None, quadrature=0.0, gates=None):
+def _surface_reading(arrays, meta, rho2_over_D, gate=None, dt_gate=None):
+    """The gated surface log-weight of every walker, :func:`~dmipy_sim.replay.compression.surface_logweight_bridge`'s
+    formula (the reader's, ``(rho2 / D) ((e - a) <chi>_T + sum_k beta_k W_k)``) with the band sum taken in a fixed order
+    (:func:`~dmipy_sim.math.portable.ordered_matmul`) in place of a BLAS product, whose bits move with the CPU's kernel.
+    The certificate's per-walker sums and the contact layout read it, so their bits are every machine's; it is the
+    reader's reading to the last few bits."""
+    a = np.asarray(arrays["blt_start"], np.float64); e = np.asarray(arrays["blt_endpoint"], np.float64)
+    if gate is None:
+        return float(rho2_over_D) * (e - a)
+    T = float(meta["T"])
+    chi = np.asarray(gate, np.float64).reshape(-1)
+    if chi.size < 2:
+        raise ValueError(f"a gate needs at least two samples (the last is the readout, held over nothing); got {chi.size}")
+    Gc, lo, hi, _ = _r_compression._window_pieces(chi[None, :-1, None], dt_gate, T, 0.0)
+    g = Gc[0, :, 0]
+    C = _r_compression.bridge_bands(arrays, meta); K = C.shape[1]
+    om = np.pi * np.arange(1, K + 1) / T
+    mid, half = 0.5 * (lo + hi), 0.5 * (hi - lo)
+    Wc = np.sqrt(2.0 / T) * (g[:, None] * 2.0 * np.cos(np.outer(mid, om)) * np.sin(np.outer(half, om))).sum(axis=0)
+    return float(rho2_over_D) * ((e - a) * float((g * (hi - lo)).sum()) / T + ordered_matmul(C, Wc))
+
+
+def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=None, quadrature=0.0, gates=None, blocks=None):
     """The contact tier's WALK-FREE certificate (RPK.md 9.4 rule 4, 9.5.5): the surface-weighted signal ``<exp((rho2 /
     D) int chi dB)>`` at every ``rho2`` of the envelope's ``rho2_list`` under the transverse on-time gates ``gates``
     (``(n_s,)`` arrays on the block grid; default :func:`_surface_gates`, the battery's), read from the STORED bridge
@@ -2709,7 +2833,9 @@ def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=N
     does not store (those against all of ``bands``; zero when it stores them all), plus the local time's quadrature
     term ``quadrature`` (``err_quadrature_surface`` of :func:`_derived_certificate`); the floor the coded split-half
     spread of the stored reading. ``(err, floor, quantisation, truncation, quadrature, rho2_list)``, the largest over
-    the rows; no raw path is read."""
+    the rows; no raw path is read. ``sums`` is the contact record (:func:`contact_quantisation_sums`) per (voxel, pool)
+    block of ``blocks`` = ``(keys, index, grid_meta)`` (:func:`contact_blocks`; one block when ``None``), ``signal_se``
+    its ``F_measured`` (:func:`contact_signal_se`) and ``reading_se`` the same of the float reading."""
     n = int(np.asarray(endpoint).shape[0])
     w = np.ones(n) if w is None else np.asarray(w, np.float64)
     rhos = _cx.envelope_rho2_list(env)
@@ -2724,19 +2850,164 @@ def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=N
     full = float_of(bands) if K_s < bands.shape[1] else None
     A, B = _split_halves(n)
     wmean = lambda x, idx: float(np.sum(w[idx] * x[idx]) / np.sum(w[idx]))
-    quant = trunc = floor = 0.0
+    trunc = floor = 0.0
+    residuals, readings, stored, rows = [], [], [], []
+    gate_list = [None] + (_surface_gates(n_s) if gates is None else list(gates))
     for rho in rhos:
         r = rho / float(D)
-        for gate in [None] + (_surface_gates(n_s) if gates is None else list(gates)):
-            s_dec = np.exp(np.asarray(_r_compression.surface_logweight_bridge(arrays, meta, r, gate, h), np.float64))
-            s_x = np.exp(np.asarray(_r_compression.surface_logweight_bridge(exact, meta_x, r, gate, h), np.float64))
-            quant = max(quant, abs(wmean(s_dec, slice(None)) - wmean(s_x, slice(None))))
+        for g_i, gate in enumerate(gate_list):
+            s_dec = portable_exp(np.asarray(_surface_reading(arrays, meta, r, gate, h), np.float64))
+            s_x = portable_exp(np.asarray(_surface_reading(exact, meta_x, r, gate, h), np.float64))
+            residuals.append(s_dec - s_x)                     # the container's change of each walker's surface reading
+            readings.append(s_x)                              # the walk's float reading
+            stored.append(s_dec)                              # the pack's stored reading, what its floor is of
+            rows.append(dict(rho2=float(rho), gate=g_i))
             if full is not None:
-                s_f = np.exp(np.asarray(_r_compression.surface_logweight_bridge(full[0], full[1], r, gate, h), np.float64))
+                s_f = portable_exp(np.asarray(_surface_reading(full[0], full[1], r, gate, h), np.float64))
                 trunc = max(trunc, abs(wmean(s_x, slice(None)) - wmean(s_f, slice(None))))
             floor = max(floor, _split_half_spread(s_dec, w, A, B))
+    stack = lambda xs: np.stack(xs, axis=1) if xs else np.zeros((n, 0))
+    keys, index, grid_meta = (None, None, None) if blocks is None else blocks
+    sums = contact_quantisation_sums(stack(residuals), stack(stored), w, rows, keys=keys, index=index, grid=grid_meta)
+    quant = contact_quantisation_error([sums])
     return dict(err=float(quant + trunc + float(quadrature)), floor=float(floor), quantisation=float(quant),
-                truncation=float(trunc), quadrature=float(quadrature), n_walkers=n, rho2_list=rhos)
+                truncation=float(trunc), quadrature=float(quadrature), n_walkers=n, rho2_list=rhos, sums=sums,
+                signal_se=contact_signal_se(sums),
+                reading_se=contact_signal_se(contact_quantisation_sums(stack(residuals), stack(readings), w, rows)))
+
+
+#: The per-walker sums a contact record keeps per (voxel, pool) block and battery row, of the change ``x`` of the surface
+#: reading (``change``) and of the stored reading ``s`` itself (``signal``): ``sum w v``, ``sum w^2 v``, ``sum w^2 v^2``.
+_CONTACT_SUM_KEYS = ("weighted_sum", "weighted_sq_sum", "weighted_sq_sq_sum")
+
+
+def contact_blocks(starts, pools, grid, *, cell_wide, n):
+    """The (voxel, pool) blocks a contact record keeps its sums in: ``(keys, index)``, ``keys`` ``(n_blocks, 4)`` the
+    sorted distinct ``(i, j, k, pool)`` of the walkers and ``index`` ``(n_walkers,)`` each walker's row of ``keys``.
+    The voxel is the walker's start (``starts``, m, the walk's first endpoints) binned on ``grid`` -- ``(0, 0, 0)`` for
+    every walker of a cell-wide grid, ``(-1, -1, -1)`` for a start outside it -- and the pool its pool at the walk's
+    start (``pools``; 0 for every walker when ``None``). These are the cells a merge renormalises its walkers' weights
+    in (:func:`union_weights`), so a block's walkers are scaled alike and its sums scale exactly. ``n`` is the walker
+    count (``starts`` may be ``None`` cell-wide)."""
+    pools = None if pools is None else np.asarray(pools)
+    n = int(n)
+    if cell_wide:
+        ijk = np.zeros((n, 3), np.int64)
+    else:
+        ijk, inside = grid.bin(np.asarray(starts, np.float64))
+        ijk = np.where(np.asarray(inside)[:, None], np.asarray(ijk, np.int64), -1)
+    pid = np.zeros(n, np.int64) if pools is None else (pools if pools.ndim == 1 else pools[:, 0]).astype(np.int64)
+    keys, index = np.unique(np.column_stack([ijk, pid]), axis=0, return_inverse=True)
+    return keys.astype(np.int64), np.asarray(index).reshape(-1)
+
+
+def contact_quantisation_sums(residual, signal, w, rows, *, keys=None, index=None, grid=None):
+    """The sums a shard records for its contact certificate, per (voxel, pool) BLOCK (:func:`contact_blocks`: ``keys``
+    and each walker's ``index``; one block of every walker when not given) and battery row (one ``rho2`` (m/s) and gate
+    of :func:`_surface_terms_walk_free` each, ``rows``), over the block's walkers with their weights ``w``: ``weight`` =
+    ``sum w``, ``weight_sq`` = ``sum w^2``, and of each walker's change ``x`` of the surface reading (``residual``: the
+    stored bridge's ``exp`` against the walk's float bands', ``exact * expm1(shift)``) and of its stored reading ``s``
+    (``signal``, of ``v = s - 1``: the standard error does not move with the offset and its sums cancel less) the sums
+    ``sum w v``, ``sum w^2 v`` and ``sum w^2 v^2`` (``change`` and ``signal``). Sums add, and a
+    block's walkers are weighted alike by any merge (:func:`union_weights`), so the union's sums are the blocks' scaled
+    by the merge's factor and added (:func:`merge_contact_sums`): the union's mean change and its signal's plug-in
+    standard error are exact (:func:`contact_quantisation_stats`, :func:`contact_signal_se`). ``residual`` and
+    ``signal`` are ``(n_walkers, n_rows)``, dimensionless; ``grid`` the meta of the grid the blocks are binned on
+    (``None`` cell-wide)."""
+    x = np.asarray(residual, np.float64)
+    d = np.asarray(signal, np.float64) - 1.0                # the reading's deficit: the se is shift-free, and its sums cancel less
+    w = np.asarray(w, np.float64)
+    n = x.shape[0]
+    if keys is None:
+        keys, index = np.zeros((1, 4), np.int64), np.zeros(n, np.int64)
+    B = len(keys)
+    add = lambda v: _block_sum(v, index, B)
+    lists = lambda a: np.asarray(a, np.float64).tolist()
+    return dict(rows=[dict(r) for r in rows], blocks=dict(keys=np.asarray(keys, np.int64).tolist(), grid=grid),
+                weight=lists(add(w)), weight_sq=lists(add(w * w)),
+                change={k: lists(add(v)) for k, v in zip(_CONTACT_SUM_KEYS, (w[:, None] * x, (w * w)[:, None] * x, (w * w)[:, None] * x * x))},
+                signal={k: lists(add(v)) for k, v in zip(_CONTACT_SUM_KEYS, (w[:, None] * d, (w * w)[:, None] * d, (w * w)[:, None] * d * d))})
+
+
+def _block_sum(v, index, B):
+    """``v`` (per walker, first axis) summed into the ``B`` blocks of ``index``, in float64 one walker at a time in walker
+    order (``np.add.at`` is an unbuffered sequential loop): the order is fixed and no SIMD width changes it. The terms are
+    the contact readings of :func:`portable_exp`, whose bits are the CPU's own nowhere, so the record is the same bytes on
+    every machine."""
+    v = np.asarray(v, np.float64)
+    out = np.zeros((B,) + v.shape[1:])
+    np.add.at(out, index, v)
+    return out
+
+
+def _sum_arrays(sums, factors=None):
+    """The record's arrays: ``weight`` / ``weight_sq`` ``(B,)`` and each of ``change`` / ``signal``'s sums ``(B, R)``, block
+    ``b``'s weights scaled by ``factors[b]`` (its ``sum w`` terms by the factor, its ``sum w^2`` terms by its square)."""
+    B = len(sums["weight"])
+    f = np.ones(B) if factors is None else np.asarray(factors, np.float64).reshape(B)
+    R = len(sums["rows"])
+    arr = lambda v: np.asarray(v, np.float64).reshape(B, R)
+    out = dict(weight=np.asarray(sums["weight"], np.float64) * f, weight_sq=np.asarray(sums["weight_sq"], np.float64) * f * f)
+    for part in ("change", "signal"):
+        out[part] = {k: arr(sums[part][k]) * (f if k == "weighted_sum" else f * f)[:, None] for k in _CONTACT_SUM_KEYS}
+    return out
+
+
+def merge_contact_sums(records, factors=None):
+    """The union of contact records (:func:`contact_quantisation_sums`, one per shard, on the same battery rows and the
+    same block grid): record ``i``'s block ``b`` scaled by ``factors[i][b]`` (the merge's weight of the block's walkers
+    over the record's own; 1 by default), and the blocks of one ``(i, j, k, pool)`` added. The result is again a record
+    per block, so a merged pack merges again."""
+    rows, grid = records[0]["rows"], records[0]["blocks"]["grid"]
+    for r in records[1:]:
+        if r["rows"] != rows:
+            raise ValueError(f"the shards' contact sums are on different battery rows: {rows!r} vs {r['rows']!r}")
+        if json.dumps(r["blocks"]["grid"], sort_keys=True) != json.dumps(grid, sort_keys=True):
+            raise ValueError("the shards' contact sums are binned on different voxel grids")
+    parts = [_sum_arrays(r, None if factors is None else factors[i]) for i, r in enumerate(records)]
+    keys_all = np.concatenate([np.asarray(r["blocks"]["keys"], np.int64).reshape(-1, 4) for r in records])
+    keys, index = np.unique(keys_all, axis=0, return_inverse=True)
+    index = np.asarray(index).reshape(-1)
+    B = len(keys)
+    cat = lambda get: _block_sum(np.concatenate([get(p) for p in parts]), index, B)
+    lists = lambda a: np.asarray(a, np.float64).tolist()
+    return dict(rows=[dict(r) for r in rows], blocks=dict(keys=keys.tolist(), grid=grid),
+                weight=lists(cat(lambda p: p["weight"])), weight_sq=lists(cat(lambda p: p["weight_sq"])),
+                **{part: {k: lists(cat(lambda p, part=part, k=k: p[part][k])) for k in _CONTACT_SUM_KEYS} for part in ("change", "signal")})
+
+
+def _row_stats(sums, part):
+    """``(mean, se)`` per battery row of ``part`` (``"change"`` or ``"signal"``) of a contact record, over all its
+    blocks: the weighted mean and its plug-in standard error ``sqrt(sum w^2 (v - mean)^2) / sum w``."""
+    a = _sum_arrays(sums)
+    W = float(ordered_sum(a["weight"]))
+    if not W > 0.0:
+        raise ValueError("contact sums of zero weight carry no mean")
+    t = {k: ordered_sum(v) for k, v in a[part].items()}
+    m = t["weighted_sum"] / W
+    var = t["weighted_sq_sq_sum"] - 2.0 * m * t["weighted_sq_sum"] + m * m * float(ordered_sum(a["weight_sq"]))
+    return m, np.sqrt(np.maximum(var, 0.0)) / W
+
+
+def contact_quantisation_stats(sums):
+    """``(mean, se)`` per row of :func:`contact_quantisation_sums`: the weighted mean change of the surface reading and its
+    standard error, ``sqrt(sum w^2 (x - mean)^2) / sum w``, over every block of the record."""
+    return _row_stats(sums, "change")
+
+
+def contact_signal_se(sums):
+    """``F_measured`` of a contact record: the largest over the battery's rows of the plug-in standard error of the
+    weighted mean of the stored surface reading, ``sqrt(sum w^2 (s - s_bar)^2) / sum w`` -- exact from the summed sums,
+    so a merge's is its union's own, and stable where one split-half draw of the floor is not."""
+    _, se = _row_stats(sums, "signal")
+    return float(np.max(se)) if se.size else 0.0
+
+
+def contact_quantisation_error(records, factors=None):
+    """The contact container's certified quantisation of a union of records: the largest over the battery's rows of
+    ``|the union's mean change of the surface reading|`` (:func:`merge_contact_sums`, :func:`contact_quantisation_stats`)."""
+    m, _ = contact_quantisation_stats(merge_contact_sums(records, factors) if len(records) > 1 or factors is not None else records[0])
+    return float(np.max(np.abs(m))) if m.size else 0.0
 
 
 def _floor_envelope(fids, env, ids, *, stated):
@@ -2765,7 +3036,7 @@ def _window_view(pk, i, n_windows):
                                  window=int(i))
 
 
-def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated):
+def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated, contact_index=None):
     """The certificate of the union of shards ``pks`` (one window of each, or whole packs; in walker order; ``fids`` their
     fidelity records, ``n`` their walker counts) as one pack, under the weights ``w``: the errors the largest over
     the shards (bias bounds); the floor the union's own (:func:`_union_floor`), with the contact tier's walk-free
@@ -2774,7 +3045,8 @@ def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated):
     ``floor_max`` the maximum of them, ``per_family`` (floor exact, error the largest shard's), ``noise_floor`` and
     ``floor_quantisation`` (the codec's ``eps`` at the union's ``n_eff``), the floors rounded as a built pack's are
     (:func:`_round_certificate`). ``ids`` are the shards' pack ids and ``stated`` whether the caller stated the settings
-    (:func:`_floor_envelope`)."""
+    (:func:`_floor_envelope`). ``contact_index`` is each shard's walkers' row of its contact record's blocks
+    (:func:`_contact_block_index`), by which the contact certificate is merged exactly (:func:`_contact_block_factors`)."""
     fid = {k: v for k, v in fids[0].items() if k != "per_voxel"}     # the union's voxel census is certified separately
     for key in ("err_max", "err_surface", "floor_surface", "floor_susc_path", "floor_susc_bloch"):
         vals = [f.get(key) for f in fids]
@@ -2785,6 +3057,16 @@ def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated):
     fx = _union_floor(pks, w, fenv, device=device)
     if all(f.get("surface_certified") == "walk_free" for f in fids) and all(f.get("surface_rho2_list") for f in fids):
         fid["floor_surface"] = _union_surface_floor(pks, w, fids[0]["surface_rho2_list"], fids[0]["bounds_diffusivity"])
+    if all(f.get("surface_quantisation_sums") is not None for f in fids):
+        # each shard's block sums at the merge's weights: a merge weights a (voxel, pool) block's walkers alike, so the
+        # block's factor scales its sums exactly and the union's certificate is the merged pack's own
+        if contact_index is None:
+            raise ValueError("the merge of contact sums needs each shard's walkers' blocks (contact_index)")
+        own = [np.asarray(pk.arrays["spin_weights"], np.float64) if "spin_weights" in pk.arrays else np.ones(m)
+               for pk, m in zip(pks, n)]
+        factors = _contact_block_factors([f["surface_quantisation_sums"] for f in fids], contact_index, w, n, own, ids=ids)
+        certify_contact_assembly(fid, fids, factors=factors, where=f"the merge of {len(fids)} shards")
+        fid["surface_quantisation_weights"] = "exact"
     fid["floor_max"] = float(max([fx["floor_max"]] + [fid[k] for k in ("floor_surface", "floor_susc_path", "floor_susc_bloch") if fid.get(k) is not None]))
     fid["noise_floor"] = fx["noise_floor"]
     if all(f.get("per_family") for f in fids):
@@ -2823,6 +3105,53 @@ def _restate_field_container(fid, fids, term, w, n):
     fid["err_quantisation_field"] = qf
 
 
+def _contact_block_index(pk, sums):
+    """Each walker's row of the blocks of the contact record ``sums`` of pack ``pk`` (a shard, or a merged pack), binned
+    as the record's writer binned them (:func:`contact_blocks`: the walk's starts and start pools -- the pack's window
+    0 -- on the record's grid, cell-wide when it states none). Refused by name when a walker falls in a block the record
+    does not hold."""
+    if "blocks" not in sums:
+        raise ValueError(f"pack {pk.meta.get('id')!r}: its surface_quantisation_sums predate the per-block sums; rebuild it with "
+                         "the current build_replay_pack")
+    grid_meta = sums["blocks"]["grid"]
+    n = int(pk.meta["walk_params"]["n_walkers"])
+    if grid_meta is None:
+        keys, index = contact_blocks(None, _start_pool(pk.arrays, pk.meta), None, cell_wide=True, n=n)
+    else:
+        from dmipy_replay.phantom.grid import Grid
+        keys, index = contact_blocks(_r_compression.position_starts(pk.arrays), _start_pool(pk.arrays, pk.meta),
+                                     Grid.from_meta(grid_meta), cell_wide=False, n=n)
+    rec = {tuple(int(v) for v in k): i for i, k in enumerate(sums["blocks"]["keys"])}
+    missing = [tuple(int(v) for v in k) for k in keys if tuple(int(v) for v in k) not in rec]
+    if missing:
+        raise ValueError(f"contact_sums_inexact: pack {pk.meta.get('id')!r} has walkers in the block (i, j, k, pool) = "
+                         f"{missing[0]} that its contact record (fidelity.surface_quantisation_sums) does not hold")
+    return np.array([rec[tuple(int(v) for v in k)] for k in keys], np.int64)[index]
+
+
+def _contact_block_factors(records, index, w, n, own, *, ids):
+    """Per shard the factor of each block of its contact record: the merge's weight of the block's walkers over the
+    record's (``sum w_merged / sum w_own``; 0 for a block of zero weight). Exact only when the merge scales the block's
+    walkers alike (``w_merged = factor x w_own`` per walker, to the float32 storage of the weights), which every merge
+    does since a block is a (voxel, pool) cell of :func:`union_weights`; a block it does not scale alike is refused by
+    name (``contact_sums_inexact``), never approximated."""
+    parts = np.split(np.asarray(w, np.float64), np.cumsum(n)[:-1])
+    out = []
+    for rec, idx, p_, o_, id_ in zip(records, index, parts, own, ids):
+        B = len(rec["weight"])
+        W = np.asarray(rec["weight"], np.float64)
+        Wm = _block_sum(p_, idx, B)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            f = np.where(W > 0.0, Wm / W, 0.0)
+        if not np.allclose(p_, o_ * f[idx], rtol=1e-5, atol=0.0):
+            b = int(np.argmax(np.abs(p_ - o_ * f[idx])))
+            raise ValueError(f"contact_sums_inexact: the merge weights the walkers of shard {id_!r}'s block "
+                             f"{rec['blocks']['keys'][int(idx[b])]} unalike ({p_[b]:.6g} against {o_[b] * f[idx[b]]:.6g}); its "
+                             "contact sums cannot be scaled to the merge exactly")
+        out.append(f)
+    return out
+
+
 def _union_surface_floor(pks, w, rhos, D):
     """The coded split-half floor of the contact tier (``floor_surface`` of :func:`_surface_terms_walk_free`) of the
     walkers of shards ``pks`` (in walker order) as one population with the weights ``w``: each shard's stored reading
@@ -2835,28 +3164,317 @@ def _union_surface_floor(pks, w, rhos, D):
     for rho in rhos:
         r = float(rho) / float(D)
         for gate in [None] + _surface_gates(n_s):
-            s_ = np.concatenate([np.exp(np.asarray(_r_compression.surface_logweight_bridge(
+            s_ = np.concatenate([portable_exp(np.asarray(_surface_reading(
                 pk.arrays, pk.meta["compression"]["channels"]["boundary_local_time"], r, gate, h), np.float64)) for pk in pks])
             floor = max(floor, _split_half_spread(s_, w, A, B))
     return float(floor)
 
 
-def _contact_floor(endpoint, bands, env, *, T, h, D, w=None):
-    """The floor the contact channel's container is derived against: the coded split-half floor of the surface reading
-    of the walk's float bands (:func:`_surface_terms_walk_free`), which the container barely moves."""
-    n = int(np.asarray(endpoint).shape[0])
-    a, m = _cx.encode_boundary_bands(np.zeros(n, np.float32), np.asarray(endpoint, np.float32), np.asarray(bands, np.float64),
-                                     T=float(T), dtype=np.float64, container=None)
-    return float(_surface_terms_walk_free(endpoint, bands, a, m, env, T=T, h=h, D=D, w=w)["floor"])
+def _encode_contact(endpoint, bands, container, *, T, h, D, env, w, floor, dtype, trace=None):
+    """Encode the contact bridge (endpoint in m, window and block interval in s). A :class:`ContactLayout` (the walk's,
+    fixed by :func:`plan_contact_container`) is encoded as it is, never re-selected; an explicit container likewise. A
+    derived layout (a standalone pack) meets its signal budget against the contact tier's OWN floor -- the float and
+    the coded surface split-half floors, and ``floor`` (the numerical cap ``sigma_star``) when one is given; never the
+    position channel's floor, which a contact reading does not share (it is exactly 0 under a b = 0 envelope). The
+    surface battery reads the retained bands at each relaxivity in ``env`` (m/s), with optional walker weights ``w``.
+    Every number the derived decision compares is computed in CPU-independent arithmetic (:mod:`dmipy_sim.math.portable`),
+    so the layout it chooses is the same on every machine. ``trace``, a list when given, receives one record per layout
+    tried (``ranges``, ``error``, ``limit``: the comparison as made) and changes nothing else."""
+    endpoint = np.asarray(endpoint, np.float32)
+    start = np.zeros_like(endpoint)
+    if isinstance(container, ContactLayout):
+        if container.K != np.shape(bands)[1]:
+            raise ValueError(f"the walk's contact layout covers {container.K} bands and this pack stores {np.shape(bands)[1]}: "
+                             "plan the layout (plan_contact_container) at the band the shards store")
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=_container(container.ranges))
+    if not isinstance(container, _cx.DerivedContainer):
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=container)
+
+    rhos = np.asarray(_cx.envelope_rho2_list(env), np.float64) / D
+    bands = np.asarray(bands, np.float64)
+    n, K = bands.shape
+    if not np.any(rhos) or K == 0:
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=((None, _cx.MIN_BITS),))
+
+    # Integrate the held gate against dB: the gate's jumps read the bands, its mean on-time the linear part.
+    gates, projection = _contact_projection(T, h, K)
+    dt = np.diff(np.minimum(h * np.arange(gates.shape[1] + 1), T))
+    # every product of the layout decision in a fixed order (dmipy_sim.math.portable): its bits, and so the bits it
+    # chooses, are the same on every CPU and BLAS
+    endpoints = endpoint[:, None] * (ordered_matmul(gates, dt) / T)
+    contact = endpoints + ordered_matmul(bands, projection.T)
+    # the contact readings in CPU-independent bits (dmipy_sim.math.portable), so the chosen layout is too
+    exact = portable_exp(contact[:, :, None] * rhos)
+    ungated = portable_exp(endpoint.astype(np.float64)[:, None] * rhos)
+
+    w = np.ones(n) if w is None else np.asarray(w, np.float64)
+    A, B = _split_halves(n)
+    if np.sum(w[A]) == 0 or np.sum(w[B]) == 0:
+        raise ValueError("the derived contact container needs nonzero weight in both halves of the surface floor")
+
+    def spread(signal):
+        return float(np.max(np.abs(np.average(signal[A], axis=0, weights=w[A]) -
+                                   np.average(signal[B], axis=0, weights=w[B]))))
+
+    endpoint_floor = spread(ungated)
+    own_floor = max(endpoint_floor, spread(exact))
+    target_floor = own_floor if floor is None else min(float(floor), own_floor)
+    sensitivity = np.abs(bands).max(axis=0) * np.abs(projection).max(axis=0) * rhos.max()
+    for ranges in _cx.contact_band_containers(sensitivity):
+        arrays, meta = _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=ranges)
+        decoded = _r_compression.bridge_bands(arrays, meta)
+        shift = ordered_matmul(decoded - bands, projection.T)[:, :, None] * rhos
+        # Rounding contributes at first order to the mean of exp(log-weight). The signed residuals
+        # can reinforce or cancel, so test each layout's actual mean change before spending more bits.
+        change = portable_expm1(shift)
+        error = float(np.max(np.abs(np.average(exact * change, axis=0, weights=w))))
+        coded_floor = max(endpoint_floor, spread(exact * (1.0 + change)))
+        limit = container.budget * min(target_floor, coded_floor)
+        if trace is not None:
+            trace.append(dict(ranges=[dict(r) for r in ranges], error=error, limit=float(limit)))
+        if error <= limit:
+            return arrays, meta
+    raise ValueError(f"the derived contact container cannot meet its surface quantisation budget at 16 bits "
+                     f"(error {error:g}, budget {limit:g})")
 
 
-def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
+class ContactLayout:
+    """The contact channel's container fixed for a WALK (:func:`plan_contact_container`): the band ranges and their
+    depths (``ranges``, ``[{"bands": [k0, k1], "bits": b}, ...]`` over the ``K`` stored contact bands), the PLANNED pack
+    ``floor_surface`` (``floor``, dimensionless) it was chosen against and the ``budget`` the quantisation is held to,
+    as a fraction of the floor: ``F_planned``, the plug-in standard error of the pack's weighted mean surface reading. Passed as ``build_replay_pack(blt_container=)`` to every shard of the walk, which encodes
+    with it and never re-selects, so the shards share one container and merge; ``"derived"`` is the standalone pack's
+    own selection. ``record`` is the pilot's measurement, kept for the plan's provenance."""
+
+    def __init__(self, ranges, *, floor, K, budget=_cx.BUDGET, record=None):
+        self.ranges = [dict(bands=[int(r["bands"][0]), int(r["bands"][1])], bits=int(r["bits"])) for r in ranges]
+        if not self.ranges or self.ranges[0]["bands"][0] != 0 or self.ranges[-1]["bands"][1] != int(K) or any(
+                a["bands"][1] != b["bands"][0] for a, b in zip(self.ranges, self.ranges[1:])):
+            raise ValueError(f"a contact layout's ranges cover the bands 0..{int(K)} without a gap: {self.ranges!r}")
+        floor = float(floor)
+        if not (np.isfinite(floor) and floor > 0.0):
+            raise ValueError(f"a contact layout is held to a positive planned floor_surface; got {floor!r}")
+        self.floor, self.K, self.budget = floor, int(K), float(budget)
+        self.record = dict(record or {})
+
+    def to_meta(self):
+        """The record a shard's certificate carries (``fidelity.contact_layout``)."""
+        return dict(rule="walk", ranges=[dict(r) for r in self.ranges], K=self.K, budget=self.budget,
+                    planned_floor_surface=self.floor, **({"pilot": dict(self.record)} if self.record else {}))
+
+    @classmethod
+    def from_meta(cls, meta):
+        """The layout a shard's ``fidelity.contact_layout`` states (``rule = "walk"``)."""
+        if meta.get("rule") != "walk":
+            raise ValueError(f"fidelity.contact_layout of rule {meta.get('rule')!r} is a standalone pack's own; a walk's layout has rule 'walk'")
+        return cls(meta["ranges"], floor=meta["planned_floor_surface"], K=meta["K"], budget=meta["budget"], record=meta.get("pilot"))
+
+    def __eq__(self, other):
+        return isinstance(other, ContactLayout) and self.to_meta() == other.to_meta()
+
+    def __repr__(self):
+        return f"ContactLayout(ranges={self.ranges}, floor={self.floor:g}, budget={self.budget:g})"
+
+
+#: The pilot's margin on the mean change of a contact layout, in its standard errors (:func:`plan_contact_container`).
+PILOT_SE_MARGIN = 3.0
+#: A shard's margin on its mean change before it is refused as a gross misfit, in its own standard errors.
+SHARD_SE_MARGIN = 4.0
+
+
+def _contact_projection(T, h, K):
+    """``(gates, projection)``: the surface gates (:func:`_surface_gates`) held on the ``T / h`` block grid and the
+    projection ``(n_gates, K)`` of the contact's sine bands onto each gate's integral of ``dB``. The sine bridge is
+    pinned at the ends, so only a gate's jumps read its bands."""
+    gates = np.asarray(_surface_gates(int(round(T / h)) + 1))[:, :-1]
+    jumps = np.diff(gates, axis=1)
+    edges = np.flatnonzero(np.any(jumps, axis=0))
+    omega = np.pi * np.arange(1, K + 1) / T
+    return gates, -np.sqrt(2.0 / T) * ordered_matmul(jumps[:, edges], np.sin(np.outer((edges + 1) * h, omega)))
+
+
+def plan_contact_container(pilot, *, floor=None, n_walkers=None, envelope=None, battery=None, weights=None,
+                           K=None, blt_temporal_K=None, diffusivity=None, budget=_cx.BUDGET):
+    """The contact container of a WALK, chosen ONCE on a pilot walk of it (a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`
+    that kept its contact) and passed to every shard as ``build_replay_pack(blt_container=)``: the coarsest layout of
+    :func:`compression.contact_band_containers` whose mean change of the surface reading, over the WHOLE battery (every
+    ``rho2`` of the envelope's list and every gate of :func:`_surface_terms_walk_free`) and every storage window of the
+    pilot, satisfies ``|mean| + PILOT_SE_MARGIN se <= budget x F_planned``. ``F_planned`` is the planned pack's surface
+    floor in the form the assembly measures it (:func:`contact_signal_se`): the plug-in standard error of the weighted
+    mean surface reading, the largest over the battery's rows -- ``floor`` as given, or the pilot's float reading's,
+    scaled to ``n_walkers`` walkers by ``sqrt(n_pilot / n_walkers)``. Exactly one of ``floor`` and ``n_walkers``.
+    ``envelope`` / ``battery`` / ``weights`` / ``K`` / ``blt_temporal_K`` / ``diffusivity`` are the build's (the pilot's
+    envelope and diffusivity by default). Returns a :class:`ContactLayout`; a pilot no layout up to 16 bits satisfies
+    is refused by name. A shard encodes with the layout and refuses only a gross misfit
+    (:func:`_refuse_gross_contact_misfit`); the assembly certifies the union against ``budget x min(F_measured,
+    F_planned)`` (:func:`certify_contact_assembly`)."""
+    if (floor is None) == (n_walkers is None):
+        raise ValueError("plan_contact_container takes the planned pack floor_surface (floor=) or the planned walker "
+                         "count it is scaled to (n_walkers=), exactly one")
+    if pilot.boundary_bands is None:
+        raise ValueError("the pilot walk kept no contact (boundary_bands): walk it with the contact tier")
+    envelope = pilot.envelope if envelope is None else envelope
+    if envelope is None:
+        raise ValueError("state the envelope the walk's packs are certified for (envelope=); the pilot carries none")
+    env = _cx.certified_envelope(_cx.certificate_settings(envelope, battery), pilot.spec)
+    D = float(pilot.diffusivity if diffusivity is None else diffusivity)
+    weights = _coefficient_weights(pilot, weights)
+    w = np.ones(pilot.n_walkers) if weights is None else np.asarray(weights, np.float64)
+    windows = [pilot.window(i) for i in range(int(pilot.n_windows))] if int(pilot.n_windows) > 1 else [pilot]
+    T, h = float(windows[0].T), float(windows[0].h)
+    if K is None:
+        K = min(mode_count(T, envelope.band_hz), pilot.K)
+    Kb = int(K if blt_temporal_K is None else blt_temporal_K)
+    if Kb > pilot.K:
+        raise ValueError(f"the pilot accumulated {pilot.K} contact bands; the layout asks for {Kb}")
+    rhos = np.asarray(_cx.envelope_rho2_list(env), np.float64) / D
+    data = [(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands, np.float64)[:, 0, :Kb]) for cw in windows]
+    n = pilot.n_walkers
+    if floor is None:
+        # the planned pack's F at n_walkers: the plug-in standard error of the pilot's float surface reading (the largest
+        # over the rows and windows), which falls as 1 / sqrt(n)
+        float_reading = [_surface_terms_walk_free(e, b, *_cx.encode_boundary_bands(np.zeros(n, np.float32), np.asarray(e, np.float32), b, T=T,
+                                                                                   dtype=np.float64, container=None), env, T=T, h=h, D=D, w=w)
+                         for e, b in data]
+        F = float(max(r["reading_se"] for r in float_reading) * np.sqrt(n / float(n_walkers)))
+    else:
+        F = float(floor)
+    if not np.any(rhos) or Kb == 0:                    # no relaxivity reads the contact: any depth serves
+        return ContactLayout(_cx._group_bits(np.full(Kb, _cx.MIN_BITS)), floor=F, K=Kb, budget=budget,
+                             record=dict(pilot_walkers=int(n), criterion=0.0, rule="no_relaxivity"))
+    _, projection = _contact_projection(T, h, Kb)
+    sensitivity = np.max([np.abs(b).max(axis=0) for _, b in data], axis=0) * np.abs(projection).max(axis=0) * rhos.max()
+    limit = float(budget) * F
+    for ranges in _cx.contact_band_containers(sensitivity):
+        worst = None
+        for i, (e, b) in enumerate(data):
+            arrays, meta = _cx.encode_boundary_bands(np.zeros(n, np.float32), np.asarray(e, np.float32), b, T=T, dtype=np.float32,
+                                                     container=_container(ranges))
+            sums = _surface_terms_walk_free(e, b, arrays, meta, env, T=T, h=h, D=D, w=w)["sums"]
+            m, se = contact_quantisation_stats(sums)
+            crit = np.abs(m) + PILOT_SE_MARGIN * se
+            j = int(np.argmax(crit))
+            if worst is None or crit[j] > worst["criterion"]:
+                worst = dict(criterion=float(crit[j]), mean=float(m[j]), se=float(se[j]), row=dict(sums["rows"][j]), window=i)
+        if worst["criterion"] <= limit:
+            return ContactLayout(ranges, floor=F, K=Kb, budget=budget,
+                                 record=dict(pilot_walkers=int(n), planned_walkers=(None if n_walkers is None else int(n_walkers)), **worst))
+    raise ValueError(f"contact_quantisation_over_budget: no contact layout up to 16 bits holds the pilot's mean change of the "
+                     f"surface reading within budget x planned floor_surface = {budget:g} x {F:.4g} = {limit:.4g} "
+                     f"(at 16 bits |mean| + {PILOT_SE_MARGIN:g} se = {worst['criterion']:.4g} on row {worst['row']}, window "
+                     f"{worst['window']}): plan for a larger floor or walk a larger pilot")
+
+
+def _refuse_gross_contact_misfit(sums, layout, id):
+    """A shard encoded with the walk's ``layout`` refuses only a GROSS misfit: a battery row whose mean change of the
+    surface reading exceeds ``budget x planned floor + SHARD_SE_MARGIN se_shard``, the shard's own standard error. A
+    shard's mean alone may be over the budget by noise; the union is certified at assembly
+    (:func:`certify_contact_assembly`)."""
+    m, se = contact_quantisation_stats(sums)
+    limit = layout.budget * layout.floor + SHARD_SE_MARGIN * se
+    excess = np.abs(m) - limit
+    if excess.size and np.max(excess) > 0.0:
+        j = int(np.argmax(excess))
+        raise ValueError(f"contact_quantisation_gross_misfit: shard {id!r} changes the surface reading by {m[j]:.4g} on row "
+                         f"{sums['rows'][j]} under the walk's contact layout {layout.ranges}, beyond budget x planned "
+                         f"floor_surface + {SHARD_SE_MARGIN:g} se = {layout.budget:g} x {layout.floor:.4g} + {SHARD_SE_MARGIN:g} x "
+                         f"{se[j]:.4g} = {limit[j]:.4g}: the layout does not fit this walk; plan it again on a pilot of it")
+
+
+def _window_records(fid):
+    """The certificate records of a pack's storage windows: ``fidelity.windows`` when it has several, else itself."""
+    return list(fid["windows"]) if fid.get("windows") else [fid]
+
+
+def certify_contact_assembly(fid, fids, *, factors=None, where="the assembly"):
+    """Certify the contact container's quantisation of a union of shards (a merge, a consolidation) from the per-block
+    records the shards state (``surface_quantisation_sums``, :func:`contact_quantisation_sums`; shard ``i``'s block ``b``
+    scaled by ``factors[i][b]``, the merge's weight of the block's walkers over the shard's own -- exact, since a merge
+    weights a block's walkers alike). Writes into ``fid`` (the union's certificate, one window's) the union's record
+    (:func:`merge_contact_sums`), ``err_surface_quantisation`` = the largest over the battery's rows of the union's
+    ``|mean change of the surface reading|``, ``err_surface`` restated on it (the shards' largest truncation and
+    quadrature beside it), and ``contact_budget = {budget, F_measured, F_planned, bound, limit}``: ``F_measured`` the
+    plug-in standard error of the union's weighted mean surface reading (:func:`contact_signal_se`, the largest over the
+    rows, exact from the summed sums), ``F_planned`` the floor the walk's layout was planned for (``None`` for a derived
+    layout), ``bound`` which of the two is the smaller and ``limit = budget x min(F_measured, F_planned)``. When the
+    shards state the walk's layout (or each its derived budget), a union whose quantisation exceeds ``limit`` is refused
+    by name (``contact_quantisation_over_budget``): re-walk the walk at the next layout. Shards that record no sums (an
+    earlier writer's) are left as the caller had them."""
+    sums = [f.get("surface_quantisation_sums") for f in fids]
+    if not fids or any(s is None for s in sums):
+        return fid
+    if any("signal" not in s_ for s_ in sums):
+        raise ValueError(f"{where}: a shard's surface_quantisation_sums predate the per-block signal sums; rebuild it with the "
+                         "current build_replay_pack")
+    summed = merge_contact_sums(sums, factors)
+    q = contact_quantisation_error([summed])
+    fid["surface_quantisation_sums"] = summed
+    fid["err_surface_quantisation"] = q
+    if all(f.get(k) is not None for f in fids for k in ("err_surface_truncation", "err_surface_quadrature")):
+        fid["err_surface"] = float(q + max(float(f["err_surface_truncation"]) for f in fids)
+                                   + max(float(f["err_surface_quadrature"]) for f in fids))
+    layouts = [f.get("contact_layout") for f in fids]
+    if any(lay is None for lay in layouts):
+        return fid
+    if len({json.dumps(lay.get("ranges"), sort_keys=True) for lay in layouts if lay["rule"] == "walk"}) > 1 or \
+            len({lay["rule"] for lay in layouts}) > 1:
+        raise ValueError(f"{where}: the shards state different contact layouts (fidelity.contact_layout); the shards of one "
+                         "walk share the layout plan_contact_container chose for it")
+    budgets = {float(lay["budget"]) for lay in layouts}
+    if len(budgets) > 1:
+        raise ValueError(f"{where}: the shards hold the contact quantisation to different budgets {sorted(budgets)}")
+    budget = budgets.pop()
+    fid["contact_layout"] = dict(layouts[0])
+    F_measured = contact_signal_se(summed)
+    planned = {float(lay["planned_floor_surface"]) for lay in layouts if lay["rule"] == "walk"}
+    if len(planned) > 1:
+        raise ValueError(f"{where}: the shards state different planned floors {sorted(planned)} for one layout")
+    F_planned = planned.pop() if planned else None
+    bound = "planned" if F_planned is not None and F_planned < F_measured else "measured"
+    limit = float(budget * (F_planned if bound == "planned" else F_measured))
+    fid["contact_budget"] = dict(budget=float(budget), F_measured=float(F_measured), F_planned=F_planned, bound=bound, limit=limit)
+    if q > limit:
+        m, _ = contact_quantisation_stats(summed)
+        j = int(np.argmax(np.abs(m)))
+        raise ValueError(f"contact_quantisation_over_budget: {where} changes the surface reading by {m[j]:.4g} on row "
+                         f"{summed['rows'][j]}, over budget x min(F_measured, F_planned) = {budget:g} x {limit / budget:.4g} = "
+                         f"{limit:.4g} (F_measured {F_measured:.4g}, F_planned "
+                         f"{'none' if F_planned is None else format(F_planned, '.4g')}) under the contact layout "
+                         f"{layouts[0].get('ranges')}: re-walk the walk at the next layout (plan_contact_container with a "
+                         f"larger pilot or a smaller planned floor)")
+    return fid
+
+
+def refuse_uncertified_contact(pack, envelope, where):
+    """Refuse by name (``contact_budget_uncertified``) a re-encoding of ``pack``'s contact channel (``where``: a
+    continuation's appended windows, a rewindowed pack) under an ``envelope`` (an :class:`Envelope` or certificate
+    settings with ``rho2_list``) whose relaxivity is positive: such a re-encoding carries neither the walk's contact
+    layout nor the per-block sums an assembly certifies its quantisation from (:func:`certify_contact_assembly`), so no
+    budget can be stated for it. A pack without a contact channel, or an envelope without relaxivity, passes."""
+    if ((pack.meta.get("compression") or {}).get("channels") or {}).get("boundary_local_time") is None:
+        return
+    if isinstance(envelope, dict):
+        rhos = [float(r) for r in (envelope.get("rho2_list") or ())]   # lab: fallback-ok an envelope that states no list reads no relaxivity
+    else:
+        rhos = [] if envelope.rho2_max is None else [float(envelope.rho2_max)]
+    if any(r > 0.0 for r in rhos):
+        raise ValueError(f"contact_budget_uncertified: {where} re-encodes the contact channel of pack {pack.meta.get('id')!r} "
+                         f"under an envelope with rho2 up to {max(rhos):g} m/s, without the walk's contact layout or the "
+                         "per-block sums its quantisation is certified from; build the walk's packs with "
+                         "build_replay_pack(blt_container=plan_contact_container(...)), or re-encode under an envelope with no "
+                         "relaxivity")
+
+
+def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None, trace=None):
     """The contact tier's measured certificate (RPK.md 9.4 rule 4) on the raw subset: the surface-weighted signal
     ``<exp((rho2 / D) int chi dB)>`` at every ``rho2`` of the envelope's ``rho2_list`` under the battery's transverse
     on-time gates (:func:`_surface_gates`: the whole window, and a stimulated echo's two transverse quarters; the
     ungated total is the bridge's exact endpoint), from the stored bridge
     (:func:`~dmipy_sim.replay.compression.surface_logweight_bridge`) against the raw block contacts, and the
-    split-half floor of the raw reading: ``(err, floor)`` the largest over the rows."""
+    split-half floor of the raw reading: ``(err, floor)`` the largest over the rows. Every reading is in
+    CPU-independent arithmetic (:mod:`dmipy_sim.math.portable`). ``trace``, a list when given, receives each row's
+    ``rho2``, gate index, ``err``, ``floor`` and the raw subset's per-walker log-weight ``raw_reading`` (a mean over the
+    walkers absorbs a last bit of one of them) and changes nothing else."""
     raw = np.asarray(raw_boundary, np.float64)                                   # (n_raw, n_blocks + 1): block j's contact at sample j
     n_raw, n_s = raw.shape
     w = np.ones(n_raw) if w is None else np.asarray(w, np.float64)
@@ -2866,12 +3484,16 @@ def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
     err = floor = 0.0
     for rho in rhos:
         r = rho / float(D)
-        for gate in [None] + _surface_gates(n_s):
-            lw_dec = np.asarray(_r_compression.surface_logweight_bridge(arrays, meta, r, gate, h), np.float64)[:n_raw]
-            lw_raw = r * (raw[:, 1:].sum(1) if gate is None else raw[:, 1:] @ np.asarray(gate, np.float64)[:-1])
-            s_dec, s_raw = np.exp(lw_dec), np.exp(lw_raw)
-            err = max(err, abs(wmean(s_dec, slice(None)) - wmean(s_raw, slice(None))))
-            floor = max(floor, abs(wmean(s_raw, A) - wmean(s_raw, B)))
+        for g_i, gate in enumerate([None] + _surface_gates(n_s)):
+            lw_dec = np.asarray(_surface_reading(arrays, meta, r, gate, h), np.float64)[:n_raw]
+            # the gated raw contact summed in a fixed order (a BLAS gemv's bits move with the CPU's kernel)
+            lw_raw = r * (raw[:, 1:].sum(1) if gate is None else ordered_matmul(raw[:, 1:], np.asarray(gate, np.float64)[:-1]))
+            s_dec, s_raw = portable_exp(lw_dec), portable_exp(lw_raw)
+            e_row = abs(wmean(s_dec, slice(None)) - wmean(s_raw, slice(None)))
+            f_row = abs(wmean(s_raw, A) - wmean(s_raw, B))
+            if trace is not None:
+                trace.append(dict(rho2=float(rho), gate=g_i, err=float(e_row), floor=float(f_row), raw_reading=lw_raw))
+            err, floor = max(err, e_row), max(floor, f_row)
     return dict(err=float(err), floor=float(floor), n_walkers=int(n_raw), rho2_list=rhos)
 
 
@@ -2950,8 +3572,22 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
 
     ``position_container``, ``blt_container`` and ``field_container`` are the band containers of the position,
     contact and field channels: ``"derived"`` (the default) is :data:`compression.BAND_CONTAINER` for the first two and
-    :class:`DerivedFieldContainer` for the field, each derived per pack against the pack's floor; ``None`` the float
-    container; an explicit ``((upto, bits), ...)`` or :func:`compression.band_curve` list is taken as given.
+    :class:`DerivedFieldContainer` for the field, each derived per pack against the pack's floor. ``None`` selects the
+    float container; an explicit ``((upto, bits), ...)`` or :func:`compression.band_curve` list is taken as given.
+
+    The contact channel has two modes, told apart by ``blt_container``. A SHARD of a walk takes the walk's
+    :class:`ContactLayout` (:func:`plan_contact_container`, chosen once on a pilot and passed to every shard): it is
+    encoded as it is and never re-selected, the certificate records ``fidelity.contact_layout`` (``rule = "walk"``) and
+    per battery row the sums of the walkers' change of the surface reading (``fidelity.surface_quantisation_sums``), and
+    the shard refuses only a gross misfit (``contact_quantisation_gross_misfit``); the merge or the consolidation of the
+    shards certifies the union and refuses one over ``budget x min(F_measured, F_planned)``
+    (``contact_quantisation_over_budget``, :func:`certify_contact_assembly`): ``F_measured`` the plug-in standard error
+    of the union's weighted mean surface reading, exact from the summed signal sums, and ``F_planned`` the floor the
+    layout was planned for; ``fidelity.contact_budget`` records both and which bound. The sums are kept per
+    (voxel, pool) block of the walk's starts (:func:`contact_blocks`), so a merge that renormalises the weights per
+    block scales them exactly; ``err_max`` of a merged pack stays the largest shard's. A STANDALONE pack takes ``"derived"``: the
+    coarsest layout whose mean change of the gated surface reading meets ``budget`` x the contact tier's own split-half
+    floor (and ``sigma_star`` when given), recorded as ``fidelity.contact_layout = {"rule": "derived", "budget": ...}``.
 
     ``battery`` is where the certificate's floors and truncation are read (:func:`compression.default_battery` when
     None): waveform shapes and b values, and ``theta_deg``, the field directions. The contact tier is read at
@@ -3099,7 +3735,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                     ch0 = cm0.get("channels") or {}
                     if ch0.get("boundary_local_time") is not None:
                         blt_temporal_K = int(ch0["boundary_local_time"]["K"])
-                        if ch0["boundary_local_time"].get("container"):
+                        if ch0["boundary_local_time"].get("container") and not isinstance(kw["blt_container"], ContactLayout):
                             kw["blt_container"] = ch0["boundary_local_time"]["container"]
                     if ch0.get("susc_field_basis") is not None:
                         susc_path_K = int(ch0["susc_field_basis"]["K"])
@@ -3347,10 +3983,11 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             if _pm.get("dither") is not None or _pm.get("linked"):              # the reference decode, in the float form
                 from .host_dither import float_field_view
                 f_arrays, f_pm = float_field_view(_a, _pm, window=window)
-            _pf = _susc_path_fidelity(series, f_arrays, f_pm, chan_meta["susceptibility_grid"], env, K_band=K, edges=edges, w=wr, chi=chi_scale)
+            _pf = _susc_path_fidelity(series, f_arrays, f_pm, chan_meta["susceptibility_grid"], env,
+                                      raw_names=names, K_band=K, edges=edges, w=wr, chi=chi_scale)
             # the Bloch route on the block grid: the chord's exact block means (a block ends on a read)
             _bf = _susc_path_bloch_fidelity(read_block_means(cw.raw_field, edges, cw.reads_per_block, h), f_arrays, f_pm,
-                                            chan_meta["susceptibility_grid"], env, h=h, w=wr, chi=chi_scale)
+                                            chan_meta["susceptibility_grid"], env, raw_names=names, h=h, w=wr, chi=chi_scale)
             fid.update(err_susc_path=_pf["err"], floor_susc_path=_pf["floor"], susc_path_worst=_pf["worst"],
                        susc_path_pulses_certified=_pf["n_pulses_certified"],
                        susc_path_measured_on="raw_subset", susc_path_walkers=int(_pf["n_walkers"]),
@@ -3377,13 +4014,8 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         if Kb > cw.K:
             raise ValueError(f"the walk accumulated {cw.K} contact bands; blt_temporal_K={Kb} asks for more")
         bc = _container(blt_container)
-        if isinstance(bc, _cx.DerivedContainer):
-            # held to the contact's own floor (the surface reading's split-half spread) where it is the tighter
-            bc = bc.bound(floor=min(floor_t, _contact_floor(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0, :Kb],
-                                                            env, T=T, h=h, D=D, w=weights)),
-                          dt=h, env=env, weight=_cx.envelope_rho2_max(env) / D)
-        a_, cm_ = _cx.encode_boundary_bands(np.zeros(cw.n_walkers, np.float32), np.asarray(cw.boundary_endpoint)[:, 0],
-                                            np.asarray(cw.boundary_bands)[:, 0, :Kb], T=T, dtype=blt_dtype, container=bc)
+        a_, cm_ = _encode_contact(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0, :Kb],
+                                  bc, T=T, h=h, D=D, env=env, w=weights, floor=sigma_star, dtype=blt_dtype)
         arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the contact tier's own certificate (``err_surface`` / ``floor_surface``, what a family's contact tier reads):
         # walk-free from the stored bridge against every band the walk accumulated -- the container's quantisation of
@@ -3391,11 +4023,27 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         # term, and the coded split-half floor of the surface rows; a measured certificate replaces it with the raw
         # subset's reading
         run.phase("certificate contact")
+        # the record's (voxel, pool) blocks: the walk's starts and start pools (window 0's for every window), binned as a
+        # merge bins them (:func:`_contact_block_index`); the weights as the pack stores them, so a merge's sums are exact
+        if voxel_reference is None:
+            b_starts, b_pools = _r_compression.position_starts(pos_arrays), comp
+        else:
+            b_starts, b_pools = voxel_reference
+        b_pools = b_pools if "compartment" in chan_meta else None
+        keys, index = contact_blocks(b_starts, b_pools, voxel_grid, cell_wide=cell_wide, n=cw.n_walkers)
+        w_stored = None if weights is None else np.asarray(np.asarray(weights, np.float32), np.float64)
         _sf = _surface_terms_walk_free(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0], arrays, cm_,
-                                       env, T=T, h=h, D=D, w=weights, quadrature=float(fid["err_quadrature_surface"]))
+                                       env, T=T, h=h, D=D, w=w_stored, quadrature=float(fid["err_quadrature_surface"]),
+                                       blocks=(keys, index, None if cell_wide else voxel_grid.to_meta()))
         fid.update(err_surface=_sf["err"], floor_surface=_sf["floor"], surface_certified="walk_free", surface_rho2_list=_sf["rho2_list"],
                    err_surface_quantisation=_sf["quantisation"], err_surface_truncation=_sf["truncation"],
-                   err_surface_quadrature=_sf["quadrature"])
+                   err_surface_quadrature=_sf["quadrature"], surface_quantisation_sums=_sf["sums"])
+        if isinstance(bc, ContactLayout):                 # a shard of a walk: the walk's layout, held at assembly
+            fid["contact_layout"] = bc.to_meta()
+            _refuse_gross_contact_misfit(_sf["sums"], bc, id)
+        elif isinstance(bc, _cx.DerivedContainer) and any(float(r) > 0.0 for r in _sf["rho2_list"]):
+            # a standalone pack: its own layout, met against its own floor (no relaxivity reads it: no budget to state)
+            fid["contact_layout"] = dict(rule="derived", budget=float(bc.budget))
         if fidelity == "measured" and cw.raw_boundary is not None:
             wr = None if weights is None else np.asarray(weights, np.float64)[:cw.raw_boundary.shape[0]]
             _sf = _surface_fidelity(cw.raw_boundary, arrays, cm_, env, h=h, D=D, w=wr)
@@ -3671,11 +4319,8 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         vn = vec @ Mb.T
         a_new, e_new = vn[:, 0], vn[:, 0] + vn[:, 1]
         bc = _container(blt_container if blt_container is not None else _container_of_meta(bm.get("container")))
-        if isinstance(bc, _cx.DerivedContainer):
-            bc = bc.bound(floor=min(floor_t, _contact_floor((e_new - a_new).astype(np.float32), vn[:, 2:], env, T=T_new, h=h_new, D=D, w=w)),
-                          dt=h_new, env=env, weight=rho)
-        a_, cm_ = _cx.encode_boundary_bands(np.zeros_like(a_new, dtype=np.float32), (e_new - a_new).astype(np.float32),
-                                            vn[:, 2:], T=T_new, dtype=blt_dtype, container=bc)
+        a_, cm_ = _encode_contact(e_new - a_new, vn[:, 2:], bc, T=T_new, h=h_new, D=D, env=env, w=w,
+                                  floor=None, dtype=blt_dtype)
         arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the re-projection's error on the contact: the gated contact of the battery's gates, parent at t0 vs child
         gates = np.stack(_battery_gates(n_t_new, 1))

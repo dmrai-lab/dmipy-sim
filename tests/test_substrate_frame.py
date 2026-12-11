@@ -108,6 +108,31 @@ def test_an_analytic_geometry_is_walked_in_its_own_frame_and_the_pack_says_so():
     assert np.allclose(F, np.eye(3)) and np.allclose(pk.frame_axis, [0, 0, 1])
 
 
+@pytest.mark.parametrize("kind", ["random", "rotated", "rotated-degenerate"])
+def test_frame_eigenpairs_match_eigh(kind):
+    from dmipy_sim.replay.bank import _frame_eigenpairs
+
+    rng = np.random.default_rng(42)
+    for _ in range(128):
+        a = rng.standard_normal((3, 3))
+        if kind == "random":
+            covariance = a @ a.T
+        else:
+            rotation, _ = np.linalg.qr(a)
+            spectrum = rng.uniform(0.1, 1.0, 3)
+            if kind == "rotated-degenerate":
+                spectrum[1] = spectrum[0]
+            covariance = (rotation * spectrum) @ rotation.T
+        covariance = (covariance + covariance.T) / (2 * np.trace(covariance))
+
+        values, vectors = _frame_eigenpairs(covariance)
+        reference, _ = np.linalg.eigh(covariance)
+        # Unit trace bounds the scale by one. Allow a few float64 epsilons for both eigensolvers.
+        np.testing.assert_allclose(values, reference, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(covariance @ vectors, vectors * values, rtol=0, atol=1e-15)
+        np.testing.assert_allclose(vectors.T @ vectors, np.eye(3), rtol=0, atol=2e-15)
+
+
 def test_a_declared_frame_the_walk_contradicts_is_refused_at_build():
     """The bundle runs along z; a frame that says x is refused with the angle, a frame that says z is written,
     and a sphere walk (no dominant axis) declares nothing to contradict."""
@@ -128,14 +153,16 @@ def test_a_walker_held_still_says_nothing_about_the_frame():
     """Walkers that did not move (held still over the window, as branches before their start) are not read: the check
     of the moving walkers with any number of held ones beside them is the check of the moving walkers alone. Read as
     samples, 50 held walkers per moving one shrink the principal axis's sampling allowance to the 5 deg floor, and
-    this realisation's 50 moving walkers, 13.1 deg off z by their own noise, would be refused."""
+    this realisation's 50 moving walkers, 13.1 deg off their oblique bundle axis by their own noise, would be refused."""
+    from dmipy_replay.replay.field import frame_from_axis
     from dmipy_sim.replay.bank import check_frame_against_walk
     rng = np.random.default_rng(4)
     moving = rng.normal(size=(50, 3)) * np.array([0.55, 0.55, 1.0]) * 1e-6
     ends = np.stack([np.zeros_like(moving), moving], axis=1)                 # (n, 2, 3): start and end
     held = np.repeat(rng.normal(size=(2500, 1, 3)) * 1e-6, 2, axis=1)     # start == end
-    alone = check_frame_against_walk(ends, np.eye(3))
-    assert check_frame_against_walk(np.concatenate([ends, held]), np.eye(3)) == alone > 5.0
+    frame = frame_from_axis([1, 2, 3])
+    alone = check_frame_against_walk(ends @ frame.T, frame)
+    assert check_frame_against_walk(np.concatenate([ends, held]) @ frame.T, frame) == alone > 5.0
 
 
 def test_a_user_declared_frame_10deg_off_is_still_refused_after_the_walk():

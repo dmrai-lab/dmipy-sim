@@ -19,17 +19,19 @@ from tests.test_storage_windows import DT, N_T, T, _kw, _walk, _float_pack
 from dmipy_sim.replay.reencode import rewindow_pack, truncate_pack
 from dmipy_sim.replay.container import save_pack
 
-TIS = Tissue(T2={"extra": 0.05, "intra": 0.02}, T1={"extra": 1.0, "intra": 0.5}, rho2=2e-5, chi_iso=1e-7)
+# the parent states no relaxivity: a rewindow of a contact tier certified under one is refused (contact_budget_uncertified)
+TIS = Tissue(T2={"extra": 0.05, "intra": 0.02}, T1={"extra": 1.0, "intra": 0.5}, chi_iso=1e-7)
 KNOBS = {"bare": dict(), "relaxation": dict(tissue=Tissue(T2={"extra": 0.05, "intra": 0.02}, T1={"extra": 1.0, "intra": 0.5})),
-         "contact": dict(tissue=Tissue(rho2=2e-5)), "field": dict(tissue=Tissue(chi_iso=1e-7), scanner=3.0),
-         "all": dict(tissue=TIS, scanner=3.0)}
+         "field": dict(tissue=Tissue(chi_iso=1e-7), scanner=3.0), "all": dict(tissue=TIS, scanner=3.0)}
 
 
-def _parent(T_max=T):
-    """The cell walk as ONE window (K = 38 over 20 ms): C1 events, the contact bridge and the path channel."""
+def _parent(T_max=T, rho2_list=()):
+    """The cell walk as ONE window (K = 38 over 20 ms): C1 events, the contact bridge and the path channel; its contact
+    tier certified under ``rho2_list`` (m/s, none by default)."""
     K = int(round(38 * T_max / T))
     kw = _kw()
-    kw["envelope"] = dict(kw["envelope"], theta_deg=[0, 90], max_refocus_pulses=8, G_max=3.0)   # the tests' lobes reach 2.3 T/m
+    kw["envelope"] = dict(kw["envelope"], theta_deg=[0, 90], max_refocus_pulses=8, G_max=3.0,    # the tests' lobes reach 2.3 T/m
+                          rho2_list=list(rho2_list))
     return _float_pack(_walk(T_max, K, T_max=T_max), id="t/parent", K=K, blt_temporal_K=K, susc_path_K=16, window_T=T_max, **kw)
 
 
@@ -71,7 +73,8 @@ def test_the_windows_and_their_record(packs):
     f = seg.fidelity
     assert f["combined"] == "bound_over_windows" and len(f["windows"]) == 4
     for w in f["windows"]:
-        assert w["err_reprojection"] <= 2.0 * w["floor_max"] and "reprojection" in w["terms"] and "err_surface" in w
+        # no relaxivity: the contact bridge is re-projected, and no surface row is certified
+        assert w["err_reprojection"] <= 2.0 * w["floor_max"] and "reprojection" in w["terms"] and "err_surface" not in w
     ch = seg.meta["compression"]["channels"]
     assert ch["susceptibility_grid"] == parent.meta["compression"]["channels"]["susceptibility_grid"]
     assert ch["compartment"]["columns"][0]["kind"] == "events"               # the walk crosses: events in every window
@@ -229,26 +232,14 @@ def test_a_pose_expansion_costs_the_windows_it_spans(tmp_path):
     assert t_seg < t_parent, (t_seg, t_parent)
 
 
-def test_the_contact_envelope_is_stated_and_held(packs):
-    """The pack states the largest rho2 / D its contact tier serves (RPK.md 8.7); a relaxivity inside replays as the
-    parent within the floor, one beyond is refused by name on every route."""
+def test_a_contact_tier_under_a_relaxivity_is_not_rewindowed(packs, tmp_path):
+    """The windows re-encode the contact channel without the walk's contact layout or the per-block sums an assembly
+    certifies its quantisation from: a parent certified under a positive relaxivity is refused by name, and one under none
+    (the module's parent) states no surface edge to restate."""
     parent, seg, _ = packs
-    top = seg.rho2_over_D_max
-    assert top is not None and top > 0 and seg.meta["replay_envelope"]["tissue"]["rho2_over_D_max"] == top
-    r = seg.meta["provenance"]["surface_envelope_restated"]
-    assert r["rho2_over_D_max"] == top == min(r["per_window"]) and r["reference"] == "t/parent"
-    for f in seg.fidelity["windows"]:
-        assert f["surface_rho2_over_D_max"] == top and f["err_surface"] <= 2.0 * f["floor_surface"]
-    D = seg.diffusivity
-    seq = _waveforms()["pgse_2"]
-    inside = Tissue(rho2=0.9 * top * D)
-    a = parent.replay(seq, complex_signal=True, tissue=inside)
-    assert np.abs(a - seg.replay(seq, complex_signal=True, tissue=inside)).max() <= 2.0 * seg.fidelity["floor_max"]
-    beyond = Tissue(rho2=1.5 * top * D)
-    for route in (lambda: seg.replay(seq, tissue=beyond), lambda: seg.walker_primitives(seq).signals(beyond),
-                  lambda: seg.pose_response(seq, tissue=beyond, keep=(8, 0))):
-        with pytest.raises(ValueError, match="contact envelope"):
-            route()
+    assert seg.rho2_over_D_max == 0.0 and "surface_envelope_restated" not in seg.meta["provenance"]
+    with pytest.raises(ValueError, match="contact_budget_uncertified: rewindow_pack"):
+        rewindow_pack(_parent(rho2_list=(1e-5, 1e-4)), T / 4, out_path=tmp_path / "x.rpk")
 
 
 def test_an_unknown_replay_envelope_tissue_key_is_refused():

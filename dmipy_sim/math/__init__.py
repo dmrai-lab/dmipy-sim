@@ -1,6 +1,7 @@
 """The mathematics of the walk that dmipy-sim owns.
 
 * step_law             -- the walk's step law (the pair of lengths the engine draws) and the stepped matrix method
+* portable             -- ``exp`` / ``expm1`` whose float64 bits do not depend on the CPU (a pack header's sums)
 
 The q/b/g conversions are dmipy-replay's (``dmipy_replay.math.gradient_conversions``); the eigenmode (matrix) closed
 form of restricted diffusion and the Watson and Bingham harmonics are dmipy-analytic's

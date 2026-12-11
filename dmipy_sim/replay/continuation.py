@@ -133,7 +133,9 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     :func:`continue_walk`) built as a pack with the pack's own codec, band, containers and window length, its
     windows stored under the next ``s{i}/`` keys, the table's ``walks`` gaining the continuation with its ``seed``,
     and the whole's certificate the bound over every window on the original starting census
-    (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
+    (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`). A pack with a contact channel under an envelope with a
+    positive relaxivity is refused by name (``contact_budget_uncertified``): the continuation carries neither the walk's
+    contact layout nor the sums its quantisation is certified from."""
     from .host_dither import refuse_host_coding
     refuse_host_coding(pack.meta, "append_windows (a continuation)")
     from .bank import (FieldCodec, build_replay_pack, combine_window_fidelity, recertify_voxel_windows, spatial_voxel_summary,
@@ -160,6 +162,8 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
               blt_temporal_K=(int(c2["K"]) if c2 else None), blt_dtype=(np.float32 if c2.get("dtype") in (None, "bands") else np.dtype(c2["dtype"])),
               susc_path_K=(int(pm["K"]) if pm else None), field_container=(FieldCodec.of(pm) if pm else None))
     kw["blt_container"] = _container_of(c2["container"]) if c2.get("dtype") == "bands" else None      # the parent's, float or banded
+    from .bank import refuse_uncertified_contact
+    refuse_uncertified_contact(pack, kw["envelope"], "append_windows (a continuation)")
     S0 = int(seg["n"])
     walk = walk.shift_time(S0 * float(seg["T"]))                      # its events on the pack's clock (RPK.md 9.5.7)
     new = build_replay_pack(walk, id=f"{pack.id}", **kw)
