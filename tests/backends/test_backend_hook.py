@@ -421,10 +421,10 @@ def test_the_adaptive_producer_hands_a_backend_the_field_sampling_and_the_pilots
 
 
 def test_the_producer_reads_nothing_from_a_backend_but_the_interface():
-    """`core` may read `name`, call `refuses` and `walk_batch`, and nothing else of a backend."""
+    """Direct backend access by the producer uses declared protocol members."""
     src = inspect.getsource(_walk_geometry)
     used = set(re.findall(r"_backend\.([A-Za-z_]+)", src))
-    assert used <= {"name", "refuses", "walk_batch"}, used
+    assert used <= {"name", "refuses", "walk_batch", "walk_weighted"}, used
 
 
 def test_the_parity_harness_compares_the_coefficient_form():

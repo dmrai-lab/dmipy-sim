@@ -20,7 +20,7 @@ import numpy as np
 
 from .backends import (JAX, WalkRequest, CoefficientBatch, capability_refusal, event_capacity, resolve as resolve_backend,
                        trial_sum_dtype, PACKED_MYELINATED, FIELD_IN_WALK, TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES,
-                       JAX_CAPABILITIES)
+                       JAX_CAPABILITIES, weighted_field_refusal)
 import logging
 
 log = logging.getLogger(__name__)
@@ -811,7 +811,7 @@ class WalkCost:
 
 
 def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, itemsize, batch_rule="given", n_ch=0,
-             trial_bytes=0):
+             trial_bytes=0, weighted_columns=None, signed_partition=False):
     """The :class:`WalkCost` of a resolved walk (``walker_batch_size`` None is one batch) accumulated in a dtype of
     ``itemsize`` bytes, its trial record (None: not yet sized) of ``trial_bytes`` per walker."""
     from .backends import installed
@@ -825,7 +825,11 @@ def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, items
     accepting, refusing = [], {}
     for other in sorted(set(installed()) - {backend_name}):
         try:
-            reason = _backend_refusal(resolve_backend(other), other, res, geometry)
+            backend = resolve_backend(other)
+            reason = None if weighted_columns is None else weighted_field_refusal(
+                backend, other, weighted_columns, signed_partition=signed_partition)
+            if reason is None:
+                reason = _backend_refusal(backend, other, res, geometry)
         except Exception as e:                               # an installed backend that cannot load costs nothing
             reason = f"backend {other!r} could not be loaded: {e!r}"
         if reason:
@@ -1477,7 +1481,8 @@ def _walk_geometry(
         :func:`~dmipy_sim.engine.adaptive.simulate_trajectories_adaptive`.
     field_weights : (n_sources, C) float array, optional
         Signed weights in exact hollow-cylinder source order. For the selected connected walkers the kernel stores
-        the field's real and imaginary cosine modes in the same pass as the ordinary field. CPU JAX only.
+        the field's real and imaginary cosine modes in the same pass as the ordinary field. Supported by CPU JAX
+        and backends declaring :data:`~dmipy_sim.engine.backends.WEIGHTED_FIELD`.
     field_partition : sequence of int, optional
         Weight columns forming a partition by magnitude (exactly one entry of magnitude one per source).
         Their unsigned sum is checked against the ordinary field before encoding.
@@ -1689,6 +1694,8 @@ def _walk_geometry(
     """
     _backend = resolve_backend(backend)
     _backend_name = JAX if _backend is None else str(_backend.name)
+    if field_weights is not None and _backend is None and jax.default_backend() != "cpu":
+        raise ValueError("field_weights requires the CPU JAX producer")
     _acc = _refuse_accumulation_dtype(accumulation_dtype, _backend, _backend_name)
     if field_pilot is not None and field_pilot not in (JAX, _backend_name):
         raise ValueError(f"field_pilot is the engine the field's pilot walks on: None (the walk's backend, {_backend_name!r}) "
@@ -1773,11 +1780,9 @@ def _walk_geometry(
             from functools import lru_cache
             from ..fields.hollow_cylinder import HollowCylinderField
             from ..fields.salted import RULE_GROUPED, signed_buckets, sketch_record, validate_sketch
-            from ..fields.selections import SUBSET, bind_group_rows, selection_groups, selections_digest
+            from ..fields.selections import SUBSET, bind_group_rows, check_group_rows, selection_groups, selections_digest
             from ..fields.weighted import (MAP_SAMPLE_WALKERS, check_modes, partition_weights, voxel_mask,
                                            weight_digest, weight_matrix, weighted_device_read)
-            if _backend is not None or jax.default_backend() != "cpu":
-                raise ValueError("field_weights requires the CPU JAX producer")
             if _pilot_only is not None or _measure_read:
                 raise ValueError("field_weights requires a production walk")
             if field_selections is None and (field_mask is None) == (field_voxel_thresholds is None):
@@ -1785,16 +1790,20 @@ def _walk_geometry(
             if kappa_MT > 0 or tiers != "all":
                 raise ValueError("field_weights requires a connected walk with tiers='all' and no MT binding")
             matrix = weight_matrix(field_weights)
+            n_channels = matrix.shape[1]
+            unsigned = partition_weights(matrix, field_partition)
+            partition = None if unsigned is None else np.array(field_partition, np.int32, copy=True)
+            signed_partition = partition is not None and np.any(matrix[:, partition] < 0)
+            if _backend is not None:
+                reason = weighted_field_refusal(_backend, _backend_name, n_channels, signed_partition=signed_partition)
+                if reason:
+                    raise ValueError(reason)
             sketch_cols = () if field_sketch is None else validate_sketch(
                 field_sketch, matrix, field_partition,
                 outer_radii=field_basis.outer_radii if isinstance(field_basis, HollowCylinderField) else None)
             if sketch_cols:
                 sketch_rule, sketch_G = field_sketch["rule"], int(field_sketch["G"])
                 sketch_grouped = sketch_rule == RULE_GROUPED
-            unsigned = partition_weights(matrix, field_partition)
-            partition = None if unsigned is None else np.array(field_partition, np.int32, copy=True)
-            signed_partition = partition is not None and np.any(matrix[:, partition] < 0)
-            n_channels = matrix.shape[1]
             if field_selections is None:
                 # The legacy explicit mask is a single selection in input walker order.
                 selector = "field_mask" if field_mask is not None else {SUBSET: tuple(field_voxel_thresholds)}
@@ -1805,6 +1814,14 @@ def _walk_geometry(
                 raise ValueError("field_sketch.columns must lie inside one field_selections group")
             legacy_weighted = len(groups) == 1
             weighted_width = 2 * n_channels + (2 if signed_partition else 0)
+            matrix_digest = weight_digest(matrix, sketch_columns=() if sketch_grouped else sketch_cols)
+            groups_digest = None if field_selections is None else selections_digest(groups)
+            sketch_meta = {}
+            if sketch_grouped:
+                sketch_meta = sketch_record(sketch_cols, n_channels, rule=sketch_rule, G=sketch_G,
+                                            edges=field_sketch["edges"])
+            elif sketch_cols:
+                sketch_meta = sketch_record(sketch_cols, n_channels)
 
             @lru_cache(maxsize=32)
             def weighted_kernel(active_groups):
@@ -1893,13 +1910,12 @@ def _walk_geometry(
         # the cost: what this walk costs and which rule sized it, in the run's record before the walk starts
         cost_walkers = n_walkers if _measure_pilot_walkers is None else _measure_pilot_walkers
         # Price the largest per-lane state, including the bounded map sample when weights are present.
-        sample_width = 12 * n_channels if weighted else 0
+        sample_width = 12 * n_channels if weighted and _backend is None else 0
         cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
                         n_ch=_n_ch + weighted_width + sample_width, itemsize=_acc.itemsize,
-                        trial_bytes=_trial_record_bytes(record_trials, _trial_dtype))
-        if weighted and cost.backends_accepting:
-            refused = {name: "weighted susceptibility channels require CPU JAX" for name in cost.backends_accepting}
-            cost = dataclasses.replace(cost, backends_accepting=[], backends_refusing=cost.backends_refusing | refused)
+                        trial_bytes=_trial_record_bytes(record_trials, _trial_dtype),
+                        weighted_columns=n_channels if weighted else None,
+                        signed_partition=signed_partition if weighted else False)
         _announce_cost(run, cost)
 
         permeability = geometry.permeability
@@ -2811,7 +2827,53 @@ def _walk_geometry(
                 raise ValueError(f"backend {_backend_name!r} returned invalid transport pool labels for the split lumen cell")
             return transport_ids[labels]
 
-        def _backend_call(a, b, raw, cap, K_c3, rd=None):
+        def _backend_weighted_modes(result, sel, req, keys, field_bands):
+            """Check a weighted batch's layout and binding before storing its modes in walk order."""
+            prefix = f"field_weights: backend {_backend_name!r}"
+            if result is None:
+                raise ValueError(f"{prefix} returned no weighted result")
+            if result.digest != matrix_digest or tuple(result.shape) != matrix.shape:
+                raise ValueError(f"{prefix} returned a weight digest or shape different from the request")
+            if result.selections_digest != groups_digest:
+                raise ValueError(f"{prefix} returned a different selections_digest")
+            if any(result.metadata.get(key) != value for key, value in sketch_meta.items()):
+                raise ValueError(f"{prefix} did not return the requested sketch digest and layout")
+            if field_selections is None:
+                returned = [dict(rows=result.rows, coeffs=result.coeffs)]
+            else:
+                returned = result.weighted_groups
+                if returned is None or len(returned) != len(groups):
+                    raise ValueError(f"{prefix} returned a different number of selection groups")
+            output = {}
+            for g, (group, got) in enumerate(zip(groups, returned)):
+                columns = group["columns"]
+                selected = np.flatnonzero(membership[sel, g])
+                if not np.array_equal(got["rows"], selected):
+                    raise ValueError(f"{prefix} returned different rows for selection group {g}")
+                if field_selections is not None:
+                    check_group_rows(got, len(keys))
+                    if (got["columns"] != columns or got["selector"] != group["selector"]
+                            or got["dense"] != (group["selector"] == "all")
+                            or not np.array_equal(got["indices"], selected)
+                            or not np.array_equal(got["keys"], keys[selected])):
+                        raise ValueError(f"{prefix} returned a different binding for selection group {g}")
+                coeffs = np.asarray(got["coeffs"])
+                shape = (len(selected), n_win, len(columns), 2, req.K_c3)
+                if coeffs.shape != shape or coeffs.dtype.kind != "f":
+                    raise ValueError(f"{prefix} returned weighted coefficients of shape {coeffs.shape} and "
+                                     f"dtype {coeffs.dtype} for group {g}, expected floating-point {shape}")
+                if len(selected):
+                    if partition is not None and partition[0] in columns:
+                        lanes = [columns.index(col) for col in partition]
+                        partition_modes = coeffs[:, :, lanes].sum(axis=2, dtype=np.float64)
+                        total = field_bands[selected]
+                        host_pair = np.stack((-2 * total[:, :, 1], 2 * total[:, :, 3]), axis=-2)
+                        check_modes(partition_modes, host_pair, "field_partition")
+                    output[group_keys[g]] = coeffs.transpose(0, 1, 4, 2, 3).reshape(
+                        len(selected), n_win, req.K_c3, 2 * len(columns))
+            return output
+
+        def _backend_call(a, b, raw, cap, K_c3, rd=None, production=False):
             """One batch through the backend (#747): its :class:`~dmipy_sim.engine.backends.CoefficientBatch` laid out
             under the names of the JAX batch, the walk converting nothing -- a backend that hands back a walk of saves
             is refused by name."""
@@ -2827,8 +2889,15 @@ def _walk_geometry(
             r0_b = np.ascontiguousarray(np.asarray(r0_all[sel]), np.float32)
             keys_b = np.ascontiguousarray(np.asarray(walker_keys_all[sel]), np.uint32)
             brem_b = np.ascontiguousarray(np.asarray(brem0_all[sel]), np.float32) if binding else None
-            batch = (_backend.walk_batch(req, r0_b, keys_b, dwell0=brem_b) if binding
-                     else _backend.walk_batch(req, r0_b, keys_b))
+            if production and weighted:
+                batch, weighted_result = _backend.walk_weighted(
+                    req, r0_b, keys_b, mask=membership[sel, 0] if field_selections is None else None,
+                    selections=groups if field_selections is not None else None, weights=matrix,
+                    digest=matrix_digest, start_voxel=None if start_voxel is None else start_voxel[sel],
+                    sketch=field_sketch, partition=partition)
+            else:
+                batch = (_backend.walk_batch(req, r0_b, keys_b, dwell0=brem_b) if binding
+                         else _backend.walk_batch(req, r0_b, keys_b))
             if not isinstance(batch, CoefficientBatch):
                 raise ValueError(f"backend {_backend_name!r} returned a {type(batch).__name__} for the coefficient walk; the "
                                  f"producer takes a CoefficientBatch (the bands accumulated in the walk) and converts "
@@ -2871,6 +2940,8 @@ def _walk_geometry(
                    "chk": np.zeros((n_b, n_win, 2, 0, 0), np.float32),
                    "qv_pos": (np.zeros((n_b, n_win, 3), np.float32) if batch.qv_positions is None else np.asarray(batch.qv_positions, np.float32)),
                    "qv_blt": (zw if batch.qv_boundary is None else np.asarray(batch.qv_boundary, np.float32))}
+            if production and weighted:
+                got.update(_backend_weighted_modes(weighted_result, sel, req, keys_b, batch.field_bands))
             sv = batch.saves
             got["pos"] = np.zeros((0,), np.float32) if sv is None else np.asarray(sv.positions, np.float32)
             got["dlog"] = np.zeros((0,), np.float32) if (sv is None or sv.boundary_local_time is None) else np.asarray(sv.boundary_local_time, np.float32)
@@ -3100,8 +3171,11 @@ def _walk_geometry(
         if weighted:
             group_keys = [("weighted_field", g) for g in range(len(groups))]
             weighted_rows = [_Rows(len(selected)) for selected in selected_rows]
-            reference_keys = [("weighted_reference", g) for g in range(len(groups))]
-            reference_rows = [_Rows(len(selected)) for selected in sample_rows]
+            if _backend is None:
+                reference_keys = [("weighted_reference", g) for g in range(len(groups))]
+                reference_rows = [_Rows(len(selected)) for selected in sample_rows]
+            else:
+                reference_rows = []
         raw_rows = {k: _Rows(n_raw) for k in ("pos", "dlog", "occ", "bound", "fs")} if n_raw else None
         ev_parts = dict(c=[], b=[])
         pc_parts = []                                                     # the walkers that changed pool (drop_pool_changes)
@@ -3109,7 +3183,7 @@ def _walk_geometry(
 
         def _run(a, b, raw):
             try:
-                return (_call(a, b, raw, cap, K_c3_, production=True) if weighted
+                return (_walk_batch(a, b, raw, cap, K_c3_, production=True) if weighted
                         else _walk_batch(a, b, raw, cap, K_c3_))
             except Exception as e:
                 msg = str(e)
@@ -3254,14 +3328,16 @@ def _walk_geometry(
                 bound = bind_group_rows(descriptor, selected, indices, selected_keys, coeffs)
                 if not legacy_weighted:
                     count = len(sample_rows[g])
-                    bound.update(sample=coeffs[:count].copy(),
-                                 reference=weighted_array(reference_rows[g], count, len(group["columns"]), 12))
+                    bound["sample"] = coeffs[:count].copy()
+                    if reference_rows:
+                        bound["reference"] = weighted_array(reference_rows[g], count, len(group["columns"]), 12)
                 weighted_groups.append(bound)
             weighted_record["weighted_groups"] = weighted_groups
             if legacy_weighted:
                 group = weighted_groups[0]
                 coeffs = group["coeffs"]
-                reference = weighted_array(reference_rows[0], len(sample_rows[0]), n_channels, 12)
+                reference = (weighted_array(reference_rows[0], len(sample_rows[0]), n_channels, 12)
+                             if reference_rows else None)
                 if group["columns"] != list(range(n_channels)):
                     order = np.argsort(group["columns"])
                     coeffs = coeffs[:, :, order]
@@ -3271,16 +3347,11 @@ def _walk_geometry(
                                        weighted_field_keys=group["keys"],
                                        weighted_field_sample=coeffs[:len(sample_rows[0])].copy(),
                                        weighted_field_reference=reference)
-            # salted-hash/1's sketch columns are placeholders and stay out of the digest; salted-hash/2's carry the
-            # group masks, which are weights, so its digest covers the whole matrix
-            work["weighted_field"] = dict(sha256=weight_digest(matrix, sketch_columns=() if sketch_grouped else sketch_cols),
+            work["weighted_field"] = dict(sha256=matrix_digest,
                                           shape=list(matrix.shape),
-                                          partition=None if partition is None else partition.tolist())
-            if sketch_grouped:
-                work["weighted_field"].update(sketch_record(sketch_cols, n_channels, rule=sketch_rule, G=sketch_G,
-                                                            edges=field_sketch["edges"]))
-            elif sketch_cols:
-                work["weighted_field"].update(sketch_record(sketch_cols, n_channels))
+                                          partition=None if partition is None else partition.tolist(), **sketch_meta)
+            if _backend is not None:
+                work["weighted_field_map"] = {"reference_available": False}
             if legacy_weighted:
                 selector = group["selector"]
                 if isinstance(selector, dict):
@@ -3288,8 +3359,8 @@ def _walk_geometry(
                 else:
                     selector = dict(kind="mask" if selector == "field_mask" else "all")
                 work["weighted_field"]["selector"] = selector
-            if field_selections is not None:
-                work["weighted_field"]["selections_digest"] = selections_digest(weighted_groups)
+            if groups_digest is not None:
+                work["weighted_field"]["selections_digest"] = groups_digest
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),

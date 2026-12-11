@@ -77,6 +77,10 @@ PACKED_MYELINATED = "packed_myelinated"
 #: and is handed a basis class it does not implement refuses by name (:meth:`Backend.refuses`).
 FIELD_IN_WALK = "field_in_walk"
 
+#: A capability a backend declares to accumulate weighted susceptibility modes in the exact field read.
+#: The backend declares :attr:`Backend.weighted_capacity` and implements :meth:`Backend.walk_weighted`.
+WEIGHTED_FIELD = "weighted_field"
+
 #: A capability a backend declares in :attr:`Backend.capabilities`: it records the walk's membrane trials at its plain
 #: walls (``record_trials=``, :mod:`dmipy_sim.trial_record`), handed the spec and what the producer resolved from it
 #: (:attr:`WalkRequest.trial_record`, ``trial_steps``, ``trial_radii``, ``trial_u_max``, ``trial_slots``, with ``count_walls`` on) and
@@ -105,9 +109,9 @@ FIELD_PILOT = "field_pilot"
 
 #: What the JAX kernels declare: they walk a permeability table, several storage windows, MT binding, the packed
 #: myelinated class, a closed-form field read in the walk, the record of the membrane trials, a permeability per
-#: walker, a permeability node per (walker, object), and the fixed-step field pilot.
+#: walker, a permeability node per (walker, object), and the fixed-step field pilot. Weighted field walks use CPU JAX.
 JAX_CAPABILITIES = frozenset({PERMEABILITY_TABLE, STORAGE_WINDOWS, MT_BINDING, PACKED_MYELINATED, FIELD_IN_WALK,
-                              TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES, FIELD_PILOT})
+                              TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES, FIELD_PILOT, WEIGHTED_FIELD})
 
 
 class FieldSampling(NamedTuple):
@@ -367,6 +371,10 @@ class Backend:
     #: refuses a batch whose ``S`` is of another dtype.
     trial_sum_dtype = None
 
+    #: Maximum number of columns in the full weight matrix accepted by :meth:`walk_weighted`.
+    #: Required as a positive integer when :data:`WEIGHTED_FIELD` is declared.
+    weighted_capacity = None
+
     def refuses(self, request: WalkRequest) -> Optional[str]:
         """Why this backend cannot walk ``request`` (an engine class, a tier, a wall it does not implement), or
         None. The producer raises with the reason; it never falls back."""
@@ -384,6 +392,29 @@ class Backend:
         :data:`MT_BINDING`) is handed ``dwell0``, ``(n,)`` float32 each walker's dwell left at the start in physics steps
         (0 free: the producer's equilibration), and returns ``bound_events``; every other walk is handed none."""
         raise NotImplementedError
+
+    def walk_weighted(self, request: WalkRequest, r0: np.ndarray, keys: np.ndarray, *,
+                      mask, selections, weights, digest, start_voxel, sketch, partition):
+        """Return the ordinary :class:`CoefficientBatch` and the weighted result for the same steps.
+
+        ``request.field`` is the exact closed-form field, in the same source order as the canonical
+        float64 ``weights`` matrix (sources by columns). ``digest`` is its canonical SHA-256.
+        ``r0`` and ``keys`` follow :meth:`walk_batch`. Supply either the batch-local boolean
+        ``mask`` or the ordered ``selections``, with batch-local ``start_voxel`` labels for a
+        g-subset/1 selection. ``sketch`` is the validated rule, G, ordered columns and, for
+        salted-hash/2, edges. ``partition`` is the optional unsigned partition's column indices.
+
+        A backend with a native weighted request wraps ``request`` with these inputs and returns
+        its weighted result alongside the ordinary batch. The result exposes ``digest``, ``shape``
+        (the matrix shape), ``selections_digest`` (None for a mask) and ``metadata`` (including
+        the canonical sketch record when given). For a mask, return ``rows`` and ``coeffs``.
+        For selections, return ``weighted_groups`` in declaration order, bound with
+        :func:`~dmipy_sim.fields.selections.bind_group_rows` using batch-local rows and indices.
+        Coefficients have shape (selected, windows, columns, 2, K_c3) in each group's declared
+        column order, with real then imaginary modes. A backend may refuse any request it cannot
+        implement by raising an error that names the unsupported input.
+        """
+        raise NotImplementedError(f"backend {self.name!r} must implement walk_weighted to declare {WEIGHTED_FIELD!r}")
 
     def field_pilot(self, request: WalkRequest, r0: np.ndarray, keys: np.ndarray, checks: tuple) -> dict[str, np.ndarray]:
         """Accumulate the fixed-step field pilot for a backend declaring :data:`FIELD_PILOT`.
@@ -404,6 +435,24 @@ class Backend:
         :func:`~dmipy_sim.engine.accumulate.moment_scan`.
         """
         raise NotImplementedError(f"backend {self.name!r} must implement field_pilot to declare {FIELD_PILOT!r}")
+
+
+def weighted_field_refusal(backend, name, n_columns, *, signed_partition):
+    """Return a named refusal for a weighted layout beyond this backend's declared support."""
+    prefix = f"field_weights: backend {name!r}"
+    if WEIGHTED_FIELD not in getattr(backend, "capabilities", ()):
+        return f"{prefix} does not declare {WEIGHTED_FIELD!r}"
+    capacity = getattr(backend, "weighted_capacity", None)
+    if (not isinstance(capacity, (int, np.integer)) or isinstance(capacity, (bool, np.bool_, np.timedelta64))
+            or capacity < 1):
+        return f"{prefix} must declare a positive integer weighted_capacity"
+    if n_columns > capacity:
+        return f"{prefix} cannot walk {n_columns} columns with weighted_capacity={capacity}"
+    if signed_partition:
+        return f"{prefix} cannot verify the unsigned sum of a signed field_partition"
+    if not callable(getattr(backend, "walk_weighted", None)):
+        return f"{prefix} must implement walk_weighted"
+    return None
 
 
 def trial_sum_dtype(backend, name) -> np.dtype:
