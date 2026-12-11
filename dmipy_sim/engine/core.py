@@ -2931,7 +2931,8 @@ def _walk_geometry(
                     req, r0_b, keys_b, mask=membership[sel, 0] if field_selections is None else None,
                     selections=groups if field_selections is not None else None, weights=matrix,
                     digest=matrix_digest, start_voxel=None if start_voxel is None else start_voxel[sel],
-                    sketch=field_sketch, partition=partition)
+                    sketch=field_sketch, partition=partition,
+                    **({"near_far_tables": hybrid_tables} if hybrid_field else {}))
             else:
                 batch = (_backend.walk_batch(req, r0_b, keys_b, dwell0=brem_b) if binding
                          else _backend.walk_batch(req, r0_b, keys_b))
