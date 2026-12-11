@@ -642,9 +642,22 @@ def voxel_certificate(pack, grid, *, envelope=None, device="auto"):
     carries."""
     arrays, meta = pack.arrays, pack.meta
     w = None if "spin_weights" not in arrays else np.asarray(arrays["spin_weights"], np.float64)
-    ijk, pools, n, floor, err = voxel_floor_coded(arrays, float(pack.dt), int(pack.n_t), grid, _start_pool(arrays, meta),
-                                                  envelope or stated_envelope(pack), w=w, device=device)
-    cert = np.stack([n.astype(np.float64), floor, err], axis=-1)
+    comp = _start_pool(arrays, meta)
+    settings = envelope or stated_envelope(pack)
+    if meta["compression"].get("dither") is None:
+        ijk, pools, n, floor, err = voxel_floor_coded(arrays, float(pack.dt), int(pack.n_t), grid, comp,
+                                                      settings, w=w, device=device)
+        cert = np.stack([n.astype(np.float64), floor, err], axis=-1)
+    else:
+        starts = _r_compression.position_starts(arrays)
+        rows = []
+        for i in range(pack.n_windows):
+            view = _window_view(pack, i, pack.n_windows)
+            # The producer subtracts dither from the original record; the replay route may have attached its own keys.
+            view.arrays.pop("pos_dither_key", None)
+            rows.append(measure_voxel_rows([view], grid, comp, settings, weights=w, device=device,
+                                           start_positions=starts))
+        ijk, pools, cert = _combine_window_certificates(rows)
     return (dict(voxel_ijk=ijk.astype(np.int32), voxel_certificate=cert.astype(np.float32)),
             per_voxel_summary(grid.to_meta(), pools, cert, shards=1, recertified=False))
 

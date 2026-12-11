@@ -38,6 +38,29 @@ The optional ``sparse_columns`` table uses the same part format with offsets on 
 Each group's rows tensor maps that axis to the ordinary layout rows. The original seed, walker index and
 key follow the selected row order. Every window stores the selected rows' codes using the shared step table in the
 weighted channel descriptor.
+
+Both layouts name the ``origin_runs`` tensor in ``meta.columnar.origin_runs`` for host-coded layouts. Its uint64
+rows are ``[row_start, shard, shard_row_start, count]``, ordered by and covering all consolidated rows. Each
+run advances consecutively in its shard's original rows and stays inside one source dither run of each channel.
+The zero-based shard number indexes ``meta.columnar.origin_shards``. Each entry gives ``n_walkers``,
+``position_dither`` (the original descriptor or null), ``susc_field_basis`` (the original field descriptor or
+null), and ``field_columns`` (part records for the original field tensors, in shard row order).
+Field codes and scales use the source tensor names, including the ``s{window}/`` prefix in later windows.
+A reader looks up the shard row in each dither descriptor's original ``runs`` triples ``[seed, first_walker, count]``
+and adds the offset within that source run to ``first_walker``. The seed already includes the channel label.
+Later windows hash it with the window index. The index is ``(walker * n_ch + channel) * K + mode`` on the
+original stored channel and mode axes. Decode as ``(q - u) step`` with the SplitMix64 stream and step rule in
+:mod:`dmipy_sim.replay.host_dither`. Position ends keep their stored values.
+
+The top-level ``compression.dither`` references ``origin_runs`` in place of its original ``runs``, and
+``compression.channels.susc_field_basis.origin_runs`` points to the same table for the field codec.
+Each origin's field descriptor supplies its own ``linked`` list, possibly empty. Expand a linked channel
+from its decoded source and use the effective source weight for the one dither attenuation. Source field
+columns preserve each shard's original quantisation and channel order, including when another shard stores a
+channel that this shard links. ``meta.requires`` names the features the reader must implement.
+Position codes remain in the ordinary ``pos_{x,y,z}_b*`` columns, alongside ``pos_{x,y,z}_ends``.
+The ordinary ``band_block`` column selects the row's step slab in ``pos_band_scale``. Field parts carry
+``susc_path_dct`` or its range tensors and ``susc_path_scale``, interpreted under that origin's field codec.
 """
 from __future__ import annotations
 import argparse
@@ -53,6 +76,7 @@ import time
 import numpy as np
 
 from ..math.portable import ordered_sum
+from . import host_dither
 from .weighted_field import (
     check_identity, counter_rows, counter_runs, descriptor, identity, is_weighted_rows,
     join_counter_runs, ordinary_tensors, sparse_axes, weighted_tensors,
@@ -61,6 +85,7 @@ from .weighted_field import (
 BAND_GROUPS = (16, 32, 64, 128, 192, 256)                  # cumulative band counts of the position groups (the first at 16 bit)
 PATH_GROUPS = (8, 16, 32)                                  # cumulative mode counts of the field path groups
 POOL_KEY = "comp_static"
+ORIGIN_RUNS = "origin_runs"
 HEADER_PAD = 256
 ST_DTYPE = {"float16": "F16", "float32": "F32", "float64": "F64", "int8": "I8", "int16": "I16", "int32": "I32", "int64": "I64", "uint8": "U8", "uint16": "U16", "uint32": "U32", "uint64": "U64", "bool": "BOOL"}
 log = logging.getLogger("dmipy_sim.replay.consolidate")
@@ -341,6 +366,169 @@ def _canonical(x):
     return json.dumps(x, sort_keys=True)
 
 
+def _field_descriptor(meta):
+    pm = (meta["compression"].get("channels") or {}).get("susc_field_basis")
+    return pm if pm and "K" in pm else None
+
+
+def _field_tensor(name):
+    key = name.rsplit("/", 1)[-1]
+    return key.startswith("susc_path_dct") or key == "susc_path_scale"
+
+
+def _origin_field_coeffs(arrays, pm, a, b):
+    """Decoded field modes on the common channel axis used by the layout's variance table."""
+    from dmipy_replay.replay.field import CHANNEL_NAMES
+
+    coeffs, names = host_dither.decode_field(arrays, pm, rows=(a, b))
+    if list(names) == list(CHANNEL_NAMES):
+        return coeffs
+    full = np.zeros((len(coeffs), len(CHANNEL_NAMES), coeffs.shape[2]), dtype=coeffs.dtype)
+    full[:, [CHANNEL_NAMES.index(name) for name in names]] = coeffs
+    return full
+
+
+def _source_tensors(pk):
+    # A reader may attach derived keys for its own decode. The layout stores only the source codes and descriptors.
+    return {k: v for k, v in pk.arrays.items()
+            if k.rsplit("/", 1)[-1] not in ("pos_dither_key", "susc_path_dither_key")}
+
+
+def _origin_of(meta):
+    comp, pm = meta["compression"], _field_descriptor(meta)
+    needs = meta.get("requires")
+    if (comp.get("dither") is None and (pm is None or ("linked" not in pm and pm.get("dither") is None))
+            and host_dither.FEATURE_LINKED_CHANNELS not in (needs or ())):
+        return None
+    return dict(n_walkers=int(meta["walk_params"]["n_walkers"]), position_dither=comp.get("dither"),
+                susc_field_basis=pm, requires=needs)
+
+
+def _read_shard(path):
+    """Open source storage for assembly, including codecs the installed replay route cannot yet serve."""
+    from dmipy_replay import ReplayPack, read_rpk
+    from dmipy_replay.replay.container import read_safetensors
+
+    arrays, header = read_safetensors(path)
+    meta = json.loads(header.get("rpk") or header.get("json") or "{}")
+    if "compression" not in meta or _origin_of(meta) is None:
+        return read_rpk(path)
+    pk = ReplayPack(arrays, meta, source=os.fspath(path))
+    pk.susceptibility_field
+    return pk
+
+
+def _origin_dither(origin, field):
+    if field:
+        pm = origin["susc_field_basis"]
+        return None if pm is None else pm.get("dither")
+    return origin["position_dither"]
+
+
+def _check_origin(origin, where):
+    pm = origin["susc_field_basis"]
+    if host_dither.FEATURE_LINKED_CHANNELS in (origin.get("requires") or ()) and (pm is None or "linked" not in pm):
+        raise ValueError(f"{where}: linked_channels/1 requires a susc_field_basis.linked declaration")
+    if pm is not None and "linked" in pm:
+        if not isinstance(pm["linked"], list):
+            raise ValueError(f"{where}: susc_field_basis.linked must be a list (empty when all channels are stored)")
+        channels = set(pm["channels"])
+        targets = set()
+        try:
+            pairs = host_dither.declared_pairs(pm)
+        except (AttributeError, ValueError, ZeroDivisionError) as exc:
+            raise ValueError(f"{where}: malformed susc_field_basis.linked: {pm['linked']!r}") from exc
+        for target, source, _ in pairs:
+            if target in channels or target in targets or source not in channels or target in pm.get("zero_components", ()):
+                raise ValueError(f"{where}: susc_field_basis.linked has an invalid target {target!r} or source {source!r}")
+            targets.add(target)
+    for field in (False, True):
+        record = _origin_dither(origin, field)
+        if record is not None:
+            host_dither.join_records([record], [origin["n_walkers"]])
+
+
+def _check_origins(origins, where):
+    pms = [None if o is None else o["susc_field_basis"] for o in origins]
+    if any(pm and pm.get("linked") for pm in pms) and any(pm is None or "linked" not in pm for pm in pms):
+        raise ValueError(f"{where}: susc_field_basis.linked is missing from a shard of a linked layout; state an empty list for a shard with no links")
+    if any(o is None for o in origins) and any(o is not None for o in origins):
+        raise ValueError(f"{where}: the shards differ in host coding (compression.dither, susc_field_basis.dither / linked)")
+
+
+def _validate_dither_runs(origins):
+    sizes = [o["n_walkers"] for o in origins]
+    for field in (False, True):
+        host_dither.join_records([_origin_dither(o, field) for o in origins], sizes)
+
+
+def _origin_runs(origins, order):
+    """The uint64 origin table for a permutation of the sources concatenated in shard order."""
+    sizes = [o["n_walkers"] for o in origins]
+    first = np.r_[0, np.cumsum(sizes, dtype=np.int64)]
+    if len(order) == 0:
+        return np.empty((0, 4), dtype=np.uint64)
+    edges = [first[1:]]
+    for offset, origin in zip(first, origins):
+        for field in (False, True):
+            dither = _origin_dither(origin, field)
+            if dither is not None:
+                edges.append(offset + np.cumsum([int(r[2]) for r in dither["runs"]], dtype=np.int64))
+    source_run = np.searchsorted(np.unique(np.concatenate(edges)), order, side="right")
+    starts = np.flatnonzero(np.r_[True, (np.diff(order) != 1) | (np.diff(source_run) != 0)])
+    source = order[starts]
+    shard = np.searchsorted(first[1:], source, side="right")
+    return np.column_stack((starts, shard, source - first[shard], np.diff(np.r_[starts, len(order)]))).astype(np.uint64)
+
+
+def _write_origin_field(out_dir, shard, tensors):
+    """Write the shard-local field tensors unchanged and return their range records."""
+    from dmipy_replay.replay.container import parse_header, write_safetensors
+
+    if not tensors:
+        return {}
+    rel = f"shards/s{shard:05d}/field.safetensors"
+    path = os.path.join(out_dir, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_safetensors(path, tensors)
+    with open(path, "rb") as file:
+        os.fsync(file.fileno())
+        prefix = file.read(8)
+        size, header = parse_header(prefix + file.read(int.from_bytes(prefix, "little")))
+    columns = {}
+    for name, array in tensors.items():
+        per_row = not _is_scale_table(name)
+        a, b = header[name]["data_offsets"]
+        columns[name] = dict(dtype=array.dtype.name, shape=list(array.shape), per_row=per_row,
+                             parts=[dict(file=rel, rows=[0, len(array)] if per_row else None,
+                                         data_offset=8 + size + a, nbytes=b - a)])
+    return columns
+
+
+def _state_origins(meta, origins):
+    """Declare the origin table, original field codecs and required features in the layout header."""
+    comp = meta["compression"]
+    meta["columnar"]["origin_runs"] = ORIGIN_RUNS
+    meta["columnar"]["origin_shards"] = [{k: v for k, v in o.items() if k != "requires"} for o in origins]
+    needs = [o["requires"] for o in origins]
+    features = []
+    for o in origins:
+        native_comp = {"dither": o["position_dither"], "channels": {"susc_field_basis": o["susc_field_basis"]}}
+        features.extend(host_dither.required_features({"compression": native_comp}))
+    # Even explicitly empty link sets use the origin field read when this layout is used.
+    host_dither.state_requires(meta, [*needs, features or [host_dither.FEATURE_LINKED_CHANNELS]])
+    if comp.get("dither") is not None:
+        comp["dither"] = {k: v for k, v in comp["dither"].items() if k != "runs"}
+        comp["dither"]["origin_runs"] = ORIGIN_RUNS
+    pm = _field_descriptor(meta)
+    if pm is not None:
+        comp["channels"]["susc_field_basis"] = {k: v for k, v in pm.items() if k in
+                                                ("channel", "K", "T", "sampling", "band", "read", "read_interval")}
+        comp["channels"]["susc_field_basis"]["origin_runs"] = ORIGIN_RUNS
+        comp["channels"]["susc_field_basis"]["max_refocus_pulses"] = min(
+            o["susc_field_basis"]["max_refocus_pulses"] for o in origins)
+
+
 class PreparedBlock:
     """One shard's share of the layout, all :meth:`Consolidator.append` needs and nothing the layout accumulates: the
     shard's identity and certified meta, the grid its rows are sorted on, its band and mode sums, its scale tables
@@ -398,7 +586,12 @@ class PreparedBlock:
             fh[c].write(np.ascontiguousarray(x, dtype=dts[c]).tobytes())
         for f in fh.values():
             f.flush(); os.fsync(f.fileno()); f.close()
+        if self.field_tensors:
+            from dmipy_replay.replay.container import write_safetensors
+            write_safetensors(os.path.join(part, "field.safetensors"), self.field_tensors)
         record = {k: v for k, v in self.__dict__.items() if k not in ("tensors", "order", "sparse_orders", "directory")}
+        record.pop("field_tensors", None)
+        record["has_origin_field"] = bool(self.field_tensors)
         with open(os.path.join(part, self.RECORD), "wb") as f:
             pickle.dump(record, f, protocol=pickle.HIGHEST_PROTOCOL); f.flush(); os.fsync(f.fileno())
         if os.path.exists(path):
@@ -412,7 +605,11 @@ class PreparedBlock:
         import pickle
         with open(os.path.join(path, cls.RECORD), "rb") as f:
             record = pickle.load(f)
-        return cls(**record, tensors=None, order=None, directory=path)
+        field_tensors = {}
+        if record.pop("has_origin_field", False):
+            from dmipy_replay.replay.container import read_safetensors
+            field_tensors, _ = read_safetensors(os.path.join(path, "field.safetensors"))
+        return cls(**record, tensors=None, order=None, directory=path, field_tensors=field_tensors)
 
 
 def shard_identity(pk, grid=None):
@@ -421,10 +618,16 @@ def shard_identity(pk, grid=None):
     names of its tensors."""
     from .bank import _codec_signature, _spec_identity, _walk_identity, _envelope_identity, spatial_voxel_summary
     meta = pk.meta
-    ident = dict(walk_params=_walk_identity(meta["walk_params"]), compression=_codec_signature(meta["compression"]),
+    comp = _codec_signature(meta["compression"])
+    coded = _origin_of(meta) is not None
+    if coded and _field_descriptor(meta) is not None:
+        pm = comp["channels"]["susc_field_basis"]
+        comp["channels"]["susc_field_basis"] = {k: pm[k] for k in ("K", "T", "sampling") if k in pm}
+    ident = dict(walk_params=_walk_identity(meta["walk_params"]), compression=comp,
                  substrate=_spec_identity(meta.get("substrate")), replay_envelope=_envelope_identity(meta.get("replay_envelope")),
                  grid=(spatial_voxel_summary(meta) or {}).get("grid") or (None if grid is None else grid.to_meta()),
-                 names=sorted(k for k in pk.arrays if k not in ("band_block", "voxel_ijk", "voxel_certificate")))
+                 names=sorted(k for k in _source_tensors(pk) if k not in ("band_block", "voxel_ijk", "voxel_certificate")
+                              and not (coded and _field_tensor(k))))
     weighted = identity(meta)
     if weighted is not None:
         ident["weighted_field"] = weighted
@@ -437,19 +640,20 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     grid's meta: the layout's; None: the shard's own) and ordered by (voxel, pool), its band and mode variances summed
     over the walkers and maximised over its populated voxels, a walker range at a time. Everything here is the
     shard's own: shards prepare independently and in any order, and append in the layout's."""
-    from .host_dither import refuse_host_coding
-    refuse_host_coding(pk.meta, "the columnar consolidation (prepare_block)")
     from .bank import field_read_record, _MEASURED_CHANNEL_KEYS
     from .compression import SLICE_BYTES, slice_walkers
     from dmipy_replay.replay.compression import read_position_coeffs, walker_rows
     from dmipy_replay.phantom.grid import Grid
     meta = pk.meta; n = int(meta["walk_params"]["n_walkers"])
+    origin = _origin_of(meta)
+    if origin is not None:
+        _check_origin(origin, name)
     meta = certify_voxels(name, pk, grid)
     ident = shard_identity(pk, grid)
     layout_grid = ident["grid"] if layout_grid is None else layout_grid
     band_groups = band_groups_of(int(meta["compression"]["K"]), meta["compression"].get("container") or [])
     pm = (meta["compression"].get("channels") or {}).get("susc_field_basis")
-    path_groups = path_groups_of(int(pm["K"]), pm.get("container")) if pm else ()
+    path_groups = path_groups_of(int(pm["K"]), None if origin is not None else pm.get("container")) if pm else ()
     bins = Grid.from_meta(layout_grid)
     ijk, inside = bins.bin(pk.r0)
     if not inside.all():
@@ -477,10 +681,14 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     vs = np.flatnonzero(np.r_[True, vox[1:] != vox[:-1]]); counts = np.diff(np.r_[vs, n])
     cell = np.empty(n, np.int64); cell[order] = np.repeat(np.arange(len(vs)), counts)    # each walker's voxel
     band_sq, per_vox = None, None
-    ordinary = ordinary_tensors(pk.arrays)
+    source = _source_tensors(pk)
+    ordinary = ordinary_tensors(source)
     step = slice_walkers(ordinary)
     for a in range(0, n, step):
-        C2 = read_position_coeffs(walker_rows(ordinary, a, a + step), dtype=np.float64)[:, 2:, :] ** 2
+        b = min(a + step, n)
+        C = (read_position_coeffs(walker_rows(ordinary, a, b), dtype=np.float64) if meta["compression"].get("dither") is None
+             else host_dither.read_positions(ordinary, meta, rows=(a, b)))
+        C2 = C[:, 2:, :] ** 2
         band_sq = C2.sum(axis=0) if band_sq is None else band_sq + C2.sum(axis=0)
         o = np.argsort(cell[a:a + step], kind="stable"); c_ = cell[a:a + step][o]
         first = np.flatnonzero(np.r_[True, c_[1:] != c_[:-1]])
@@ -497,16 +705,28 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     if has_susc_path(pk.arrays):
         from dmipy_replay.replay.field import susc_path_coeffs
         for a in range(0, n, step):
-            s_ = (np.asarray(susc_path_coeffs(walker_rows(ordinary, a, a + step), pm)[0], np.float64) ** 2).sum(axis=0)
+            b = min(a + step, n)
+            C = (susc_path_coeffs(walker_rows(ordinary, a, b), pm)[0] if origin is None
+                 else _origin_field_coeffs(ordinary, pm, a, b))
+            s_ = (np.asarray(C, np.float64) ** 2).sum(axis=0)
             path_sq = s_ if path_sq is None else path_sq + s_
     # the scale tables with their block axis; every row's block within the shard
-    scale_keys = [k for k in pk.arrays if k.endswith("_band_scale") or k.split("/")[-1] == "susc_path_scale"]
+    field_tensors = {k: v for k, v in source.items() if origin is not None and _field_tensor(k)}
+    for k in field_tensors.copy():
+        if k.rsplit("/", 1)[-1] == "susc_path_scale":
+            block_key = k.removesuffix("susc_path_scale") + "band_block"
+            if block_key in source:
+                field_tensors[block_key] = source[block_key]
+    scale_keys = [k for k in source if _is_scale_table(k) and k not in field_tensors]
     table = lambda k: (np.asarray(pk.arrays[k])[None] if (k.split("/")[-1] == "susc_path_scale" and np.asarray(pk.arrays[k]).ndim == 2) else np.asarray(pk.arrays[k]))
     scales = {k: table(k) for k in scale_keys}
     nb = int(scales[scale_keys[0]].shape[0]) if scale_keys else 0
     blk = (np.asarray(pk.arrays["band_block"], np.int64) if "band_block" in pk.arrays else np.zeros(n, np.int64))[order]
     # the per-row columns, gathered in the row order a range of rows at a time
-    tensors = {k: v for k, v in ordinary.items() if not (k in ("voxel_ijk", "voxel_certificate", "band_block") or k in scale_keys)}
+    tensors = {k: v for k, v in ordinary.items()
+               if k not in ("voxel_ijk", "voxel_certificate", "band_block") and k not in scale_keys and k not in field_tensors}
+    if origin is not None and ORIGIN_RUNS in tensors:
+        raise ValueError(f"{name}: tensor {ORIGIN_RUNS!r} has the name of a table the layout derives")
     for k, v in tensors.items():
         if np.shape(v)[:1] != (n,):
             raise ValueError(f"{name}: array {k!r} is not walker-leading")
@@ -533,7 +753,8 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
                   **({} if read is None else dict(field_read_interval=read["interval"]))),
         groups=groups, columns=columns, tensors=tensors, order=order, directory=None,
         sparse_axes=axes, sparse_counts={k: len(v) for k, v in sparse_orders.items()}, sparse_orders=sparse_orders,
-        ordinary_counter_runs=ordinary_runs)
+        ordinary_counter_runs=ordinary_runs, origin=origin,
+        origin_runs=None if origin is None else _origin_runs([origin], order), field_tensors=field_tensors)
 
 
 class Consolidator:
@@ -554,10 +775,13 @@ class Consolidator:
         self.grid = None; self.strays = 0; self.band_groups = None; self.path_groups = ()
         self.repaired = None
         self.counter_channels = []
+        self.origins = []
 
     # ---- a shard
     def add(self, name, pk):
         """Shard ``pk`` appended: prepared on the layout's grid (:func:`prepare_block`) and appended (:meth:`append`)."""
+        if self.done:
+            _check_origins([*self.origins, _origin_of(pk.meta)], name)
         self._refuse_other(name, shard_identity(pk, self.recipe_grid))
         self.append(prepare_block(name, pk, self.recipe_grid, None if self.ident0 is None else self.ident0["grid"]))
 
@@ -583,6 +807,9 @@ class Consolidator:
         blocks after the earlier ones, its columns and (voxel, pool) row ranges after the earlier rows."""
         from dmipy_replay.phantom.grid import Grid
         name, ident, n = block.name, block.ident, block.n
+        origin = getattr(block, "origin", None)
+        if self.done:
+            _check_origins([*self.origins, origin], name)
         # the walk first (its block and window table name the refusal), then the codec, the substrate, the grid (the
         # shard's own, else the recipe's)
         if self.meta0 is not None:
@@ -610,6 +837,17 @@ class Consolidator:
         names = sorted(["band_block", *(c for c, _, _ in block.columns)])
         if self.columns and names != sorted(self.columns):
             raise ValueError(f"{name}: columns {names} differ from the first shard's {sorted(self.columns)}")
+        if origin is not None:
+            place = len(self.done)
+            runs = block.origin_runs.copy()
+            runs[:, 0] += self.n_rows
+            runs[:, 1] = place
+            field_columns = _write_origin_field(self.out, place, block.field_tensors)
+            for rel in {p["file"] for c in field_columns.values() for p in c["parts"]}:
+                # Checkpointed source fields can be fetched on resume like the ordinary column parts.
+                self.up.put(os.path.join(self.out, rel), rel)
+            _atomic_npz(os.path.join(self.scratch, f"origin-{place:05d}.npz"), runs=runs)
+            origin = dict(origin, field_columns=field_columns)
         for c, dt, shape in [("band_block", np.dtype(np.uint16).str, ()), *block.columns]:
             if c not in self.columns:
                 os.makedirs(os.path.join(self.out, "columns", os.path.dirname(c)), exist_ok=True)
@@ -626,6 +864,7 @@ class Consolidator:
         self.reads.append(block.read)
         self.prov.append(block.prov)
         self.done.append(name)
+        self.origins.append(origin)
         if block.ordinary_counter_runs is not None:
             self.counter_channels.append(dict(ordinary_counter_runs=block.ordinary_counter_runs))
 
@@ -639,6 +878,8 @@ class Consolidator:
                   index=self.index, seeds=self.seeds, prov=self.prov, fid=self.fid, chan=self.chan, reads=self.reads, meta0=self.meta0, ident0=self.ident0,
                   uploaded=list(self.up.done), band_groups=list(self.band_groups), path_groups=list(self.path_groups),
                   repaired=self.repaired, counter_channels=self.counter_channels)
+        if any(o is not None for o in self.origins):
+            st["origins"] = self.origins
         np.savez(os.path.join(self.out, "state.npz"), **{k: (np.asarray(v) if v is not None else np.zeros(0)) for k, v in self.acc.items()},
                  **{f"scale__{k}__{i}": a for k, arrs in self.scales.items() for i, a in enumerate(arrs)},
                  **{f"cert__{i}__ijk": c[0] for i, c in enumerate(self.certs)}, **{f"cert__{i}__cert": c[1] for i, c in enumerate(self.certs)},
@@ -653,6 +894,7 @@ class Consolidator:
         self.index = [tuple(r) for r in st["index"]]; self.seeds, self.prov, self.fid, self.chan, self.reads = st["seeds"], st["prov"], st["fid"], st["chan"], st["reads"]
         self.meta0, self.ident0 = st["meta0"], st["ident0"]; self.grid = Grid.from_meta(self.ident0["grid"])
         self.counter_channels = st.get("counter_channels", [])
+        self.origins = st.get("origins", [None] * len(self.done))
         if self.recipe_grid is None:                          # a pass appended to a layout is certified on the layout's grid
             self.recipe_grid = self.grid
         self.band_groups, self.path_groups = tuple(st["band_groups"]), tuple(st["path_groups"]); self.repaired = st.get("repaired")
@@ -662,6 +904,11 @@ class Consolidator:
             for rec in c.parts:
                 if rec["file"] not in on_hub and os.path.exists(os.path.join(self.out, rec["file"])):
                     self.up.put(os.path.join(self.out, rec["file"]), rec["file"])
+        for origin in self.origins:
+            if origin is not None:
+                files = {p["file"] for c in origin["field_columns"].values() for p in c["parts"]}
+                for rel in files - on_hub:
+                    self.up.put(os.path.join(self.out, rel), rel)
         self.up.done = list(on_hub)
         for k in self.acc:
             a = z[k]; self.acc[k] = (int(a) if k.endswith("_n") else (None if a.size == 0 else a))
@@ -677,6 +924,8 @@ class Consolidator:
     def finish(self, id):
         from safetensors.numpy import save_file
         from .bank import bound_cell_floor, charge_field_read, is_cell_grid, per_voxel_summary
+        if self.origins and self.origins[0] is not None:
+            _validate_dither_runs(self.origins)
         for c in self.columns.values():
             c.close_part()
         tables = {k: np.concatenate(v) for k, v in self.scales.items()}
@@ -739,7 +988,9 @@ class Consolidator:
                     vals = [ch.get(c_, {}).get(k) for ch in self.chan]
                     if all(v is not None for v in vals):
                         m[k] = float(max(vals))
-        if comp_meta.get("walker_preserving"):
+        if self.origins and self.origins[0] is not None:
+            comp_meta["precision_tiers"] = dict(walkers_shuffled=False)
+        elif comp_meta.get("walker_preserving"):
             from .bank import _precision_tiers
             shapes = {k: np.broadcast_to(np.zeros((), c_.dtype), (c_.row, *c_.row_shape)) for k, c_ in self.columns.items()}
             shapes.update(tables)
@@ -768,6 +1019,15 @@ class Consolidator:
             columns[k] = {"dtype": v.dtype.name, "shape": list(v.shape), "per_row": False,
                           "parts": [{"file": rel, "rows": None, "data_offset": 8 + hn, "nbytes": int(v.nbytes)}]}
             self.up.put(f, rel)
+        if self.origins and self.origins[0] is not None:
+            _state_origins(meta, self.origins)
+            pieces = []
+            for place in range(len(self.origins)):
+                with np.load(os.path.join(self.scratch, f"origin-{place:05d}.npz")) as z:
+                    pieces.append(z["runs"])
+            _save_table(self.out, ORIGIN_RUNS, np.concatenate(pieces), columns)
+            rel = columns[ORIGIN_RUNS]["parts"][0]["file"]
+            self.up.put(os.path.join(self.out, rel), rel)
         index = {"grid": self.ident0["grid"], "n_rows": int(self.n_rows), "band_groups": list(self.band_groups), "path_groups": list(self.path_groups),
                  "rows": [{"ijk": [int(x) for x in np.unravel_index(v, self.grid.shape)], "pool": p, "start": s, "end": e} for v, p, s, e in self.index]}
         from dmipy_replay.replay.replay import declared_susceptibility_field
@@ -824,14 +1084,15 @@ def _block_name(b, names, pass_):
     return shard_name(b, {"pass": pass_} if f".p{pass_}." in names[0] else {}) + ".rpk"
 
 
-def _fetch_block(b, names, sh, scratch, pass_, read_rpk):
+def _fetch_block(b, names, sh, scratch, pass_):
     """``(pack, paths)`` of block ``b``: its one shard, or its shards merged into the block's pack (held in memory;
     the fetched files are the caller's to delete)."""
     paths = [sh.fetch(n, scratch) for n in names]
     if len(paths) == 1:
-        return read_rpk(paths[0]), paths
+        return _read_shard(paths[0]), paths
     from .bank import merge_packs
-    return merge_packs(paths, id=_block_name(b, names, pass_), overlap="recertify"), paths
+    packs = [_read_shard(path) for path in paths]
+    return merge_packs(packs, id=_block_name(b, names, pass_), overlap="recertify"), paths
 
 
 def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None, cap_bytes=1e9, resume=False, grid=None):
@@ -840,7 +1101,6 @@ def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None,
     ``repo``) into the layout under ``out_dir``, published under ``upload`` on ``repo`` when given. ``grid`` is the
     recipe's voxel grid (:func:`manifest_grid`): the per-voxel certificate of every shard that
     carries none is measured on it. Returns ``(manifest, index)``."""
-    from dmipy_replay import read_rpk
     sh = Shards(shards, repo); up = Uploader(repo, upload)
     con = Consolidator(out_dir, cap_bytes, up, grid=grid)
     if resume:
@@ -854,7 +1114,7 @@ def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None,
         names = names_of[b]; name = _block_name(b, names, pass_)
         if name in con.done:
             continue
-        t1 = time.time(); pk, paths = _fetch_block(b, names, sh, con.scratch, pass_, read_rpk)
+        t1 = time.time(); pk, paths = _fetch_block(b, names, sh, con.scratch, pass_)
         con.add(name, pk); del pk
         if sh.remote:
             for path in paths:
@@ -871,7 +1131,6 @@ def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=
     ``block-NNNN.p<pass>.<pool>.r<r>.rpk``, merged) appended to the layout under
     ``out_dir`` (its checkpoint resumed): the union weights on both sides, the old rows patched in their weights
     part, the repaired pools' certificate rows the union's. Returns ``(manifest, index)``."""
-    from dmipy_replay import read_rpk
     up = Uploader(repo, upload); con = Consolidator(out_dir, cap_bytes, up); con.resume()
     n_before = len(con.done); boundary = con.n_rows
     old_ranges = {}
@@ -882,7 +1141,7 @@ def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=
     union = {}; repaired = set()
     for b in blocks:
         names = _shard_names(b, sh, pass_); name = _block_name(b, names, pass_)
-        pk, _ = _fetch_block(b, names, sh, con.scratch, pass_, read_rpk); n = pk.n_walkers
+        pk, _ = _fetch_block(b, names, sh, con.scratch, pass_); n = pk.n_walkers
         ijk, _ = con.grid.bin(pk.r0); vox = np.ravel_multi_index(ijk.T, con.grid.shape)
         pool = np.asarray(pk.arrays[POOL_KEY]).astype(np.int64) if POOL_KEY in pk.arrays else np.zeros(n, np.int64)
         w = np.asarray(pk.arrays["spin_weights"], np.float64).copy()
@@ -1119,6 +1378,7 @@ def _blank_safetensors(path, name, dtype, shape):
     h = json.dumps({name: {"dtype": ST_DTYPE[np.dtype(dtype).name], "shape": [int(x) for x in shape], "data_offsets": [0, nbytes]}}).encode()
     if len(h) > HEADER_PAD:
         raise ValueError(f"column {name!r}: its header is {len(h)} bytes, beyond the {HEADER_PAD} a part reserves")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as fh:
         fh.write(struct.pack("<Q", HEADER_PAD) + h + b" " * (HEADER_PAD - len(h))); fh.truncate(size)
 
@@ -1302,14 +1562,21 @@ def _pass1(state, place, path, grid, sub, moved):
     rec_json = state.path("pass1", f"s{place:05d}.json")
     if os.path.exists(rec_json):
         return json.load(open(rec_json))
-    from dmipy_replay import read_rpk
     sha = _file_sha(path)
-    pk = read_rpk(path)
-    from .host_dither import refuse_host_coding
-    refuse_host_coding(pk.meta, "consolidate_shard_set (rows reordered by voxel, the dither's runs by walker)")
+    pk = _read_shard(path)
+    origin = _origin_of(pk.meta)
     n = int(pk.meta["walk_params"]["n_walkers"])
-    tensors = {k: (str(np.asarray(v).dtype), list(np.shape(v))) for k, v in pk.arrays.items()}
+    tensors = {k: (str(np.asarray(v).dtype), list(np.shape(v))) for k, v in _source_tensors(pk).items()}
     kinds, streams = _channel_kinds(os.path.basename(path), tensors, n, moved)
+    if origin is not None:
+        _check_origin(origin, path)
+        for k in kinds:
+            if _field_tensor(k):
+                if kinds[k] == "left":
+                    raise ValueError(f"{path}: channels= omits {k!r}, a tensor of the origin's field codec")
+                kinds[k] = "origin_field"
+            if origin["position_dither"] is not None and k.rsplit("/", 1)[-1].startswith("pos_") and kinds[k] == "left":
+                raise ValueError(f"{path}: channels= omits {k!r}, a tensor of the origin's dithered positions")
     vox, key, clamped = start_cells(pk.r0, pk.meta["substrate"]["domain"], grid, sub)
     ident = {k: v for k, v in shard_identity(pk).items() if k not in ("grid", "names")}
     counts = {c: np.diff(np.asarray(pk.arrays[f"{c}_events_offsets"], np.int64)).astype(np.int64) for c in streams}
@@ -1321,6 +1588,8 @@ def _pass1(state, place, path, grid, sub, moved):
                contact=_contact_record(pk.meta.get("fidelity") or {}))
     if "certificate" in kinds.values():
         rec["voxel_fidelity"] = pk.fidelity["per_voxel"]
+    if origin is not None:
+        rec["origin"] = origin
     _atomic_npz(state.path("pass1", f"s{place:05d}.npz"), voxel=vox, key=key, **{f"events/{c}": v for c, v in counts.items()})
     _atomic_json(rec_json, rec)
     del pk
@@ -1333,7 +1602,7 @@ def _layout_of(recs, grid, sub, state):
     def layout_kinds(record):
         kinds = record["kinds"]
         voxel_tables = {"voxel_ijk", "voxel_certificate"} if "voxel_certificate" in kinds else set()
-        return {k: kind for k, kind in kinds.items() if k not in voxel_tables}
+        return {k: kind for k, kind in kinds.items() if k not in voxel_tables and kind != "origin_field"}
 
     r0 = recs[0]
     first_kinds = layout_kinds(r0)
@@ -1368,7 +1637,7 @@ def _layout_of(recs, grid, sub, state):
     spec.update({c + EVENT_COUNT_SUFFIX: ("uint32", []) for c in r0["streams"]})
     for k, kind in sorted(r0["kinds"].items()):
         if kind == "row":
-            if k in spec:
+            if k in spec or (r0.get("origin") is not None and k == ORIGIN_RUNS):
                 raise ValueError(f"shard 0: tensor {k!r} has the name of a column the layout derives")
             spec[k] = tuple(r0["tensors"][k])
     flat = {r: (r0["tensors"][r][0], r0["tensors"][r][1][1:]) for recs_ in r0["streams"].values() for r in recs_}
@@ -1401,7 +1670,7 @@ def _shard_job(plan, events, s):
                 events={c: (e["counts"][src], e["final_off"][plan.final_row[src]]) for c, e in events.items()})
 
 
-def _pass2(state, rec, path, job, cols, streams, scale_names):
+def _pass2(state, rec, path, job, cols, streams, scale_names, out_dir):
     """Shard ``rec['place']``'s tensors written into the layout at their STAGE rows (its events at their FINAL place),
     bytes as stored (``job``: :func:`_shard_job`); refused when the file is not the one pass 1 read. Records the sha256 of
     every kept tensor, the shard's scale slabs and its band and mode sums. Shards write disjoint bytes, so any number of
@@ -1410,13 +1679,12 @@ def _pass2(state, rec, path, job, cols, streams, scale_names):
     done = state.path("pass2", f"s{s:05d}.json")
     if os.path.exists(done):
         return json.load(open(done))
-    from dmipy_replay import read_rpk
     got = _file_sha(path)
     if got != rec["sha256"]:
         raise ValueError(f"shard {s} ({rec['file']}): its sha256 {got[:16]}... is not the {rec['sha256'][:16]}... pass 1 read; "
                          "the set's shards changed while it was being written")
-    pk = read_rpk(path)
-    arrays = pk.arrays
+    pk = _read_shard(path)
+    arrays = _source_tensors(pk)
     rows = job["rows"]; n = len(rows)
     order = np.argsort(rows, kind="stable"); rows_o = rows[order]
     cut = np.flatnonzero(np.r_[True, np.diff(rows_o) != 1, True])            # the runs of consecutive rows: one per voxel
@@ -1459,6 +1727,10 @@ def _pass2(state, rec, path, job, cols, streams, scale_names):
     for c in list(cols.values()) + list(streams.values()):
         c.fsync()
     out = dict(place=s, tensors=digests)
+    if rec.get("origin") is not None:
+        field = {k: arrays[k] for k, kind in rec["kinds"].items() if kind == "origin_field"}
+        digests.update({k: _sha(v) for k, v in field.items()})
+        out["field_columns"] = _write_origin_field(out_dir, s, field)
     _atomic_json(done, out)
     return out
 
@@ -1469,13 +1741,13 @@ _WORKER = {}
 
 def _pass2_init(state_root, out_dir, voxel_start, n_events, spec, flat, cap_bytes, scale_names):
     cols, streams = _open_columns(out_dir, voxel_start, n_events, spec, flat, cap_bytes)
-    _WORKER.update(state=_State(state_root), cols=cols, streams=streams, scale_names=scale_names)
+    _WORKER.update(state=_State(state_root), cols=cols, streams=streams, scale_names=scale_names, out_dir=out_dir)
 
 
 def _pass2_task(rec, path, job):
     w = _WORKER
     try:
-        return _pass2(w["state"], rec, path, job, w["cols"], w["streams"], w["scale_names"])
+        return _pass2(w["state"], rec, path, job, w["cols"], w["streams"], w["scale_names"], w["out_dir"])
     finally:
         for c in list(w["cols"].values()) + list(w["streams"].values()):
             c.close()                                                  # fsynced by _pass2; a shard's fds released after it
@@ -1493,7 +1765,8 @@ def _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, *,
                                  initializer=_pass2_init, initargs=init) as ex:
             for f in [ex.submit(_pass2_task, recs[i], shards[i], _shard_job(plan, events, i)) for i in todo]:
                 f.result()
-    return [_pass2(state, r, p, _shard_job(plan, events, r["place"]), cols, streams, scale_names) for r, p in zip(recs, shards)]
+    return [_pass2(state, r, p, _shard_job(plan, events, r["place"]), cols, streams, scale_names, init[1])
+            for r, p in zip(recs, shards)]
 
 
 #: The entry of the default fidelity's ``absent`` list: the per-voxel floor it does not write, and why.
@@ -1580,15 +1853,22 @@ def _variance_sums(arrays, meta):
     from dmipy_replay.replay.field import has_susc_path
     n = int(meta["walk_params"]["n_walkers"]); step = slice_walkers(arrays)
     band_sq = path_sq = None
+    origin = _origin_of(meta)
     for a in range(0, n, step):
-        C = read_position_coeffs(walker_rows(arrays, a, a + step), dtype=np.float64)[:, 2:, :]
-        C2 = ordered_sum(C * C)
+        b = min(a + step, n)
+        C = (read_position_coeffs(walker_rows(arrays, a, b), dtype=np.float64) if meta["compression"].get("dither") is None
+             else host_dither.read_positions(arrays, meta, rows=(a, b)))
+        bands = C[:, 2:, :]
+        C2 = ordered_sum(bands * bands)
         band_sq = C2 if band_sq is None else band_sq + C2
     if has_susc_path(arrays):
         from dmipy_replay.replay.field import susc_path_coeffs
         pm = meta["compression"]["channels"]["susc_field_basis"]
         for a in range(0, n, step):
-            C = np.asarray(susc_path_coeffs(walker_rows(arrays, a, a + step), pm)[0], np.float64)
+            b = min(a + step, n)
+            C = (susc_path_coeffs(walker_rows(arrays, a, b), pm)[0] if origin is None
+                 else _origin_field_coeffs(arrays, pm, a, b))
+            C = np.asarray(C, np.float64)
             x = ordered_sum(C * C)
             path_sq = x if path_sq is None else path_sq + x
     return dict(band_sq=band_sq, path_sq=path_sq)
@@ -1626,8 +1906,8 @@ def _pass3(state, v, plan, cols):
 
 def _save_table(out_dir, name, arr, columns, *, directory="columns", **extra):
     from safetensors.numpy import save_file
-    os.makedirs(os.path.join(out_dir, directory), exist_ok=True)
     rel = f"{directory}/{name}.safetensors"; f = os.path.join(out_dir, rel)
+    os.makedirs(os.path.dirname(f), exist_ok=True)
     save_file({name: np.ascontiguousarray(arr)}, f + ".tmp"); os.replace(f + ".tmp", f)
     with open(f, "rb") as fh:
         hn = struct.unpack("<Q", fh.read(8))[0]
@@ -1679,7 +1959,6 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
 
     **Jobs.** ``jobs`` > 1 runs pass 2 in that many spawned worker processes, a shard per task; the layout is byte for
     byte the ``jobs=1`` one (each shard writes its own rows and records)."""
-    from dmipy_replay import read_rpk
     shards = [os.fspath(p) for p in shards]
     if not shards:
         raise ValueError("an empty shard set")
@@ -1704,6 +1983,10 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
         _atomic_json(a_path, args)
     # pass 1: per shard, the cells of its starts
     recs = [_pass1(state, i, p, grid, s3, moved) for i, p in enumerate(shards)]
+    origins = [r.get("origin") for r in recs]
+    _check_origins(origins, "the shard set")
+    if origins[0] is not None:
+        _validate_dither_runs(origins)
     log.info("shard set: pass 1 of %d shards", len(recs))
     contact = {}
     if fidelity is None and all(r.get("contact") is not None for r in recs):
@@ -1752,7 +2035,7 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     for k, v in slabs.items():                 # slab_axis: the shard's table gained the block axis (a single-depth field scale)
         _save_table(out_dir, k, np.concatenate(v), columns, slab_axis=len(recs[0]["tensors"][k][1]) < v[0].ndim)
     # the meta: the first shard's, the set's walkers, seeds and fidelity bound
-    meta = json.loads(json.dumps(read_rpk(shards[0]).meta))
+    meta = json.loads(json.dumps(_read_shard(shards[0]).meta))
     N = int(plan.N)
     meta["id"] = id
     meta["walk_params"] = dict(meta["walk_params"], n_walkers=N, seed=[r["seed"] for r in recs])
@@ -1763,13 +2046,17 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     K = int(meta["compression"]["K"])
     pm = (meta["compression"].get("channels") or {}).get("susc_field_basis")
     band_groups = list(band_groups_of(K, meta["compression"].get("container") or []))
-    path_groups = list(path_groups_of(int(pm["K"]), pm.get("container"))) if pm else []
+    path_groups = list(path_groups_of(int(pm["K"]), None if origins[0] is not None else pm.get("container"))) if pm else []
     order = ["voxel", "sub-cell (Z-order of the sub refinement of the voxel)", "shard", "index in shard"]
     meta["columnar"] = {"format": SHARD_SET_FORMAT, "band_groups": band_groups, "path_groups": path_groups, "sorted_by": order,
                         "sub": list(s3), "sub_cells_clamped": int(sum(r["clamped"] for r in recs)), "part_cap_bytes": float(cap_bytes),
                         "band_variance": None if band_sq is None else (band_sq / max(N, 1)).T.tolist(),
                         "path_mode_variance": None if path_sq is None else (path_sq / max(N, 1)).tolist(),
                         "left_out": sorted({k for r in recs for k, kind in r["kinds"].items() if kind == "left"})}
+    if origins[0] is not None:
+        origins = [dict(o, field_columns=p["field_columns"]) for o, p in zip(origins, p2)]
+        _state_origins(meta, origins)
+        _save_table(out_dir, ORIGIN_RUNS, _origin_runs(origins, plan.final_source), columns)
     shard_rows = [dict(place=r["place"], file=r["file"], sha256=r["sha256"], bytes=r["bytes"], n_walkers=r["n_walkers"], id=r["id"],
                        seed=r["seed"], tensors=p["tensors"]) for r, p in zip(recs, p2)]
     for row in shard_rows:
@@ -1839,8 +2126,24 @@ def verify_shard_set(out_dir):
 
     counts = {k[: -len(EVENT_COUNT_SUFFIX)]: _read_column(out_dir, c).astype(np.int64) for k, c in cols.items()
               if c.get("per_row") and k.endswith(EVENT_COUNT_SUFFIX)}
+    columnar = man["meta"]["columnar"]
+    if "origin_runs" in columnar:
+        origins = columnar["origin_shards"]
+        runs = _read_column(out_dir, cols[ORIGIN_RUNS])
+        if [o["n_walkers"] for o in origins] != [s["n_walkers"] for s in shards]:
+            raise ValueError(f"{ORIGIN_RUNS}: origin shard counts disagree with the manifest")
+        if runs.dtype != np.uint64 or not np.array_equal(runs, _origin_runs(origins, src)):
+            raise ValueError(f"{ORIGIN_RUNS}: the origin runs do not match {ROW_SOURCE}")
+        _check_origins(origins, ORIGIN_RUNS)
+        for place, origin in enumerate(origins):
+            _check_origin(origin, f"shard {place}")
+            tables = origin["field_columns"]
+            if tables.keys() != {k for k in shards[place]["tensors"] if _field_tensor(k)}:
+                raise ValueError(f"shard {place}: origin field columns disagree with the manifest's tensor digests")
+            for k, table in tables.items():
+                hold(k, place, _read_column(out_dir, table))
     for k, c in cols.items():
-        if k in _DERIVED or k.endswith(EVENT_COUNT_SUFFIX):
+        if k in _DERIVED or k == columnar.get("origin_runs") or k.endswith(EVENT_COUNT_SUFFIX):
             continue
         if c.get("per_row"):
             data = _read_column(out_dir, c)

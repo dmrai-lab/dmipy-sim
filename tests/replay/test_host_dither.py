@@ -630,14 +630,15 @@ def test_state_requires_merges_in_order_without_duplicates():
     assert (hd.FEATURE_HOST_DITHER, hd.FEATURE_LINKED_CHANNELS) == ("host_dither/1", "linked_channels/1")
 
 
-def test_consolidate_shard_set_refuses_a_dithered_shard(tmp_path):
-    from dmipy_replay.phantom.grid import Grid
+def test_consolidate_shard_set_records_a_dithered_shard_without_links(tmp_path):
+    from dmipy_sim.replay.bank import cell_grid
     from dmipy_sim.replay.consolidate import consolidate_shard_set
-    from dmipy_sim.replay.container import write_rpk
 
-    pack = dithered()
     path = tmp_path / "shard.rpk"
-    write_rpk(str(path), {k: v for k, v in pack.arrays.items() if v is not None}, pack.meta)
-    grid = Grid(shape=(1, 1, 1), voxel_size_m=(1.0, 1.0, 1.0), origin_m=(-0.5, -0.5, -0.5))
-    with pytest.raises(ValueError, match="feature_not_supported.*host_dither/1"):
-        consolidate_shard_set([path], tmp_path / "out", grid=grid, id="c")
+    pack = build(walk_of("cell_walk"), host_dither=True, out_path=str(path))
+    grid = cell_grid(pack.meta["substrate"]["domain"])
+    manifest, _ = consolidate_shard_set([path], tmp_path / "out", grid=grid, id="c")
+    assert manifest["meta"]["requires"] == ["host_dither/1"]
+    origin, = manifest["meta"]["columnar"]["origin_shards"]
+    assert origin["position_dither"] == pack.meta["compression"]["dither"]
+    assert origin["susc_field_basis"] == field_pm(pack)
