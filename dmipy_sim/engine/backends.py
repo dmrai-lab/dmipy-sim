@@ -405,14 +405,24 @@ class Backend:
         salted-hash/2, edges. ``partition`` is the optional unsigned partition's column indices.
 
         A backend with a native weighted request wraps ``request`` with these inputs and returns
-        its weighted result alongside the ordinary batch. The result exposes ``digest``, ``shape``
+        its ``WeightedResult`` alongside the ordinary batch. The result exposes ``digest``, ``shape``
         (the matrix shape), ``selections_digest`` (None for a mask) and ``metadata`` (including
         the canonical sketch record when given). For a mask, return ``rows`` and ``coeffs``.
         For selections, return ``weighted_groups`` in declaration order, bound with
         :func:`~dmipy_sim.fields.selections.bind_group_rows` using batch-local rows and indices.
         Coefficients have shape (selected, windows, columns, 2, K_c3) in each group's declared
-        column order, with real then imaginary modes. A backend may refuse any request it cannot
-        implement by raising an error that names the unsupported input.
+        column order, with real then imaginary modes.
+
+        Each group may include a float32 ``reference`` array of shape
+        ``(min(len(rows), MAP_SAMPLE_WALKERS), windows, columns, 12, K_c3)`` in that same column
+        order. For a mask, supply it as the optional ``reference`` attribute of the result.
+        It contains the independently accumulated host-shape field modes for the batch's first
+        selected rows from the same steps (``MAP_SAMPLE_WALKERS = 4``). Use the same weights and
+        sketch signs as for ``coeffs`` and accumulate the 12 components in
+        ``request.field.channel_names`` order and in the CPU producer's units.
+        Certified writing requires evidence for the walk's first selected rows in every group.
+        A backend may refuse any request it cannot implement by raising an error that names
+        the unsupported input.
         """
         raise NotImplementedError(f"backend {self.name!r} must implement walk_weighted to declare {WEIGHTED_FIELD!r}")
 

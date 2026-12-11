@@ -8,9 +8,10 @@ from dmipy_sim.engine import backends, core
 from dmipy_sim.engine.physics import seed_walkers
 from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
 from dmipy_sim.fields.salted import g_channel_layout
-from dmipy_sim.fields.weighted import check_modes
+from dmipy_sim.fields.selections import bind_group_rows
+from dmipy_sim.fields.weighted import MAP_SAMPLE_WALKERS, check_modes
 from tests.backends.test_backend_hook import _Still, coefficient_batch
-from tests.replay.test_weighted_field import cell, run_walk
+from tests.replay.test_weighted_field import TEST_HOST, cell, make_pack, run_walk
 
 
 N = 16
@@ -23,6 +24,7 @@ class _Reference(_Still):
     capabilities = frozenset({backends.PACKED_MYELINATED, backends.FIELD_IN_WALK,
                               backends.STORAGE_WINDOWS, "weighted_field"})
     weighted_capacity = 68
+    with_reference = False
 
     def __init__(self):
         super().__init__()
@@ -50,18 +52,29 @@ class _Reference(_Still):
             selections_digest=record.get("selections_digest"),
             metadata={key: record[key] for key in ("sketch", "sketch_columns") if key in record})
         if selections is not None:
-            from dmipy_sim.fields.selections import bind_group_rows
-
             result.weighted_groups = [
-                bind_group_rows(group, group["rows"], group["rows"], group["keys"], group["coeffs"])
+                bind_group_rows(
+                    {key: group[key] for key in ("columns", "selector", "dense")},
+                    group["rows"], group["rows"], group["keys"], group["coeffs"])
                 for group in result.weighted_groups
             ]
+            if self.with_reference:
+                for returned, group in zip(result.weighted_groups, walk.weighted_groups):
+                    if len(selections) == 1:
+                        returned["reference"] = walk.weighted_field_reference[:, :, group["columns"]]
+                    else:
+                        returned["reference"] = group["reference"]
+        elif self.with_reference:
+            result.reference = walk.weighted_field_reference
         batch = coefficient_batch(request, r0, precision="float32", comp=np.zeros(len(r0), np.int8))
         return batch._replace(position_coeffs=walk.position_coeffs,
-                              field_bands=walk.field_coeffs.swapaxes(-1, -2)), result
+                              boundary_endpoint=walk.boundary_endpoint, boundary_bands=walk.boundary_bands,
+                              qv_positions=walk.qv_positions, qv_boundary=walk.qv_boundary,
+                              field_bands=walk.field_coeffs.swapaxes(-1, -2), field_qv=walk.qv_field,
+                              field_qv_increments=walk.qv_field_increments), result
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def layout():
     geometry = cell(static=True)
     field = HollowCylinderField.of(geometry, read="exact")
@@ -120,6 +133,24 @@ def test_weighted_backend_routes_voxel_mask_and_keeps_stable_indices(layout):
         encode_walk_field(actual, None, None, window=0)
 
 
+@pytest.mark.parametrize("selection", ["mask", "reordered-group"])
+def test_weighted_backend_binds_single_group_reference(layout, selection):
+    settings = layout | dict(field_weights=np.column_stack((layout["field_weights"][:, 0],
+                                                            -layout["field_weights"][:, 0])),
+                             field_sketch=None, field_selections=None, field_voxel_thresholds=[2**63])
+    if selection == "reordered-group":
+        settings |= dict(field_selections=[dict(columns=[1, 0], selector={"g-subset/1": [2**63]})],
+                         field_voxel_thresholds=None)
+    backend = _Reference()
+    backend.with_reference = True
+    actual, _ = run_walk(**settings, backend=backend)
+    expected, _ = run_walk(**settings)
+    assert actual.work["weighted_field_map"] == {"reference_available": True}
+    group = actual.weighted_groups[0]
+    np.testing.assert_array_equal(group["reference"], expected.weighted_field_reference[:, :, group["columns"]])
+    np.testing.assert_array_equal(actual.weighted_field_reference, expected.weighted_field_reference)
+
+
 def test_weighted_backend_refuses_undeclared_capability(layout):
     class Undeclared(_Reference):
         capabilities = _Reference.capabilities - {"weighted_field"}
@@ -153,3 +184,105 @@ def test_weighted_default_jax_backend_requires_cpu(layout, monkeypatch):
     monkeypatch.setattr(core.jax, "default_backend", lambda: "gpu")
     with pytest.raises(ValueError, match="field_weights requires the CPU JAX producer"):
         run_walk(**layout)
+
+
+def _wrong_binding(group):
+    keys = group["keys"].copy()
+    keys[0, 0] ^= np.uint32(1)
+    return bind_group_rows(group, group["rows"], group["indices"], keys, group["coeffs"])
+
+
+@pytest.mark.parametrize(("field", "corrupt", "message"), [
+    pytest.param("digest", lambda result: "0" * 64, "weight digest different from the request", id="weight-digest"),
+    pytest.param("shape", lambda result: (result.shape[0], result.shape[1] + 1),
+                 "weight shape different from the request", id="weight-shape"),
+    pytest.param("selections_digest", lambda result: "0" * 64, "different selections_digest", id="selections-digest"),
+    pytest.param("metadata", lambda result: result.metadata | {"sketch": {}},
+                 "did not return the requested sketch digest and layout", id="sketch-metadata"),
+    pytest.param("rows", lambda group: group["rows"][1:], "different rows for selection group 0", id="rows"),
+    pytest.param("binding", _wrong_binding, "different binding for selection group 0", id="binding"),
+    pytest.param("weighted_groups", lambda result: result.weighted_groups[:-1],
+                 "different number of selection groups", id="group-count"),
+    pytest.param(None, lambda result: None, "returned no weighted result", id="no-result"),
+    pytest.param("coeffs", lambda group: group["coeffs"][..., :-1],
+                 "returned weighted coefficients of shape", id="coefficient-shape"),
+    pytest.param("coeffs", lambda group: group["coeffs"].astype(np.complex64),
+                 "returned weighted coefficients .*dtype complex64", id="coefficient-dtype"),
+    pytest.param("reference", lambda group: group["reference"][..., :-1],
+                 "returned weighted reference of shape", id="reference-shape"),
+    pytest.param("reference", lambda group: group["reference"].astype(np.float64),
+                 "returned weighted reference .*dtype float64", id="reference-dtype"),
+])
+def test_weighted_backend_refuses_wrong_result(layout, field, corrupt, message):
+    class WrongResult(_Reference):
+        with_reference = True
+
+        def walk_weighted(self, *args, **kwargs):
+            batch, result = super().walk_weighted(*args, **kwargs)
+            group = result.weighted_groups[0]
+            if field is None:
+                return batch, corrupt(result)
+            if field == "binding":
+                result.weighted_groups[0] = corrupt(group)
+            elif field in group:
+                group[field] = corrupt(group)
+            else:
+                setattr(result, field, corrupt(result))
+            return batch, result
+
+    with pytest.raises(ValueError, match=rf"^field_weights: backend 'weighted-reference'.*{message}"):
+        run_walk(**layout, backend=WrongResult())
+
+
+def test_weighted_backend_refuses_wrong_partition_modes(layout):
+    class WrongPartition(_Reference):
+        def walk_weighted(self, *args, **kwargs):
+            batch, result = super().walk_weighted(*args, **kwargs)
+            result.coeffs[0, 0, 0, 0, 0] += 1
+            return batch, result
+
+    weights = np.ones((len(layout["field_basis"].centers), 1))
+    settings = layout | dict(field_weights=weights, field_partition=[0], field_selections=None, field_sketch=None,
+                             field_voxel_thresholds=[2**63])
+    with pytest.raises(ValueError, match=r"^field_partition: field modes differ"):
+        run_walk(**settings, backend=WrongPartition())
+
+
+@pytest.mark.parametrize("evidence", ["cpu", "perturbed", "missing-first-batch"])
+def test_weighted_backend_writer_checks_reference(layout, evidence):
+    from dmipy_sim.replay.weighted_field import plan_weighted_field
+
+    class Reference(_Reference):
+        with_reference = True
+
+        def walk_weighted(self, *args, **kwargs):
+            batch, result = super().walk_weighted(*args, **kwargs)
+            if len(self.weighted_requests) == 1:
+                group = result.weighted_groups[0]
+                if evidence == "perturbed":
+                    group["reference"][0, 0, 0, 0, 0] += 1
+                elif evidence == "missing-first-batch":
+                    del group["reference"]
+            return batch, result
+
+    settings = layout | {"walker_batch_size": MAP_SAMPLE_WALKERS - 1}
+    walk, env = run_walk(**settings, backend=Reference())
+    cpu, _ = run_walk(**settings)
+    maxima = np.empty((1, settings["field_weights"].shape[1], 2, TEST_HOST["K"]))
+    for group in cpu.weighted_groups:
+        maxima[:, group["columns"]] = np.abs(group["coeffs"]).max(axis=(0, 1))
+    plan = plan_weighted_field(maxima, TEST_HOST, seed=cpu.seed, headroom=2)
+    assert walk.work["weighted_field_map"] == {"reference_available": evidence != "missing-first-batch"}
+    if evidence == "missing-first-batch":
+        with pytest.raises(ValueError, match=r"weighted_field_map: group 0 requires a write-time sample and reference"):
+            make_pack(walk, env, weighted_field_plan=plan)
+    elif evidence == "perturbed":
+        with pytest.raises(ValueError, match=r"group 0: weighted_field_map: field modes differ"):
+            make_pack(walk, env, weighted_field_plan=plan)
+    else:
+        for actual, expected in zip(walk.weighted_groups, cpu.weighted_groups):
+            assert actual["reference"].dtype == expected["reference"].dtype == np.float32
+            np.testing.assert_array_equal(actual["reference"], expected["reference"])
+        pack = make_pack(walk, env, weighted_field_plan=plan)
+        assert {"weighted_field_g0_codes", "weighted_field_g1_codes",
+                "s1/weighted_field_g0_codes", "s1/weighted_field_g1_codes"} <= pack.arrays.keys()

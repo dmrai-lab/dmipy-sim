@@ -2832,14 +2832,17 @@ def _walk_geometry(
             prefix = f"field_weights: backend {_backend_name!r}"
             if result is None:
                 raise ValueError(f"{prefix} returned no weighted result")
-            if result.digest != matrix_digest or tuple(result.shape) != matrix.shape:
-                raise ValueError(f"{prefix} returned a weight digest or shape different from the request")
+            if result.digest != matrix_digest:
+                raise ValueError(f"{prefix} returned a weight digest different from the request")
+            if tuple(result.shape) != matrix.shape:
+                raise ValueError(f"{prefix} returned a weight shape different from the request")
             if result.selections_digest != groups_digest:
                 raise ValueError(f"{prefix} returned a different selections_digest")
             if any(result.metadata.get(key) != value for key, value in sketch_meta.items()):
                 raise ValueError(f"{prefix} did not return the requested sketch digest and layout")
             if field_selections is None:
-                returned = [dict(rows=result.rows, coeffs=result.coeffs)]
+                returned = [dict(rows=result.rows, coeffs=result.coeffs,
+                                 reference=getattr(result, "reference", None))]
             else:
                 returned = result.weighted_groups
                 if returned is None or len(returned) != len(groups):
@@ -2862,6 +2865,18 @@ def _walk_geometry(
                 if coeffs.shape != shape or coeffs.dtype.kind != "f":
                     raise ValueError(f"{prefix} returned weighted coefficients of shape {coeffs.shape} and "
                                      f"dtype {coeffs.dtype} for group {g}, expected floating-point {shape}")
+                reference = got.get("reference")
+                if reference is not None:
+                    reference = np.asarray(reference)
+                    reference_shape = (min(len(selected), MAP_SAMPLE_WALKERS), n_win, len(columns), 12, req.K_c3)
+                    if reference.shape != reference_shape or reference.dtype != np.dtype("float32"):
+                        raise ValueError(f"{prefix} returned weighted reference of shape {reference.shape} and "
+                                         f"dtype {reference.dtype} for group {g}, expected float32 {reference_shape}")
+                    # The walk-wide sample takes a prefix of each batch in ordinary row order.
+                    start, stop = np.searchsorted(sample_rows[g], [sel.start, sel.stop])
+                    count = stop - start
+                    output[reference_keys[g]] = reference[:count].transpose(0, 1, 4, 2, 3).reshape(
+                        count, n_win, req.K_c3, 12 * len(columns))
                 if len(selected):
                     if partition is not None and partition[0] in columns:
                         lanes = [columns.index(col) for col in partition]
@@ -3171,11 +3186,8 @@ def _walk_geometry(
         if weighted:
             group_keys = [("weighted_field", g) for g in range(len(groups))]
             weighted_rows = [_Rows(len(selected)) for selected in selected_rows]
-            if _backend is None:
-                reference_keys = [("weighted_reference", g) for g in range(len(groups))]
-                reference_rows = [_Rows(len(selected)) for selected in sample_rows]
-            else:
-                reference_rows = []
+            reference_keys = [("weighted_reference", g) for g in range(len(groups))]
+            reference_rows = [_Rows(len(selected)) for selected in sample_rows]
         raw_rows = {k: _Rows(n_raw) for k in ("pos", "dlog", "occ", "bound", "fs")} if n_raw else None
         ev_parts = dict(c=[], b=[])
         pc_parts = []                                                     # the walkers that changed pool (drop_pool_changes)
@@ -3317,7 +3329,8 @@ def _walk_geometry(
 
             keys = np.asarray(walker_keys_all, np.uint32)
             weighted_groups = []
-            for g, (group, selected, store) in enumerate(zip(groups, selected_rows, weighted_rows)):
+            references = []
+            for g, (group, selected, store, ref_store) in enumerate(zip(groups, selected_rows, weighted_rows, reference_rows)):
                 selector = group["selector"]
                 if isinstance(selector, dict):
                     selector = {SUBSET: [int(t) for t in selector[SUBSET]]}
@@ -3326,21 +3339,26 @@ def _walk_geometry(
                 descriptor = dict(columns=group["columns"], selector=selector, dense=selector == "all")
                 coeffs = weighted_array(store, len(selected), len(group["columns"]), 2)
                 bound = bind_group_rows(descriptor, selected, indices, selected_keys, coeffs)
-                if not legacy_weighted:
-                    count = len(sample_rows[g])
+                count = len(sample_rows[g])
+                reference = None
+                if _backend is None or (ref_store.array_ is not None and ref_store.filled == count):
+                    reference = weighted_array(ref_store, count, len(group["columns"]), 12)
+                if not legacy_weighted or (_backend is not None and reference is not None):
                     bound["sample"] = coeffs[:count].copy()
-                    if reference_rows:
-                        bound["reference"] = weighted_array(reference_rows[g], count, len(group["columns"]), 12)
+                    if reference is not None:
+                        bound["reference"] = reference
+                references.append(reference)
                 weighted_groups.append(bound)
             weighted_record["weighted_groups"] = weighted_groups
             if legacy_weighted:
                 group = weighted_groups[0]
                 coeffs = group["coeffs"]
-                reference = (weighted_array(reference_rows[0], len(sample_rows[0]), n_channels, 12)
-                             if reference_rows else None)
+                reference = references[0]
                 if group["columns"] != list(range(n_channels)):
                     order = np.argsort(group["columns"])
                     coeffs = coeffs[:, :, order]
+                    if _backend is not None and reference is not None:
+                        reference = reference[:, :, order]
                 weighted_record.update(weighted_field_coeffs=coeffs, weighted_field_rows=group["rows"],
                                        weighted_field_indices=(group["rows"] + int(first_walker) if group["dense"]
                                                                else group["indices"]),
@@ -3351,7 +3369,7 @@ def _walk_geometry(
                                           shape=list(matrix.shape),
                                           partition=None if partition is None else partition.tolist(), **sketch_meta)
             if _backend is not None:
-                work["weighted_field_map"] = {"reference_available": False}
+                work["weighted_field_map"] = {"reference_available": all(ref is not None for ref in references)}
             if legacy_weighted:
                 selector = group["selector"]
                 if isinstance(selector, dict):

@@ -220,8 +220,8 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     exact read, so for a cell whose ordinary default is near/far, request ``field_source_read="exact"`` explicitly.
     A backend that declares the weighted capability accepts these inputs through
     :meth:`~dmipy_sim.engine.backends.Backend.walk_weighted`, within its declared ``weighted_capacity``.
-    Signed ``field_partition`` checks and the independent map reference required by the weighted replay writer
-    are available from the CPU JAX producer.
+    The CPU JAX producer supports signed ``field_partition`` checks and supplies the independent map reference
+    required by the weighted replay writer. A weighted backend may supply the same reference for each group.
 
     ``run_dir`` is where the walk's record goes (:mod:`dmipy_sim.run`; the default root otherwise); with ``spool``
     every finished walker batch is written into it at once, and a call with the same arguments and the same
