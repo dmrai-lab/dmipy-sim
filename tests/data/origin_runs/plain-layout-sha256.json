@@ -18,7 +18,7 @@
   "columns/susc_path_dct_b1.p000.safetensors": "fef5a389faf5b2340a4d12bb771ba849c04da98c696b04be3e24e0095982a9e2",
   "columns/susc_path_scale.safetensors": "feb3634c3443acd402d08c651b0d812579f3b06410b508bef051c2613bcd6625",
   "index.json": "caf7d8c8c1046f1fe060d89441d51d3b178f0dca991b941fd3dd616cd75081c8",
-  "manifest.json": "3be13a1d6af2132c5229417d776c12a314eb27646a303c99e110abede3fe1b49",
+  "manifest.json": "0a581d59326d4ca31c772b2e361a15746a9537cd219c8343d8e77f6b784193a0",
   "shards/s00000/voxel_certificate.safetensors": "d54b181b18921ba09a64dfad07a7cec1047103794cced3951859f68dddaeb016",
   "shards/s00000/voxel_ijk.safetensors": "2ac0fcd34d31b9a668f0fb39f7d05c03a81bd4ceea780042ef73f763c4ee60cd",
   "shards/s00001/voxel_certificate.safetensors": "9f86786b5aae8aab107164ad4af9c1114ef4726d1e6175ec5379c7ed5abf9aed",

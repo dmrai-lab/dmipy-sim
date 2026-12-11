@@ -213,7 +213,7 @@ def test_streaming_block_merged_from_round_shards_preserves_both_source_runs(mak
 
 def test_plain_layout_matches_base_bytes(maker, tmp_path):
     layout = maker["build_layout"](tmp_path, "plain")
-    actual = {p.relative_to(layout).as_posix(): sha256(p.read_bytes()).hexdigest() for p in maker["layout_files"](layout)}
+    actual = maker["plain_layout_digests"](layout)
     assert actual == json.loads((DATA / "plain-layout-sha256.json").read_text())
 
 

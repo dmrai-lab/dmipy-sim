@@ -3,10 +3,12 @@
 Run `python tests/data/origin_runs/make_fixture.py WORK_DIR` with an empty
 scratch directory. The archives and their SHA256SUMS are written beside this
 script. Each archive extracts to a complete layout with the manifest at its root.
+Use `--plain-digests` to record the uncoded layout digest table instead.
 """
 import argparse
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
 import sys
 from zipfile import ZipFile, ZipInfo
@@ -74,15 +76,48 @@ def build_layout(work, coding):
     from dmipy_sim.replay.consolidate import consolidate_shard_set
 
     packs, paths = build_shards(work / "shards", coding)
+    if coding == "plain":
+        from dmipy_replay.replay.container import read_safetensors
+        from dmipy_sim.replay.container import write_rpk
+
+        # The manifest embeds the input file hashes. Normalise their source before
+        # assembly so the regression still checks those hashes and the file sizes.
+        for path in paths:
+            arrays, header = read_safetensors(path)
+            write_rpk(path, arrays, _without_build_commit(json.loads(header["rpk"])))
     layout = work / "layout"
     consolidate_shard_set(paths, layout, grid=grid_for(packs[0]), id="origin-runs-fixture", sub=(2, 2, 1), cap_bytes=2048)
     return layout
 
 
+def _without_build_commit(meta):
+    code = {key: value for key, value in meta["provenance"]["code"].items() if key != "commit"}
+    return dict(meta, provenance=dict(meta["provenance"], code=code))
+
+
+def plain_layout_digests(layout):
+    """Hash every published file, excluding the build commit in the layout manifest."""
+    digests = {}
+    for path in layout_files(layout):
+        name = path.relative_to(layout).as_posix()
+        data = path.read_bytes()
+        if name == "manifest.json":
+            manifest = json.loads(data)
+            manifest["meta"] = _without_build_commit(manifest["meta"])
+            data = json.dumps(manifest, sort_keys=True).encode()
+        digests[name] = sha256(data).hexdigest()
+    return digests
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
+    parser.add_argument("--plain-digests", action="store_true")
     args = parser.parse_args()
+    if args.plain_digests:
+        layout = build_layout(args.work / "plain", "plain")
+        (HERE / "plain-layout-sha256.json").write_text(json.dumps(plain_layout_digests(layout), indent=2) + "\n")
+        return
     sums = []
     for coding in ("coded", "float"):
         layout = build_layout(args.work / coding, coding)
