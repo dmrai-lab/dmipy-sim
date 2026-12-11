@@ -5,7 +5,7 @@ import numpy as np
 
 import pytest
 
-from dmipy_sim.math.portable import portable_exp, portable_expm1, portable_geomspace, portable_log
+from dmipy_sim.math.portable import ordered_sum, portable_exp, portable_expm1, portable_geomspace, portable_log
 
 
 def _inputs():
@@ -71,3 +71,11 @@ def test_portable_geomspace_is_numpys_grid_to_rounding_with_exact_ends():
         g = portable_geomspace(1.0, hi, 256)
         assert g[0] == 1.0 and g[-1] == hi and np.all(np.diff(g) > 0)
         np.testing.assert_allclose(g, np.geomspace(1.0, hi, 256), rtol=1e-14)
+
+
+def test_ordered_sum_pairs_adjacent_values_and_keeps_an_odd_tail():
+    large = float(2**54)
+    values = np.array([[large, 2.0], [1.0, 3.0], [-large, 5.0], [-1.0, 7.0], [9.0, 11.0]])
+    np.testing.assert_array_equal(ordered_sum(values), [9.0, 28.0])
+    np.testing.assert_array_equal(ordered_sum(values.T, axis=1), [9.0, 28.0])
+    np.testing.assert_array_equal(ordered_sum(values[:0]), [0.0, 0.0])

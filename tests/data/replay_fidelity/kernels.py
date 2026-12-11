@@ -4,7 +4,8 @@ Run from the simulator checkout: `python tests/data/replay_fidelity/kernels.py`.
 `<sha256> <part>`, of the exact bits (``float.hex`` / the float64 bytes) of: the writer's contact reading
 (`_surface_reading`) on 256 bands under every surface gate, the measured certificate (`_surface_fidelity`, every row) on a raw
 subset of 513 block contacts, the contact envelope (`surface_envelope`'s edge, error and floor, and its grid), the
-fixed-order product (`ordered_matmul`) at K = 256, and `portable_log`. The inputs are made from integers by single
+the field certificate on 256 modes, the fixed-order product (`ordered_matmul`) at K = 256, and `portable_log`.
+The inputs are made from integers by single
 correctly rounded operations, so every machine holds the same bits. The lines are recorded in `kernels.sha256`.
 At these sizes a BLAS product (OpenBLAS's Prescott / Nehalem kernels) and `np.geomspace` (NumPy without AVX-512)
 give other bits, which the checked-in walk (3 bands, 8 blocks) is too small to show for every product.
@@ -50,6 +51,37 @@ def envelope_inputs():
 ENVELOPE_HI = 1.0e6
 
 
+def field_parts():
+    """Unrounded field readings, contraction and echo/gate statistics at the walk's scale."""
+    from dmipy_replay.replay.field import CHANNEL_NAMES
+    from dmipy_sim.replay.bank import (_certificate_field, _certificate_field_samples, _cpmg_gate, _echo_errors,
+                                       _echo_times, _gate_battery, _ste_gate, field_channel_weights)
+
+    n_ch = len(CHANNEL_NAMES)
+    modes = _ints(N_RAW * n_ch, K, 7919, 13).reshape(N_RAW, n_ch, K)
+    modes *= 1e-5 / (np.arange(K) + 1.0)
+    pm = dict(channels=list(CHANNEL_NAMES), T=T)
+    n_t = N_BLOCKS + 1
+    edges = (T / N_BLOCKS) * np.arange(n_t)
+    samples, names = _certificate_field_samples({"susc_path_dct": modes}, pm, n_t, N_RAW, edges)
+    B0, chi_iso, chi_aniso = 7.0, 2e-7, -1e-7
+    direction = [1, 2, -2]
+    iso = _certificate_field(samples, direction, B0, chi_iso, 0.0, names=names)
+    aniso = _certificate_field(samples, direction, B0, 0.0, chi_aniso, names=names)
+    field = _certificate_field(samples, direction, B0, chi_iso, chi_aniso, names=names)
+    raw = field * (1.0 + _ints(N_RAW, n_t, 4099, 7) * 1e-5)
+    dt = np.diff(edges, prepend=0.0)
+    w = 1.0 + _ints(1, N_RAW, 17, 5)[0] * 1e-4
+    A, B = np.arange(0, N_RAW, 2), np.arange(1, N_RAW, 2)
+    gates = [_cpmg_gate(n_t, 16), _ste_gate(n_t)]
+    gre, se = _echo_times(N_BLOCKS, K)
+    err, floor = _echo_errors(raw[:, 1:], field[:, 1:], dt[1:], gre, se, w)
+    return dict(field_samples=samples, field_iso=iso, field_aniso=aniso, field_combined=field,
+                field_echo_statistics=np.stack((err, floor)),
+                field_gate_statistics=_gate_battery(raw, field, gates, w, A, B, dt),
+                field_channel_weights=field_channel_weights(names, B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso))
+
+
 def parts():
     from dmipy_sim.math.portable import ordered_matmul, portable_log
     from dmipy_sim.replay import compression as cx
@@ -77,6 +109,7 @@ def parts():
     out["ordered_matmul"] = [raw_bytes(ordered_matmul(A, _ints(1, K, 5, 1)[0])),
                              raw_bytes(ordered_matmul(A, _ints(K, 3, 17, 2)))]
     out["portable_log"] = raw_bytes(portable_log(np.ldexp(np.arange(1, 4097, dtype=np.float64), -6)))
+    out.update({name: raw_bytes(value) for name, value in field_parts().items()})
     return out
 
 

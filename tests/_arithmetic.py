@@ -16,8 +16,8 @@ ARITHMETIC_SETTINGS = {
     "openblas-prescott": {"OPENBLAS_CORETYPE": "Prescott"},
     "openblas-nehalem": {"OPENBLAS_CORETYPE": "Nehalem"},
     "openblas-skylakex": {"OPENBLAS_CORETYPE": "SkylakeX"},
-    "one-thread": {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
-    "four-threads": {"OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4"},
+    "one-thread": {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "DMIPY_REPLAY_CPU_THREADS": "1"},
+    "four-threads": {"OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "4", "DMIPY_REPLAY_CPU_THREADS": "4"},
 }
 
 

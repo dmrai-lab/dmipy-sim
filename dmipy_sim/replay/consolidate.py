@@ -52,6 +52,7 @@ import time
 
 import numpy as np
 
+from ..math.portable import ordered_sum
 from .weighted_field import (
     check_identity, counter_rows, counter_runs, descriptor, identity, is_weighted_rows,
     join_counter_runs, ordinary_tensors, sparse_axes, weighted_tensors,
@@ -1580,13 +1581,15 @@ def _variance_sums(arrays, meta):
     n = int(meta["walk_params"]["n_walkers"]); step = slice_walkers(arrays)
     band_sq = path_sq = None
     for a in range(0, n, step):
-        C2 = (read_position_coeffs(walker_rows(arrays, a, a + step), dtype=np.float64)[:, 2:, :] ** 2).sum(axis=0)
+        C = read_position_coeffs(walker_rows(arrays, a, a + step), dtype=np.float64)[:, 2:, :]
+        C2 = ordered_sum(C * C)
         band_sq = C2 if band_sq is None else band_sq + C2
     if has_susc_path(arrays):
         from dmipy_replay.replay.field import susc_path_coeffs
         pm = meta["compression"]["channels"]["susc_field_basis"]
         for a in range(0, n, step):
-            x = (np.asarray(susc_path_coeffs(walker_rows(arrays, a, a + step), pm)[0], np.float64) ** 2).sum(axis=0)
+            C = np.asarray(susc_path_coeffs(walker_rows(arrays, a, a + step), pm)[0], np.float64)
+            x = ordered_sum(C * C)
             path_sq = x if path_sq is None else path_sq + x
     return dict(band_sq=band_sq, path_sq=path_sq)
 

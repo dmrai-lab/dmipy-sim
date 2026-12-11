@@ -1,6 +1,7 @@
-"""The contact certificate's kernels at sizes where a CPU's arithmetic moves last bits: the writer's contact reading
+"""Certificate kernels at sizes where a CPU's arithmetic moves last bits: the writer's contact reading
 on 256 bands, the measured certificate's gated raw contact, the contact envelope's grid and edge, and the fixed-order
-product. Each is its recorded bits in this process and under every arithmetic setting (``tests/_arithmetic.py``): a
+product, plus field sampling, contraction and echo/gate statistics. Each is checked against its recorded bits in this
+process and under every arithmetic setting (``tests/_arithmetic.py``): a
 BLAS product there gives other bits under OpenBLAS's Prescott / Nehalem kernels, and ``np.geomspace`` under NumPy
 without AVX-512, which the checked-in walk (3 bands, 8 blocks) is too small to show."""
 from __future__ import annotations

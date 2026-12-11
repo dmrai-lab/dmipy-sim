@@ -99,6 +99,21 @@ def portable_geomspace(lo, hi, n):
     return out
 
 
+def ordered_sum(values, axis=0):
+    """Sum float64 values along one axis using a fixed tree of adjacent pairs.
+
+    An unpaired value advances to the next level unchanged. An empty axis sums to zero.
+    """
+    rows = np.moveaxis(np.asarray(values, np.float64), axis, 0)
+    if not len(rows):
+        return np.zeros(rows.shape[1:], np.float64)
+    while len(rows) > 1:
+        end = len(rows) - len(rows) % 2
+        pairs = np.add(rows[:end:2], rows[1:end:2])
+        rows = pairs if end == len(rows) else np.concatenate((pairs, rows[end:]))
+    return rows[0]
+
+
 def ordered_matmul(a, b):
     """``a @ b`` in float64 with the same bits on every CPU and BLAS: the inner index summed in its own order, ``k = 0,
     1, ..., K - 1``, one multiply and one add per term as separate NumPy calls (a BLAS kernel picks its blocking, its

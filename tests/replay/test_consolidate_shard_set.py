@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -26,13 +27,30 @@ from dmipy_sim.engine.core import _walk_geometry
 from dmipy_sim.replay import consolidate as con
 from dmipy_sim.replay.bank import build_replay_pack
 from dmipy_sim.replay.container import write_rpk
+from tests._arithmetic import ARITHMETIC_SETTINGS, run_under
 from tests._envelope import shard_containers, stated
+from tests.data.replay_fidelity.make_fixture import write_consolidation_inputs
 
 R = 2e-6
 L_CELL = 4.4 * R
 GRID = Grid(shape=(2, 2, 1), voxel_size_m=(L_CELL / 2, L_CELL / 2, 2 * L_CELL), origin_m=(-L_CELL / 4, -L_CELL / 4, 0.0))
 SUB = (2, 2, 1)
 WALKERS = (200, 200, 160)                   # the shards' walker counts
+
+
+@pytest.fixture(scope="module")
+def consolidation_inputs(tmp_path_factory):
+    inputs = tmp_path_factory.mktemp("arithmetic") / "inputs"
+    write_consolidation_inputs(inputs)
+    return inputs
+
+
+@pytest.mark.parametrize("setting", ["default", *sorted(ARITHMETIC_SETTINGS)])
+def test_consolidated_bytes_do_not_depend_on_the_cpu_arithmetic(tmp_path, consolidation_inputs, setting):
+    data = Path(__file__).resolve().parents[1] / "data" / "replay_fidelity"
+    digest = run_under(setting, data / "make_fixture.py", "consolidated", tmp_path / "layout",
+                       "--inputs", consolidation_inputs)
+    assert digest == (data / "consolidated.sha256").read_text().split()[0], setting
 
 
 def _cell():

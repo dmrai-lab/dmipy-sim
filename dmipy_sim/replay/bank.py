@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 import numpy as np
 
 from ..run import Run, _code
-from ..math.portable import ordered_matmul, portable_exp, portable_expm1, portable_geomspace
+from ..math.portable import ordered_matmul, ordered_sum, portable_exp, portable_expm1, portable_geomspace
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
 
@@ -802,7 +802,16 @@ def _echo_errors(f_raw, f_dec, dt, gre, se, w):
     z_raw, z_dec = np.exp(1j * phases(f_raw)), np.exp(1j * phases(f_dec))
     S_raw = np.sum(W[:, None] * z_raw, axis=0)
     S_dec = np.sum(W[:, None] * z_dec, axis=0)
-    return np.abs(S_raw - S_dec), np.sqrt(ordered_matmul(W ** 2, np.abs(z_raw - S_raw[None, :]) ** 2))
+    # NumPy's complex magnitude dispatches to CPU-specific hypot kernels. Scale the error before squaring
+    # so small differences survive. The variance only needs squared residuals from unit-magnitude phasors.
+    delta = S_raw - S_dec
+    real, imag = np.abs(delta.real), np.abs(delta.imag)
+    major, minor = np.maximum(real, imag), np.minimum(real, imag)
+    ratio = np.divide(minor, major, out=np.zeros_like(major), where=major != 0.0)
+    err = major * np.sqrt(1.0 + ratio * ratio)
+    residual = z_raw - S_raw[None, :]
+    residual_sq = residual.real * residual.real + residual.imag * residual.imag
+    return err, np.sqrt(ordered_matmul(W * W, residual_sq))
 
 
 def _echo_name(i, gre, se, dt_s):
@@ -2637,8 +2646,9 @@ def read_block_means(reads, edges, reads_per_block, h):
 
 
 def _certificate_field_samples(arrays, pm, n_t, n_w, edges=None):
-    """Canonical field channels (walker, sample, channel) at the origin and averaged over each certificate interval."""
-    modes, _ = susc_path_coeffs(arrays, pm)
+    """Canonical (walker, sample, channel) field readings and their names, at the origin and over each interval."""
+    modes, names = susc_path_coeffs(arrays, pm)
+    _require_certificate_field_channels(names, modes.shape[1])
     T, K = float(pm["T"]), modes.shape[-1]
     edges = np.arange(n_t) * (T / (n_t - 1)) if edges is None else np.asarray(edges, np.float64)
     scale = _r_compression.cosine_mode_scale(K - 1, T)
@@ -2648,11 +2658,19 @@ def _certificate_field_samples(arrays, pm, n_t, n_w, edges=None):
     samples[:, 0] = scale
     integrals = np.diff(np.sin(omega * edges), axis=1)
     samples[1:, 1:] = scale[1:, None] * integrals / omega / np.diff(edges)
-    return np.swapaxes(ordered_matmul(modes[:n_w], samples), 1, 2)
+    return np.swapaxes(ordered_matmul(modes[:n_w], samples), 1, 2), names
 
 
-def _certificate_field(channels, direction, B0, chi_iso, chi_aniso):
+def _require_certificate_field_channels(names, n_channels):
+    """Require the reader's six or twelve canonical names in the order of the field tensor's channel axis."""
+    if len(names) != n_channels or tuple(names) not in (_ISO_PATH_CHANNELS, _PATH_CHANNELS):
+        raise ValueError(f"susc_field_basis.channels: expected the canonical field channel order "
+                         f"{_ISO_PATH_CHANNELS!r} or {_PATH_CHANNELS!r} for {n_channels} channels, got {tuple(names)!r}")
+
+
+def _certificate_field(channels, direction, B0, chi_iso, chi_aniso, *, names):
     """Field in tesla on the certificate intervals, from canonical susceptibility channels along the last axis."""
+    _require_certificate_field_channels(names, channels.shape[-1])
     field = np.zeros(channels.shape[:-1])
     if chi_iso:
         field += float(chi_iso) * ordered_matmul(channels[..., :6], iso_weights(direction))
@@ -2663,7 +2681,7 @@ def _certificate_field(channels, direction, B0, chi_iso, chi_aniso):
     return field * float(B0)
 
 
-def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edges=None, w=None, chi=None):
+def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, raw_names, K_band, h=None, edges=None, w=None, chi=None):
     """Certify the field channel AT ITS DECLARED CAPABILITY on a raw subset's reads: the stored (truncated, quantised)
     modes decoded on the walk's read intervals (``edges`` the read instants, ``series_raw`` the chord's mean over each
     interval, :func:`read_interval_means`; or ``h`` a uniform interval) against the walk's own reads, each interval
@@ -2676,7 +2694,7 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     series_raw = np.asarray(series_raw, np.float64)                                    # (n_w, n_t, n_ch), sample 0 the start's
     n_w, n_t = series_raw.shape[0], series_raw.shape[1]
     w = np.ones(n_w) if w is None else np.asarray(w, np.float64)
-    b_dec = _certificate_field_samples(arrays, pm, n_t, n_w, edges)
+    b_dec, decoded_names = _certificate_field_samples(arrays, pm, n_t, n_w, edges)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2694,8 +2712,8 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     B0 = _cx.envelope_B0_max(env)
     for th in (env.get("theta_deg") or [0, 90]):
         t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca)
-        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0)
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca, names=raw_names)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0, names=decoded_names)
         e, f = _gate_battery(f_raw, f_dec, gates, w, A, B, dt)
         ee, se = _echo_errors(f_raw[:, 1:], f_dec[:, 1:], dt[1:], gre, se_t, w)
         fl_e = 2.0 * se
@@ -2716,7 +2734,7 @@ def _battery_pulses(pm):
     return 1 if depth is None else max(1, int(depth))
 
 
-def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi=None, n_sub=8000):
+def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, raw_names, h, w=None, chi=None, n_sub=8000):
     """Certify the field channel ON THE VECTOR-BLOCH PATH -- the primary consumer -- on a raw subset: the scalar gate in
     :func:`_susc_path_fidelity` integrates the right quantity but does not exercise the Bloch operator, where the RF
     rotations do NOT commute with the field's z-precession and relaxation interleaves between pulses. This drives
@@ -2732,7 +2750,7 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
     pos = np.broadcast_to(np.zeros((1, 1, 3)), (k, n_t, 3))  # no gradient: the positions are never read
     dt = float(h); TE = (n_t - 1) * dt
     w = np.ones(k) if w is None else np.asarray(w, np.float64)[:k]
-    b_dec = _certificate_field_samples(arrays, pm, n_t, k)
+    b_dec, decoded_names = _certificate_field_samples(arrays, pm, n_t, k)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2759,8 +2777,8 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
     B0 = _cx.envelope_B0_max(env)           # one field strength, the certified largest: the tier scales linearly in B0
     for th in (env.get("theta_deg") or [90]):
         t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca)
-        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0)
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca, names=raw_names)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0, names=decoded_names)
         for npul in (1, n_p):
             rf = rf_train(npul)
             sr = sig(f_raw, rf)
@@ -2962,12 +2980,12 @@ def _row_stats(sums, part):
     """``(mean, se)`` per battery row of ``part`` (``"change"`` or ``"signal"``) of a contact record, over all its
     blocks: the weighted mean and its plug-in standard error ``sqrt(sum w^2 (v - mean)^2) / sum w``."""
     a = _sum_arrays(sums)
-    W = float(a["weight"].sum())
+    W = float(ordered_sum(a["weight"]))
     if not W > 0.0:
         raise ValueError("contact sums of zero weight carry no mean")
-    t = {k: v.sum(axis=0) for k, v in a[part].items()}
+    t = {k: ordered_sum(v) for k, v in a[part].items()}
     m = t["weighted_sum"] / W
-    var = t["weighted_sq_sq_sum"] - 2.0 * m * t["weighted_sq_sum"] + m * m * float(a["weight_sq"].sum())
+    var = t["weighted_sq_sq_sum"] - 2.0 * m * t["weighted_sq_sum"] + m * m * float(ordered_sum(a["weight_sq"]))
     return m, np.sqrt(np.maximum(var, 0.0)) / W
 
 
@@ -3965,10 +3983,11 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             if _pm.get("dither") is not None or _pm.get("linked"):              # the reference decode, in the float form
                 from .host_dither import float_field_view
                 f_arrays, f_pm = float_field_view(_a, _pm, window=window)
-            _pf = _susc_path_fidelity(series, f_arrays, f_pm, chan_meta["susceptibility_grid"], env, K_band=K, edges=edges, w=wr, chi=chi_scale)
+            _pf = _susc_path_fidelity(series, f_arrays, f_pm, chan_meta["susceptibility_grid"], env,
+                                      raw_names=names, K_band=K, edges=edges, w=wr, chi=chi_scale)
             # the Bloch route on the block grid: the chord's exact block means (a block ends on a read)
             _bf = _susc_path_bloch_fidelity(read_block_means(cw.raw_field, edges, cw.reads_per_block, h), f_arrays, f_pm,
-                                            chan_meta["susceptibility_grid"], env, h=h, w=wr, chi=chi_scale)
+                                            chan_meta["susceptibility_grid"], env, raw_names=names, h=h, w=wr, chi=chi_scale)
             fid.update(err_susc_path=_pf["err"], floor_susc_path=_pf["floor"], susc_path_worst=_pf["worst"],
                        susc_path_pulses_certified=_pf["n_pulses_certified"],
                        susc_path_measured_on="raw_subset", susc_path_walkers=int(_pf["n_walkers"]),
