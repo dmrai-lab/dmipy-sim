@@ -156,8 +156,19 @@ def test_salted_columns_across_groups_are_refused():
 
 
 def test_salted_partition_overlap_is_refused():
-    with pytest.raises(ValueError, match=r"field_partition overlaps field_sketch\.columns"):
-        run_walk(field_weights=moment_weights(), field_mask=MASK, field_sketch=SKETCH, field_partition=[BUCKET_COLUMNS[0]])
+    matrix = moment_weights()
+    fixed_column = MOMENT_COLUMNS[0]
+    matrix[:, fixed_column] = 1.
+    # Each source has one unit bucket while the shared sketch column stays zero.
+    partition = [fixed_column, BUCKET_COLUMNS[0]]
+    with pytest.raises(ValueError, match=r"^field_partition overlaps field_sketch\.columns$"):
+        run_walk(field_weights=matrix, field_mask=MASK, field_sketch=SKETCH, field_partition=partition)
+
+
+def test_field_partition_refuses_source_without_unit_bucket():
+    matrix = np.array([[1.], [1.], [0.]])
+    with pytest.raises(ValueError, match=r"^field_partition requires exactly one unit-magnitude bucket per source$"):
+        run_walk(field_weights=matrix, field_mask=MASK, field_partition=[0])
 
 
 def test_unknown_salted_rule_is_refused():

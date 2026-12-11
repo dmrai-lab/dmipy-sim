@@ -289,6 +289,8 @@ def encode_walk_field(walk, host, plan, *, window):
     if len(walk.weighted_groups) > 1:
         arrays, channel = encode_walk_groups(walk.window(window), host, plan)
         return {k: v for k, v in arrays.items() if not is_weighted_shared(k)}, channel["windows"][0]
+    if walk.weighted_field_sample is None or walk.weighted_field_reference is None:
+        raise ValueError("weighted_field_map: weighted field requires a write-time sample and reference")
     weights = walk.work[CHANNEL]
     _check_sketch(weights)
     counter_window = int(walk.block["window"]["index"]) if "window" in walk.block else window
