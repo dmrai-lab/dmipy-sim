@@ -26,7 +26,7 @@ read time enter the check. The pair is linked only if ``max |c_link - f c_src|``
 most :data:`LINK_TOL` of the step the linked channel would have had. Otherwise the channel is stored and the pair
 recorded in ``linked_refused``. A reader decodes a linked channel as ``f`` times the decoded, dither-subtracted source.
 
-:func:`decode_field` and :func:`subtract_position_dither` are this package's reference decodes. A route of this
+:func:`decode_field` and :func:`read_positions` are this package's reference decodes. A route of this
 package that decodes a pack without them refuses a dithered or linked pack by name (:func:`refuse_host_coding`).
 
 **What a reader must implement.** A reader that does not know these records reads such a pack wrong, not with an error:
@@ -343,7 +343,7 @@ def is_linked(meta):
 
 def refuse_host_coding(meta, route):
     """Refuse, by name, a pack whose host channels are dithered or linked, on a ``route`` that decodes it without
-    :func:`decode_field` / :func:`subtract_position_dither`: it would read the codes without the dither subtracted
+    :func:`decode_field` / :func:`read_positions`: it would read the codes without the dither subtracted
     (an error up to ``step^2 / 4``, outside what the certificate prices) or miss the linked channels."""
     if is_host_dithered(meta) or is_linked(meta):
         raise ValueError(f"{route} does not read a pack whose host positions or field are stored with subtractive dither "
@@ -449,29 +449,24 @@ def float_field_view(arrays, pm, *, window=0):
     return {"susc_path_dct": C}, out
 
 
-def subtract_position_dither(C, arrays, d, a, b, *, window=0):
-    """Subtract the host dither from decoded position coefficients ``C`` ``(b - a, K + 2, n_axes)`` (``q step``, as
-    :func:`~dmipy_replay.replay.compression.read_position_coeffs` reads rows ``a:b`` of ``arrays``) by the record ``d``:
-    the bands ``C[:, 2:]`` less ``u step`` at each walker's block. The endpoints are stored exactly and carry none."""
-    C = np.array(C, np.float64, copy=True)
-    K, n_ax = C.shape[1] - 2, C.shape[2]
-    scale = np.asarray(arrays["pos_band_scale"], np.float64)                            # (n_blocks, n_axes, K)
-    u = descriptor_dither(d, a, b, n_ax, K, window)                                     # (n, n_axes, K)
-    step = scale[_blocks(arrays, a, b)][:, :n_ax, :K]
-    C[:, 2:, :] -= np.transpose(u * step, (0, 2, 1))
-    return C
+def read_positions(arrays, record, *, window=0, rows=None):
+    """Return one storage window's float64 position coefficients in metres, shaped ``(n, K + 2, n_axes)``.
 
+    Decode all walkers or the half-open interval ``rows``. A host dither ``record`` supplies keys for
+    the zero-based storage ``window``. A ``None`` record selects the plain read.
+    """
+    if record is None:
+        from dmipy_replay.replay.compression import read_position_coeffs, walker_rows
 
-def read_positions(arrays, meta, *, window=0, rows=None):
-    """The reference decode of a pack's position coefficients ``(n, K + 2, n_axes)`` float64: the reader's ``q step``
-    with the host dither subtracted where ``meta["compression"]["dither"]`` states one."""
-    from dmipy_replay.replay.compression import position_shape, read_position_coeffs, walker_rows
-    n_all = int(position_shape(arrays)[0])
-    a, b = (0, n_all) if rows is None else (int(rows[0]), int(rows[1]))
-    sub = walker_rows(arrays, a, b) if (a, b) != (0, n_all) else arrays
-    C = read_position_coeffs(sub, dtype=np.float64)
-    d = (meta.get("compression") or {}).get("dither")
-    return C if d is None else subtract_position_dither(C, arrays, d, a, b, window=window)
+        selected = arrays if rows is None else walker_rows(arrays, *rows)
+        return read_position_coeffs(selected, dtype=np.float64)
+
+    try:
+        from dmipy_replay.replay.host_dither import decode_position_coeffs
+    except ImportError as exc:
+        raise RuntimeError("reader_feature_missing: decode_position_coeffs (dmipy-replay must provide "
+                           "host_dither.decode_position_coeffs)") from exc
+    return decode_position_coeffs(arrays, record, window=window, rows=rows, dtype=np.float64)
 
 
 def join_records(records, n):
