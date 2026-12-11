@@ -585,7 +585,7 @@ def _events_step(ev, lab, gstep):
 
 # ---------------------------------------------------------------------------------------------------- the block
 def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, dt_f=0.0, step0=None, checks=(),
-                keep_reads=False, exact_constant_checks=False, weighted_read=None):
+                keep_reads=False, exact_constant_checks=False, weighted_read=None, combined_read=False):
     """One block of ``length`` steps of ``kind`` from ``carry = (phys, b_prev, ev_comp, ev_bound)``: the physics carry
     stepped ``length`` times, with the moments of the increments ``M_j = sum_i tau_i^j (pos(c_i+1) - pos(c_i))`` (m+1,
     3) and the same ``B_j`` of the cumulative local time, ``tau_i = (i + 1/2) / length - 1/2``; each channel's
@@ -607,8 +607,9 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
     (None where a channel is not recorded).
 
     With ``weighted_read``, a flat vector of weighted field components is read at the same instants.
+    With ``combined_read``, ``read`` itself returns both the ordinary field and the weighted vector.
     Its previous read is appended to the carry and its trapezoid moments to the result."""
-    weighted = weighted_read is not None
+    weighted = combined_read or weighted_read is not None
     if weighted:
         if read is None:
             raise ValueError("a weighted read goes with the total's read")
@@ -663,7 +664,11 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
             (cc, mp, mb, qp, qb, evc, evb), _ = jax.lax.scan(step, (cc, mp, mb, qp, qb, evc, evb), idx)
             b = None
             if read is not None:
-                b = read(kind.read_pos_of(cc))
+                value = read(kind.read_pos_of(cc))
+                if combined_read:
+                    b, bg = value
+                else:
+                    b = value
                 inc = (bp.astype(dtype) + b.astype(dtype)) * half                # the trapezoid over the read interval
                 tau = (start.astype(dtype) + 0.5 * L) * inv_len - 0.5              # the interval's midpoint
                 mf = mf + (tau ** js)[:, None] * inc[None, :]
@@ -682,7 +687,8 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
                     ec = jnp.stack([e_d, q_d])
                     bpd = jnp.where(hit[:, None], b[None, :], bpd)
                 if weighted:                                                      # the groups at the same instant
-                    bg = weighted_read(kind.read_pos_of(cc))
+                    if not combined_read:
+                        bg = weighted_read(kind.read_pos_of(cc))
                     incg = (bgp.astype(dtype) + bg.astype(dtype)) * half
                     mfg = mfg + (tau ** js)[:, None] * incg[None, :]
                     bgp = bg

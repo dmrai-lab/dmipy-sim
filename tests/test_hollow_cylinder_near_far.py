@@ -291,13 +291,16 @@ def test_the_record_round_trips_and_refuses_the_other_read():
         HollowCylinderField.from_meta(dict(m, summation="lattice_window"))
 
 
-def _walk_geometry_150():
+def _walk_geometry_150(*, exchanging=False):
     from dmipy_sim.compartments import Compartments, Pool
     from dmipy_sim.geometry import PackedMyelinatedCylinders
     outer, g, centres, L = _packing(150)
     D = 2e-9
     compartments = Compartments(intra=Pool(D=D), myelin=Pool(D=0.0), extra=Pool(D=D))
-    return PackedMyelinatedCylinders(outer * g, g, centres, L, N_max=150, compartments=compartments), D
+    transport = (dict(kappa_outer=np.where(g == 1, 4e-5, 0), split_lumens=True,
+                      seed_pools=("extra", "intra_exchanging")) if exchanging else {})
+    return PackedMyelinatedCylinders(outer * g, g, centres, L, N_max=150,
+                                     compartments=compartments, **transport), D
 
 
 def _short_field_walk(geo, D):
@@ -322,6 +325,123 @@ def test_a_walk_reads_the_near_far_field_and_records_it(x64):
     d_new = np.abs(_read(f, P, jnp.float32) - ex)
     d_old = np.abs(_read(e, P, jnp.float32) - ex)
     assert np.all(d_new <= f.remainder_bound(P) + 2.0 * d_old.max())
+
+
+@pytest.mark.parametrize("n", [150, 1000])
+def test_hybrid_fixed_columns_meet_the_cell_bounds(n, x64):
+    from dmipy_sim.fields.salted import g_channel_layout
+    from dmipy_sim.fields.weighted import hybrid_device_read, weighted_device_read
+
+    f, exact = _field(n, "near_far"), _field(n, "exact")
+    nf = f.near_far()
+    b = f.outer_radii
+    weights, _, sketch = g_channel_layout(b, [2**63], groups="quartile")
+    tables = f.weighted_near_far(weights, sketch=sketch["columns"])
+    columns = tables["columns"]
+    assert columns == tuple(c for c in range(weights.shape[1]) if c not in sketch["columns"])
+    assert len(columns) == 5 and columns[0] == 0
+    x = 2 * (b - b.min()) / (b.max() - b.min()) - 1
+    np.testing.assert_array_equal(weights[:, 0], x)
+    maximum = np.abs(weights[:, columns]).max(axis=0)
+    assert np.all(maximum <= 1)
+
+    corners = _corners(f)
+    cs, rho, order = nf["cell_size"], nf["half_diagonal"], nf["order"]
+    centers = corners[:, :2] + cs / 2
+    delta = (centers[:, None, :] - f.centers + f.L / 2) % f.L - f.L / 2
+    d = np.linalg.norm(delta, axis=-1)
+    rows, slots = np.nonzero(nf["near"] >= 0)
+    d[rows, nf["near"][rows, slots]] = np.inf
+    image = hollow_cylinder.image_tail_bound(rho, f.L, order)
+    source_bounds = (hollow_cylinder.series_tail(rho / d, order) / d**2 + image) * (b**2 - f.inner_radii**2)
+    wanted = source_bounds @ np.abs(weights[:, columns])
+    stated = tables["bound"]
+    # The independent expression adds the image term source by source, with an alternate distance formula.
+    rtol = 64 * (order + 3) * np.finfo(np.float64).eps
+    np.testing.assert_allclose(stated, wanted, rtol=rtol, atol=0)
+    assert np.all(stated <= nf["bound"][:, None] * maximum)
+    assert np.all(stated <= nf["bound"][:, None])
+    coefficients = tables["coefficients"]
+    assert coefficients.shape == (len(corners), len(columns), order + 1)
+    assert coefficients.dtype == np.complex128 and coefficients.flags.c_contiguous
+    assert stated.shape == (len(corners), len(columns)) and stated.dtype == np.float64
+
+    # Approach the lower corner from within each cell so one point exercises each cell's own series.
+    eps = np.finfo(np.float64).eps
+    corners[:, :2] += 8 * eps * f.L
+    np.testing.assert_allclose(_zeta(f, corners), rho, rtol=32 * eps * nf["cells_per_side"], atol=0)
+    outer, g, centers, _ = _packing(n)
+    gap = 0.03 * R_MEAN  # the packing's gap floor
+    step = gap / 4       # probe step, shorter than the gap so the wall probes are extra-axonal
+    plain = centers[g == 1] + np.stack((outer[g == 1] / 2, np.zeros(np.count_nonzero(g == 1))), axis=1)
+    walls = centers[g < 1] + np.stack((outer[g < 1] + step / 2, np.zeros(np.count_nonzero(g < 1))), axis=1)
+    groups = {
+        "uniform": _uniform(f.L, 2048), "cell corners": corners,
+        "plain lumens": np.column_stack((plain, np.zeros(len(plain)))),
+        "outside sheaths": np.column_stack((walls, np.zeros(len(walls)))),
+    }
+
+    hybrid_arrays, hybrid, _ = hybrid_device_read(f, weights, tables, columns, False, dtype=np.float64)
+    exact_arrays, exact_read, _ = weighted_device_read(exact, weights[:, columns], None, dtype=np.float64)
+    evaluate = jax.jit(jax.vmap(lambda r: (
+        hybrid(hybrid_arrays, r, True, None), exact_read(exact_arrays, r, True, None))))
+    bounds = np.column_stack((nf["bound"], stated))
+    for label, points in groups.items():
+        parts = [evaluate(points[i:i + CHUNK]) for i in range(0, len(points), CHUNK)]
+        ordinary = np.concatenate([np.asarray(h[0]) for h, _ in parts])
+        weighted = np.concatenate([np.asarray(h[1]) for h, _ in parts])[:, 2 * weights.shape[1]:]
+        weighted = weighted.reshape(-1, weights.shape[1], 12)[:, columns, :]
+        expected = np.concatenate([np.asarray(e) for _, e in parts])[:, 2 * len(columns):].reshape(-1, len(columns), 12)
+        expected = np.concatenate((_read(exact, points, jnp.float64)[:, None], expected), axis=1)
+        observed = np.concatenate((ordinary[:, None], weighted), axis=1)
+        np.testing.assert_array_equal(ordinary, _read(f, points, jnp.float64))
+        ij = np.floor(((points[:, :2] + f.L / 2) % f.L) / cs).astype(int)
+        bound = bounds[ij[:, 0] * nf["cells_per_side"] + ij[:, 1]]
+        error = np.abs(observed - expected)
+        isotropic, anisotropic = [1, 2, 3], [6, 7, 9]
+        iso_ratio = (error[..., isotropic].max(axis=-1) / (bound / 2)).max(axis=0)
+        aniso_ratio = (error[..., anisotropic].max(axis=-1) / (bound / 12)).max(axis=0)
+        logger.info("%d cylinders, %s (%d points), max error/bound in ordinary, P1..P5 order: iso %s aniso %s",
+                    n, label, len(points), iso_ratio, aniso_ratio)
+        assert np.all(iso_ratio <= 1) and np.all(aniso_ratio <= 1)
+        local = [0, 4, 5, 8, 10, 11]
+        np.testing.assert_allclose(observed[..., local], expected[..., local], atol=64 * np.finfo(float).eps, rtol=0)
+
+
+def test_hybrid_sketch_is_bitwise_exact_in_walk():
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.fields.salted import g_channel_layout
+    from dmipy_sim.replay.compression import certificate_settings
+    from tests._envelope import walk_envelope
+    from tests.replay.test_weighted_field import assert_same_bits
+
+    geometry, D = _walk_geometry_150(exchanging=True)
+    near = HollowCylinderField.of(geometry, read="near_far")
+    exact = HollowCylinderField.of(geometry, read="exact")
+    weights, selections, sketch = g_channel_layout(near.outer_radii, [2**63], groups="quartile")
+    n = 16
+    block = 1e-6
+    envelope = walk_envelope(of=geometry.spec)
+    settings = dict(K=3, K_c3=4, field_read_interval=block, window_T=4 * block, seed=3,
+                    events_capacity=24, raw_subset=n, require_gpu=False, envelope=certificate_settings(envelope))
+    weighted = dict(field_weights=weights, field_selections=selections, field_sketch=sketch,
+                    start_voxel=np.zeros(n, np.int32))
+
+    def run(field, **options):
+        return _walk_geometry(n, D, geometry, 8 * block, block, field_basis=field, **settings, **options)
+
+    hybrid_walk = run(near, **weighted)
+    exact_walk = run(exact, **weighted)
+    ordinary_walk = run(near)
+    hs, es = hybrid_walk.weighted_groups[1], exact_walk.weighted_groups[1]
+    assert 0 < len(hs["rows"]) < n
+    for name in ("rows", "indices", "keys"):
+        assert_same_bits(hs[name], es[name], name)
+    slots = [hs["columns"].index(c) for c in sketch["columns"]]
+    assert_same_bits(hs["coeffs"][:, :, slots], es["coeffs"][:, :, slots], "salted sketch")
+    assert_same_bits(hs["reference"][:, :, slots], es["reference"][:, :, slots], "salted sketch reference")
+    assert_same_bits(hybrid_walk.field_coeffs, ordinary_walk.field_coeffs, "ordinary near/far")
+    assert_same_bits(hybrid_walk.raw_positions, exact_walk.raw_positions, "walker paths")
 
 
 # ---------------------------------------------------------------------------------------------------------- Cache

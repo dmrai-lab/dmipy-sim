@@ -97,6 +97,48 @@ def test_read_calibration_cost_counts_pilot_walkers(tmp_path, population):
     assert cost["n_walkers"] == pilot_walkers
 
 
+def test_near_far_calibration_measures_the_walks_own_read(monkeypatch):
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from tests.test_hollow_cylinder_near_far import _walk_geometry_150
+
+    geometry, _ = _walk_geometry_150(exchanging=True)
+    spec = geometry.spec
+    block = 1e-6
+    settings = _settings(spec) | dict(T_max=4 * block, block_h=block, field_read_interval=block)
+    stats = []
+    pilot = core._jax_field_pilot_for_request
+
+    def record(request, checks, **kwargs):
+        got = pilot(request, checks, **kwargs)
+        assert checks
+        stats.append(got["chk"])
+        return got
+
+    monkeypatch.setattr(core, "_jax_field_pilot_for_request", record)
+    near = measure_field_read_calibration(spec, pilot_walkers=4, field_source_read="near_far", **settings)
+    exact = measure_field_read_calibration(spec, pilot_walkers=4, field_source_read="exact", **settings)
+    near_stats, exact_stats = stats
+    assert not np.array_equal(near_stats, exact_stats)
+    scope = near.record["scope"]
+    rung = near.record["rung"]
+    assert rung is not None and rung > 1
+    checks = near_stats[:, :, :, scope["checks"].index(rung), :]
+    constants, _ = fixed_step_constants(checks, scope["dt_sim"], rung, scope["channels"])
+    np.testing.assert_array_equal(near.record["constants"], constants)
+    assert scope["field_basis"] != exact.record["scope"]["field_basis"]
+
+    n = 4
+    radii = HollowCylinderField.of(geometry).outer_radii
+    weights = (2 * (radii - radii.min()) / np.ptp(radii) - 1)[:, None]
+    with pytest.raises(ValueError, match="field_basis"):
+        walk(spec, n, field_source_read="near_far", field_calibration=exact, **settings)
+    production = walk(spec, n, field_source_read="near_far", field_calibration=near,
+                      field_weights=weights, field_mask=np.ones(n, bool), **settings)
+    assert production.field_basis.read == "near_far"
+    read = production.block["field_read"]
+    assert read["reused"] and read["calibration_digest"] == near.record["digest"]
+
+
 @pytest.mark.parametrize("stationary_myelin", [True, False], ids=["stationary-myelin", "mobile-myelin"])
 def test_spread_read_calibration_matches_walk_pilot(monkeypatch, tmp_path, stationary_myelin):
     from tests.test_permeability_factor import _mixed

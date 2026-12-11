@@ -811,7 +811,7 @@ class WalkCost:
 
 
 def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, itemsize, batch_rule="given", n_ch=0,
-             trial_bytes=0, weighted_columns=None, signed_partition=False):
+             trial_bytes=0, weighted_columns=None, signed_partition=False, hybrid_field=False):
     """The :class:`WalkCost` of a resolved walk (``walker_batch_size`` None is one batch) accumulated in a dtype of
     ``itemsize`` bytes, its trial record (None: not yet sized) of ``trial_bytes`` per walker."""
     from .backends import installed
@@ -827,7 +827,7 @@ def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, items
         try:
             backend = resolve_backend(other)
             reason = None if weighted_columns is None else weighted_field_refusal(
-                backend, other, weighted_columns, signed_partition=signed_partition)
+                backend, other, weighted_columns, signed_partition=signed_partition, hybrid=hybrid_field)
             if reason is None:
                 reason = _backend_refusal(backend, other, res, geometry)
         except Exception as e:                               # an installed backend that cannot load costs nothing
@@ -1480,9 +1480,10 @@ def _walk_geometry(
         (``CoefficientWalk.field_coeffs``), what the pack's field channel stores. A strand basis is read by
         :func:`~dmipy_sim.engine.adaptive.simulate_trajectories_adaptive`.
     field_weights : (n_sources, C) float array, optional
-        Signed weights in exact hollow-cylinder source order. For the selected connected walkers the kernel stores
+        Signed weights in hollow-cylinder source order. For the selected connected walkers the kernel stores
         the field's real and imaginary cosine modes in the same pass as the ordinary field. Supported by CPU JAX
-        and backends declaring :data:`~dmipy_sim.engine.backends.WEIGHTED_FIELD`.
+        and backends declaring :data:`~dmipy_sim.engine.backends.WEIGHTED_FIELD` for the exact read. CPU JAX
+        also reads fixed columns near/far with the ordinary field and evaluates key-dependent columns exactly.
     field_partition : sequence of int, optional
         Weight columns forming a partition by magnitude (exactly one entry of magnitude one per source).
         Their unsigned sum is checked against the ordinary field before encoding.
@@ -1775,13 +1776,14 @@ def _walk_geometry(
         if field_sketch is not None and not weighted:
             raise ValueError("field_sketch requires field_weights")
         weighted_width = 0
+        hybrid_field = False
         sketch_rule, sketch_G, sketch_grouped = None, None, False
         if weighted:
             from functools import lru_cache
             from ..fields.hollow_cylinder import HollowCylinderField
             from ..fields.salted import RULE_GROUPED, signed_buckets, sketch_record, validate_sketch
             from ..fields.selections import SUBSET, bind_group_rows, check_group_rows, selection_groups, selections_digest
-            from ..fields.weighted import (MAP_SAMPLE_WALKERS, check_modes, partition_weights, voxel_mask,
+            from ..fields.weighted import (MAP_SAMPLE_WALKERS, check_modes, hybrid_device_read, partition_weights, voxel_mask,
                                            weight_digest, weight_matrix, weighted_device_read)
             if _pilot_only is not None or _measure_read:
                 raise ValueError("field_weights requires a production walk")
@@ -1790,12 +1792,14 @@ def _walk_geometry(
             if kappa_MT > 0 or tiers != "all":
                 raise ValueError("field_weights requires a connected walk with tiers='all' and no MT binding")
             matrix = weight_matrix(field_weights)
+            hybrid_field = isinstance(field_basis, HollowCylinderField) and field_basis.read == "near_far"
             n_channels = matrix.shape[1]
             unsigned = partition_weights(matrix, field_partition)
             partition = None if unsigned is None else np.array(field_partition, np.int32, copy=True)
             signed_partition = partition is not None and np.any(matrix[:, partition] < 0)
             if _backend is not None:
-                reason = weighted_field_refusal(_backend, _backend_name, n_channels, signed_partition=signed_partition)
+                reason = weighted_field_refusal(_backend, _backend_name, n_channels, signed_partition=signed_partition,
+                                                hybrid=hybrid_field)
                 if reason:
                     raise ValueError(reason)
             sketch_cols = () if field_sketch is None else validate_sketch(
@@ -1822,19 +1826,27 @@ def _walk_geometry(
                                             edges=field_sketch["edges"])
             elif sketch_cols:
                 sketch_meta = sketch_record(sketch_cols, n_channels)
+            if hybrid_field:
+                if not np.all(np.abs(matrix) <= np.finfo(np.float32).max):
+                    raise ValueError("field_weights must be representable in the field read's float32 precision")
+                hybrid_tables = field_basis.weighted_near_far(matrix, sketch=sketch_cols)
 
             @lru_cache(maxsize=32)
             def weighted_kernel(active_groups):
                 columns = [col for g in active_groups for col in groups[g]["columns"]]
                 active_partition = partition if partition is not None and partition[0] in columns else None
                 with_unsigned = signed_partition and active_partition is not None
+                active_sketch = sketch_cols if sketch_cols and sketch_cols[0] in columns else ()
+                if hybrid_field:
+                    arrays, read, key = hybrid_device_read(field_basis, matrix, hybrid_tables, columns, with_unsigned,
+                                                           sketch=active_sketch, sketch_rule=sketch_rule, sketch_G=sketch_G)
+                    return arrays, read, key, active_partition, with_unsigned, active_sketch
                 # Keep the legacy read and projection layout even when only one column is active. Zero weights
                 # make the inactive channels accumulate zero and leave the active ones in their original lanes.
                 active_weights = matrix
                 if len(active_groups) != len(groups):
                     active_weights = np.zeros_like(matrix)
                     active_weights[:, columns] = matrix[:, columns]
-                active_sketch = sketch_cols if sketch_cols and sketch_cols[0] in columns else ()
                 arrays, read, key = weighted_device_read(field_basis, active_weights,
                                                         unsigned if with_unsigned else None, sketch=active_sketch,
                                                         sketch_rule=sketch_rule, sketch_G=sketch_G)
@@ -1914,7 +1926,7 @@ def _walk_geometry(
         cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
                         n_ch=_n_ch + weighted_width + sample_width, itemsize=_acc.itemsize,
                         trial_bytes=_trial_record_bytes(record_trials, _trial_dtype),
-                        weighted_columns=n_channels if weighted else None,
+                        weighted_columns=n_channels if weighted else None, hybrid_field=hybrid_field,
                         signed_partition=signed_partition if weighted else False)
         _announce_cost(run, cost)
 
@@ -2569,10 +2581,11 @@ def _walk_geometry(
                 node_w = None if _nodes is None else (rest.pop(0), rest.pop(0))
                 codes = rest.pop() if sketch else None
                 (f_arrays,) = rest
+                combined = bool(width and hybrid_field)
                 if width:
                     f_arrays, w_arrays = f_arrays
-                    unit_columns = w_arrays[7]
-                    if sketch:
+                    unit_columns = w_arrays[2] if combined else w_arrays[7]
+                    if sketch and not combined:
                         unit_bucket = jnp.all(codes == codes[0]) & (codes[0] > 0)
                         unit_sketch = unit_bucket & (w_arrays[-1] == codes[0])
                         if sketch_grouped:                     # salted-hash/2: the mask must hold every source too
@@ -2584,6 +2597,8 @@ def _walk_geometry(
                     kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w, node_w)))
                 read = _reader(f_arrays)
                 read_weighted = (lambda r: weighted_read(w_arrays, r, reference, codes)) if width else None
+                if combined:
+                    read, read_weighted = read_weighted, None
                 if kind_name == "gen":
                     phys0 = (r0_w, key_w, side_w, jnp.int32(0), _work0())
                     lab0 = jnp.int8(0)
@@ -2606,19 +2621,26 @@ def _walk_geometry(
                              else (r0_w, r0_w, key_w, jnp.float32(0.0), comp0_w, _work0()))
                     lab0 = _compress_comp_pm(comp0_w)
                 bnd0 = (brem0_w > 0).astype(jnp.int8)
-                b_prev0 = read(kind.read_pos_of(phys0)) if read is not None else None
+                start_read = read(kind.read_pos_of(phys0)) if read is not None else None
+                if combined:
+                    b_prev0, bg_prev0 = start_read
+                else:
+                    b_prev0 = start_read
+                    if width:
+                        bg_prev0 = read_weighted(kind.read_pos_of(phys0))
                 ev_c0 = events_init(lab0, cap) if ev_comp_on else None
                 ev_b0 = events_init(bnd0, cap) if ev_bound_on else None
                 carry0 = (phys0, b_prev0, ev_c0, ev_b0)
                 if width:
-                    carry0 = carry0 + (read_weighted(kind.read_pos_of(phys0)),)
+                    carry0 = carry0 + (bg_prev0,)
 
                 def interval(c, b):
                     phys_a = c[0]
                     blt_a = kind.blt_of(phys_a) if has_blt else None
                     c, mom = _moment_scan(kind_w, c, sub_steps, m, dtype=_acc, read=read, n_ch=_n_ch, n_read=_n_read, dt_f=_dt_f,
                                           step0=b * sub_steps, checks=_checks, keep_reads=(raw and _keep_reads),
-                                          exact_constant_checks=exact_constant_checks, weighted_read=read_weighted)
+                                          exact_constant_checks=exact_constant_checks, weighted_read=read_weighted,
+                                          combined_read=combined)
                     phys = c[0]
                     ys = (kind.pos_of(phys), (kind.blt_of(phys) - blt_a) if has_blt else None,
                           kind.label_of(phys) if has_lab else None, kind.bound_of(phys) if kind.bound_of is not None else None,

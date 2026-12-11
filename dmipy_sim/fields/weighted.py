@@ -103,9 +103,10 @@ def check_modes(actual, expected, what):
         raise ValueError(f"{what}: field modes differ by more than {FLOAT_RTOL:g} of the row peak")
 
 
-def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None):
-    """Device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
+def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None, dtype=np.float32):
+    """Exact device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
 
+    The field supplies the source geometry. A hybrid reader uses this same exact read for its sketch columns.
     The optional unsigned partition appends one transient (Re S, Im S) field. Nearest images and regular lattice
     contributions are reduced separately, matching the ordinary exact field's order of operations.
     The ordered sketch columns use each walker's signed one-based bucket codes in source order. Under
@@ -122,13 +123,13 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
 
     grouped = sketch_rule == RULE_GROUPED
 
-    if not isinstance(field, HollowCylinderField) or field.read != "exact":
-        raise ValueError("field_weights requires a HollowCylinderField with read='exact'")
+    if not isinstance(field, HollowCylinderField):
+        raise ValueError("field_weights requires a HollowCylinderField")
     if weights.shape[0] != len(field.centers):
         raise ValueError("field_weights requires one row per field source, in source order")
     periodic = field.L is not None
     area = field.outer_radii**2 - field.inner_radii**2
-    arrays = tuple(jnp.asarray(x, jnp.float32) for x in
+    arrays = tuple(jnp.asarray(x, dtype) for x in
                    (field.centers, field.inner_radii, field.outer_radii, -area / 2, area / 12,
                     field.L if periodic else 0, weights.T))
     if sketch and grouped:
@@ -138,10 +139,10 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
         arrays += (jnp.asarray(np.all(weights == 1, axis=0) & ~in_sketch),)
     else:
         arrays += (jnp.asarray(np.all(weights == 1, axis=0)),)
-    if not np.isfinite(np.asarray(arrays[-1])).all():
-        raise ValueError("field_weights must be representable in the field read's float32 precision")
+    if not np.isfinite(np.asarray(arrays[6])).all():
+        raise ValueError(f"field_weights must be representable in the field read's {np.dtype(dtype).name} precision")
     if unsigned is not None:
-        arrays += (jnp.asarray(unsigned.T, jnp.float32),)
+        arrays += (jnp.asarray(unsigned.T, dtype),)
     if sketch and grouped:
         bucket_ids = np.zeros(weights.shape[1], dtype=np.int8)
         bucket_ids[list(sketch)] = np.arange(len(sketch), dtype=np.int8) % np.int8(sketch_G) + np.int8(1)
@@ -199,11 +200,61 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
             parts.append(weighted_columns(full).reshape(-1))
         return jnp.concatenate(parts)
 
-    key = ("weighted cylinder field", field.summation, weights.shape,
+    key = ("weighted cylinder field", field.summation, np.dtype(dtype).name, weights.shape,
            None if unsigned is None else unsigned.shape[1], sketch)
     if sketch and grouped:
         key += ((RULE_GROUPED, int(sketch_G)),)
     return arrays, read, key
+
+
+def hybrid_device_read(field, weights, tables, columns, unsigned, *, sketch=(), sketch_rule=None,
+                       sketch_G=None, dtype=np.float32):
+    """Return arrays, a hybrid read and its compilation key for the active layout columns.
+
+    The read returns the ordinary twelve channels and a flat weighted vector in layout order. Fixed
+    columns share the ordinary near list and use their host series from field.weighted_near_far.
+    Ordered sketch columns use the exact read with the walker's signed codes. Inactive columns are
+    zero. If an unsigned partition is requested, its sum is the ordinary compact read. The sampled
+    twelve-component reference uses the same source read as each column's compact value.
+    """
+    import jax.numpy as jnp
+
+    width = weights.shape[1]
+    fixed = tuple(c for c in tables["columns"] if c in columns)
+    series = [tables["columns"].index(c) for c in fixed]
+    fi, si = np.asarray(fixed, np.int32), np.asarray(sketch, np.int32)
+    near_arrays, near_read, near_key = field.weighted_near_far_device_read(
+        weights[:, fi], tables["coefficients"][:, series], dtype)
+    if sketch:
+        exact_arrays, exact_read, exact_key = weighted_device_read(
+            field, weights[:, si], None, sketch=tuple(range(len(sketch))), sketch_rule=sketch_rule,
+            sketch_G=sketch_G, dtype=dtype)
+    else:
+        exact_arrays, exact_key = (), None
+    unit_columns = jnp.asarray(np.all(weights == 1, axis=0) & np.isin(np.arange(width), fixed))
+
+    def compact(field_values):
+        return jnp.stack((-2 * field_values[..., 1], 2 * field_values[..., 3]), axis=-1)
+
+    def read(arrays, r, reference, codes):
+        near_arrays, exact_arrays, _ = arrays
+        ordinary, fixed_field = near_read(near_arrays, r)
+        out = jnp.zeros((width, 2), dtype).at[fi].set(compact(fixed_field))
+        if sketch:
+            exact = exact_read(exact_arrays, r, reference, codes)
+            end = 2 * len(sketch)
+            out = out.at[si].set(exact[:end].reshape(-1, 2))
+        parts = [out.reshape(-1)]
+        if unsigned:
+            parts.append(compact(ordinary))
+        if reference:
+            full = jnp.zeros((width, 12), dtype).at[fi].set(fixed_field)
+            if sketch:
+                full = full.at[si].set(exact[end:].reshape(-1, 12))
+            parts.append(full.reshape(-1))
+        return ordinary, jnp.concatenate(parts)
+
+    return (near_arrays, exact_arrays, unit_columns), read, (near_key, exact_key, width, fixed, sketch, unsigned)
 
 
 def check_sealed_lumen_field(field, positions, source_indices, weights, actual):
