@@ -447,6 +447,46 @@ class HollowCylinderField:
                 tables[key] = np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
         return tables
 
+    def weighted_near_far(self, weights, *, sketch=()):
+        """Return the host far series and dimensionless remainder bounds of the fixed columns.
+
+        Weights are a float matrix (sources, columns) in field source and layout order. Sketch gives the
+        layout indices of the key-dependent columns. The returned 'columns' tuple holds the remaining
+        layout indices in ascending order. 'coefficients' is C-contiguous complex128 with shape
+        (G * G, len(columns), order + 1). The cell axis is ix * G + iy. The last axis holds ascending
+        powers of ((x - x0) + i (y - y0)) / cell_size, with positions and cell size in metres.
+        Float32 consumers cast these coefficients to complex64. Grid, order and int32 near list are
+        those of the ordinary near_far tables.
+
+        'bound' is float64 with shape (G * G, len(columns)). For v_k = W_kc (b_k² - a_k²), the
+        complex-series remainder bound is the sum of |v_k| series_tail(rho / d_k, order) / d_k² over
+        the far nearest images, plus sum_k |v_k| image_tail_bound(rho, L, order). By positivity it is
+        at most max_k |W_kc| times the ordinary bound. Divide by two for iso_P or twelve for aniso_G.
+        """
+        from .weighted import weight_matrix
+
+        weights = weight_matrix(weights)
+        if weights.shape[0] != len(self.centers):
+            raise ValueError("field_weights requires one row per field source, in source order")
+        nf = self.near_far()
+        columns = tuple(c for c in range(weights.shape[1]) if c not in sketch)
+        if columns:
+            strengths = (self.outer_radii**2 - self.inner_radii**2)[:, None] * weights[:, columns]
+            coefficients, bound = _build_near_far(self, ordinary=nf, strengths=strengths)
+        else:
+            cells = len(nf["near"])
+            coefficients = np.empty((cells, 0, nf["order"] + 1), np.complex128)
+            bound = np.empty((cells, 0), np.float64)
+        return dict(columns=columns, coefficients=np.ascontiguousarray(coefficients), bound=bound)
+
+    def weighted_near_far_device_read(self, weights, coefficients, dtype):
+        """Read the ordinary (12,) field and fixed (columns, 12) fields together.
+
+        Weights (sources, columns) and coefficients from weighted_near_far select the same fixed columns.
+        Return device arrays in the requested precision, a traceable read and its compilation key.
+        """
+        return _near_far_read(self, dtype, weighted=(weights, coefficients))
+
     def remainder_bound(self, points):
         """``(n, 12)`` float64: the near / far read's remainder bound per channel at ``points`` ``(n, 2 or 3)``
         (metres): ``bound / 2`` on ``iso_P_{xx, yy, xy}``, ``bound / 12`` on ``aniso_G_{xx, yy, xy}``, 0 on the six
@@ -551,7 +591,7 @@ def _exact_read(field, dtype):
     return arrays, read, key
 
 
-def _near_far_read(field, dtype):
+def _near_far_read(field, dtype, weighted=None):
     """:meth:`HollowCylinderField.device_read` of the near / far read: the position wrapped into the cell, its grid
     cell found (:func:`~dmipy_sim.geometry._grid.cell_index`), the cell's near cylinders gathered
     (:func:`~dmipy_sim.geometry._grid.gather` with the cell itself as the one offset) and summed in closed form at
@@ -569,12 +609,16 @@ def _near_far_read(field, dtype):
               jnp.asarray(field.outer_radii, dtype), jnp.asarray(field.L, dtype), jnp.asarray(nf["near"], jnp.int32),
               jnp.asarray(nf["coefficients"], cdt), jnp.asarray(gmin, dtype), jnp.asarray(nf["cell_size"], dtype),
               jnp.asarray(1.0 / nf["cell_size"], dtype))
+    with_weights = weighted is not None
+    if with_weights:
+        weights, coefficients = weighted
+        arrays += (jnp.asarray(weights.T, dtype), jnp.asarray(coefficients, cdt))
     OFF = jnp.zeros((1, 3), jnp.int32)
     DIMS = jnp.asarray([G, G, 1], jnp.int32)
     PER = jnp.ones(2, jnp.int32)
 
     def read(arrays, r):
-        c, a, b, L, NEAR, COEF, g0, cs, inv = arrays
+        c, a, b, L, NEAR, COEF, g0, cs, inv = arrays[:9]
         r = jnp.asarray(r).astype(c.dtype)
         xy = r[:2]
         p = wrap_periodic(jnp.stack([g0, g0]), L, PER, xy)
@@ -586,18 +630,31 @@ def _near_far_read(field, dtype):
         d = ((d + 0.5 * L) % L) - 0.5 * L                                  # (M, 2): each near source's nearest image
         rho_vec = jnp.concatenate([d, jnp.zeros_like(d[:, :1])], axis=-1)
         u = jnp.broadcast_to(jnp.asarray([0.0, 0.0, 1.0], c.dtype), rho_vec.shape)
-        F = jnp.sum(jnp.where(valid[:, None], hollow_cylinder_basis(rho_vec, u, a[ids], b[ids]), 0.0), axis=0)
+        local = jnp.where(valid[:, None], hollow_cylinder_basis(rho_vec, u, a[ids], b[ids]), 0.0)
+        F = jnp.sum(local, axis=0)
         ctr = g0 + (cell[:2].astype(c.dtype) + 0.5) * cs
         zeta = jax.lax.complex((p[0] - ctr[0]) * inv, (p[1] - ctr[1]) * inv)
-        co = COEF[cell[0] * G + cell[1]]
-        S = co[order]
-        for n in range(order - 1, -1, -1):
-            S = S * zeta + co[n]
-        sr, si = S.real, S.imag
-        z0 = jnp.zeros((), c.dtype)
-        return F + jnp.stack([z0, -0.5 * sr, 0.5 * sr, 0.5 * si, z0, z0, sr / 12.0, -sr / 12.0, z0, -si / 12.0, z0, z0])
+        row = cell[0] * G + cell[1]
+
+        def tail(co):
+            S = co[..., order]
+            for n in range(order - 1, -1, -1):
+                S = S * zeta + co[..., n]
+            sr, si = S.real, S.imag
+            z0 = jnp.zeros_like(sr)
+            return jnp.stack([z0, -0.5 * sr, 0.5 * sr, 0.5 * si, z0, z0, sr / 12.0, -sr / 12.0,
+                              z0, -si / 12.0, z0, z0], axis=-1)
+
+        total = F + tail(COEF[row])
+        if not with_weights:
+            return total
+        W, WC = arrays[9:]
+        fixed = jnp.sum(W[:, ids, None] * local[None, :, :], axis=1)
+        return total, fixed + tail(WC[row])
     key = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name, order,
            nf["near_cells"], G, M)
+    if with_weights:
+        key += (weights.shape[1],)
     return arrays, read, key
 
 
@@ -618,7 +675,7 @@ def _wrap(v, L):
     return v - L * np.round(v / L)
 
 
-def _build_near_far(field):
+def _build_near_far(field, *, ordinary=None, strengths=None):
     """The host build of :meth:`HollowCylinderField.near_far`, in float64 (JAX on the CPU device)."""
     import jax
     import jax.numpy as jnp
@@ -629,16 +686,22 @@ def _build_near_far(field):
     b = field.outer_radii
     w = b * b - field.inner_radii ** 2
     n = c.shape[0]
-    G = max(1, int(round(L / (2.0 * float(np.mean(b))))))
-    cs = L / G
-    rho = cs / np.sqrt(2.0)
+    if ordinary is None:
+        G = max(1, int(round(L / (2.0 * float(np.mean(b))))))
+        cs = L / G
+        rho = cs / np.sqrt(2.0)
+    else:
+        G, cs, rho = ordinary["cells_per_side"], ordinary["cell_size"], ordinary["half_diagonal"]
     x0 = -0.5 * L + (np.arange(G) + 0.5) * cs
     Z0 = (x0[:, None] + 1j * x0[None, :]).ravel()                   # cell id i * G + j, i along x
-    rms = _exact_rms(field)
-    tol_abs = field.tolerance * float(np.max(rms))
-    max_order = NEAR_FAR_MAX_ORDER if field._forced[0] is None else max(NEAR_FAR_MAX_ORDER, field._forced[0])
-    E0 = np.array([image_tail_bound(rho, L, N) for N in range(max_order + 1)])
-    wabs = float(np.sum(np.abs(w)))
+    if ordinary is None:
+        rms = _exact_rms(field)
+        tol_abs = field.tolerance * float(np.max(rms))
+        max_order = NEAR_FAR_MAX_ORDER if field._forced[0] is None else max(NEAR_FAR_MAX_ORDER, field._forced[0])
+        E0 = np.array([image_tail_bound(rho, L, N) for N in range(max_order + 1)])
+        wabs = float(np.sum(np.abs(w)))
+    else:
+        w = strengths
 
     # the explicit poles: every image c_k + (m + i n) L, |m|, |n| <= 1, within NEAR_FAR_EXPLICIT_RADIUS L of the centre
     shifts = np.array([[m, k] for m in (-1, 0, 1) for k in (-1, 0, 1)])
@@ -646,7 +709,7 @@ def _build_near_far(field):
     inS = complex_abs(img) < NEAR_FAR_EXPLICIT_RADIUS * L
     pole_index = np.full((n, 9), -1, np.int64)
     pole_index[inS] = np.arange(int(inS.sum()))
-    poles, pole_w = img[inS], np.broadcast_to(w[:, None], img.shape)[inS]
+    poles, pole_w = img[inS], w[np.nonzero(inS)[0]]
 
     def near_table(width):
         half = b + width * cs + 1e-9 * L
@@ -665,7 +728,9 @@ def _build_near_far(field):
         pos = np.argsort(~near, axis=1, kind="stable")[:, :M]
         rows = np.arange(G * G)[:, None]
         table = np.where(near[rows, pos], cand[rows, pos], -1).astype(np.int32)
-        own = np.full(table.shape, -1, np.int64)                      # the pole of each near cylinder's nearest image
+        return table, M
+
+    def near_poles(table, width):
         ok = table >= 0
         kk = np.where(ok, table, 0)
         sx = np.round((Z0.real[:, None] - c[kk, 0]) / L).astype(np.int64)
@@ -675,7 +740,7 @@ def _build_near_far(field):
             raise ValueError(f"HollowCylinderField(read='near_far'): at a near width of {width} cells a near cylinder's "
                              f"nearest image lies beyond {NEAR_FAR_EXPLICIT_RADIUS} L of the cell's centre, outside the "
                              f"explicit poles")
-        return table, M, np.where(ok, own, -1)
+        return np.where(ok, own, -1)
 
     chunk = max(1, int(2 ** 22 // max(n, len(poles))))
 
@@ -697,13 +762,15 @@ def _build_near_far(field):
     def _pole_sums(z0, keep, order_arr):
         dl = z0[:, None] - poles_j[None, :]
         dl = jnp.where(keep, dl, 1.0)
-        q = jnp.where(keep, pw_j / (dl * dl), 0.0)
+        q = (jnp.where(keep, pw_j / (dl * dl), 0.0) if ordinary is None
+             else jnp.where(keep, 1.0 / (dl * dl), 0.0))
         r = -cs / dl
         out = []
         for k in range(order_arr.shape[0]):
-            out.append(jnp.sum((k + 1) * q, axis=1))
+            term = (k + 1) * q
+            out.append(jnp.sum(term, axis=1) if ordinary is None else term @ pw_j)
             q = q * r
-        return jnp.stack(out, 1)
+        return jnp.stack(out, axis=-1)
 
     def bounds(table):
         """(G * G, max_order + 1): the remainder bound of S per cell at every order."""
@@ -718,16 +785,14 @@ def _build_near_far(field):
         N = np.arange(max_order + 1)
         return (N + 2) * T[:, N] - (N + 1) * T[:, N + 1] + wabs * E0[None, :]
 
-    with _host():
-        cz_j, wabs_j = jnp.asarray(cz), jnp.asarray(np.abs(w))
-        assert cz_j.device == jax.devices("cpu")[0]
-        poles_j, pw_j = jnp.asarray(poles), jnp.asarray(pole_w)
+    def choose_grid():
         order_f, width_f = field._forced
         widths = [width_f] if width_f is not None else (
             [NEAR_FAR_WIDTH] if order_f is not None else list(range(NEAR_FAR_WIDTH, NEAR_FAR_MAX_WIDTH + 1)))
         tried, chosen = [], None
         for width in widths:
-            table, M, own = near_table(width)
+            table, M = near_table(width)
+            own = near_poles(table, width)
             B = bounds(table)
             chan = B.max(0) / 2.0                                     # the largest channel bound at every order
             tried.append(dict(near_cells=width, list_length=M, bound_max=chan.tolist()))
@@ -744,7 +809,32 @@ def _build_near_far(field):
                              f"the exact field's rms {float(np.max(rms)):.3e}) at near widths "
                              f"{[t['near_cells'] for t in tried]}; the bounds reached at the highest order: "
                              f"{[t['bound_max'][-1] for t in tried]}")
-        order, width, table, M, own, bound = chosen
+        return chosen, tried
+
+    def weighted_bounds(table, order):
+        absolute = np.abs(w)
+        images = absolute.sum(axis=0) * image_tail_bound(rho, L, order)
+        out = []
+        for s0 in range(0, G * G, chunk):
+            near = table[s0:s0 + chunk]
+            delta = Z0[s0:s0 + chunk, None] - cz
+            d = np.hypot(_wrap(delta.real, L), _wrap(delta.imag, L))
+            rows, slots = np.nonzero(near >= 0)
+            d[rows, near[rows, slots]] = np.inf
+            out.append((series_tail(rho / d, order) / d**2) @ absolute + images)
+        return np.concatenate(out)
+
+    with _host():
+        cz_j = jnp.asarray(cz)
+        assert cz_j.device == jax.devices("cpu")[0]
+        poles_j, pw_j = jnp.asarray(poles), jnp.asarray(pole_w)
+        if ordinary is None:
+            wabs_j = jnp.asarray(np.abs(w))
+            (order, width, table, M, own, bound), tried = choose_grid()
+        else:
+            order, width, table = ordinary["order"], ordinary["near_cells"], ordinary["near"]
+            own = near_poles(table, width)
+            bound = weighted_bounds(table, order)
 
         # the global part: V(z) = sum_k w_k [P(z - c_k) - (its explicit poles)], analytic in |z| < R_EX L
         Rg = NEAR_FAR_SAMPLE_RADIUS * L
@@ -764,20 +854,23 @@ def _build_near_far(field):
                 e = u - (m + 1j * k) * L
                 drop = (pik[None, :, j] >= 0) & (idx != j)
                 val = val - jnp.where(drop, 1.0 / jnp.where(drop, e * e, 1.0), 0.0)
-            return jnp.sum(wk[None, :] * val, axis=1)
-        f = np.zeros(NEAR_FAR_SAMPLES, complex)
+            return jnp.sum(wk[None, :] * val, axis=1) if ordinary is None else val @ wk
+
+        f = np.zeros((NEAR_FAR_SAMPLES,) + w.shape[1:], complex)
         step = max(1, int(2 ** 21 // NEAR_FAR_SAMPLES))
         for s0 in range(0, n, step):
             f += np.asarray(_global(jnp.asarray(zs), jnp.asarray(cz[s0:s0 + step]), jnp.asarray(w[s0:s0 + step]),
                                     jnp.asarray(pole_index[s0:s0 + step])))
-        alpha = np.fft.fft(f) / NEAR_FAR_SAMPLES                       # V(Rg t) = sum_p alpha_p t^p
+        alpha = np.fft.fft(f, axis=0).T / NEAR_FAR_SAMPLES             # V(Rg t) = sum_p alpha_p t^p
         tau = Z0 / Rg
-        a = np.broadcast_to(alpha, (G * G, NEAR_FAR_SAMPLES)).copy()
+        if ordinary is not None:
+            tau = tau[:, None]
+        a = np.broadcast_to(alpha, (G * G,) + alpha.shape).copy()
         deg = NEAR_FAR_SAMPLES - 1
         for i in range(order + 1):                                     # Taylor shift to tau (Knuth 4.6.4)
             for j in range(deg - 1, i - 1, -1):
-                a[:, j] += tau * a[:, j + 1]
-        coef = a[:, :order + 1] * (cs / Rg) ** np.arange(order + 1)
+                a[..., j] += tau * a[..., j + 1]
+        coef = a[..., :order + 1] * (cs / Rg) ** np.arange(order + 1)
 
         # the explicit poles per cell, but each near cylinder's nearest image
         for s0 in range(0, G * G, chunk):
@@ -787,6 +880,8 @@ def _build_near_far(field):
             keep[rr, o[rr, cc]] = False
             coef[s0:s0 + chunk] += np.asarray(_pole_sums(jnp.asarray(Z0[s0:s0 + chunk]), jnp.asarray(keep),
                                                          jnp.zeros(order + 1)))
+    if ordinary is not None:
+        return coef, bound
     assert (table.dtype, coef.dtype, bound.dtype, rms.dtype) == (
         np.dtype("int32"), np.dtype("complex128"), np.dtype("float64"), np.dtype("float64")
     )

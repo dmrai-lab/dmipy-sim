@@ -216,8 +216,8 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     ``field_selections`` assigns disjoint weight columns to all walkers or to a per-voxel subset.
     ``field_sketch`` supplies per-walker ``salted-hash/1`` weights for ordered zero columns in a single selection group,
     or ``salted-hash/2`` weights (one sketch per outer-radius quartile) on ordered columns that carry the group masks.
-    ``field_source_read`` selects the exact or near/far closed-form cylinder read. Weighted channels require the
-    exact read, so for a cell whose ordinary default is near/far, request ``field_source_read="exact"`` explicitly.
+    ``field_source_read`` selects the exact or near/far closed-form cylinder read. On JAX, the near/far read
+    uses a far series for each fixed-weight column and reads the key-dependent sketch columns exactly.
     A backend that declares the weighted capability accepts these inputs through
     :meth:`~dmipy_sim.engine.backends.Backend.walk_weighted`, within its declared ``weighted_capacity``.
     The CPU JAX producer supports signed ``field_partition`` checks and supplies the independent map reference
@@ -241,7 +241,10 @@ def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed,
     """Measure a fixed-step field read on one geometry and return its FieldReadCalibration.
 
     Give the walk's envelope, K_c3 and field_read_interval (s) along with its geometry,
-    physics and backend settings. The field pilot runs on the selected field_pilot engine
+    physics and backend settings, including ``field_source_read`` for a closed-form cylinder field. The pilot
+    compares fine and coarse trapezoids of the same ordinary read, including for a weighted production walk.
+    For near/far this measures cadence error, with the spatial remainder bounded separately by the field
+    tables. The field pilot runs on the selected field_pilot engine
     over T_max seconds. ``pilot_walkers`` defaults to the walk's pilot cap and must be at least two.
     With ``n_walkers=None``, the pilot is the walk of that many walkers from walker zero of seed.
     Give an integer ``n_walkers`` at least as large as ``pilot_walkers`` to spread the pilot evenly

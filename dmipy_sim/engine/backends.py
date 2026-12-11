@@ -447,9 +447,11 @@ class Backend:
         raise NotImplementedError(f"backend {self.name!r} must implement field_pilot to declare {FIELD_PILOT!r}")
 
 
-def weighted_field_refusal(backend, name, n_columns, *, signed_partition):
+def weighted_field_refusal(backend, name, n_columns, *, signed_partition, hybrid=False):
     """Return a named refusal for a weighted layout beyond this backend's declared support."""
     prefix = f"field_weights: backend {name!r}"
+    if hybrid:
+        return f"{prefix} cannot walk the weighted near_far read; select backend='jax'"
     if WEIGHTED_FIELD not in getattr(backend, "capabilities", ()):
         return f"{prefix} does not declare {WEIGHTED_FIELD!r}"
     capacity = getattr(backend, "weighted_capacity", None)
