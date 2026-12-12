@@ -2089,11 +2089,69 @@ def _read_column(out_dir, col):
     return np.concatenate(out).reshape(col["shape"]) if out else np.zeros(col["shape"], np.dtype(col["dtype"]))
 
 
-def verify_shard_set(out_dir):
+#: The replay pack format's metadata-column prefix (RPK.md 12.2): a shard of format 0.8 stores each metadata array it moves out
+#: of its header as a tensor whose name starts with it, and a manifest row lists those tensors with its consolidated ones.
+#: Exact: a name that merely starts with ``rpk`` (or ``rpk_meta`` without the colon) is not a metadata column.
+RPK_META_PREFIX = "rpk_meta:"
+#: the line custody prints for the metadata columns the rows record whose source shard it could not read
+RPK_META_NOT_CHECKED = "rpk_meta columns: recorded, not checked ({n})"
+#: the line custody prints for the metadata columns it held to their source shard
+RPK_META_VERIFIED = "rpk_meta columns: verified ({n})"
+
+
+def is_metadata_column(name):
+    """Whether tensor ``name`` is a metadata column: it starts with :data:`RPK_META_PREFIX`, exactly."""
+    return name.startswith(RPK_META_PREFIX)
+
+
+def _stored_metadata_columns(path):
+    """``{name: sha256}`` of the metadata columns stored in the pack file at ``path``, read raw (the bytes as stored)."""
+    from safetensors import safe_open
+    with safe_open(str(path), framework="numpy") as f:
+        names = f.keys()                                    # the safetensors handle's tensor names
+        return {k: _sha(f.get_tensor(k)) for k in names if is_metadata_column(k)}
+
+
+def hold_metadata_columns(shards, shard_dir):
+    """The metadata columns (:func:`is_metadata_column`) each manifest row of ``shards`` lists. A row whose source shard is
+    present (``shard_dir`` / its ``file``) is held to it: the file is the row's (sha256), it stores exactly the columns the
+    row lists, each with the row's sha256; refused by name otherwise (``rpk_meta_source_not_the_shard:``,
+    ``rpk_meta_columns_not_the_shards:``, ``rpk_meta_column_mismatch:``). The columns of the rows whose shard is absent (every
+    row when ``shard_dir`` is None) are counted and stated, never skipped silently: :data:`RPK_META_NOT_CHECKED` is printed
+    with their number, :data:`RPK_META_VERIFIED` with the number held. Returns ``(verified, not checked)``."""
+    verified = unchecked = 0
+    for place, row in enumerate(shards):
+        listed = {k: v for k, v in row["tensors"].items() if is_metadata_column(k)}
+        path = None if shard_dir is None else os.path.join(os.fspath(shard_dir), row["file"])
+        if path is None or not os.path.isfile(path):
+            unchecked += len(listed)
+            continue
+        where = f"shard {place} ({row['file']})"
+        if _file_sha(path) != row["sha256"]:
+            raise ValueError(f"rpk_meta_source_not_the_shard: {where}: the file at {path} is not the shard the row records (sha256)")
+        stored = _stored_metadata_columns(path)
+        if stored.keys() != listed.keys():
+            raise ValueError(f"rpk_meta_columns_not_the_shards: {where}: listed only {sorted(listed.keys() - stored.keys())[:4]}, "
+                             f"stored only {sorted(stored.keys() - listed.keys())[:4]}")
+        for name, sha in listed.items():
+            if stored[name] != sha:
+                raise ValueError(f"rpk_meta_column_mismatch: column {name}: {where} stores another tensor than its row's sha256")
+        verified += len(listed)
+    if shard_dir is not None:
+        print(RPK_META_VERIFIED.format(n=verified))
+    if shard_dir is None or unchecked:
+        print(RPK_META_NOT_CHECKED.format(n=unchecked))
+    return verified, unchecked
+
+
+def verify_shard_set(out_dir, *, shard_dir=None):
     """The layout under ``out_dir`` held to its manifest's custody: from the layout alone, :data:`ROW_SOURCE` is a
     permutation of every (shard, index) the manifest lists and every shard's rows of each column -- gathered through it in
     the shard's index order, its events streams rebuilt from the counts and records, its scale slabs -- hash to the sha256
     the manifest states for that shard's tensor. A measured voxel table is checked against its shard's digest.
+    A row's metadata columns (:data:`RPK_META_PREFIX`) are not the layout's: a column's digest is looked up among the row's
+    other tensors only; they are held after, to the source shards under ``shard_dir`` (:func:`hold_metadata_columns`), or
+    stated as not checked.
     Refused by name (the column and the shard place) on the first mismatch;
     returns ``{"rows", "shards", "tensors"}`` checked."""
     man = json.load(open(os.path.join(out_dir, "manifest.json")))
@@ -2115,7 +2173,8 @@ def verify_shard_set(out_dir):
 
     def hold(name, place, x):
         nonlocal checked
-        want = shards[place]["tensors"].get(name)
+        # a metadata column's name never stands for the layout's rows: excluded explicitly
+        want = None if is_metadata_column(name) else shards[place]["tensors"].get(name)
         if want is None:
             raise ValueError(f"column {name}: shard {place} ({shards[place]['file']}) states no digest of it")
         if _sha(x) != want:
@@ -2136,7 +2195,7 @@ def verify_shard_set(out_dir):
         for place, origin in enumerate(origins):
             _check_origin(origin, f"shard {place}")
             tables = origin["field_columns"]
-            if tables.keys() != {k for k in shards[place]["tensors"] if _field_tensor(k)}:
+            if tables.keys() != {k for k in shards[place]["tensors"] if not is_metadata_column(k) and _field_tensor(k)}:
                 raise ValueError(f"shard {place}: origin field columns disagree with the manifest's tensor digests")
             for k, table in tables.items():
                 hold(k, place, _read_column(out_dir, table))
@@ -2171,6 +2230,7 @@ def verify_shard_set(out_dir):
             idx = np.repeat(off_final[rows] - o[:-1], cs) + np.arange(int(o[-1]))
             for k, data in recs.items():
                 hold(k, p, data[idx])
+    hold_metadata_columns(shards, shard_dir)
     return dict(rows=int(first[-1]), shards=len(shards), tensors=checked)
 
 
