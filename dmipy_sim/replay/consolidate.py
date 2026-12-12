@@ -404,8 +404,36 @@ def _origin_of(meta):
                 susc_field_basis=pm, requires=needs)
 
 
-def _read_shard(path):
-    """Open source storage for assembly, including codecs the installed replay route cannot yet serve."""
+def _restore_metadata_columns(path, arrays, read_container):
+    """``(arrays, meta)`` of a shard of the header-columns format (0.8: tensors named :data:`RPK_META_PREFIX`), its
+    metadata columns restored into the header by the caller's ``read_container`` (``path -> (arrays, meta)``; the reader's
+    container read, ``dmipy_replay.replay.header_columns.read_pack_container``, which checks each column's reference,
+    descriptor and sha256). This module parses no column itself: without a ``read_container`` the shard is refused by
+    name (``rpk_meta_reader_absent:``), never read raw, and a restore that leaves an ``rpk_meta:`` tensor among the
+    arrays is refused too (``rpk_meta_not_restored:``), so none reaches the layout's channel classification."""
+    columns = sorted(k for k in arrays if is_metadata_column(k))
+    if read_container is None:
+        raise ValueError(f"rpk_meta_reader_absent: shard {os.fspath(path)} stores {len(columns)} metadata columns "
+                         f"({RPK_META_PREFIX}..., e.g. {columns[0]!r}) and takes the origin-codec route, which needs them "
+                         "restored into its header: pass read_container= (the reader's "
+                         "dmipy_replay.replay.header_columns.read_pack_container)")
+    arrays, meta = read_container(os.fspath(path))
+    left = sorted(k for k in arrays if is_metadata_column(k))
+    if left:
+        raise ValueError(f"rpk_meta_not_restored: shard {os.fspath(path)}: read_container returned {len(left)} metadata "
+                         f"columns among its arrays (e.g. {left[0]!r}); a restore moves every one into the header")
+    return arrays, meta
+
+
+def _read_shard(path, *, read_container=None):
+    """Open source storage for assembly, including codecs the installed replay route cannot yet serve.
+
+    The origin codecs' route builds the pack from the file's tensors itself, so a shard of the header-columns format has
+    its metadata columns restored first by the caller's ``read_container`` (:func:`_restore_metadata_columns`): the header
+    the pack reads is the logical one and no ``rpk_meta:`` tensor reaches the layout's columns. Without one such a shard
+    is refused by name (``rpk_meta_reader_absent:``). A shard of an earlier format reads as before, and on the reader's
+    route the reader restores the columns itself. The columns' digests reach the shard's manifest row from the file
+    (:func:`_stored_metadata_columns`), on either route."""
     from dmipy_replay import ReplayPack, read_rpk
     from dmipy_replay.replay.container import read_safetensors
 
@@ -413,6 +441,8 @@ def _read_shard(path):
     meta = json.loads(header.get("rpk") or header.get("json") or "{}")
     if "compression" not in meta or _origin_of(meta) is None:
         return read_rpk(path)
+    if any(is_metadata_column(k) for k in arrays):
+        arrays, meta = _restore_metadata_columns(path, arrays, read_container)
     pk = ReplayPack(arrays, meta, source=os.fspath(path))
     pk.susceptibility_field
     return pk
@@ -1083,23 +1113,27 @@ def _block_name(b, names, pass_):
     return shard_name(b, {"pass": pass_} if f".p{pass_}." in names[0] else {}) + ".rpk"
 
 
-def _fetch_block(b, names, sh, scratch, pass_):
+def _fetch_block(b, names, sh, scratch, pass_, *, read_container=None):
     """``(pack, paths)`` of block ``b``: its one shard, or its shards merged into the block's pack (held in memory;
     the fetched files are the caller's to delete)."""
     paths = [sh.fetch(n, scratch) for n in names]
     if len(paths) == 1:
-        return _read_shard(paths[0]), paths
+        return _read_shard(paths[0], read_container=read_container), paths
     from .bank import merge_packs
-    packs = [_read_shard(path) for path in paths]
+    packs = [_read_shard(path, read_container=read_container) for path in paths]
     return merge_packs(packs, id=_block_name(b, names, pass_), overlap="recertify"), paths
 
 
-def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None, cap_bytes=1e9, resume=False, grid=None):
+def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None, cap_bytes=1e9, resume=False, grid=None,
+                read_container=None):
     """The shards of ``blocks`` (their indices; ``block-NNNN.p<pass>.rpk`` where it exists, else the whole block,
     else the block's round shards merged into the block's pack) from ``shards`` (a directory, or a prefix of
     ``repo``) into the layout under ``out_dir``, published under ``upload`` on ``repo`` when given. ``grid`` is the
     recipe's voxel grid (:func:`manifest_grid`): the per-voxel certificate of every shard that
-    carries none is measured on it. Returns ``(manifest, index)``."""
+    carries none is measured on it. ``read_container`` (keyword only, no default reader) restores a format-0.8
+    shard's metadata columns on the origin codecs' route: a callable ``path -> (arrays, meta)``, which a caller passes
+    as dmipy-replay's ``dmipy_replay.replay.header_columns.read_pack_container``. Without it such a shard is refused
+    by name (``rpk_meta_reader_absent:``); an earlier format never calls it. Returns ``(manifest, index)``."""
     sh = Shards(shards, repo); up = Uploader(repo, upload)
     con = Consolidator(out_dir, cap_bytes, up, grid=grid)
     if resume:
@@ -1113,7 +1147,7 @@ def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None,
         names = names_of[b]; name = _block_name(b, names, pass_)
         if name in con.done:
             continue
-        t1 = time.time(); pk, paths = _fetch_block(b, names, sh, con.scratch, pass_)
+        t1 = time.time(); pk, paths = _fetch_block(b, names, sh, con.scratch, pass_, read_container=read_container)
         con.add(name, pk); del pk
         if sh.remote:
             for path in paths:
@@ -1125,11 +1159,15 @@ def consolidate(shards, out_dir, *, blocks, id, pass_=1, repo=None, upload=None,
     return con.finish(id)
 
 
-def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=1e9):
+def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=1e9, read_container=None):
     """A later pass of some blocks (``block-NNNN.p<pass>.rpk`` in ``shards_dir``, or the block's round shards
     ``block-NNNN.p<pass>.<pool>.r<r>.rpk``, merged) appended to the layout under
     ``out_dir`` (its checkpoint resumed): the union weights on both sides, the old rows patched in their weights
-    part, the repaired pools' certificate rows the union's. Returns ``(manifest, index)``."""
+    part, the repaired pools' certificate rows the union's. ``read_container`` (keyword only, no default reader)
+    restores a format-0.8 shard's metadata columns on the origin codecs' route: a callable ``path -> (arrays, meta)``,
+    which a caller passes as dmipy-replay's ``dmipy_replay.replay.header_columns.read_pack_container``. Without it such
+    a shard is refused by name (``rpk_meta_reader_absent:``); an earlier format never calls it. Returns
+    ``(manifest, index)``."""
     up = Uploader(repo, upload); con = Consolidator(out_dir, cap_bytes, up); con.resume()
     n_before = len(con.done); boundary = con.n_rows
     old_ranges = {}
@@ -1140,7 +1178,7 @@ def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=
     union = {}; repaired = set()
     for b in blocks:
         names = _shard_names(b, sh, pass_); name = _block_name(b, names, pass_)
-        pk, _ = _fetch_block(b, names, sh, con.scratch, pass_); n = pk.n_walkers
+        pk, _ = _fetch_block(b, names, sh, con.scratch, pass_, read_container=read_container); n = pk.n_walkers
         ijk, _ = con.grid.bin(pk.r0); vox = np.ravel_multi_index(ijk.T, con.grid.shape)
         pool = np.asarray(pk.arrays[POOL_KEY]).astype(np.int64) if POOL_KEY in pk.arrays else np.zeros(n, np.int64)
         w = np.asarray(pk.arrays["spin_weights"], np.float64).copy()
@@ -1555,14 +1593,14 @@ class _State:
         return os.path.join(self.root, *parts)
 
 
-def _pass1(state, place, path, grid, sub, moved):
+def _pass1(state, place, path, grid, sub, moved, *, read_container):
     """Shard ``place`` (file ``path``) read for the plan: its file's sha256, its identity, its tensors' kinds, dtypes and
     shapes, the cell of every start, the events counts of every stream."""
     rec_json = state.path("pass1", f"s{place:05d}.json")
     if os.path.exists(rec_json):
         return json.load(open(rec_json))
     sha = _file_sha(path)
-    pk = _read_shard(path)
+    pk = _read_shard(path, read_container=read_container)
     origin = _origin_of(pk.meta)
     n = int(pk.meta["walk_params"]["n_walkers"])
     tensors = {k: (str(np.asarray(v).dtype), list(np.shape(v))) for k, v in _source_tensors(pk).items()}
@@ -1669,7 +1707,7 @@ def _shard_job(plan, events, s):
                 events={c: (e["counts"][src], e["final_off"][plan.final_row[src]]) for c, e in events.items()})
 
 
-def _pass2(state, rec, path, job, cols, streams, scale_names, out_dir):
+def _pass2(state, rec, path, job, cols, streams, scale_names, out_dir, *, read_container):
     """Shard ``rec['place']``'s tensors written into the layout at their STAGE rows (its events at their FINAL place),
     bytes as stored (``job``: :func:`_shard_job`); refused when the file is not the one pass 1 read. Records the sha256 of
     every kept tensor, the shard's scale slabs and its band and mode sums. Shards write disjoint bytes, so any number of
@@ -1682,7 +1720,10 @@ def _pass2(state, rec, path, job, cols, streams, scale_names, out_dir):
     if got != rec["sha256"]:
         raise ValueError(f"shard {s} ({rec['file']}): its sha256 {got[:16]}... is not the {rec['sha256'][:16]}... pass 1 read; "
                          "the set's shards changed while it was being written")
-    pk = _read_shard(path)
+    # the shard's metadata columns as its file stores them (none for a shard of an earlier format): its manifest row lists
+    # them beside the consolidated tensors (RPK.md 12.1), read raw here, never through the reader's restored header
+    metadata_columns = _stored_metadata_columns(path)
+    pk = _read_shard(path, read_container=read_container)
     arrays = _source_tensors(pk)
     rows = job["rows"]; n = len(rows)
     order = np.argsort(rows, kind="stable"); rows_o = rows[order]
@@ -1725,7 +1766,7 @@ def _pass2(state, rec, path, job, cols, streams, scale_names, out_dir):
                 **{k: v for k, v in sums.items() if v is not None})
     for c in list(cols.values()) + list(streams.values()):
         c.fsync()
-    out = dict(place=s, tensors=digests)
+    out = dict(place=s, tensors=digests, metadata_columns=metadata_columns)
     if rec.get("origin") is not None:
         field = {k: arrays[k] for k, kind in rec["kinds"].items() if kind == "origin_field"}
         digests.update({k: _sha(v) for k, v in field.items()})
@@ -1743,16 +1784,38 @@ def _pass2_init(state_root, out_dir, voxel_start, n_events, spec, flat, cap_byte
     _WORKER.update(state=_State(state_root), cols=cols, streams=streams, scale_names=scale_names, out_dir=out_dir)
 
 
-def _pass2_task(rec, path, job):
+def _pass2_task(rec, path, job, read_container):
     w = _WORKER
     try:
-        return _pass2(w["state"], rec, path, job, w["cols"], w["streams"], w["scale_names"], w["out_dir"])
+        return _pass2(w["state"], rec, path, job, w["cols"], w["streams"], w["scale_names"], w["out_dir"],
+                      read_container=read_container)
     finally:
         for c in list(w["cols"].values()) + list(w["streams"].values()):
             c.close()                                                  # fsynced by _pass2; a shard's fds released after it
 
 
-def _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, *, jobs, init):
+def _row_tensors(rec, done, path):
+    """A manifest row's ``tensors`` (RPK.md 12.1: the sha256 of each tensor of the shard): the consolidated tensors pass 2
+    digested (``done["tensors"]``) and the shard file's metadata columns (``done["metadata_columns"]``, read raw from the
+    file by :func:`_stored_metadata_columns`; empty for a shard of an earlier format, which adds no key). A pass-2 record
+    written before the columns were recorded has no ``metadata_columns`` at all (an empty map is recorded as ``{}``): the
+    columns are then read from the file, held first to the sha256 pass 1 read, so a resumed set lists them without
+    writing any row again. Refused by name (``columnar_shard_not_the_set:``) when a name is both."""
+    columns = done.get("metadata_columns")
+    if columns is None:
+        got = _file_sha(path)
+        if got != rec["sha256"]:
+            raise ValueError(f"shard {rec['place']} ({rec['file']}): its sha256 {got[:16]}... is not the {rec['sha256'][:16]}... "
+                             "pass 1 read; the set's shards changed while it was being written")
+        columns = _stored_metadata_columns(path)
+    both = sorted(set(columns) & set(done["tensors"]))
+    if both:
+        raise ValueError(f"columnar_shard_not_the_set: shard {rec['place']} ({rec['file']}): {both[:4]} named as a consolidated "
+                         "tensor and a metadata column")
+    return {**done["tensors"], **columns}
+
+
+def _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, *, jobs, init, read_container):
     """Pass 2 over every shard: in this process (``jobs=1``) or in ``jobs`` spawned workers, a shard per task, the
     records then read back here. The bytes written and the records left are the same either way: each shard writes its
     own rows, its own events places and its own records."""
@@ -1762,9 +1825,10 @@ def _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, *,
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(max_workers=min(jobs, len(todo)), mp_context=multiprocessing.get_context("spawn"),
                                  initializer=_pass2_init, initargs=init) as ex:
-            for f in [ex.submit(_pass2_task, recs[i], shards[i], _shard_job(plan, events, i)) for i in todo]:
+            for f in [ex.submit(_pass2_task, recs[i], shards[i], _shard_job(plan, events, i), read_container) for i in todo]:
                 f.result()
-    return [_pass2(state, r, p, _shard_job(plan, events, r["place"]), cols, streams, scale_names, init[1])
+    return [_pass2(state, r, p, _shard_job(plan, events, r["place"]), cols, streams, scale_names, init[1],
+                   read_container=read_container)
             for r, p in zip(recs, shards)]
 
 
@@ -1914,7 +1978,7 @@ def _save_table(out_dir, name, arr, columns, *, directory="columns", **extra):
 
 
 def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes=1e9, channels=None, state_dir=None,
-                          fidelity=None, jobs=1):
+                          fidelity=None, jobs=1, read_container=None):
     """The shard set ``shards`` (paths of ``.rpk`` packs of ONE walk, in the set's order: a shard's place is its position)
     consolidated into one columnar layout under ``out_dir``. Returns ``(manifest, index)``.
 
@@ -1937,6 +2001,16 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
 
     **Custody.** The manifest lists every shard (place, file, sha256, bytes, walkers, id, seed) with the sha256 of every
     tensor of it the layout keeps, the bytes as stored; :func:`verify_shard_set` recomputes them from the layout alone.
+    A shard of the header-columns format (0.8) also has every metadata column its FILE stores (:data:`RPK_META_PREFIX`,
+    read raw, whatever ``channels=`` moves) listed in its row with its sha256 (RPK.md 12.1); they are not the layout's,
+    and :func:`verify_shard_set` holds them to the source shards when given their directory, else states them unchecked.
+    A shard of an earlier format stores none, and its row is unchanged.
+    A 0.8 shard of an origin codec (dithered or field-linked) is opened by the conversion itself from the file's
+    tensors, so its metadata columns are restored first by ``read_container`` (keyword only, no default reader): a callable
+    ``path -> (arrays, meta)``, which a caller passes as dmipy-replay's
+    ``dmipy_replay.replay.header_columns.read_pack_container``. Without it such a shard is refused by name
+    (``rpk_meta_reader_absent:``), never read raw; an earlier format never calls it. ``jobs`` > 1 sends it to spawned
+    workers, so it is a picklable (module-level) function.
 
     **Resumable.** The work is recorded under ``state_dir`` (default ``<out_dir>/state``): per shard (pass 1: the starts'
     cells, the events counts and the file's sha256; pass 2: the shard's rows written in the stage order, its digests) and
@@ -1980,7 +2054,7 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     else:
         _atomic_json(a_path, args)
     # pass 1: per shard, the cells of its starts
-    recs = [_pass1(state, i, p, grid, s3, moved) for i, p in enumerate(shards)]
+    recs = [_pass1(state, i, p, grid, s3, moved, read_container=read_container) for i, p in enumerate(shards)]
     origins = [r.get("origin") for r in recs]
     _check_origins(origins, "the shard set")
     if origins[0] is not None:
@@ -1998,7 +2072,8 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     try:
         # pass 2: per shard, its rows at their stage place (pass 3 begins only once every shard is recorded)
         init = (state.root, out_dir, plan.voxel_start, n_events, spec, flat, cap_bytes, scale_names)
-        p2 = _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, jobs=jobs, init=init)
+        p2 = _pass2_all(state, recs, shards, plan, events, cols, streams, scale_names, jobs=jobs, init=init,
+                        read_container=read_container)
         log.info("shard set: pass 2, %d rows", plan.N)
         # pass 3: per voxel, the stage order to the final order
         for v in range(plan.G):
@@ -2033,7 +2108,7 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     for k, v in slabs.items():                 # slab_axis: the shard's table gained the block axis (a single-depth field scale)
         _save_table(out_dir, k, np.concatenate(v), columns, slab_axis=len(recs[0]["tensors"][k][1]) < v[0].ndim)
     # the meta: the first shard's, the set's walkers, seeds and fidelity bound
-    meta = json.loads(json.dumps(_read_shard(shards[0]).meta))
+    meta = json.loads(json.dumps(_read_shard(shards[0], read_container=read_container).meta))
     N = int(plan.N)
     meta["id"] = id
     meta["walk_params"] = dict(meta["walk_params"], n_walkers=N, seed=[r["seed"] for r in recs])
@@ -2056,7 +2131,7 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
         _state_origins(meta, origins)
         _save_table(out_dir, ORIGIN_RUNS, _origin_runs(origins, plan.final_source), columns)
     shard_rows = [dict(place=r["place"], file=r["file"], sha256=r["sha256"], bytes=r["bytes"], n_walkers=r["n_walkers"], id=r["id"],
-                       seed=r["seed"], tensors=p["tensors"]) for r, p in zip(recs, p2)]
+                       seed=r["seed"], tensors=_row_tensors(r, p, path)) for r, p, path in zip(recs, p2, shards)]
     for row in shard_rows:
         if row["place"] in voxel_tables:
             row["voxel_certificate"] = voxel_tables[row["place"]]
@@ -2089,11 +2164,69 @@ def _read_column(out_dir, col):
     return np.concatenate(out).reshape(col["shape"]) if out else np.zeros(col["shape"], np.dtype(col["dtype"]))
 
 
-def verify_shard_set(out_dir):
+#: The replay pack format's metadata-column prefix (RPK.md 12.2): a shard of format 0.8 stores each metadata array it moves out
+#: of its header as a tensor whose name starts with it, and a manifest row lists those tensors with its consolidated ones.
+#: Exact: a name that merely starts with ``rpk`` (or ``rpk_meta`` without the colon) is not a metadata column.
+RPK_META_PREFIX = "rpk_meta:"
+#: the line custody prints for the metadata columns the rows record whose source shard it could not read
+RPK_META_NOT_CHECKED = "rpk_meta columns: recorded, not checked ({n})"
+#: the line custody prints for the metadata columns it held to their source shard
+RPK_META_VERIFIED = "rpk_meta columns: verified ({n})"
+
+
+def is_metadata_column(name):
+    """Whether tensor ``name`` is a metadata column: it starts with :data:`RPK_META_PREFIX`, exactly."""
+    return name.startswith(RPK_META_PREFIX)
+
+
+def _stored_metadata_columns(path):
+    """``{name: sha256}`` of the metadata columns stored in the pack file at ``path``, read raw (the bytes as stored)."""
+    from safetensors import safe_open
+    with safe_open(str(path), framework="numpy") as f:
+        names = f.keys()                                    # the safetensors handle's tensor names
+        return {k: _sha(f.get_tensor(k)) for k in names if is_metadata_column(k)}
+
+
+def hold_metadata_columns(shards, shard_dir):
+    """The metadata columns (:func:`is_metadata_column`) each manifest row of ``shards`` lists. A row whose source shard is
+    present (``shard_dir`` / its ``file``) is held to it: the file is the row's (sha256), it stores exactly the columns the
+    row lists, each with the row's sha256; refused by name otherwise (``rpk_meta_source_not_the_shard:``,
+    ``rpk_meta_columns_not_the_shards:``, ``rpk_meta_column_mismatch:``). The columns of the rows whose shard is absent (every
+    row when ``shard_dir`` is None) are counted and stated, never skipped silently: :data:`RPK_META_NOT_CHECKED` is printed
+    with their number, :data:`RPK_META_VERIFIED` with the number held. Returns ``(verified, not checked)``."""
+    verified = unchecked = 0
+    for place, row in enumerate(shards):
+        listed = {k: v for k, v in row["tensors"].items() if is_metadata_column(k)}
+        path = None if shard_dir is None else os.path.join(os.fspath(shard_dir), row["file"])
+        if path is None or not os.path.isfile(path):
+            unchecked += len(listed)
+            continue
+        where = f"shard {place} ({row['file']})"
+        if _file_sha(path) != row["sha256"]:
+            raise ValueError(f"rpk_meta_source_not_the_shard: {where}: the file at {path} is not the shard the row records (sha256)")
+        stored = _stored_metadata_columns(path)
+        if stored.keys() != listed.keys():
+            raise ValueError(f"rpk_meta_columns_not_the_shards: {where}: listed only {sorted(listed.keys() - stored.keys())[:4]}, "
+                             f"stored only {sorted(stored.keys() - listed.keys())[:4]}")
+        for name, sha in listed.items():
+            if stored[name] != sha:
+                raise ValueError(f"rpk_meta_column_mismatch: column {name}: {where} stores another tensor than its row's sha256")
+        verified += len(listed)
+    if shard_dir is not None:
+        print(RPK_META_VERIFIED.format(n=verified))
+    if shard_dir is None or unchecked:
+        print(RPK_META_NOT_CHECKED.format(n=unchecked))
+    return verified, unchecked
+
+
+def verify_shard_set(out_dir, *, shard_dir=None):
     """The layout under ``out_dir`` held to its manifest's custody: from the layout alone, :data:`ROW_SOURCE` is a
     permutation of every (shard, index) the manifest lists and every shard's rows of each column -- gathered through it in
     the shard's index order, its events streams rebuilt from the counts and records, its scale slabs -- hash to the sha256
     the manifest states for that shard's tensor. A measured voxel table is checked against its shard's digest.
+    A row's metadata columns (:data:`RPK_META_PREFIX`) are not the layout's: a column's digest is looked up among the row's
+    other tensors only; they are held after, to the source shards under ``shard_dir`` (:func:`hold_metadata_columns`), or
+    stated as not checked.
     Refused by name (the column and the shard place) on the first mismatch;
     returns ``{"rows", "shards", "tensors"}`` checked."""
     man = json.load(open(os.path.join(out_dir, "manifest.json")))
@@ -2115,7 +2248,8 @@ def verify_shard_set(out_dir):
 
     def hold(name, place, x):
         nonlocal checked
-        want = shards[place]["tensors"].get(name)
+        # a metadata column's name never stands for the layout's rows: excluded explicitly
+        want = None if is_metadata_column(name) else shards[place]["tensors"].get(name)
         if want is None:
             raise ValueError(f"column {name}: shard {place} ({shards[place]['file']}) states no digest of it")
         if _sha(x) != want:
@@ -2136,7 +2270,7 @@ def verify_shard_set(out_dir):
         for place, origin in enumerate(origins):
             _check_origin(origin, f"shard {place}")
             tables = origin["field_columns"]
-            if tables.keys() != {k for k in shards[place]["tensors"] if _field_tensor(k)}:
+            if tables.keys() != {k for k in shards[place]["tensors"] if not is_metadata_column(k) and _field_tensor(k)}:
                 raise ValueError(f"shard {place}: origin field columns disagree with the manifest's tensor digests")
             for k, table in tables.items():
                 hold(k, place, _read_column(out_dir, table))
@@ -2171,6 +2305,7 @@ def verify_shard_set(out_dir):
             idx = np.repeat(off_final[rows] - o[:-1], cs) + np.arange(int(o[-1]))
             for k, data in recs.items():
                 hold(k, p, data[idx])
+    hold_metadata_columns(shards, shard_dir)
     return dict(rows=int(first[-1]), shards=len(shards), tensors=checked)
 
 
