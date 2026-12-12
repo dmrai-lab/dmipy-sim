@@ -108,13 +108,6 @@ jobs:
           PATHS=$(python tools/ci_groups.py 8 ${{ matrix.group }})
           JAX_PLATFORMS=cpu pytest $PATHS -q --tb=short -m "not gpu" --durations=25 --durations-min=1.0 --junitxml=junit-test.xml
 
-      - name: Save JAX compilation cache
-        if: always() && steps.tests.outcome != 'skipped' && github.ref == 'refs/heads/main' && steps.jaxcache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .jax_cache
-          key: jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-${{ hashFiles('ci/constraints.txt', 'ci/locks/cpu.lock') }}-${{ hashFiles('dmipy_sim/**/*.py') }}
-
       - name: Upload JUnit
         if: always()
         continue-on-error: true
@@ -123,6 +116,13 @@ jobs:
           name: junit-test (${{ matrix.python-version }}, ${{ matrix.group }})
           path: junit-test.xml
           retention-days: 30
+
+      - name: Save JAX compilation cache
+        if: always() && steps.tests.outcome != 'skipped' && github.ref == 'refs/heads/main' && steps.jaxcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .jax_cache
+          key: jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-${{ hashFiles('ci/constraints.txt', 'ci/locks/cpu.lock') }}-${{ hashFiles('dmipy_sim/**/*.py') }}
 
       - name: Collect the whole suite
         run: |
