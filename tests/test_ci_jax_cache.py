@@ -17,7 +17,7 @@ SLOW_WORD = "sl" "ow"
 RESTORE = "actions/cache/restore@v4"
 SAVE = "actions/cache/save@v4"
 COMBINED = "actions/cache@v4"
-CONSTRAINTS_HASH = "${{ hashFiles('ci/constraints.txt') }}"
+CONSTRAINTS_HASH = "${{ hashFiles('ci/constraints.txt', 'ci/locks/cpu.lock') }}"
 KEY_LINE = ("key: jax-${{ matrix.python-version }}-g${{ matrix.group }}"
             "-e${{ env.JAX_CACHE_EPOCH }}-" + CONSTRAINTS_HASH + "-${{ hashFiles('dmipy_sim/**/*.py') }}")
 RESTORE_KEYS_LINE = ("jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-"
