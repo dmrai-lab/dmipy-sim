@@ -156,7 +156,7 @@ except ImportError:                                   # `budget` needs no Modal
 
 if modal is not None:
     app = modal.App("dmipy-sim-gpu-tier")
-    gpu_constraints = "/tmp/dmipy-sim-gpu-constraints.txt"
+    gpu_lock = "/tmp/dmipy-sim-gpu.lock"
     # The container imports this module without a checkout of the workflows.
     pins = pinned_stack() if modal.is_local() else {}
     extras = {"dmipy-analytic": "special,jax", "dmipy-replay": "torch"}
@@ -166,14 +166,14 @@ if modal is not None:
     ]
     image = (modal.Image.debian_slim(python_version="3.12")
              .apt_install("git")
-             # Use the CPU lane's numeric versions with the CUDA-capable Torch build for the device tests.
-             .add_local_file(str(ROOT / "ci" / "constraints.txt"), "/tmp/dmipy-sim-cpu-constraints.txt", copy=True)
-             .run_commands(f"sed '/^torch==/s/+cpu$//' /tmp/dmipy-sim-cpu-constraints.txt > {gpu_constraints}")
-             .pip_install("jax[cuda12]", "torch", "pytest", "pytest-timeout", extra_options=f"-c {gpu_constraints}")
-             .pip_install(*requirements, extra_options=f"-c {gpu_constraints}")
+             .add_local_file(str(ROOT / "ci/locks/gpu.lock"), gpu_lock, copy=True)
+             .run_commands(f"pip install --require-hashes -r {gpu_lock}")
              .add_local_dir(str(ROOT), "/repo", copy=True, ignore=[".git", "**/__pycache__", ".jax_cache", "docs"])
-             .run_commands(f'pip install -c {gpu_constraints} -e "/repo[dev,interop]"'))
-    if pins:
+             .run_commands('pip install --no-deps --no-build-isolation -e "/repo[dev,interop]"'))
+    if requirements:
+        image = image.run_commands(shlex.join([
+            "pip", "install", "--no-deps", "--no-build-isolation", *requirements,
+        ]))
         image = image.run_commands(shlex.join([
             "python", "-I", "/repo/ci/check_pinned_installs.py",
             *(f"{name}={commit}" for name, commit in pins.items()),
