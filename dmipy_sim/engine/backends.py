@@ -394,15 +394,17 @@ class Backend:
         raise NotImplementedError
 
     def walk_weighted(self, request: WalkRequest, r0: np.ndarray, keys: np.ndarray, *,
-                      mask, selections, weights, digest, start_voxel, sketch, partition):
+                      mask, selections, weights, digest, start_voxel, sketch, partition, near_far_tables=None):
         """Return the ordinary :class:`CoefficientBatch` and the weighted result for the same steps.
 
-        ``request.field`` is the exact closed-form field, in the same source order as the canonical
+        ``request.field`` is the closed-form field, in the same source order as the canonical
         float64 ``weights`` matrix (sources by columns). ``digest`` is its canonical SHA-256.
         ``r0`` and ``keys`` follow :meth:`walk_batch`. Supply either the batch-local boolean
         ``mask`` or the ordered ``selections``, with batch-local ``start_voxel`` labels for a
         g-subset/1 selection. ``sketch`` is the validated rule, G, ordered columns and, for
         salted-hash/2, edges. ``partition`` is the optional unsigned partition's column indices.
+        Backends declaring ``weighted_near_far`` receive ``near_far_tables`` with the fixed-column
+        coefficients in the field's grid and layout order for a near/far walk.
 
         A backend with a native weighted request wraps ``request`` with these inputs and returns
         its ``WeightedResult`` alongside the ordinary batch. The result exposes ``digest``, ``shape``
@@ -450,7 +452,7 @@ class Backend:
 def weighted_field_refusal(backend, name, n_columns, *, signed_partition, hybrid=False):
     """Return a named refusal for a weighted layout beyond this backend's declared support."""
     prefix = f"field_weights: backend {name!r}"
-    if hybrid:
+    if hybrid and "weighted_near_far" not in getattr(backend, "capabilities", ()):
         return f"{prefix} cannot walk the weighted near_far read; select backend='jax'"
     if WEIGHTED_FIELD not in getattr(backend, "capabilities", ()):
         return f"{prefix} does not declare {WEIGHTED_FIELD!r}"
