@@ -1,0 +1,11 @@
+-c ../constraints.txt
+pip
+setuptools>=68
+wheel
+pytest>=7.0
+jax>=0.6.2
+numpy>=2.0
+scipy>=1.11
+safetensors>=0.4
+threadpoolctl>=3.1
+zstandard>=0.25
