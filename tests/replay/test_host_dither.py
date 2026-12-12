@@ -135,7 +135,7 @@ def test_t2_positions_round_trip_is_uniform_on_a_narrowed_fixture():
     rec = hd.record(hd.POSITION_LABEL, 5, 7, n)
     u = np.transpose(hd.descriptor_dither(rec, 0, n, 3, K), (0, 2, 1))
     arrays = pack_position_arrays(C, container=((2, 6), (K, 10)), dither=u)
-    dec = hd.read_positions(arrays, dict(compression=dict(dither=rec)))
+    dec = hd.read_positions(arrays, rec)
     assert np.array_equal(dec[:, :2], C[:, :2].astype(np.float32).astype(np.float64))
     step = np.asarray(arrays["pos_band_scale"], np.float64)[0]                       # (3, K)
     err = (dec[:, 2:] - C[:, 2:]) / step.T[None]
@@ -200,16 +200,21 @@ def test_t4_any_slice_rederives_the_shards_dither(rows):
     the label's seed, at the walkers' own indices), in each storage window."""
     from dmipy_replay.replay.compression import read_position_coeffs
     from dmipy_replay.replay.field import susc_path_coeffs
+    from dmipy_replay.replay.host_dither import FIELD_KEY, POSITION_KEY
     from dmipy_sim.replay import host_dither as hd
     from dmipy_sim.replay.bank import surface_path_dither
 
     walk, pack = walk_of("cell_walk"), dithered()
     a, b = rows
     pm = field_pm(pack)
+    record = pack.meta["compression"]["dither"]
     assert np.array_equal(hd.decode_field(pack.arrays, pm, rows=rows)[0], hd.decode_field(pack.arrays, pm)[0][a:b])
-    assert np.array_equal(hd.read_positions(pack.arrays, pack.meta, rows=rows), hd.read_positions(pack.arrays, pack.meta)[a:b])
     for w in range(pack.n_windows):
         arr = window_arrays(pack, w)
+        assert np.array_equal(hd.read_positions(arr, record, rows=rows, window=w),
+                              hd.read_positions(arr, record, window=w)[a:b])
+        # Inspect the stored integer codes independently of the reader's dither subtraction.
+        arr = {key: value for key, value in arr.items() if key not in (POSITION_KEY, FIELD_KEY)}
         # the field: the stored codes against the stated stream
         names = list(pm["channels"]); n_ch = len(names)
         seed = ref_seed(walk.seed, "host_field", w)
@@ -417,12 +422,13 @@ def test_t5_mixed_shards_are_refused_at_merge_and_agreeing_ones_merge(tmp_path):
     assert pm["dither"]["runs"] == field_pm(a)["dither"]["runs"] + field_pm(b)["dither"]["runs"]
     assert m.meta["compression"]["dither"]["runs"] == a.meta["compression"]["dither"]["runs"] + b.meta["compression"]["dither"]["runs"]
     assert m.meta["requires"] == ["host_dither/1", "linked_channels/1"]
-    with pytest.raises(ValueError, match="feature_not_supported.*host_dither/1.*linked_channels/1"):
-        read_rpk(path)
+    reopened = read_rpk(path)
+    assert reopened.meta["requires"] == m.meta["requires"]
     C = hd.decode_field(m.arrays, pm)[0]
     assert np.allclose(C, np.concatenate([hd.decode_field(p.arrays, field_pm(p))[0] for p in (a, b)]), rtol=0, atol=1e-12)
-    P = hd.read_positions(m.arrays, m.meta)
-    assert np.allclose(P, np.concatenate([hd.read_positions(p.arrays, p.meta) for p in (a, b)]), rtol=0, atol=1e-18)
+    P = hd.read_positions(m.arrays, m.meta["compression"]["dither"])
+    assert np.allclose(P, np.concatenate([hd.read_positions(p.arrays, p.meta["compression"]["dither"]) for p in (a, b)]),
+                       rtol=0, atol=1e-18)
     rec = field_pm(a)["dither"]
     with pytest.raises(ValueError, match="dither would repeat"):
         hd.join_records([rec, rec], [64, 64])                  # one stream value never serves two walkers
@@ -514,6 +520,20 @@ def test_position_dither_of_refuses_a_whole_multi_window_pack():
     for whole_pack in (SimpleNamespace(meta=pack.meta), pack):
         with pytest.raises(ValueError, match="position_dither_of: .*multi-window pack.*per window view"):
             position_dither_of(whole_pack)
+
+
+def test_certificate_refuses_missing_reader_position_decoder_by_name(monkeypatch):
+    from dmipy_replay.replay import host_dither as reader_dither
+    from dmipy_sim.replay.bank import _walker_coeffs, position_dither_of
+
+    pack = one_window(host_dither=True)
+    dither = position_dither_of(pack)
+    monkeypatch.delattr(reader_dither, "decode_position_coeffs")
+    with pytest.raises(RuntimeError, match=(
+        r"^reader_feature_missing: decode_position_coeffs "
+        r"\(dmipy-replay must provide host_dither\.decode_position_coeffs\)$"
+    )):
+        _walker_coeffs([pack.arrays], [0, pack.n_walkers], 1, 2, [dither])
 
 
 def test_requires_a_dithered_pack_lists_host_dither(tmp_path):

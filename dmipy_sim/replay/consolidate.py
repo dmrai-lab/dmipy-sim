@@ -642,7 +642,7 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     shard's own: shards prepare independently and in any order, and append in the layout's."""
     from .bank import field_read_record, _MEASURED_CHANNEL_KEYS
     from .compression import SLICE_BYTES, slice_walkers
-    from dmipy_replay.replay.compression import read_position_coeffs, walker_rows
+    from dmipy_replay.replay.compression import walker_rows
     from dmipy_replay.phantom.grid import Grid
     meta = pk.meta; n = int(meta["walk_params"]["n_walkers"])
     origin = _origin_of(meta)
@@ -686,8 +686,7 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     step = slice_walkers(ordinary)
     for a in range(0, n, step):
         b = min(a + step, n)
-        C = (read_position_coeffs(walker_rows(ordinary, a, b), dtype=np.float64) if meta["compression"].get("dither") is None
-             else host_dither.read_positions(ordinary, meta, rows=(a, b)))
+        C = host_dither.read_positions(ordinary, meta["compression"].get("dither"), window=0, rows=(a, b))
         C2 = C[:, 2:, :] ** 2
         band_sq = C2.sum(axis=0) if band_sq is None else band_sq + C2.sum(axis=0)
         o = np.argsort(cell[a:a + step], kind="stable"); c_ = cell[a:a + step][o]
@@ -1849,15 +1848,14 @@ def _variance_sums(arrays, meta):
     """The sums over a shard's walkers of its squared position bands ``(K, 3)`` and field modes, from its moved tensors
     ``arrays``, read a walker range at a time."""
     from .compression import slice_walkers
-    from dmipy_replay.replay.compression import read_position_coeffs, walker_rows
+    from dmipy_replay.replay.compression import walker_rows
     from dmipy_replay.replay.field import has_susc_path
     n = int(meta["walk_params"]["n_walkers"]); step = slice_walkers(arrays)
     band_sq = path_sq = None
     origin = _origin_of(meta)
     for a in range(0, n, step):
         b = min(a + step, n)
-        C = (read_position_coeffs(walker_rows(arrays, a, b), dtype=np.float64) if meta["compression"].get("dither") is None
-             else host_dither.read_positions(arrays, meta, rows=(a, b)))
+        C = host_dither.read_positions(arrays, meta["compression"].get("dither"), window=0, rows=(a, b))
         bands = C[:, 2:, :]
         C2 = ordered_sum(bands * bands)
         band_sq = C2 if band_sq is None else band_sq + C2

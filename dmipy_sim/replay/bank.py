@@ -426,15 +426,19 @@ def _walker_coeffs(pieces, bounds, start, stop, dithers=None):
     """``(stop - start, K + 2, n_axes)`` float64: the coefficients of walkers ``start:stop`` of a walk held as
     consecutive ``pieces`` (position tensors; ``bounds`` their cumulative walker counts), decoded from each piece it
     spans; ``dithers`` per piece ``None`` or ``(record, window)`` of a piece whose bands carry the host dither, which
-    is subtracted (:func:`host_dither.subtract_position_dither`)."""
+    is subtracted by :func:`dmipy_replay.replay.host_dither.decode_position_coeffs`."""
+    from .host_dither import read_positions
+
     out = []
     for i, (p, lo, hi) in enumerate(zip(pieces, bounds[:-1], bounds[1:])):
         if lo < stop and hi > start:
             a, b = max(start, lo) - lo, min(stop, hi) - lo
-            C = _r_compression.read_position_coeffs(_r_compression.walker_rows(p, a, b), dtype=np.float64)
-            if dithers is not None and dithers[i] is not None:
-                from .host_dither import subtract_position_dither
-                C = subtract_position_dither(C, p, dithers[i][0], a, b, window=dithers[i][1])
+            dither = None if dithers is None else dithers[i]
+            if dither is None:
+                C = _r_compression.read_position_coeffs(_r_compression.walker_rows(p, a, b), dtype=np.float64)
+            else:
+                record, window = dither
+                C = read_positions(p, record, window=window, rows=(a, b))
             out.append(C)
     return out[0] if len(out) == 1 else np.concatenate(out)
 
@@ -655,8 +659,6 @@ def voxel_certificate(pack, grid, *, envelope=None, device="auto"):
         rows = []
         for i in range(pack.n_windows):
             view = _window_view(pack, i, pack.n_windows)
-            # The producer subtracts dither from the original record; the replay route may have attached its own keys.
-            view.arrays.pop("pos_dither_key", None)
             rows.append(measure_voxel_rows([view], grid, comp, settings, weights=w, device=device,
                                            start_positions=starts))
         ijk, pools, cert = _combine_window_certificates(rows)
@@ -3898,10 +3900,11 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             pos_meta["dither"] = _hd.record(_hd.POSITION_LABEL, cw.seed, int(cw.first_walker), C.shape[0])
         pos_arrays = _cx.pack_position_arrays(C, np.float32, container=pc, dither=u_pos)
         pos_meta["container"] = [{"bands": [k0, k1], "bits": b} for k0, k1, b in _r_compression._band_ranges(pc, K)]
-    Cq = _r_compression.read_position_coeffs(pos_arrays, dtype=np.float64)
     pos_dither = None if pos_meta.get("dither") is None else (pos_meta["dither"], window)
-    if pos_dither is not None:
-        Cq = _hd.subtract_position_dither(Cq, pos_arrays, pos_meta["dither"], 0, Cq.shape[0], window=window)
+    if pos_dither is None:
+        Cq = _r_compression.read_position_coeffs(pos_arrays, dtype=np.float64)
+    else:
+        Cq = _hd.read_positions(pos_arrays, pos_meta["dither"], window=window)
     run.phase("certificate")
     scales = None if pc is None else _r_compression.band_scales(pos_arrays, "pos_band_scale", Cq.shape[0])
     qv_b = None if cw.qv_boundary is None else float(np.mean(cw.qv_boundary))
