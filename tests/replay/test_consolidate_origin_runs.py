@@ -298,21 +298,51 @@ def test_origin_layout_is_byte_identical_with_workers_and_resume(coded, maker, t
         assert {p.relative_to(out): p.read_bytes() for p in maker["layout_files"](out)} == expected
 
 
+def _committed_layout(tmp_path, coding):
+    checksums = dict(line.split()[::-1] for line in (DATA / "SHA256SUMS").read_text().splitlines())
+    archive = DATA / f"{coding}.zip"
+    assert sha256(archive.read_bytes()).hexdigest() == checksums[archive.name]
+    out = tmp_path / coding
+    with ZipFile(archive) as pack:
+        pack.extractall(out)
+    return out, json.loads((out / "manifest.json").read_text())
+
+
 def test_committed_coded_and_float_layouts_cover_the_same_walk(tmp_path):
-    layouts = {}
-    for sum_line in (DATA / "SHA256SUMS").read_text().splitlines():
-        digest, name = sum_line.split()
-        archive = DATA / name
-        assert sha256(archive.read_bytes()).hexdigest() == digest
-        out = tmp_path / archive.stem
-        with ZipFile(archive) as pack:
-            pack.extractall(out)
-        layout = json.loads((out / "manifest.json").read_text())
-        assert verify_shard_set(out)["rows"] == 64
-        layouts[archive.stem] = (out, layout)
-    coded_out, coded_manifest = layouts["coded"]
-    float_out, float_manifest = layouts["float"]
+    coded_out, coded_manifest = _committed_layout(tmp_path, "coded")
+    float_out, float_manifest = _committed_layout(tmp_path, "float")
+    assert verify_shard_set(coded_out)["rows"] == verify_shard_set(float_out)["rows"] == 64
     np.testing.assert_array_equal(_rows(coded_out, coded_manifest), _rows(float_out, float_manifest))
     origins, _ = _origin_runs(coded_out, coded_manifest)
     assert origins[0]["susc_field_basis"]["linked"] != origins[1]["susc_field_basis"]["linked"]
     assert "origin_runs" not in float_manifest["meta"]["columnar"]
+
+
+@pytest.mark.parametrize("coding", ["coded", "float"])
+def test_certificate_walker_coefficients_match_columnar_reader_bits(maker, tmp_path, coding):
+    from dmipy_replay.replay.columnar import open_columnar
+    from dmipy_replay.replay.host_dither import decode_positions
+    from dmipy_sim.replay.bank import _walker_coeffs, _window_view, position_dither_of
+
+    out, manifest = _committed_layout(tmp_path, coding)
+    layout = open_columnar(str(out), allow_uncertified=True).view()
+    shards, _ = maker["build_shards"](tmp_path / "shards", coding)
+    assert len(shards) == 2 and layout.n_windows == 2
+    assert all(shard.n_windows == layout.n_windows for shard in shards)
+    bounds = np.cumsum([0, *(shard.n_walkers for shard in shards)])
+    shard_ids, source_rows = _rows(out, manifest).T.astype(np.intp)
+    order = bounds[shard_ids] + source_rows
+    np.testing.assert_array_equal(np.sort(order), np.arange(bounds[-1]))
+    assert not np.array_equal(order, np.arange(bounds[-1]))
+
+    for window in range(layout.n_windows):
+        pieces = [_window_view(shard, window, layout.n_windows) for shard in shards]
+        arrays = [piece.arrays for piece in pieces]
+        dithers = [position_dither_of(piece) for piece in pieces]
+        # An interior chunk spans both shards and selects different local rows in each.
+        spans = [(0, 3), (3, bounds[1] + 5), (bounds[1] + 5, bounds[-1])]
+        actual = np.concatenate([_walker_coeffs(arrays, bounds, a, b, dithers) for a, b in spans])[order]
+        expected = decode_positions(layout.window(window))
+        assert actual.dtype == expected.dtype == np.float64
+        assert actual.shape == expected.shape
+        assert actual.tobytes() == expected.tobytes(), f"storage window {window}"

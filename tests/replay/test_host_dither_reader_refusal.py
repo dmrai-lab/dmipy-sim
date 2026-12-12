@@ -41,43 +41,45 @@ def _written(name, **kw):
     return _fixtures().build(walk_of(), "derived", out_path=name, **kw)
 
 
-def _assert_refused_by_name(path, feature):
+def _assert_refused_by_name(path, features, monkeypatch):
     from dmipy_replay import read_rpk
+    from dmipy_replay.replay import features as reader_features
 
+    monkeypatch.setattr(reader_features, "SUPPORTED_FEATURES", reader_features.SUPPORTED_FEATURES.difference(features))
     with pytest.raises(ValueError) as exc:
         read_rpk(str(path))
     refusal = exc.value
     assert getattr(refusal, "name", "") == "feature_not_supported", str(refusal)
-    assert feature in getattr(refusal, "features", ()), str(refusal)
-    assert feature in str(refusal)
+    assert getattr(refusal, "features", ()) == tuple(features), str(refusal)
+    for feature in features:
+        assert feature in str(refusal)
 
 
-def test_reader_refuses_a_dithered_pack_by_name(tmp_path):
+def test_reader_refuses_a_dithered_pack_by_name(tmp_path, monkeypatch):
     """A dithered pack's header requires ``host_dither/1``; the reader refuses it with ``feature_not_supported``."""
     from dmipy_sim.replay.host_dither import FEATURE_HOST_DITHER
 
     pack = _written(str(tmp_path / "dithered.rpk"), host_dither=True)
     assert pack.meta["requires"] == [FEATURE_HOST_DITHER]
-    _assert_refused_by_name(tmp_path / "dithered.rpk", FEATURE_HOST_DITHER)
+    _assert_refused_by_name(tmp_path / "dithered.rpk", [FEATURE_HOST_DITHER], monkeypatch)
 
 
-def test_reader_refuses_a_linked_pack_by_name(tmp_path):
+def test_reader_refuses_a_linked_pack_by_name(tmp_path, monkeypatch):
     """A linked pack's header requires ``linked_channels/1``; the reader refuses it with ``feature_not_supported``."""
     from dmipy_sim.replay.host_dither import FEATURE_LINKED_CHANNELS
 
     pack = _written(str(tmp_path / "linked.rpk"), link_field=True)
     assert pack.meta["requires"] == [FEATURE_LINKED_CHANNELS]
-    _assert_refused_by_name(tmp_path / "linked.rpk", FEATURE_LINKED_CHANNELS)
+    _assert_refused_by_name(tmp_path / "linked.rpk", [FEATURE_LINKED_CHANNELS], monkeypatch)
 
 
-def test_reader_refuses_a_dithered_and_linked_pack_naming_both(tmp_path):
+def test_reader_refuses_a_dithered_and_linked_pack_naming_both(tmp_path, monkeypatch):
     """A pack with both features lists both; the refusal names each."""
     from dmipy_sim.replay.host_dither import FEATURE_HOST_DITHER, FEATURE_LINKED_CHANNELS
 
     pack = _written(str(tmp_path / "both.rpk"), host_dither=True, link_field=True)
     assert pack.meta["requires"] == [FEATURE_HOST_DITHER, FEATURE_LINKED_CHANNELS]
-    _assert_refused_by_name(tmp_path / "both.rpk", FEATURE_HOST_DITHER)
-    _assert_refused_by_name(tmp_path / "both.rpk", FEATURE_LINKED_CHANNELS)
+    _assert_refused_by_name(tmp_path / "both.rpk", [FEATURE_HOST_DITHER, FEATURE_LINKED_CHANNELS], monkeypatch)
 
 
 def test_reader_opens_a_pack_with_neither_feature(tmp_path):
