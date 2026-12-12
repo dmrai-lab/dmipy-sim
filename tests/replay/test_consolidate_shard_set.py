@@ -8,6 +8,7 @@ fidelity is the largest per-shard one or the caller's statement; dmipy-replay's 
 worker processes writes the same bytes; a process killed in pass 2 is finished by a call again, byte for byte."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -426,3 +427,94 @@ def test_a_process_killed_in_pass_2_is_finished_byte_identical(shard_set, layout
     assert sorted(got) == sorted(want)
     for rel in want:
         assert got[rel] == want[rel], rel
+
+
+# ---------------------------------------------------------------------------------------- the rows' metadata columns
+#: The metadata-column prefix as the replay pack spec declares it (RPK.md 12.2), written out literally: the tests below
+#: classify a row's names by it, never by the code under test.
+SPEC_PREFIX = "rpk_meta:"
+
+
+def _sha256(x):
+    return hashlib.sha256(np.ascontiguousarray(x).tobytes()).hexdigest()
+
+
+def _with_metadata_columns(layout, shard_set, dest):
+    """A copy of the layout whose shards are of the header-columns format as custody sees one: each source shard (under
+    ``dest / "shards"``, by its row's ``file``) also stores ``rpk_meta:`` tensors, and its manifest row records that file's
+    sha256 and lists each of those columns (name, sha256) beside its consolidated tensors. ``(layout dir, shard dir,
+    manifest, the number of metadata columns listed)``."""
+    out, _, _ = layout
+    obj, shard_dir = dest / "object", dest / "shards"
+    shutil.copytree(out, obj)
+    shard_dir.mkdir()
+    man = json.loads((obj / "manifest.json").read_text())
+    n = 0
+    for i, (row, path) in enumerate(zip(man["shards"], shard_set)):
+        pk = read_rpk(path)
+        columns = {f"{SPEC_PREFIX}start_pools:pools": np.arange(3 + i, dtype="<i8"),
+                   f"{SPEC_PREFIX}substrate:walls:0:surface:instances:centers": np.linspace(0.0, 1.0, 6 + i)}
+        source = shard_dir / row["file"]
+        write_rpk(str(source), dict(pk.arrays, **columns), pk.meta)
+        row["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        row["tensors"].update({k: _sha256(v) for k, v in columns.items()})
+        n += len(columns)
+    (obj / "manifest.json").write_text(json.dumps(man))
+    return obj, shard_dir, man, n
+
+
+def test_custody_with_the_source_shards_present_verifies_every_listed_metadata_column(layout, shard_set, tmp_path, capsys):
+    """The source shards present: every listed ``rpk_meta:`` column is held to its shard, and their number is stated; none
+    is stated as unchecked. The layout's own custody is unchanged (the same tensors checked)."""
+    obj, shard_dir, _, n = _with_metadata_columns(layout, shard_set, tmp_path)
+    capsys.readouterr()
+    got = con.verify_shard_set(str(obj), shard_dir=shard_dir)
+    lines = capsys.readouterr().out.splitlines()
+    assert f"rpk_meta columns: verified ({n})" in lines and n == 2 * len(shard_set)
+    assert not [x for x in lines if "not checked" in x]
+    assert got == con.verify_shard_set(layout[0])
+
+
+def test_custody_without_the_source_shards_states_the_metadata_columns_recorded_not_checked(layout, shard_set, tmp_path,
+                                                                                             capsys):
+    """The source shards absent: the listed ``rpk_meta:`` columns cannot be held, so custody prints
+    ``rpk_meta columns: recorded, not checked (<n>)`` with their number. Never skipped silently."""
+    obj, _, _, n = _with_metadata_columns(layout, shard_set, tmp_path)
+    capsys.readouterr()
+    con.verify_shard_set(str(obj))
+    lines = capsys.readouterr().out.splitlines()
+    assert f"rpk_meta columns: recorded, not checked ({n})" in lines and n > 0
+    assert not [x for x in lines if "verified" in x]
+
+
+def test_a_rows_altered_metadata_column_sha256_is_refused_by_name_with_the_source_shard_present(layout, shard_set, tmp_path):
+    """A row whose ``rpk_meta:`` column states another sha256 than its source shard stores: refused by name, the column and
+    the shard; a row that leaves out a column its shard stores: refused by name."""
+    obj, shard_dir, man, _ = _with_metadata_columns(layout, shard_set, tmp_path / "altered")
+    man["shards"][1]["tensors"][f"{SPEC_PREFIX}start_pools:pools"] = "0" * 64
+    (obj / "manifest.json").write_text(json.dumps(man))
+    with pytest.raises(ValueError, match=r"^rpk_meta_column_mismatch: column rpk_meta:start_pools:pools: shard 1 \(shard-1\.rpk\)"):
+        con.verify_shard_set(str(obj), shard_dir=shard_dir)
+    obj, shard_dir, man, _ = _with_metadata_columns(layout, shard_set, tmp_path / "omitted")
+    del man["shards"][2]["tensors"][f"{SPEC_PREFIX}substrate:walls:0:surface:instances:centers"]
+    (obj / "manifest.json").write_text(json.dumps(man))
+    with pytest.raises(ValueError, match=r"^rpk_meta_columns_not_the_shards: shard 2 \(shard-2\.rpk\): .*instances:centers"):
+        con.verify_shard_set(str(obj), shard_dir=shard_dir)
+
+
+def test_a_consolidated_column_whose_name_starts_rpk_is_not_a_metadata_column(layout, shard_set, tmp_path, capsys):
+    """The prefix is the spec's, exactly (``rpk_meta:``), never a guess: a per-row column renamed ``rpk_meta_pos_x_ends``
+    (it starts ``rpk`` and even ``rpk_meta``, not ``rpk_meta:``) is a consolidated tensor, held to its rows' digest like any
+    other, and the metadata columns verified are the same number."""
+    obj, shard_dir, man, n = _with_metadata_columns(layout, shard_set, tmp_path)
+    new = "rpk_meta_pos_x_ends"
+    assert new.startswith("rpk") and not new.startswith(SPEC_PREFIX)
+    man["columns"][new] = man["columns"].pop("pos_x_ends")
+    for row in man["shards"]:
+        row["tensors"][new] = row["tensors"].pop("pos_x_ends")
+    (obj / "manifest.json").write_text(json.dumps(man))
+    capsys.readouterr()
+    got = con.verify_shard_set(str(obj), shard_dir=shard_dir)
+    assert f"rpk_meta columns: verified ({n})" in capsys.readouterr().out.splitlines()
+    assert got == con.verify_shard_set(layout[0])
+    assert con.RPK_META_PREFIX == SPEC_PREFIX and not con.is_metadata_column(new)
