@@ -8,7 +8,7 @@ name: Integration
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'gate/**' ]
   pull_request:
   repository_dispatch:
     types: [ dmrai-main-changed ]
@@ -22,4 +22,6 @@ jobs:
     with:
       notify: dmipy-fit dmipy-design dmipy-tract
     secrets:
-      DMRAI_DISPATCH_TOKEN: ${{ secrets.DMRAI_DISPATCH_TOKEN }}
+      # Handed over on a push to main only, the one event whose notify job uses it; every other run (a pull request,
+      # a gate/** push, a dispatch) gets an empty value.
+      DMRAI_DISPATCH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.DMRAI_DISPATCH_TOKEN || '' }}

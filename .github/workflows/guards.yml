@@ -2,7 +2,7 @@ name: Guards
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'gate/**' ]
   pull_request:
     branches: [ main ]
 
