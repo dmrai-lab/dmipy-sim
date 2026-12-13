@@ -1,4 +1,4 @@
-"""The Imperial micro-CT rocks as a reference family, run through the reference-pack protocol (#482, #480).
+"""The Imperial micro-CT rocks as a reference publication, run through the reference-pack protocol (#482, #480).
 
 Two segmented micro-CT images of the Imperial College 2007 collection (Dong & Blunt 2009; Figshare, CC BY 4.0)
 walked as a ``geometry.LabelVolume`` on Talabi's own crop and diffusivity, published to
@@ -7,15 +7,15 @@ surface relaxivity and no bulk T2, the pack stores the boundary local time (C2) 
 ``T2B`` are replay knobs -- which is what makes Talabi's own open question (whether Berea's relaxivity is the
 15 um/s of his §8.3 text or the 16 um/s of his Table 8-2) a sweep over one pack rather than a second walk.
 
-This file is the family's DECLARATION plus the three callables the protocol asks of it (a spec producer, a
+This file is the publication's DECLARATION plus the three callables the protocol asks of it (a spec producer, a
 walk, and the reproduction of the quantity); every stage, rule and refusal is
-:class:`dmipy_sim.replay.reference.ReferenceFamily`. The walk keeps ``K`` bands per 100 ms storage window over the
+:class:`dmipy_sim.replay.reference.SubstratePublication`. The walk keeps ``K`` bands per 100 ms storage window over the
 3 s window -- 30 windows, accumulated in the band's own blocks of 199 us -- and no path.
 
 ::
 
     DMIPY_SIM_SURFACE_DIR=<the images> \\
-      python examples/substrate_bank/build_imperial_rocks.py --data <the images> --work <the family dir> [--dry]
+      python examples/substrate_bank/build_imperial_rocks.py --data <the images> --work <the publication dir> [--dry]
 """
 import argparse
 import os
@@ -30,7 +30,7 @@ from dmipy_replay import envelope_of
 from examples.substrate_bank import common
 from examples.validation.talabi_micro_ct_rocks import central_crop
 from dmipy_sim.replay.reference import (Build, Design, Direct, FreeParameter, Published, Reference,
-                                        ReferenceFamily, ReferenceQuantity, Publication, Source, SourceFile,
+                                        SubstratePublication, ReferenceQuantity, Publication, Source, SourceFile,
                                         Systematic, Tier, Tolerance, pack_seed)
 
 REPO = "SubstrateCommons/imperial-rocks"
@@ -44,13 +44,13 @@ D0 = 2.07e-9        #: m^2/s, brine at 308 K (Talabi eq. 7.1)
 T2B = 3.1           #: s, the brine's bulk T2 (eq. 7.2) -- NOMINAL, applied at replay
 T = 3.0             #: s, the window of the decays the thesis plots (Figs 7-6..7-11, 8-6)
 CROP = 300          #: voxels, his central cubic section (App. A-1)
-SIGMA = 5e-3        #: the split-half floor per tier this family targets
+SIGMA = 5e-3        #: the split-half floor per tier this publication targets
 K_BANDS = 128       #: bands per 100 ms storage window: the band's own block is then 199 us, under the MARAN2
                     #: train's 200 us inter-echo time (§7.3), and the band 640 Hz holds the declared envelope
 SE_N = 4000         #: walkers of the walk the direct number's standard error is measured on (``direct_se``)
 BUDGET_BYTES = 60_000_000_000
 PILOT_N = 8000
-FALSE_FAILURE_RATE = 0.01   #: the probability this gate fails a CORRECT family, DECLARED before it runs; the
+FALSE_FAILURE_RATE = 0.01   #: the probability this gate fails a CORRECT publication, DECLARED before it runs; the
                             #: band per comparison follows from it and the comparison count (`reference.pass_band`)
 INVERT_MS = 1.0     #: the sampling of the decay the log-mean is inverted on -- part of the measurement
 
@@ -78,10 +78,10 @@ ROCKS = {
                           "        42.0      59.0     61.5       5.2        5.8        3.6"),
 }
 
-#: The family's certified acquisition envelope -- what these packs say they are FOR, which is what
+#: The publication's certified acquisition envelope -- what these packs say they are FOR, which is what
 #: ``waveform_band`` then holds a consumer to. A CLINICAL diffusion envelope (b to 1000 s/mm^2, delta 40 ms,
 #: Delta 80 ms, three directions, OGSE at 0.3-1 Hz) beside the contact tier at Talabi's two relaxivities, and
-#: NOT the high-b, short-delta end of the default battery: the acquisition this family reproduces is 2 MHz
+#: NOT the high-b, short-delta end of the default battery: the acquisition this publication reproduces is 2 MHz
 #: relaxometry, which plays no gradient at all, and over a 3 s window a b = 3000 s/mm^2 measurement is a fully
 #: dephased signal whose Monte-Carlo value is noise.
 ENVELOPE = envelope_of("connectom", rho2_max=41e-6)
@@ -96,9 +96,9 @@ DECLARED_DELTA_FRACS = tuple(sorted({BATTERY["delta_frac"], *BATTERY["shortd_del
 
 
 def waveforms():
-    """Every waveform the family DECLARES, which the pack stage checks against ``waveform_band``.
+    """Every waveform the publication DECLARES, which the pack stage checks against ``waveform_band``.
 
-    The deltas are the envelope's own, 40 and 60 ms: a relaxation family certifies a clinical diffusion envelope
+    The deltas are the envelope's own, 40 and 60 ms: a relaxation publication certifies a clinical diffusion envelope
     beside its contact tier, and the stored band (640 Hz, K = 128 per 100 ms window) holds every one of them.
     """
     from dmipy_replay import pgse
@@ -130,7 +130,7 @@ def spec_of(rock, data_dir):
 
 
 def walk(spec, n, *, T, K, seed, sub_steps=None):
-    """The protocol's walk hook: :func:`examples.substrate_bank.common.walk` at this family's ``D0``, in the storage
+    """The protocol's walk hook: :func:`examples.substrate_bank.common.walk` at this publication's ``D0``, in the storage
     rule's 100 ms windows (C2 stored as a channel: no relaxivity in the walk)."""
     return common.walk(spec, n, D=D0, T=T, K=K, seed=seed, sub_steps=sub_steps)
 
@@ -190,8 +190,8 @@ print("T2 log-mean %.1f ms" % (1e3 * log_mean_T2(g, t2_distribution(t[every::eve
 '''
 
 
-# ----------------------------------------------------------------- the family
-def family(data_dir, work_dir, *, rocks, dry, create_dataset):
+# ----------------------------------------------------------------- the publication
+def publication(data_dir, work_dir, *, rocks, dry, create_dataset):
     # Figshare states each record's licence as CC BY 4.0; the TEXT is what the record carries
     text = common.cc_by_4_legal_code(os.path.join(work_dir, ".licence-cache"))
     sources = [Source(
@@ -221,7 +221,7 @@ def family(data_dir, work_dir, *, rocks, dry, create_dataset):
             se=_se[rock]["se"], se_kind="delta_method",
             se_derivation=(
                 "the delta method over walkers on the log-mean (talabi_micro_ct_rocks.log_mean_gradient), "
-                f"MEASURED here at record time on a walk of this family's own -- "
+                f"MEASURED here at record time on a walk of this publication's own -- "
                 f"{_se[rock]['se_walk']:.6f} over {_se[rock]['n_walk']:,} walkers at the same rho2, channel and "
                 f"grid -- and scaled to the direct walk's {_se[rock]['n_direct']:,} by 1/sqrt(N) "
                 f"(x {_se[rock]['scale']:.6f}). The direct walk's own per-walker decays were not retained; the "
@@ -315,14 +315,14 @@ def family(data_dir, work_dir, *, rocks, dry, create_dataset):
                               snippet_substrate=rocks[0],
                               pack_path=lambda name: f"packs/{name.lower()}.rpk",
                               create_dataset=create_dataset, dry=dry)
-    return ReferenceFamily("imperial-rocks", work_dir, sources=sources, reference=reference, design=design,
+    return SubstratePublication("imperial-rocks", work_dir, sources=sources, reference=reference, design=design,
                            build=build, publication=publication)
 
 
 def direct_se(rock, data_dir, work_dir, grid, *, n=SE_N):
     """The DIRECT walk's relative delta-method standard error on the log-mean, MEASURED rather than typed.
 
-    Measured here, at record time, on a walk of ``n`` walkers of this family's own -- the same substrate, the same
+    Measured here, at record time, on a walk of ``n`` walkers of this publication's own -- the same substrate, the same
     window and band, packed in memory, read at the same rho2, on the same channel and grid -- and scaled to the
     direct walk's walker count by 1/sqrt(N), because the direct walk's per-walker decays were not retained. The
     relative per-echo spread is a property of the substrate and the estimator, not of the walk, which is what makes
@@ -359,7 +359,7 @@ def direct_se(rock, data_dir, work_dir, grid, *, n=SE_N):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--data", required=True, help="the directory holding <rock>.nhdr + <rock>.raw")
-    p.add_argument("--work", required=True, help="the family directory (records/, previews/, packs/, README.md)")
+    p.add_argument("--work", required=True, help="the publication directory (records/, previews/, packs/, README.md)")
     p.add_argument("--rocks", nargs="+", default=["LV60A", "F42A"], choices=sorted(ROCKS))
     p.add_argument("--stage", default=None, help="run one stage (the protocol's order still holds)")
     p.add_argument("--dry", action="store_true", help="gate and render, upload nothing")
@@ -369,7 +369,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("dmipy_sim").setLevel(logging.INFO)
     os.environ.setdefault("DMIPY_SIM_SURFACE_DIR", os.path.abspath(a.data))
-    fam = family(a.data, os.path.abspath(a.work), rocks=list(a.rocks), dry=a.dry,
+    fam = publication(a.data, os.path.abspath(a.work), rocks=list(a.rocks), dry=a.dry,
                  create_dataset=a.create_dataset)
     if a.stage:
         fam.stage(a.stage)

@@ -1,10 +1,10 @@
-"""Coronado-Leija et al. 2024's injured rat white matter as a reference family: 3d EM of the same five brains
+"""Coronado-Leija et al. 2024's injured rat white matter as a reference publication: 3d EM of the same five brains
 the ex vivo dMRI was measured on, both CC BY 4.0, run through the reference-pack protocol (#482, #480).
 
 Ten SBEM volumes of rat corpus callosum and cingulum, segmented into myelin, myelinated axons and cell
 nuclei by DeepACSON and released on Fairdata, beside the 9.4 T ex vivo dMRI of the very brains they were cut
 from -- the same-specimen, diffusion-weighted, released-geometry pair that dmipy-sim#476 §4.4 names as public
-and never simulated. This file is the family's DECLARATION: its three sources, the intra-axonal water
+and never simulated. This file is the publication's DECLARATION: its three sources, the intra-axonal water
 fraction ``f`` per region of interest as the quantity it reproduces, and the design the packs will be built
 to.
 
@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from dmipy_replay import envelope_of
 from examples.substrate_bank import common
 from dmipy_sim.replay.reference import (Build, Design, Direct, FreeParameter, Published, Reference,
-                                        ReferenceFamily, ReferenceRefusal, ReferenceQuantity, Publication,
+                                        SubstratePublication, ReferenceRefusal, ReferenceQuantity, Publication,
                                         Source, SourceFile, Tier, Tolerance, crossref)
 
 REPO = "SubstrateCommons/coronado-leija-2024"
@@ -85,7 +85,7 @@ ANIMALS = {"25": "sham-operated", "49": "sham-operated", "2": "traumatic brain i
 
 #: The label values ``RefineSeg.SetSubstrate`` writes, and the pool each one is. The insertion order is the
 #: pool id, so the free (extra-axonal) pool is pool 0, which is the ``.rpk`` convention every channel is
-#: indexed by. Myelin is water-free: its T2 is far below the 35 ms echo time of the acquisition this family
+#: indexed by. Myelin is water-free: its T2 is far below the 35 ms echo time of the acquisition this publication
 #: reproduces, which is the authors' own reason for leaving it out of ``f`` (paper §2.5.2).
 POOLS = {1: "extra", 0: "myelin", 2: "intra", 3: "nucleus"}
 
@@ -95,14 +95,14 @@ VOXEL_LM = (50e-9, 50e-9, 50e-9)
 VOXEL_HM = (15e-9, 15e-9, 50e-9)
 
 D0 = 2.0e-9         #: m^2/s: free water at the 21 C the brains were scanned at -- THEIR value (paper §2.5.3)
-TE = 35e-3          #: s: the echo time of the released acquisition (paper §2.2), and this family's window
+TE = 35e-3          #: s: the echo time of the released acquisition (paper §2.2), and this publication's window
 DELTA = 6e-3        #: s: the released pulse length (paper §2.2)
 BIG_DELTA = 11.5e-3  #: s: the released inter-pulse duration (paper §2.2)
 BVALS = (0.0, 2e9, 3e9, 4e9)   #: s/m^2: the three released shells, b = 2, 3, 4 ms/um^2, plus b0
 N_DIRS = 43         #: directions per shell, uniform on the half sphere (paper §2.2)
 K_BANDS = 128       #: bands over the window
 BLOCK_S = block_length(TE, K_BANDS)   #: s: the band's own block, h = 0.8 T / (pi K) over the window: 69.6 us
-SIGMA = 5e-3        #: the floor per tier this family targets
+SIGMA = 5e-3        #: the floor per tier this publication targets
 BUDGET_BYTES = 60_000_000_000
 PILOT_N = 4000
 FALSE_FAILURE_RATE = 0.01
@@ -124,7 +124,7 @@ SUB_STEPS = {("lm", BLOCK_S): 5_344, ("hm", BLOCK_S): 59_378}
 SUB_STEPS_NO_SURFACE = {("lm", BLOCK_S): 334}
 
 #: The relaxivities the CONTACT tier's certificate is probed at. They are a probe of the channel and not a
-#: physical claim: this family fits no surface relaxivity and no permeability -- it stores the boundary local
+#: physical claim: this publication fits no surface relaxivity and no permeability -- it stores the boundary local
 #: time so that both are replay knobs, which is the only way a white-matter pack can answer the axolemma
 #: exchange question at all -- and the ladder is the bank's own default, which brackets the membrane
 #: permeabilities the exchange literature reports (1e-6 to 1e-4 m/s) at the scale the channel has to be
@@ -155,7 +155,7 @@ def roi_limits(path):
     rows = np.loadtxt(path)
     if rows.shape != (19, len(SAMPLES)):
         raise ReferenceRefusal(f"source: {path} is {rows.shape}, not (19, {len(SAMPLES)}); the ROI limits are "
-                               f"19 rows by one column per sample and the file is not the one this family read")
+                               f"19 rows by one column per sample and the file is not the one this publication read")
     out = {}
     for col, sample in enumerate(SAMPLES):
         c = rows[:, col]
@@ -204,7 +204,7 @@ def em_files(data_dir, sample, resolution="LM"):
 def mri_files(data_dir, animal):
     """The released ex vivo dMRI of one brain: the preprocessed volumes, their scheme, the masks and the ROIs.
 
-    These are the MEASUREMENT half of the pair. No stage of this family reads them yet -- the signal the
+    These are the MEASUREMENT half of the pair. No stage of this publication reads them yet -- the signal the
     packs will be gated against is theirs, and the source record digests them now so that the quantity can be
     added without a second source record.
     """
@@ -247,7 +247,7 @@ def spec_of(substrate, data_dir, rois):
             f"composed before the producer sees them; (3) the water of a white-matter substrate is the "
             f"intra-axonal AND the extra-axonal pool with myelin invisible, and the producer gives "
             f"water_fraction 1.0 to exactly one pool with one rho2 and one kappa on every face, so it cannot "
-            f"hold a reflecting myelin sheath and a permeable axolemma at once. This family's spec stage "
+            f"hold a reflecting myelin sheath and a permeable axolemma at once. This publication's spec stage "
             f"needs the composed label volume of dmipy-sim#503 -- several released label files composed in "
             f"the authors' own SetSubstrate order into one graded volume, water in the intra and extra "
             f"pools, myelin a wall-only pool -- and the rho2 half of limit (3) is dmipy-sim#491's. The walk "
@@ -256,7 +256,7 @@ def spec_of(substrate, data_dir, rois):
 
 
 def walk(spec, n, *, T, K, seed, sub_steps=None):
-    """The walk this family will run, and the refusal it is until dmipy-sim#478 lands.
+    """The walk this publication will run, and the refusal it is until dmipy-sim#478 lands.
 
     ``resolve_sub_steps``' surface-local-time rule divides the smallest feature -- here the voxel, since a
     segmentation can express no pore narrower than one -- by 8, and the whole walk is then stepped at that
@@ -269,7 +269,7 @@ def walk(spec, n, *, T, K, seed, sub_steps=None):
     lm, hm = SUB_STEPS[("lm", BLOCK_S)], SUB_STEPS[("hm", BLOCK_S)]
     n_blocks = int(round(TE / BLOCK_S))
     raise ReferenceRefusal(
-        f"walk: this family is not walked until dmipy-sim#478 (the adaptive surface step) lands. The "
+        f"walk: this publication is not walked until dmipy-sim#478 (the adaptive surface step) lands. The "
         f"surface-local-time rule of resolve_sub_steps needs {lm:,} sub-steps per block of {BLOCK_S * 1e6:.3g} us "
         f"on the released 50 nm segmentation -- {n_blocks * lm:,} steps per walker over the {TE * 1e3:g} ms "
         f"window -- and {hm:,} per block on the 15 nm tier. The rule is uniform in space; the substrate is not, "
@@ -279,31 +279,31 @@ def walk(spec, n, *, T, K, seed, sub_steps=None):
 
 
 def reproduce(pack, quantity, grid):
-    """The reproduction of ``f`` from a pack, which no pack of this family can serve yet.
+    """The reproduction of ``f`` from a pack, which no pack of this publication can serve yet.
 
-    ``f`` is the intra-axonal share of the dMRI-visible water, so it is the weight with which this family's
+    ``f`` is the intra-axonal share of the dMRI-visible water, so it is the weight with which this publication's
     two packs of one region -- the intra-axonal walk and the extra-axonal one -- are summed into the region's
     signal. Reading it back needs both, and the second one needs a producer that can hold water in two pools
     (``spec_of``) as much as the first needs #478 (``walk``).
     """
     raise ReferenceRefusal(
-        "pack: this family has no pack. `f` is the weight joining a region's intra-axonal pack to its "
+        "pack: this publication has no pack. `f` is the weight joining a region's intra-axonal pack to its "
         "extra-axonal one, so reproducing it needs the pair; the walk of either is refused until "
         "dmipy-sim#478, and the extra-axonal half also needs the multi-water-pool producer `spec_of` names. "
         "An estimator written against a pack that does not exist is the fourth copy of an estimator that was "
-        "never executed (docs/reference-family.md)")
+        "never executed (docs/substrate-publication.md)")
 
 
 def served_vs_channel(pack, *, n_points=8):
     """How far the signal a pack serves is from its decoded channel -- undefined until a pack exists."""
-    raise ReferenceRefusal("pack: this family has no pack, so there is no served signal to compare with a "
+    raise ReferenceRefusal("pack: this publication has no pack, so there is no served signal to compare with a "
                            "decoded channel; the walk is refused until dmipy-sim#478")
 
 
 def snippet(uri):
     """The card's "Use me" snippet, which is not written until there is a pack to read."""
     raise ReferenceRefusal(f"card: there is no pack at {uri} to teach a consumer to read; a snippet is "
-                           f"written when the gate has passed a pack, and this family's walk is refused "
+                           f"written when the gate has passed a pack, and this publication's walk is refused "
                            f"until dmipy-sim#478")
 
 
@@ -473,8 +473,8 @@ def _locator(roi):
             f"(x {x0 + 1}-{x1}, y {y0 + 1}-{y1}, z {z0 + 1}-{z1}, one-based inclusive)")
 
 
-# ----------------------------------------------------------------- the family
-def family(data_dir, work_dir, *, substrates=None, dry=True, create_dataset=False,
+# ----------------------------------------------------------------- the publication
+def publication(data_dir, work_dir, *, substrates=None, dry=True, create_dataset=False,
            resolver=crossref):
     rois = roi_limits(os.path.join(data_dir, "nyu-analysis", "EM_analysis",
                                    "000_animal_exp_axons_cells_nx_ny_nz_cclims_cglims.txt"))
@@ -507,7 +507,7 @@ def family(data_dir, work_dir, *, substrates=None, dry=True, create_dataset=Fals
                                      "000_animal_exp_axons_cells_nx_ny_nz_cclims_cglims.txt"),
                    cite_as="EM_analysis/000_animal_exp_axons_cells_nx_ny_nz_cclims_cglims.txt",
                    role="the corpus-callosum and cingulum limits of every released volume: the crop this "
-                        "family's regions ARE, and theirs"),
+                        "publication's regions ARE, and theirs"),
         SourceFile(path=os.path.join(nyu_dir, "EM_analysis", "script03_compute_volume_fractions.m"),
                    cite_as="EM_analysis/script03_compute_volume_fractions.m",
                    role="the recipe for f: which compartment each label is and what the denominator excludes"),
@@ -558,7 +558,7 @@ def family(data_dir, work_dir, *, substrates=None, dry=True, create_dataset=Fals
                 f"dMRI-visible count. It is the standard error of one ensemble mean, not a spread over seeds "
                 f"or folds"),
             n_walkers=m[s]["n_water"], grid=grid, solver=solver,
-            source=("examples/substrate_bank/build_coronado_leija.py (measure_roi), cached in the family's "
+            source=("examples/substrate_bank/build_coronado_leija.py (measure_roi), cached in the publication's "
                     "f-measurements.json on the released files' own digests, asserted by "
                     "tests/validation/test_coronado_leija.py")))
         for s in names)
@@ -629,10 +629,10 @@ def family(data_dir, work_dir, *, substrates=None, dry=True, create_dataset=Fals
         caveats=dict(
             what_f_gates=(
                 "f is a compartment quantity, not a diffusion one. It is the weight with which a region's "
-                "intra-axonal pack and its extra-axonal pack sum into the region's signal, so a family that "
-                "gets it wrong cannot get the signal right -- but a family that gets it right has only shown "
+                "intra-axonal pack and its extra-axonal pack sum into the region's signal, so a publication that "
+                "gets it wrong cannot get the signal right -- but a publication that gets it right has only shown "
                 "that the engine's position-to-pool map agrees with a voxel count. The diffusion-weighted "
-                "comparison this family exists for is the ROI-mean signal of the released 43-direction, "
+                "comparison this publication exists for is the ROI-mean signal of the released 43-direction, "
                 "b = 2/3/4 ms/um^2 acquisition, whose volumes are already digested in the source record; it "
                 "is a second quantity, and it needs a walk."),
             cleanup=(
@@ -658,7 +658,7 @@ def family(data_dir, work_dir, *, substrates=None, dry=True, create_dataset=Fals
                 "f is read from THREE released files -- the myelin mask, the myelinated-axon instance labels "
                 "and the cell-nucleus labels -- and Published.data_sha256 is one digest, so it carries the "
                 "axon file's, the one the intra-axonal numerator comes from. All three are digested in the "
-                "source record and all three are in this family's own f-measurements.json beside the value "
+                "source record and all three are in this publication's own f-measurements.json beside the value "
                 "they produced, so the reading can be checked against the bytes; it is the single-digest field "
                 "that is narrower than the measurement, not the record."),
             resolution=(
@@ -695,14 +695,14 @@ def family(data_dir, work_dir, *, substrates=None, dry=True, create_dataset=Fals
     publication = Publication(repo=REPO, licence=LICENCE, citation=CITATION, snippet=snippet,
                               snippet_substrate=pilot, pack_path=lambda name: f"packs/{name}.rpk",
                               create_dataset=create_dataset, dry=dry)
-    return ReferenceFamily("coronado-leija-2024", work_dir, sources=sources, reference=reference,
+    return SubstratePublication("coronado-leija-2024", work_dir, sources=sources, reference=reference,
                            design=design, build=build, publication=publication, resolver=resolver)
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--data", required=True, help="the directory holding em/, mri/ and nyu-analysis/")
-    p.add_argument("--work", required=True, help="the family directory (records/, f-measurements.json)")
+    p.add_argument("--work", required=True, help="the publication directory (records/, f-measurements.json)")
     p.add_argument("--substrates", nargs="+", default=None, help="the regions to declare (default: all)")
     p.add_argument("--stage", default=None, help="run one stage (the protocol's order still holds)")
     p.add_argument("--dry", action="store_true", help="gate and render, upload nothing")
@@ -710,7 +710,7 @@ def main(argv=None):
     import logging
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("dmipy_sim").setLevel(logging.INFO)
-    fam = family(os.path.abspath(a.data), os.path.abspath(a.work), substrates=a.substrates, dry=a.dry)
+    fam = publication(os.path.abspath(a.data), os.path.abspath(a.work), substrates=a.substrates, dry=a.dry)
     if a.stage:
         fam.stage(a.stage)
     else:

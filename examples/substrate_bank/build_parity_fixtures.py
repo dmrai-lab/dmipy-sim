@@ -1,4 +1,4 @@
-"""The cross-engine parity fixtures as a reference family, run through the reference-pack protocol (#482, #480).
+"""The cross-engine parity fixtures as a reference publication, run through the reference-pack protocol (#482, #480).
 
 Four packs of two other simulators' own released substrates, each walked here on THEIR surface at THEIR
 acquisition and published to ``SubstrateCommons/parity-fixtures``:
@@ -10,7 +10,7 @@ acquisition and published to ``SubstrateCommons/parity-fixtures``:
   reference signal distributed with it.
 
 The fixtures, the specs, the walks, the references and the estimators are
-``examples/validation/cross_engine_parity.py``; this file is the family's DECLARATION and nothing else. Every pack
+``examples/validation/cross_engine_parity.py``; this file is the publication's DECLARATION and nothing else. Every pack
 is walked through the producer, ``K_BANDS`` bands over the fixture's own TE in the band's own blocks, and our
 direct number is the fused engine's walk of the same surface at the same seeding.
 
@@ -18,7 +18,7 @@ direct number is the fused engine's walk of the same surface at the same seeding
 
     JAX_PLATFORMS=cpu OMP_NUM_THREADS=8 \\
       nice -n 10 python examples/substrate_bank/build_parity_fixtures.py --mcdc-data DIR --disimpy-data DIR \\
-      --work <the family dir> --stage source      # then reference, spec, design, walk, pack, gate, card
+      --work <the publication dir> --stage source      # then reference, spec, design, walk, pack, gate, card
 """
 import argparse
 import json
@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 
 from dmipy_replay import envelope_of
 from dmipy_sim.replay.reference import (Build, Design, Direct, FreeParameter, Published, Reference,
-                                        ReferenceFamily, ReferenceQuantity, Publication, Source, SourceFile,
+                                        SubstratePublication, ReferenceQuantity, Publication, Source, SourceFile,
                                         Systematic, Tier, Tolerance)
 
 REPO = "SubstrateCommons/parity-fixtures"
@@ -49,7 +49,7 @@ FIXTURES = ("mcdc-0.2-32.0", "mcdc-1.0-12.0", "mcdc-2.6-4.0", "disimpy-cylinder"
 #: The reservation the Disimpy pack ships WITH, written into its manifest row beside the verdict. It is not a
 #: verdict: the gate passes the pack, and the row says so. The numbers here are the ones dmipy-sim#488 states.
 HOLD_488 = ("dmipy-sim#488: this pack's MISST comparison is open. The gate compares the ONE measurement this "
-            "family declares -- the last of the fixture's protocol, its highest b -- and there the pack agrees "
+            "publication declares -- the last of the fixture's protocol, its highest b -- and there the pack agrees "
             "with the MISST reference to 1.8e-5, so it passes. #488's evidence is a VECTOR over the protocol's "
             "100 measurements, which no scalar quantity this protocol can express will see (dmipy-sim#493). Read "
             "the pack as a faithful record of a walk whose reference is in question.")
@@ -59,7 +59,7 @@ DISIMPY_URL = "https://github.com/kerkelae/disimpy"
 
 
 def fixtures_module():
-    """``examples.validation.cross_engine_parity``: the one place this family's physics lives."""
+    """``examples.validation.cross_engine_parity``: the one place this publication's physics lives."""
     import importlib
     return importlib.import_module("examples.validation.cross_engine_parity")
 
@@ -79,7 +79,7 @@ def spec_of(name, mcdc_data, disimpy_data):
     """The fixture's substrate spec, citing its surface by a path the source record digested.
 
     ``cross_engine_parity.disimpy_spec`` cites the repaired surface by BASENAME, which is what a dataset
-    distributes it as; the source stage digests a file, so this family cites the resolved path of the same
+    distributes it as; the source stage digests a file, so this publication cites the resolved path of the same
     bytes -- and the round trip then rebuilds the same walls, which a basename cannot.
     """
     import dataclasses
@@ -267,10 +267,10 @@ def served_vs_channel_of(mcdc_data, disimpy_data):
 
 
 def _name_of(pack):
-    """The fixture name of a pack of this family, from its id ``parity-fixtures/<name>``."""
+    """The fixture name of a pack of this publication, from its id ``parity-fixtures/<name>``."""
     name = str(pack.meta["id"]).split("/", 1)[1]
     if name not in FIXTURES:
-        raise ValueError(f"{pack.meta['id']!r} is not a pack of this family ({', '.join(FIXTURES)})")
+        raise ValueError(f"{pack.meta['id']!r} is not a pack of this publication ({', '.join(FIXTURES)})")
     return name
 
 
@@ -288,12 +288,12 @@ print("S = %.6f" % float(np.abs(np.asarray(pk.replay(seq))).ravel()[-1]))
 '''
 
 
-# ----------------------------------------------------------------- the family
+# ----------------------------------------------------------------- the publication
 def _read(path):
     return open(path, encoding="utf-8", errors="replace").read()
 
 
-def family(mcdc_data, disimpy_data, work_dir, *, names, dry, create_dataset):
+def publication(mcdc_data, disimpy_data, work_dir, *, names, dry, create_dataset):
     X = fixtures_module()
     grids = {n: quantity_grid(n) for n in names}
 
@@ -312,7 +312,7 @@ def family(mcdc_data, disimpy_data, work_dir, *, names, dry, create_dataset):
                       SourceFile(path=p["ini"], cite_as=os.path.basename(p["ini"]),
                                  role=f"{n}: their released initial-walker list, which the walk seeds from"),
                       SourceFile(path=p["dwi"], cite_as=os.path.basename(p["dwi"]),
-                                 role=f"{n}: their released signal, the number this family reproduces")]
+                                 role=f"{n}: their released signal, the number this publication reproduces")]
         p0 = X.mcdc_paths(mcdc_data, *mcdc_params([x for x in names if is_mcdc(x)][0]))
         files += [SourceFile(path=p0["scheme"], cite_as=os.path.basename(p0["scheme"]),
                              role="their ActiveAx scheme file: the acquisition both engines play"),
@@ -392,7 +392,7 @@ def family(mcdc_data, disimpy_data, work_dir, *, names, dry, create_dataset):
                 se_derivation="the delta method on the modulus of the ensemble mean over the fused walk's "
                               "own walkers: each walker's phasor projected on the direction the modulus is "
                               "taken along, sd / sqrt(N) / |S|. No fold, no split half -- the "
-                              "one-permutation split half this family used before swung the worst "
+                              "one-permutation split half this publication used before swung the worst "
                               "measurement between 2.09 and 3.51 sigma over 200 seeds, and the family-wise "
                               "check failed for 49.5 % of them",
                 n_walkers=int(direct[n]["n_walkers"]), grid=grid, solver=grid["solver"],
@@ -426,7 +426,7 @@ def family(mcdc_data, disimpy_data, work_dir, *, names, dry, create_dataset):
                           how="theirs is a fixed 5,000 steps over TE, recorded for comparison; a converged "
                               "walk's signal does not depend on either"),
             FreeParameter(name="surface relaxivity", value=0.0, unit="m/s", whose="ours",
-                          where="this family's walk", how="none: both references' walls are purely reflecting")),
+                          where="this publication's walk", how="none: both references' walls are purely reflecting")),
         description=("Two other simulators' own released substrates, walked here on their surfaces at their "
                      "acquisitions: the cross-ENGINE check that this engine is not being compared with itself."),
         source_note=("MC/DC (Rafael-Patino et al. 2020, Front. Neuroinform. 14:8, LGPL-2.1) and Disimpy "
@@ -491,12 +491,12 @@ def family(mcdc_data, disimpy_data, work_dir, *, names, dry, create_dataset):
                               pack_path=lambda name: f"packs/{name}.rpk",
                               hold=({"disimpy-cylinder": HOLD_488} if "disimpy-cylinder" in names else {}),
                               create_dataset=create_dataset, dry=dry)
-    return ReferenceFamily("parity-fixtures", work_dir, sources=sources, reference=reference, design=design,
+    return SubstratePublication("parity-fixtures", work_dir, sources=sources, reference=reference, design=design,
                            build=build, publication=publication)
 
 
 def _waveforms(name, mcdc_data):
-    """The fixture's own protocol, as the one waveform the family declares: it is what these packs exist for,
+    """The fixture's own protocol, as the one waveform the publication declares: it is what these packs exist for,
     and ``waveform_band`` is checked against it rather than against a battery nobody will play."""
     return ((f"{name}-own-protocol", sequence_of(name, mcdc_data)),)
 
@@ -528,7 +528,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("dmipy_sim").setLevel(logging.INFO)
     os.environ.setdefault("HF_HUB_CACHE", os.path.expanduser("~/.cache/hf-session"))
-    fam = family(a.mcdc_data, a.disimpy_data, os.path.abspath(a.work), names=list(a.names), dry=a.dry,
+    fam = publication(a.mcdc_data, a.disimpy_data, os.path.abspath(a.work), names=list(a.names), dry=a.dry,
                  create_dataset=a.create_dataset)
     fam.stage(a.stage) if a.stage else fam.run()
     print(f"records in {fam.records.dir}")
