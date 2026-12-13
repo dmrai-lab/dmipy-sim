@@ -764,13 +764,13 @@ class WalkProfile:
     batch_fraction_of_plateau: float  #: the walk's batch rate over the plateau
     recommended_batch: int            #: the timed batch with the highest rate: for a fixed walker count it minimises the total time
     stopped_by: str                   #: why the profile ends: ``"given"`` (the caller's batch with B/2..4B), ``"rate fell"`` (the sweep passed
-                                      #: its best), or the limit the sweep reached while the rate still rose: ``"memory"``, ``"n_walkers"``, ``"r0"``
+                                      #: its best), or the limit the sweep reached while the rate still rose: ``"memory"``, ``"n_walkers"``
     max_batch_memory: object          #: the largest batch the device's free memory holds, or None without a memory cap
     bytes_per_walker: int             #: device bytes of one walker through a batch (a lower bound)
     memory_cap: str                   #: where ``max_batch_memory`` comes from, or why there is none
     verdict: str                      #: about the walk's batch B: ``"under-filled"`` when 2B takes under :data:`UNDERFILLED_DOUBLING` x the
-                                      #: time of B (the extra walkers cost under 20 %), measured whenever 2B fits the device, whatever ``n_walkers``;
-                                      #: ``"memory-bound"`` when 2B does not fit; else ``"saturated"``; ``"unresolved"`` when 2B could not be timed for want of ``r0`` rows
+                                      #: time of B (the extra walkers cost under 20 %), measured when memory and walker rows permit;
+                                      #: ``"memory-bound"`` when 2B does not fit; else ``"saturated"``; ``"unresolved"`` if too few walker rows
 
 
 @dataclass(frozen=True)
@@ -996,6 +996,46 @@ def _fit_blocks(seconds, batch, max_blocks):
     return per, max(t1 - per, 0.0), (1, n2)
 
 
+def _walk_cost_batch_kwargs(walk_kwargs, n_walkers, batch):
+    """Return keywords for the first ``batch`` walkers and whether the caller supplied walker rows."""
+    kwargs = dict(walk_kwargs)
+    has_rows = False
+
+    def prefix(name, values):
+        nonlocal has_rows
+        if not isinstance(values, (np.ndarray, jax.Array)):
+            values = np.asarray(values)
+        if not values.ndim or values.shape[0] != n_walkers:
+            raise ValueError(f"walk_cost_per_walker_length: {name} requires {n_walkers} walker rows, "
+                             f"got shape {values.shape}")
+        has_rows = True
+        return values[:batch]
+
+    def prefix_nodes(name, nodes):
+        from .physics import ObjectNodes
+        if not isinstance(nodes, ObjectNodes):
+            raise TypeError("object_nodes_type: object_nodes must be an ObjectNodes")
+        return ObjectNodes(nodes.factors, nodes.fractions, nodes.seed, prefix(f"{name}.walkers", nodes.walkers))
+
+    for name in ("r0", "permeability_factor", "field_mask", "start_voxel"):
+        if kwargs.get(name) is not None:
+            kwargs[name] = prefix(name, kwargs[name])
+    if kwargs.get("object_nodes") is not None:
+        kwargs["object_nodes"] = prefix_nodes("object_nodes", kwargs["object_nodes"])
+    if kwargs.get("_pilot_only") is not None:
+        request, keys, checks = kwargs["_pilot_only"]
+        keys = prefix("_pilot_only.keys", keys)
+        rows = {}
+        for name in ("dwell0", "object_node_index", "permeability_factor"):
+            values = getattr(request, name)
+            if values is not None:
+                rows[name] = prefix(f"_pilot_only.request.{name}", values)
+        if request.object_nodes is not None:
+            rows["object_nodes"] = prefix_nodes("_pilot_only.request.object_nodes", request.object_nodes)
+        kwargs["_pilot_only"] = (request._replace(**rows), keys, checks)
+    return kwargs, has_rows
+
+
 def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_batch_size=DEFAULT_WALKER_BATCH,
               backend=None, measure=False, **walk_kwargs):
     """What a trajectory walk costs, stated before it runs: a :class:`WalkCost`.
@@ -1005,7 +1045,8 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
     ``walk_cost(...).sub_steps``) and refused where the walk refuses. ``walk_kwargs`` are the walk's other keywords
     (``K``, ``block_order``, ``tiers``, ``sub_steps``, ``f_band``, ``kappa_MT``, ``dwell_time``, ``seed``,
     ``bounce_budget``, ``field_basis``, ``K_c3``, ``field_read_interval``, ``events_capacity``, ``r0``, ...); a keyword
-    the walk does not take is refused. A band the walk would derive by a pilot (``K_c3``), a buffer it would size by
+    the walk does not take is refused. Per-walker inputs must have ``n_walkers`` rows
+    (``walk_cost_per_walker_length``). A band the walk would derive by a pilot (``K_c3``), a buffer it would size by
     one (``events_capacity``) or a trial record whose slots it would size by one (``record_trials`` with ``slots=None``,
     :attr:`WalkCost.trial_record_bytes_per_walker`) is reported as None: the cost of a walk with those is stated once
     they are given. A stated record is counted in the dtype the walk holds it in (the accumulation dtype on the JAX
@@ -1031,19 +1072,19 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
         ``True`` walks the real batch (``min(walker_batch_size, n_walkers)`` walkers) on the real device and backend and
         times it at two pilot lengths, each the minimum of ``PILOT_TIMED_CALLS`` timed calls of its shape after one untimed
         call that holds the compile; the collector is collected once before the pilot and held off around the timed calls:
-        :attr:`WalkCost.measured`. The walk is the production program (``walk_kwargs`` included; ``r0`` is sliced
-        to the batch). A timed call is the whole of :func:`_walk_geometry`: seeding, setup, the walk and the
-        transfer to the host. Only the walk grows with the blocks; the rest is paid once per call, so one pilot
+        :attr:`WalkCost.measured`. The walk is the production program, with every per-walker input sliced
+        to the same prefix of the caller's walkers. A timed call includes seeding, setup, the walk and the transfer
+        to the host. Only the walk grows with the blocks; the rest is paid once per call, so one pilot
         length would multiply that fixed part by every block of the walk and flatten the rate curve. The pilot is
         therefore timed at n1 = 1 block and at n2 blocks (the walk's own block, ``K`` and step), n2 starting at 2 and
         doubling until ``t(n2) >= 2 t(n1)`` (the blocks weigh at least as much as the fixed part), at most the walk's
         own blocks; the seconds per block are ``(t(n2) - t(n1)) / (n2 - n1)``, the fixed part ``t(n1)`` less one
         block, and the projection is ``walker_batches * (fixed + seconds_per_block * n_blocks)``, linear in the
         blocks. ``"profile"`` also times the pilot over the batch sizes above -- the sweep for a batch not given, else
-        B/2, B, 2B and 4B for the given B (the larger sizes only where the device's free memory holds them) -- and
+        B/2, B, 2B and 4B for the given B (the larger sizes only where memory and supplied walker rows permit) -- and
         rates every batch by its seconds per block: :attr:`WalkCost.profile`. Its verdict asks whether more walkers
-        are nearly free at the walk's batch B: the seconds per block of 2B (timed whenever it fits the device) are under
-        :data:`UNDERFILLED_DOUBLING` = 1.2 x those of B, i.e. the extra walkers cost under 20 %.
+        are nearly free at the walk's batch B, with seconds per block at 2B under :data:`UNDERFILLED_DOUBLING`
+        = 1.2 x those of B. The doubling is timed when memory and supplied walker rows permit.
 
     Returns
     -------
@@ -1053,7 +1094,8 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
     unknown = set(walk_kwargs) - set(inspect.signature(_walk_geometry).parameters)
     if unknown:
         raise TypeError(f"walk_cost got keywords _walk_geometry does not take: {sorted(unknown)}")
-    kw = dict(walk_kwargs)
+    n_walkers = int(n_walkers)
+    kw, has_rows = _walk_cost_batch_kwargs(walk_kwargs, n_walkers, n_walkers)
     walk_defaults = {k: p.default for k, p in inspect.signature(_walk_geometry).parameters.items()}
     arg = lambda k: kw[k] if k in kw else walk_defaults[k]                 # the walk's own default: one copy of it
     be = resolve_backend(backend)
@@ -1089,12 +1131,11 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
     if measure:
         gc.collect()
         max_blocks = cost.n_blocks
-        r0 = None if kw.get("r0") is None else np.asarray(kw["r0"])
         kw.update(sub_steps=res.sub_steps, f_band=res.f_band, K=res.K, block_order=res.block_order)
 
         def seconds(b, blocks):
             """Seconds of this shape: the minimum of ``PILOT_TIMED_CALLS`` timed calls after one untimed call that holds the compile."""
-            k = dict(kw, **({} if r0 is None else dict(r0=r0[:b])))
+            k, _ = _walk_cost_batch_kwargs(kw, n_walkers, b)
             walk = lambda: _walk_geometry(b, diffusivity, geometry, blocks * res.block_h, res.block_h,
                                                  walker_batch_size=b, backend=backend, **k)
             return _pilot_seconds(walk)
@@ -1107,15 +1148,15 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
             return fits[b]
 
         per_block_of = lambda b: fit(b)[0]
-        available = None if r0 is None else len(r0)
+        available = n_walkers if has_rows else None
         profile = None
         if measure == "profile" and not given:
-            limits = {"memory": max_batch, "n_walkers": int(n_walkers), "r0": available}
+            limits = {"memory": max_batch, "n_walkers": n_walkers}
             limit = min((k for k, v in limits.items() if v is not None), key=lambda k: limits[k])
             per, stopped = _sweep(per_block_of, limits[limit], limit)
             B = _recommended(per)
             if 2 * B not in per and (max_batch is None or 2 * B <= max_batch) and (available is None or 2 * B <= available):
-                per[2 * B] = per_block_of(2 * B)                 # the verdict's doubling, whatever n_walkers
+                per[2 * B] = per_block_of(2 * B)
             profile = _profile(per, B, res, max_batch, stopped, n_ch=n_ch, itemsize=itemsize, trial_bytes=trial_bytes)
             cost = dataclasses.replace(cost, walker_batch_size=int(B), walker_batch_rule="recommended by the sweep",
                                        walker_batches=-(-int(n_walkers) // int(B)))
