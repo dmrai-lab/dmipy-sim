@@ -1,13 +1,35 @@
 name: Tests
 
+# What runs where (the merge queue, dmrai-lab's gate, merges a pull request by pushing the exact merge commit to
+# gate/pr-N-BASE and fast-forwarding main to it once its CI is green; main itself takes no push-triggered matrix):
+#
+#   pull_request            the LIGHT check: tools/select_tests.py reads the change and either selects the test files the
+#                           import graph reaches (job `light`, one Python) or, for anything it cannot place -- a conftest,
+#                           data or a fixture, configuration, a workflow, a deleted module, an unresolvable import, a
+#                           selector error, a selection beyond its budget -- selects the full matrix. `tests-passed` is the
+#                           one job that says the pull request's tests passed in either mode.
+#   push to gate/**         the FULL matrix, once, on the exact merge commit the queue fast-forwards main to.
+#   workflow_dispatch       the full matrix on any ref.
+#   schedule                the full matrix on main (it also writes the JAX compilation cache, which only main's runs may
+#                           read from a pull request) and the latest-dependencies smoke test. A red nightly fails the job
+#                           `nightly-failed`, which writes a summary and an error annotation naming "nightly full matrix
+#                           on main" for whoever watches main; nobody is notified by the pull-request flow.
 on:
   push:
-    branches: [ main, 'gate/**' ]
+    branches: [ 'gate/**' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch: {}
   schedule:
-    - cron: "23 4 * * *"
+    # 05:07 UTC: the quietest hour of this repository's workflow runs over its last 1000 (four weeks, by creation hour:
+    # 19 at 05, against 23-61 at every other; 02 and 23 follow) and off the :00 spike where scheduled runs are delayed.
+    # Measured on this repository alone, not org-wide.
+    - cron: "7 5 * * *"
+
+# A newer push to the same pull request supersedes the run in flight; every other event runs to its end.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # the forms and the reader at the commits this revision was tested against: dmipy-analytic main
@@ -22,9 +44,83 @@ env:
   JAX_CACHE_EPOCH: "1"
 
 jobs:
+  select:
+    # Reads the change of a pull request (its merge commit against the base tip it merges into) and states `light` or
+    # `full`. Standard library only: nothing is installed. An error of the selector, or of this step, is `full`.
+    name: select
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      paths: ${{ steps.select.outputs.paths }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Select the tests of this change
+        id: select
+        run: |
+          python3 tools/select_tests.py --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT" > select.txt || {
+            echo "the selector failed: the full matrix runs"
+            printf 'mode=full\npaths=\n' >> "$GITHUB_OUTPUT"
+          }
+          cat select.txt
+          { echo '### Test selection'; echo '```'; cat select.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+  light:
+    # The selected test files on one Python (3.11, the oldest of the matrix), only when the selector said `light`.
+    name: light
+    needs: select
+    if: github.event_name == 'pull_request' && needs.select.outputs.mode == 'light'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SELECTED_PATHS: ${{ needs.select.outputs.paths }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies (CPU JAX only)
+        run: |
+          pip install --require-hashes -r ci/locks/cpu.lock
+          pip install --no-deps --no-build-isolation "dmipy-analytic @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"
+          pip install --no-deps --no-build-isolation "dmipy-replay @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
+          pip install --no-deps --no-build-isolation -e ".[dev,interop]"
+      - name: Verify pinned installs
+        run: >-
+          python -I ci/check_pinned_installs.py
+          "dmipy-analytic=${DMIPY_ANALYTIC_REF}"
+          "dmipy-replay=${DMIPY_REPLAY_REF}"
+      - name: Restore JAX compilation cache
+        # the cache is keyed on the program, so any group's entry of main serves; this job never writes one
+        uses: actions/cache/restore@v4
+        with:
+          path: .jax_cache
+          key: jax-3.11-light-${{ github.run_id }}
+          restore-keys: |
+            jax-3.11-g
+      - name: Run the selected tests (CPU)
+        run: |
+          # the paths are the selector's own output, taken from the environment (never spliced into the script)
+          if [ -z "$SELECTED_PATHS" ]; then echo "the selector chose no test file"; exit 1; fi
+          python tools/ci_groups.py 8 --check
+          JAX_PLATFORMS=cpu pytest $SELECTED_PATHS --tb=short -m "not gpu" --durations=25 --durations-min=1.0 --junitxml=junit-light.xml -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
+      - name: Upload JUnit
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-light
+          path: junit-light.xml
+          retention-days: 30
+
   test:
     name: test (${{ matrix.python-version }}, ${{ matrix.group }})
-    if: github.event_name != 'schedule'
+    # The full matrix: every event but a pull request the selector judged `light`. A selector that failed (no mode) is full.
+    needs: select
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.mode != 'light') }}
     runs-on: ubuntu-latest
     # Last-resort limit for the whole job: the measured maximum of a healthy run of this job is
     # 45 minutes (Python 3.11, group 2); 60 leaves headroom for a busy runner and cancels a job
@@ -158,7 +254,8 @@ jobs:
     # makes a canary of no recorded FAMILIES entry a failure that names it (elsewhere such a host skips).
     # A runner family without a FIXED_STEP_DEFAULT entry is compared against the base revision on that same runner.
     # On a failure the job prints the head's FAMILIES entry and the base's FIXED_STEP_DEFAULT entry for recording.
-    if: github.event_name != 'schedule'
+    needs: select
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.mode != 'light') }}
     runs-on: ubuntu-latest
     # Last-resort limit for the whole job: the measured maximum of this whole job over the last
     # eight successful runs is 3.1 minutes (installs included); 3x that is below the 15-minute
@@ -251,6 +348,34 @@ jobs:
           cd recorded-bits-base
           python tools/record_recorded_bits.py --fixed-step-default "$RUNNER_CANARY"
 
+  tests-passed:
+    # The one job that states the tests this change needs passed: on a pull request the selected tests (`light`) or the
+    # full matrix and the recorded-bits job; on every other event the full matrix and recorded-bits. It checks out the
+    # commit so that a verifier can tie it to the tree it ran on. The merge queue requires it on the pull request and,
+    # in addition, the matrix and recorded-bits jobs themselves on the exact merge commit (a lane of that name there).
+    name: tests-passed
+    needs: [select, light, test, recorded-bits]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SELECT: ${{ needs.select.result }}
+      MODE: ${{ needs.select.outputs.mode }}
+      LIGHT: ${{ needs.light.result }}
+      TEST: ${{ needs.test.result }}
+      BITS: ${{ needs.recorded-bits.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tests this change needs passed
+        run: |
+          echo "selector: $SELECT, mode: ${MODE:-none (full)}, light: $LIGHT, test matrix: $TEST, recorded-bits: $BITS"
+          if [ "$MODE" = light ]; then
+            [ "$SELECT" = success ] && [ "$LIGHT" = success ] && [ "$TEST" = skipped ] && [ "$BITS" = skipped ]
+          else
+            # `full`, a selector that failed (no mode), or an event with no selector: the whole matrix and recorded-bits passed
+            [ "$LIGHT" = skipped ] && [ "$TEST" = success ] && [ "$BITS" = success ]
+          fi
+
   latest:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -294,3 +419,35 @@ jobs:
           PY
       - name: Smoke-test replay pack writing
         run: pytest tests/replay/test_host_dither.py -q --tb=short -m "not gpu"
+
+  nightly-failed:
+    # A red nightly has no pull request to show it on: this job makes it loud. It runs only on the schedule, only when
+    # the full matrix, the recorded-bits job or the latest-dependencies smoke test did not succeed, writes the failing
+    # lanes to the job summary and an error annotation naming "nightly full matrix on main", and fails itself so the
+    # run is red in the Actions list and in the failure notice of the scheduled workflow.
+    name: nightly-failed
+    needs: [test, recorded-bits, latest]
+    if: ${{ always() && github.event_name == 'schedule' && (needs.test.result != 'success' || needs.recorded-bits.result != 'success' || needs.latest.result != 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TEST: ${{ needs.test.result }}
+      BITS: ${{ needs.recorded-bits.result }}
+      LATEST: ${{ needs.latest.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Report the failed nightly
+        run: |
+          {
+            echo '## nightly full matrix on main: FAILED'
+            echo
+            echo "| lane | result |"
+            echo "| --- | --- |"
+            echo "| test matrix | $TEST |"
+            echo "| recorded-bits | $BITS |"
+            echo "| latest dependencies | $LATEST |"
+            echo
+            echo "Run: $RUN_URL (commit $GITHUB_SHA on $GITHUB_REF_NAME)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=nightly full matrix on main::nightly full matrix on main failed (test matrix: $TEST, recorded-bits: $BITS, latest dependencies: $LATEST) at $GITHUB_SHA: $RUN_URL"
+          exit 1

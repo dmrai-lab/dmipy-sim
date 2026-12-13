@@ -29,3 +29,9 @@ tools/gpu_tier.py	f"{name}[{extras[name]}] @ git+https://github.com/dmrai-lab/{n
 tools/gpu_tier.py	.apt_install("git")	The base runner or image supplies the OS repository. A distro snapshot lock is still needed.
 tools/gpu_tier.py	.run_commands(f"pip install --require-hashes -r {gpu_lock}")	The builder copies the checked-in lock to this container path before pip enforces its hashes.
 tools/gpu_tier.py	.run_commands('pip install --no-deps --no-build-isolation -e "/repo[dev,interop]"'))	This installs source already copied into the container using the hash-locked build tools.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/cache/restore@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/upload-artifact@v4	The action or shared workflow commit must be resolved and reviewed upstream.

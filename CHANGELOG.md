@@ -24,6 +24,12 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **A light check on pull requests; the full matrix once, on the merge commit.** `tools/select_tests.py` reads a pull
+  request's change and selects either the test files the import graph reaches (one Python, job `light`) or, for anything
+  it cannot place (a `conftest.py`, data or a fixture, configuration, a workflow, a deleted module, an unresolvable
+  import, a selector error, a selection past its budget), the full matrix. The 16-job matrix runs on a push to
+  `gate/**` (the merge queue's push of the exact merge commit), on `workflow_dispatch` and nightly on `main`; a push to
+  `main` no longer runs it again. `tests-passed` is the one job that states a pull request's tests passed in either mode.
 - **Subtractive dither for the host positions and field, and linked field channels (opt-in).**
   `build_replay_pack(host_dither=True)` stores the position bands and the field modes with subtractive dither at
   the same containers and bits (`dmipy_sim.replay.host_dither`): a splitmix64 stream per value at
