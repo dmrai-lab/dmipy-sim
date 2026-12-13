@@ -121,8 +121,12 @@ FIXED_STEP_DEFAULT = {
 }
 
 
-def fixed_step_default_hashes(path):
-    """Hash the default fixed-step field walk's full block and saved tensors with a pinned clock."""
+def fixed_step_default_hashes(path, *, require_field_roundoff):
+    """Hash the fixed-step walk's original block and tensors with a pinned clock.
+
+    The historical baseline predates field roundoff evidence. The current walk
+    must carry versioned evidence, which is checked separately from these hashes.
+    """
     from safetensors.numpy import load_file
     from dmipy_sim import walk
     from dmipy_sim.engine.calibration import canonical
@@ -135,13 +139,16 @@ def fixed_step_default_hashes(path):
                  require_gpu=False, K=4, K_c3=4, field_read_interval=1.25e-4)
     w.save(path)
     arrays = load_file(str(path))
-    # The versioned evidence extends the saved walk. Keep the recorded baseline
-    # for the original tensors and block, and check the new evidence here.
-    field_roundoff = arrays.pop("field_roundoff")
-    assert field_roundoff.dtype == np.float64 and field_roundoff.shape == (24, 1, 2)
-    assert np.isfinite(field_roundoff).all() and (field_roundoff > 0).any()
     block = dict(w.block)
-    assert block.pop("field_roundoff_version") == 1
+    if require_field_roundoff or "field_roundoff_version" in block:
+        if "field_roundoff" not in arrays:
+            raise ValueError("field_roundoff_missing: a versioned fixed-step walk requires field_roundoff")
+        field_roundoff = arrays.pop("field_roundoff")
+        assert field_roundoff.dtype == np.float64 and field_roundoff.shape == (24, 1, 2)
+        assert np.isfinite(field_roundoff).all() and (field_roundoff > 0).any()
+        assert block.pop("field_roundoff_version") == 1
+    else:
+        assert "field_roundoff" not in arrays
     hashes = {name: hashlib.sha256(array.tobytes()).hexdigest() for name, array in arrays.items()}
     hashes["block"] = hashlib.sha256(canonical(block).encode()).hexdigest()
     return hashes

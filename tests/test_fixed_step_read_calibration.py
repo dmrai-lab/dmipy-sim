@@ -1,11 +1,13 @@
 """A fixed-step field calibration records evidence and is reusable on the measured scope."""
+import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from safetensors.numpy import load_file
+from safetensors.numpy import load_file, save_file
 
 from dmipy_sim import measure_field_read_calibration, walk
 from dmipy_sim.coefficient_walk import join_walks
@@ -47,10 +49,37 @@ def test_recorded_bits_fixed_step_default(tmp_path):
         entries = json.loads(Path(baseline).read_text())
         assert canary in entries, f"the base revision reference has no entry for CPU family {canary}"
         expected = entries[canary]
-    actual = fixed_step_default_hashes(tmp_path / "default.walk")
+    actual = fixed_step_default_hashes(tmp_path / "default.walk", require_field_roundoff=True)
     assert actual.keys() == expected.keys(), f"fixed_step_default has different entries: {sorted(actual.keys() ^ expected.keys())}"
     for name, digest in expected.items():
         assert actual[name] == digest, f"fixed_step_default {name} differs for CPU family {canary}"
+
+
+def test_fixed_step_baseline_accepts_pre_roundoff_walk(tmp_path, monkeypatch):
+    from tests.recorded_bits import fixed_step_default_hashes
+
+    arrays = {"position_coeffs": np.array([1.0], dtype=np.float32)}
+    block = {"h": 1.25e-4}
+    old_walk = SimpleNamespace(block=block, save=lambda path: save_file(arrays, path))
+    monkeypatch.setattr("dmipy_sim.walk", lambda *args, **kwargs: old_walk)
+    path = tmp_path / "default.walk"
+    assert fixed_step_default_hashes(path, require_field_roundoff=False) == {
+        "position_coeffs": hashlib.sha256(arrays["position_coeffs"].tobytes()).hexdigest(),
+        "block": hashlib.sha256(canonical(block).encode()).hexdigest(),
+    }
+
+
+def test_fixed_step_versioned_walk_refuses_missing_roundoff(tmp_path, monkeypatch):
+    from tests.recorded_bits import fixed_step_default_hashes
+
+    def without_roundoff(path):
+        arrays = load_file(path)
+        del arrays["field_roundoff"]
+        return arrays
+
+    monkeypatch.setattr("safetensors.numpy.load_file", without_roundoff)
+    with pytest.raises(ValueError, match=r"^field_roundoff_missing:"):
+        fixed_step_default_hashes(tmp_path / "default.walk", require_field_roundoff=False)
 
 
 def test_handwritten_read_calibration_names_a_missing_entry(tmp_path):
