@@ -1,5 +1,5 @@
 """The reference-pack protocol (dmipy_sim.replay.reference, dmipy-sim#482) and its card stage (#480), on a
-synthetic family: a sphere large enough that its diffusion is free, whose reference quantity is therefore the
+synthetic publication: a sphere large enough that its diffusion is free, whose reference quantity is therefore the
 closed form ``exp(-b D)``.
 
 Everything here is deterministic and runs on the CPU: one 300-walker walk, one pack, one pilot. What it covers
@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 import re
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -117,7 +118,7 @@ def _quantity(direct_value, direct_se, *, grid=GRID, verbatim="S(b) = exp(-b D)"
                         se_derivation="the closed form evaluated exactly, with the standard error the same "
                                       "walker count would give a Monte-Carlo estimate of it",
                         n_walkers=N_WALK, grid=grid, solver=grid["solver"],
-                        source="the closed form; tests/replay/test_reference_family.py asserts it"))
+                        source="the closed form; tests/replay/test_substrate_publication.py asserts it"))
 
 
 def _reference(direct_value=None, direct_se=0.05, **kw):
@@ -131,7 +132,7 @@ def _reference(direct_value=None, direct_se=0.05, **kw):
                 quantities=q,
                 parameters=(R.FreeParameter(name="D", value=D0, unit="m^2/s", whose="ours",
                                             where="this test", how="chosen"),),
-                description="a synthetic family", source_note="none", licence_note="synthetic")
+                description="a synthetic publication", source_note="none", licence_note="synthetic")
     base.update(kw)
     return R.Reference(**base)
 
@@ -153,16 +154,16 @@ def _design(**kw):
 NO_REFERENCE = object()
 
 
-def _family(tmp_path, *, sources=None, reference=NO_REFERENCE, design=None, build=None, publication=None,
+def _publication(tmp_path, *, sources=None, reference=NO_REFERENCE, design=None, build=None, publication=None,
             resolver=None):
     build = build or R.Build(specs={"sphere": _spec, "sphere-off": _spec_off},
                              pack_id={"sphere": "synthetic/sphere", "sphere-off": "synthetic/sphere-off"},
                              reproduce=_reproduce, served_vs_channel=_served, served_tier="positions",
                              walk=_walk)
     publication = publication or R.Publication(repo="owner/synthetic", licence="CC-BY-4.0",
-                                               citation="a test family", snippet=_snippet,
+                                               citation="a test publication", snippet=_snippet,
                                                snippet_substrate="sphere", dry=True)
-    return R.ReferenceFamily("synthetic", str(tmp_path), sources=sources or _sources(tmp_path),
+    return R.SubstratePublication("synthetic", str(tmp_path), sources=sources or _sources(tmp_path),
                              reference=_reference() if reference is NO_REFERENCE else reference,
                              design=design or _design(), build=build, publication=publication,
                              resolver=resolver or _resolver)
@@ -176,9 +177,9 @@ def _resolver(doi, **kw):
 # --------------------------------------------------------------- the happy path, once
 @pytest.fixture(scope="module")
 def ran(tmp_path_factory, monkeypatch_module):
-    """The whole pipeline on the synthetic family, with the direct number taken from the closed form."""
+    """The whole pipeline on the synthetic publication, with the direct number taken from the closed form."""
     tmp = tmp_path_factory.mktemp("synthetic")
-    fam = _family(tmp)
+    fam = _publication(tmp)
     monkeypatch_module.setattr(R, "code_commit", lambda **kw: "0" * 40)
     rec = fam.run()
     return fam, rec
@@ -272,7 +273,7 @@ def test_an_edited_record_is_not_a_measurement(ran):
 
 def test_a_stage_whose_inputs_changed_is_refused(ran, tmp_path):
     fam, _ = ran
-    other = _family(fam.dir, sources=_sources(tmp_path, host_record="synthetic v2"))
+    other = _publication(fam.dir, sources=_sources(tmp_path, host_record="synthetic v2"))
     with pytest.raises(R.ReferenceRefusal, match="was written for other inputs"):
         other.stage("source")
 
@@ -341,31 +342,31 @@ def test_publish_records_what_it_would_upload(ran):
 # --------------------------------------------------------------- the order rule
 @pytest.mark.parametrize("stage", ["reference", "spec", "design", "walk", "pack", "gate", "card", "publish"])
 def test_no_stage_runs_before_the_one_before_it(tmp_path, stage):
-    fam = _family(tmp_path)
+    fam = _publication(tmp_path)
     with pytest.raises(R.ReferenceRefusal, match="is missing; run the .* stage first"):
         fam.stage(stage)
 
 
 def test_a_name_that_is_not_a_stage_is_refused(tmp_path):
     with pytest.raises(R.ReferenceRefusal, match="is not a stage"):
-        _family(tmp_path).stage("finalize")
+        _publication(tmp_path).stage("finalize")
 
 
 # --------------------------------------------------------------- the source stage's refusals
 def test_a_licence_title_is_not_a_licence_text(tmp_path):
-    fam = _family(tmp_path, sources=_sources(tmp_path, licence_text="CC BY 4.0"))
+    fam = _publication(tmp_path, sources=_sources(tmp_path, licence_text="CC BY 4.0"))
     with pytest.raises(R.ReferenceRefusal, match="a licence TITLE is not a licence text"):
         fam.stage("source")
 
 
 def test_a_source_without_a_host_record_is_refused(tmp_path):
-    fam = _family(tmp_path, sources=_sources(tmp_path, host_record=""))
+    fam = _publication(tmp_path, sources=_sources(tmp_path, host_record=""))
     with pytest.raises(R.ReferenceRefusal, match="no host_record"):
         fam.stage("source")
 
 
 def test_a_file_that_cannot_be_digested_is_refused(tmp_path):
-    fam = _family(tmp_path, sources=_sources(tmp_path, missing=True))
+    fam = _publication(tmp_path, sources=_sources(tmp_path, missing=True))
     with pytest.raises(R.ReferenceRefusal, match="without a digest per file is refused"):
         fam.stage("source")
 
@@ -373,7 +374,7 @@ def test_a_file_that_cannot_be_digested_is_refused(tmp_path):
 # --------------------------------------------------------------- the reference stage's refusals
 def _upto_source(tmp_path, **kw):
     os.makedirs(tmp_path, exist_ok=True)
-    fam = _family(tmp_path, **kw)
+    fam = _publication(tmp_path, **kw)
     fam.stage("source")
     return fam
 
@@ -472,15 +473,15 @@ def test_a_direct_measurement_without_a_grid_is_refused(tmp_path):
         fam.stage("reference")
 
 
-def test_a_quantity_about_no_substrate_of_the_family_is_refused(tmp_path):
+def test_a_quantity_about_no_substrate_of_the_publication_is_refused(tmp_path):
     q = _quantity(0.5, 0.05)
     q = R.ReferenceQuantity(substrate="granite", name=q.name, published=q.published, direct=q.direct)
     fam = _upto_source(tmp_path, reference=_reference(quantities=(q,)))
-    with pytest.raises(R.ReferenceRefusal, match="not one of this family's substrates"):
+    with pytest.raises(R.ReferenceRefusal, match="not one of this publication's substrates"):
         fam.stage("reference")
 
 
-def test_a_family_with_no_reference_records_none_and_may_publish(tmp_path):
+def test_a_publication_with_no_reference_records_none_and_may_publish(tmp_path):
     fam = _upto_source(tmp_path, reference=None)
     rec = fam.stage("reference")
     assert rec["absent"]
@@ -505,14 +506,14 @@ def test_a_spec_citing_a_digest_no_source_holds_is_refused(tmp_path, monkeypatch
 
 # --------------------------------------------------------------- the design's envelope and the budget
 def _upto_spec(tmp_path, **kw):
-    fam = _family(tmp_path, **kw)
+    fam = _publication(tmp_path, **kw)
     for st in ("source", "reference", "spec"):
         fam.stage(st)
     return fam
 
 
 def test_a_waveform_declared_twice_is_refused(tmp_path):
-    """`waveforms()` used to de-duplicate silently, which hid that a family's `delta_frac` and its
+    """`waveforms()` used to de-duplicate silently, which hid that a publication's `delta_frac` and its
     `shortd_deltas_frac` named the same delta twice."""
     fam = _upto_spec(tmp_path, design=_design(waveforms=lambda: (("pgse", _seq()), ("pgse", _seq()))))
     with pytest.raises(R.ReferenceRefusal, match="is declared twice"):
@@ -550,7 +551,7 @@ def test_the_walk_is_held_to_its_MEASURED_peak(tmp_path, monkeypatch):
 
 
 def test_a_design_without_a_walk_is_refused(tmp_path):
-    """The pilot walks, so a family whose packs already exist still declares how to walk: the pilot is what
+    """The pilot walks, so a publication whose packs already exist still declares how to walk: the pilot is what
     makes the walker count measured."""
     one = _reference(quantities=(_quantity(float(np.exp(-B * D0)), 0.05),))
     fam = _upto_spec(tmp_path, reference=one,
@@ -563,9 +564,9 @@ def test_a_design_without_a_walk_is_refused(tmp_path):
         fam.stage("design")
 
 
-def test_a_family_with_neither_a_walk_nor_a_recorded_one_is_refused(tmp_path):
+def test_a_publication_with_neither_a_walk_nor_a_recorded_one_is_refused(tmp_path):
     with pytest.raises(R.ReferenceRefusal, match="declares neither a walk nor a recorded walk"):
-        _family(tmp_path, build=R.Build(specs={"sphere": _spec}, pack_id={"sphere": "s"}, reproduce=_reproduce,
+        _publication(tmp_path, build=R.Build(specs={"sphere": _spec}, pack_id={"sphere": "s"}, reproduce=_reproduce,
                                         served_vs_channel=_served, served_tier="positions"))
 
 
@@ -593,7 +594,7 @@ def test_a_recorded_walk_without_the_engines_counters_is_refused(tmp_path):
     import dataclasses
     from dmipy_sim.replay.bank import build_replay_pack
     from dmipy_sim.replay.container import save_pack
-    plain = _family(tmp_path, reference=_reference(quantities=(_quantity(float(np.exp(-B * D0)), 0.05),)))
+    plain = _publication(tmp_path, reference=_reference(quantities=(_quantity(float(np.exp(-B * D0)), 0.05),)))
     for st in ("source", "reference", "spec", "design", "walk"):
         plain.stage(st)
     real = os.path.join(plain.dir, "packs", "real.rpk")
@@ -604,7 +605,7 @@ def test_a_recorded_walk_without_the_engines_counters_is_refused(tmp_path):
                                 citation="a test pack", position_container="derived", blt_container="derived",
                                 verbose=False), real)
     (tmp_path / "bare").mkdir(exist_ok=True)
-    fam = _family(tmp_path / "bare",
+    fam = _publication(tmp_path / "bare",
                   reference=_reference(quantities=(_quantity(float(np.exp(-B * D0)), 0.05),)),
                   build=dataclasses.replace(
                       R.Build(specs={"sphere": _spec}, pack_id={"sphere": "synthetic/sphere"},
@@ -618,7 +619,7 @@ def test_a_recorded_walk_without_the_engines_counters_is_refused(tmp_path):
         fam.stage("walk")
     # with the counters declared, a pack too short-lived to have left a run record is refused on that
     import dataclasses
-    fam2 = R.ReferenceFamily("synthetic", str(tmp_path / "bare"), sources=fam.sources, reference=fam.reference,
+    fam2 = R.SubstratePublication("synthetic", str(tmp_path / "bare"), sources=fam.sources, reference=fam.reference,
                              design=fam.design, publication=fam.publication, resolver=_resolver,
                              build=dataclasses.replace(fam.build, recorded={
                                  "sphere": R.RecordedWalk(pack_path=real, sub_steps=1, illegal_crossings=0,
@@ -628,7 +629,7 @@ def test_a_recorded_walk_without_the_engines_counters_is_refused(tmp_path):
 
 
 def test_a_spec_that_does_not_round_trip_is_refused(tmp_path, monkeypatch):
-    fam = _family(tmp_path)
+    fam = _publication(tmp_path)
     fam.stage("source")
     fam.stage("reference")
     from dmipy_sim import spec as spec_pkg
@@ -707,7 +708,7 @@ def test_terms_are_combined_in_quadrature_and_nothing_else():
 
 # --------------------------------------------------------------- the pass band
 def test_a_one_sigma_criterion_is_not_a_criterion():
-    """MEASURED: over four comparisons a one-standard-error rule fails a CORRECT family 78 % of the time. The
+    """MEASURED: over four comparisons a one-standard-error rule fails a CORRECT publication 78 % of the time. The
     band is derived from the comparison count and a DECLARED false-failure rate, before the gate runs."""
     band = R.pass_band(4, 42631, false_failure_rate=0.01)
     assert band["k"] == pytest.approx(3.0235, abs=1e-3)
@@ -835,7 +836,7 @@ def test_a_tier_below_target_needs_the_design_records_trade(ran):
 
 
 def test_the_gate_compares_us_with_them_and_not_only_with_ourselves(ran):
-    """A `reproduces-` check compares two routes of one engine; the family exists to reproduce a PUBLISHED
+    """A `reproduces-` check compares two routes of one engine; the publication exists to reproduce a PUBLISHED
     number, and the gate must say how far it is. `ling-sand-packs` sat 17.7 % from its measurement under a card
     saying every check passed."""
     fam, rec = ran
@@ -888,7 +889,7 @@ def test_a_published_value_with_a_stated_uncertainty_can_fail(ran):
 
 # --------------------------------------------------------------- the grade rule
 def test_the_released_geometry_is_derived_from_the_parameters(tmp_path):
-    """`same_released_geometry` was a hand-set boolean the family's own record contradicted: imperial-rocks
+    """`same_released_geometry` was a hand-set boolean the publication's own record contradicted: imperial-rocks
     marked its crop `ours` -- Talabi's 0.377 porosity is unreachable over all 3,442,951 crops -- and still
     claimed A. A parameter marked `ours` that changes the geometry now makes it B, and the card says which."""
     geo = R.FreeParameter(name="crop", value="central 300^3", unit="voxels", whose="ours",
@@ -984,9 +985,9 @@ def test_the_manifest_carries_the_gate_verdict_per_pack(tmp_path, monkeypatch):
     from dmipy_sim.replay.hub import FakeHub
     from dmipy_sim.replay import publish as pub
     hub = FakeHub(str(tmp_path / "hub"))
-    pubn = R.Publication(repo="owner/synthetic", licence="CC-BY-4.0", citation="a test family",
+    pubn = R.Publication(repo="owner/synthetic", licence="CC-BY-4.0", citation="a test publication",
                          snippet=_snippet, snippet_substrate="sphere", dry=False)
-    fam = _family(tmp_path, publication=pubn)
+    fam = _publication(tmp_path, publication=pubn)
     fam._hub = hub
     monkeypatch.setattr(R, "code_commit", lambda **k: "0" * 40)
     for st in ("source", "reference", "spec", "design", "walk", "pack", "gate", "card"):
@@ -1012,9 +1013,9 @@ def test_the_manifest_and_the_card_name_the_built_and_the_published_commit_disti
     publishing commit, never one unlabelled ``commit`` meaning two different facts."""
     from dmipy_sim.replay.hub import FakeHub
     hub = FakeHub(str(tmp_path / "hub"))
-    pubn = R.Publication(repo="owner/synthetic", licence="CC-BY-4.0", citation="a test family",
+    pubn = R.Publication(repo="owner/synthetic", licence="CC-BY-4.0", citation="a test publication",
                          snippet=_snippet, snippet_substrate="sphere", dry=False)
-    fam = _family(tmp_path, publication=pubn)
+    fam = _publication(tmp_path, publication=pubn)
     fam._hub = hub
     fake_published = "9" * 40
     monkeypatch.setattr(R, "code_commit", lambda **k: fake_published)
@@ -1037,10 +1038,10 @@ def test_the_manifest_and_the_card_name_the_built_and_the_published_commit_disti
 
 
 def _prepared(tmp_path, monkeypatch, **kw):
-    """The synthetic family run as far as the gate, in its own directory."""
-    pub = R.Publication(repo="owner/synthetic", licence="CC-BY-4.0", citation="a test family",
+    """The synthetic publication run as far as the gate, in its own directory."""
+    pub = R.Publication(repo="owner/synthetic", licence="CC-BY-4.0", citation="a test publication",
                         snippet=kw.pop("snippet", _snippet), snippet_substrate="sphere", dry=True)
-    fam = _family(tmp_path, publication=pub, **kw)
+    fam = _publication(tmp_path, publication=pub, **kw)
     monkeypatch.setattr(R, "code_commit", lambda **k: "0" * 40)
     for s in ("source", "reference", "spec", "design", "walk", "pack", "gate"):
         fam.stage(s)
@@ -1077,7 +1078,7 @@ def test_every_card_table_is_a_table(ran):
         assert all(r == head for r in rows), (head, rows)
 
 
-def test_the_organisation_page_refuses_a_family_with_no_reference_record():
+def test_the_organisation_page_refuses_a_publication_with_no_reference_record():
     rows = [dict(name="a", repo="O/a", packs=1, bytes=10,
                  reference=dict(published_kind="figure", same_released_geometry=False, description="x",
                                 source_note="y", licence_note="z", sample="s",
@@ -1120,7 +1121,7 @@ def test_the_log_mean_gradient_is_the_estimators_own_derivative():
         assert g @ v == pytest.approx(fd, rel=1e-5)
 
 
-# --------------------------------------------------------------- what the four-family conversion needed (#493)
+# --------------------------------------------------------------- what the four-publication conversion needed (#493)
 def test_a_host_that_states_no_licence_is_recorded_verbatim_and_never_redistributed(tmp_path):
     """resources.drcmr.dk serves the Winther G6 morphology and states no licence at all. The protocol has to be
     able to record that -- #459's own survey does -- and to refuse republishing those bytes."""
@@ -1137,7 +1138,7 @@ def test_a_host_that_states_no_licence_is_recorded_verbatim_and_never_redistribu
         base.update(kw)
         return [R.Source(**base)]
 
-    rec = _family(tmp_path, sources=src()).stage("source")
+    rec = _publication(tmp_path, sources=src()).stage("source")
     s = rec["sources"]["unstated"]
     assert s["licence_stated"] is False and s["redistributes_bytes"] is False
     assert s["licence_copy"]["chars"] == len(words) and s["licence_copy"]["sha256"]
@@ -1147,7 +1148,7 @@ def test_a_host_that_states_no_licence_is_recorded_verbatim_and_never_redistribu
                          ("d", dict(licence_id="CC-BY-4.0"), "a licence TITLE is not a licence text")):
         (tmp_path / sub).mkdir()
         with pytest.raises(R.ReferenceRefusal, match=msg):
-            _family(tmp_path / sub, sources=src(**kw)).stage("source")
+            _publication(tmp_path / sub, sources=src(**kw)).stage("source")
 
 
 def test_the_gate_states_an_unstated_licence_and_passes_it_when_nothing_is_redistributed():
@@ -1204,26 +1205,26 @@ def test_a_counter_the_producing_run_did_not_report_is_recorded_as_absent_by_nam
 
 
 def test_the_pilot_substrate_is_declared_and_refused_when_it_is_not_one_of_them(tmp_path):
-    """`sorted(substrates)[0]` is an arbitrary pilot the moment a family has 600 of them: canonical-pores' first
+    """`sorted(substrates)[0]` is an arbitrary pilot the moment a publication has 600 of them: canonical-pores' first
     is the 0.1 um cylinder, whose R/6 sub-step rule costs more than every pack it sizes."""
-    fam = _family(tmp_path, design=_design(pilot_substrate="sphere-off"))
+    fam = _publication(tmp_path, design=_design(pilot_substrate="sphere-off"))
     for s in ("source", "reference", "spec"):
         fam.stage(s)
     rec = fam.stage("design")
     assert rec["pilot"]["substrate"] == "sphere-off" and rec["pilot"]["substrate_is"] == "declared"
 
     (tmp_path / "x").mkdir()
-    fam2 = _family(tmp_path / "x", design=_design(pilot_substrate="no-such-pore"))
+    fam2 = _publication(tmp_path / "x", design=_design(pilot_substrate="no-such-pore"))
     for s in ("source", "reference", "spec"):
         fam2.stage(s)
-    with pytest.raises(R.ReferenceRefusal, match="not one of this family's 2 substrates"):
+    with pytest.raises(R.ReferenceRefusal, match="not one of this publication's 2 substrates"):
         fam2.stage("design")
 
 
 def test_a_reference_record_the_protocol_did_not_write_is_refused_not_graded():
     """ling-sand-packs publishes a pre-protocol records/reference.json that carries `grade` as a FIELD. Reading
     a grade off it raised KeyError from inside the organisation page's renderer, after a publish had succeeded."""
-    pre = dict(family="ling-sand-packs", grade="A", quantity="T2 log-mean",
+    pre = dict(publication="ling-sand-packs", grade="A", quantity="T2 log-mean",
                sample_relation="the SAME physical object", free_parameters={})
     with pytest.raises(R.ReferenceRefusal, match="states a grade of 'A' as a FIELD"):
         R.grade_of(pre)
@@ -1233,8 +1234,8 @@ def test_a_reference_record_the_protocol_did_not_write_is_refused_not_graded():
                  reference=pre, packs_rows=[])]
     with pytest.raises(R.ReferenceRefusal, match="organisation: ling-sand-packs"):
         R.organisation_card(rows)
-    # a family with no reference at all still records `none` and still renders
-    assert R.grade_of(dict(absent="this family reproduces no published quantity")) == "none"
+    # a publication with no reference at all still records `none` and still renders
+    assert R.grade_of(dict(absent="this publication reproduces no published quantity")) == "none"
 
 
 def test_the_reference_stage_can_be_re_run_because_the_resolution_TIME_is_not_an_input(tmp_path):
@@ -1248,7 +1249,7 @@ def test_the_reference_stage_can_be_re_run_because_the_resolution_TIME_is_not_an
     def resolver(doi, **kw):
         return dict(_resolver(doi, **kw), resolved=f"2026-01-01T00:00:{next(clock):02d}Z")
 
-    fam = _family(tmp_path, resolver=resolver)
+    fam = _publication(tmp_path, resolver=resolver)
     fam.stage("source")
     first = fam.stage("reference")
     again = fam.stage("reference")                 # a second resolution, a second timestamp, the same record
@@ -1298,7 +1299,7 @@ def test_a_caveat_keyed_on_a_packs_name_is_rendered_beside_that_pack(ran):
     assert f"**Caveat — `{name}`.**" in section and "HELD: this pack carries its own caveat." in section
     table = card[card.index("## The packs"):inside]
     assert "Read with a caveat of its own:" in table and f"`{name}`" in table
-    # and it is still in the family's own caveat list, so nothing is moved out of the record's own rendering
+    # and it is still in the publication's own caveat list, so nothing is moved out of the record's own rendering
     assert "HELD: this pack carries its own caveat." in card[card.index("**Caveats:**"):]
 
 
@@ -1358,7 +1359,7 @@ def test_a_declared_hold_reaches_the_manifest_row_without_becoming_a_verdict(ran
 
     (tmp_path / "h").mkdir()
     pub = dataclasses.replace(fam.publication, hold=held)
-    got = R.ReferenceFamily(fam.name, str(tmp_path / "h"), sources=fam.sources, reference=fam.reference,
+    got = R.SubstratePublication(fam.name, str(tmp_path / "h"), sources=fam.sources, reference=fam.reference,
                             design=fam.design, build=fam.build, publication=pub, resolver=_resolver)
     for st in R.STAGES:
         out = got.stage(st)
@@ -1374,7 +1375,7 @@ def test_a_declared_hold_reaches_the_manifest_row_without_becoming_a_verdict(ran
     failed = [n for n, v in rec["gate"]["per_substrate"].items() if not v["passed"]]
     if failed:
         (tmp_path / "f").mkdir()
-        bad = R.ReferenceFamily(fam.name, str(tmp_path / "f"), sources=fam.sources, reference=fam.reference,
+        bad = R.SubstratePublication(fam.name, str(tmp_path / "f"), sources=fam.sources, reference=fam.reference,
                                 design=fam.design, build=fam.build, resolver=_resolver,
                                 publication=dataclasses.replace(fam.publication, hold={failed[0]: "why"}))
         for st in R.STAGES[:-1]:
@@ -1382,7 +1383,7 @@ def test_a_declared_hold_reaches_the_manifest_row_without_becoming_a_verdict(ran
         with pytest.raises(R.ReferenceRefusal, match="withheld already"):
             bad.stage("publish")
     (tmp_path / "u").mkdir()
-    worse = R.ReferenceFamily(fam.name, str(tmp_path / "u"), sources=fam.sources, reference=fam.reference,
+    worse = R.SubstratePublication(fam.name, str(tmp_path / "u"), sources=fam.sources, reference=fam.reference,
                               design=fam.design, build=fam.build, resolver=_resolver,
                               publication=dataclasses.replace(fam.publication, hold={"no-such-pack": "why"}))
     for st in R.STAGES[:-1]:
@@ -1415,9 +1416,60 @@ def test_a_walk_hook_without_sub_steps_is_refused_by_name(tmp_path):
     is walked twice."""
     def legacy(spec, n, *, T, K, seed):
         return _walk(spec, n, T=T, K=K, seed=seed)
-    fam = _family(tmp_path, build=R.Build(specs={"sphere": _spec, "sphere-off": _spec_off},
+    fam = _publication(tmp_path, build=R.Build(specs={"sphere": _spec, "sphere-off": _spec_off},
                                          pack_id={"sphere": "synthetic/sphere", "sphere-off": "synthetic/sphere-off"},
                                          reproduce=_reproduce, served_vs_channel=_served, served_tier="positions",
                                          walk=legacy))
     with pytest.raises(R.ReferenceRefusal, match="sub_steps"):
         fam.run()
+
+
+# --------------------------------------------------------------- a publication is named by its record, by version
+V1 = Path(__file__).resolve().parents[1] / "data" / "reference_records_v1"
+
+
+def test_a_stored_version_1_source_record_is_read_as_history_and_not_rewritten(tmp_path):
+    """A record written before `record_version` names its publication under `family`. The reader routes on the
+    version, reads that key, and the file is left byte for byte as it was written."""
+    import hashlib
+    import shutil
+    for line in (V1 / "SHA256SUMS").read_text().splitlines():
+        digest, rel = line.split()
+        assert hashlib.sha256((V1 / rel).read_bytes()).hexdigest() == digest, rel   # the fixture is the writer's own
+    shutil.copytree(V1, tmp_path / "records")
+    stored = json.loads((tmp_path / "records" / "source.json").read_text())
+    assert "family" in stored and "name" not in stored and "record_version" not in stored
+    assert R.record_version(stored) == 1
+    assert R.publication_name(stored) == "synthetic"
+    before = (tmp_path / "records" / "source.json").read_bytes()
+    rec = R.Records(str(tmp_path)).read("source")
+    assert R.publication_name(rec) == "synthetic"
+    assert (tmp_path / "records" / "source.json").read_bytes() == before
+
+
+def test_a_records_directory_of_another_publication_is_refused_by_name(tmp_path):
+    """The stage on unchanged inputs returns the record it wrote; a records/ directory written for another
+    publication is refused naming it, whatever version spelled its name."""
+    pub = _publication(tmp_path)
+    pub.stage("source")
+    other = R.SubstratePublication("another", str(tmp_path), sources=pub.sources, reference=pub.reference,
+                                   design=pub.design, build=pub.build, publication=pub.publication,
+                                   resolver=_resolver)
+    with pytest.raises(R.ReferenceRefusal, match="belongs to the publication 'synthetic'"):
+        other.stage("source")
+
+
+def test_a_new_source_record_states_its_version_and_name_and_no_family_key(tmp_path):
+    rec = _publication(tmp_path).stage("source")
+    assert rec["record_version"] == R.RECORD_VERSION == 2 and rec["name"] == "synthetic"
+    assert "family" not in rec
+    assert R.publication_name(rec) == "synthetic"
+
+
+def test_a_record_of_a_version_the_reader_does_not_know_or_without_its_key_is_refused():
+    with pytest.raises(R.ReferenceRefusal, match="version 3"):
+        R.publication_name(dict(record_version=3, name="x"))
+    with pytest.raises(R.ReferenceRefusal, match="'family'"):
+        R.publication_name(dict(name="x"))                  # version 1 states `family`, not `name`
+    with pytest.raises(R.ReferenceRefusal, match="'name'"):
+        R.publication_name(dict(record_version=2, family="x"))
