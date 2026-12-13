@@ -24,6 +24,7 @@
 .github/workflows/tests.yml	pip install torch --index-url https://download.pytorch.org/whl/cpu	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
 .github/workflows/tests.yml	pip install "dmipy-replay[torch] @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
 .github/workflows/tests.yml	pip install -e .	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
+.github/workflows/tests.yml	uses: actions/upload-artifact@v4	The action or shared workflow commit must be resolved and reviewed upstream.
 tools/gpu_tier.py	f"{name}[{extras[name]}] @ git+https://github.com/dmrai-lab/{name}@{commit}"	The GPU builder's pinned_stack validates the exact Git refs in the CPU workflow.
 tools/gpu_tier.py	.apt_install("git")	The base runner or image supplies the OS repository. A distro snapshot lock is still needed.
 tools/gpu_tier.py	.run_commands(f"pip install --require-hashes -r {gpu_lock}")	The builder copies the checked-in lock to this container path before pip enforces its hashes.

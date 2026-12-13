@@ -23,6 +23,7 @@ env:
 
 jobs:
   test:
+    name: test (${{ matrix.python-version }}, ${{ matrix.group }})
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     strategy:
@@ -105,7 +106,16 @@ jobs:
           # A test that is merely expensive is slimmed or deleted, not marked (tests/test_no_tiers.py).
           python tools/ci_groups.py 8 --check
           PATHS=$(python tools/ci_groups.py 8 ${{ matrix.group }})
-          JAX_PLATFORMS=cpu pytest $PATHS -q --tb=short -m "not gpu" --durations=25 --durations-min=1.0
+          JAX_PLATFORMS=cpu pytest $PATHS -q --tb=short -m "not gpu" --durations=25 --durations-min=1.0 --junitxml=junit-test.xml
+
+      - name: Upload JUnit
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-test (${{ matrix.python-version }}, ${{ matrix.group }})
+          path: junit-test.xml
+          retention-days: 30
 
       - name: Save JAX compilation cache
         if: always() && steps.tests.outcome != 'skipped' && github.ref == 'refs/heads/main' && steps.jaxcache.outputs.cache-hit != 'true'
