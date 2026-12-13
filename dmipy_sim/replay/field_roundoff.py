@@ -20,41 +20,117 @@ def validate_field_roundoff(meta):
             raise ValueError("field_roundoff_missing: a versioned field walk requires fidelity.terms.field_roundoff")
 
 
-def field_roundoff_term(bounds, labels):
-    """Summarize field-unit seconds by C-order start voxel on the shard's walker census."""
+_U64 = np.finfo(np.float64).eps / 2
+FAMILIES = ("iso", "aniso")
+
+
+def spin_weights_f32(weights):
+    """The weights as the pack stores and the replay reads them (float32), in float64; None stays None."""
+    return None if weights is None else np.asarray(np.asarray(weights, np.float32), np.float64)
+
+
+def _weight_vector(weights, n):
+    """The walkers' spin weights as float64, or ones: the weights the replay's signal is the mean under."""
+    if weights is None:
+        return np.ones(n)
+    weights = np.asarray(weights, np.float64)
+    if weights.shape != (n,) or not np.all(np.isfinite(weights) & (weights >= 0)):
+        raise ValueError("field_roundoff: expected one finite nonnegative spin weight per walker")
+    return weights
+
+
+def _voxel_rows(bounds, labels, weights):
+    """Per start voxel: walker count, weight sum, and the weighted mean and maximum of the walker bounds.
+
+    The replay's signal in a voxel is the modulus of the ensemble mean under the walkers' spin weights, so the
+    bound on its error is the mean of the walkers' phase bounds under the SAME weights (triangle inequality and
+    ``|exp(i x) - 1| <= |x|``), not the unweighted mean. The weighted mean is enclosed from above: the numerator's
+    sum of ``n`` products is at most its computed value over ``1 - (n + 1) u`` and the denominator's at least its
+    computed value over ``1 + (n + 1) u``. The maximum is exact and bounds any weights.
+    """
+    voxels, inverse, counts = np.unique(labels, return_inverse=True, return_counts=True)
+    wsum = np.zeros(len(voxels))
+    np.add.at(wsum, inverse, weights)
+    if np.any(wsum <= 0):
+        raise ValueError("field_roundoff: a voxel's walkers carry no spin weight")
+    sums, maxima = np.zeros((len(voxels), 2)), np.zeros((len(voxels), 2))
+    np.add.at(sums, inverse, bounds * weights[:, None])
+    np.maximum.at(maxima, inverse, bounds)
+    k = (counts[:, None] + 1) * _U64
+    means = (sums / (1 - k)) * (1 + k) / wsum[:, None]
+    np.nextafter(means, np.inf, where=means > 0, out=means)
+    means = np.minimum(means, maxima)
+    return {
+        str(int(voxel)): dict(n_walkers=int(count), weight_sum=float(w),
+                              **{f"{family}_{kind}": float(value[i])
+                                 for i, family in enumerate(FAMILIES)
+                                 for kind, value in (("mean", mean), ("max", maximum))})
+        for voxel, count, w, mean, maximum in zip(voxels, counts, wsum, means, maxima)
+    }
+
+
+def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None):
+    """Summarize field-unit seconds by C-order start voxel on the shard's walker census.
+
+    ``weights`` are the walkers' spin weights, the ones the replay's signal is the mean under (None: all one,
+    and the weighted and unweighted means coincide); the record states which. ``columns`` (walkers, columns, 2)
+    with the bool ``active`` (walkers, columns) are the backend's own bounds of each weighted column, summarized
+    per voxel over the walkers that read the column under the same weights, as ``per_voxel[v]["columns"][c]``.
+    """
     labels = np.asarray(labels)
     bounds = np.asarray(bounds, np.float64)
     if labels.ndim != 1 or labels.dtype.kind not in "iu" or np.any(labels < 0):
         raise ValueError("field_roundoff: expected nonnegative integer voxel labels")
     if bounds.shape != (len(labels), 2) or not np.all(np.isfinite(bounds) & (bounds >= 0)):
         raise ValueError("field_roundoff: expected finite nonnegative isotropic and anisotropic walker bounds")
-    voxels, inverse, counts = np.unique(labels, return_inverse=True, return_counts=True)
-    sums, maxima = np.zeros((len(voxels), 2)), np.zeros((len(voxels), 2))
-    np.add.at(sums, inverse, bounds)
-    np.maximum.at(maxima, inverse, bounds)
-    # Enclose the exact sum and mean of the individually bounded walker errors.
-    means = sums / (1 - counts[:, None] * (np.finfo(np.float64).eps / 2)) / counts[:, None]
-    np.nextafter(means, np.inf, where=means > 0, out=means)
-    means = np.minimum(means, maxima)
-    return dict(n_walkers=len(labels), per_voxel={
-        str(int(voxel)): dict(n_walkers=int(count), iso_mean=float(mean[0]), aniso_mean=float(mean[1]),
-                              iso_max=float(maximum[0]), aniso_max=float(maximum[1]))
-        for voxel, count, mean, maximum in zip(voxels, counts, means, maxima)
-    })
+    w = _weight_vector(weights, len(labels))
+    per_voxel = _voxel_rows(bounds, labels, w)
+    if columns is not None:
+        columns, active = np.asarray(columns, np.float64), np.asarray(active, bool)
+        if (columns.ndim != 3 or columns.shape[0] != len(labels) or columns.shape[2] != 2
+                or active.shape != columns.shape[:2] or not np.all(np.isfinite(columns) & (columns >= 0))):
+            raise ValueError("field_roundoff: expected finite nonnegative (walkers, columns, 2) column bounds and a mask")
+        for c in range(columns.shape[1]):
+            rows = np.flatnonzero(active[:, c])
+            if len(rows):
+                for voxel, row in _voxel_rows(columns[rows, c], labels[rows], w[rows]).items():
+                    per_voxel[voxel].setdefault("columns", {})[str(c)] = row
+    return dict(n_walkers=len(labels), weights="uniform" if weights is None else "spin_weights", per_voxel=per_voxel)
 
 
-def walk_roundoff_term(bounds, labels):
+def walk_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None):
     """Summarize the full-path bounds, adding separately measured windows in walker order."""
     n_windows = bounds.shape[1]
     if n_windows == 1:
-        return field_roundoff_term(bounds[:, 0], labels)
-    total = bounds.sum(axis=1) / (1 - n_windows * (np.finfo(np.float64).eps / 2))
+        return field_roundoff_term(bounds[:, 0], labels, weights, columns=columns, active=active)
+    total = bounds.sum(axis=1) / (1 - n_windows * _U64)
     np.nextafter(total, np.inf, where=total > 0, out=total)
-    return field_roundoff_term(total, labels)
+    return field_roundoff_term(total, labels, weights, columns=columns, active=active)
 
 
-def combine_roundoff(records, *, windows):
-    """Sum window bounds or pool shard bounds by voxel with their walker counts."""
+def _pool_rows(rows, renormalised):
+    """Pool one voxel's rows of several shards: the means weighted by their weight sums, the maxima by maximum."""
+    row = dict(n_walkers=sum(r["n_walkers"] for r in rows), weight_sum=_upper_sum(r["weight_sum"] for r in rows))
+    wsum_low = math.fsum(r["weight_sum"] for r in rows) * (1 - len(rows) * _U64)
+    for family in FAMILIES:
+        mean_key, max_key = f"{family}_mean", f"{family}_max"
+        row[max_key] = max(r[max_key] for r in rows)
+        if renormalised:
+            # The merge reweights the walkers to the union's census: a mean under weights that are not
+            # recoverable from the shards is bounded by the maximum, which bounds any convex weighting.
+            row[mean_key] = row[max_key]
+        else:
+            mean = _upper_sum(_up(r[mean_key] * r["weight_sum"]) for r in rows) / wsum_low
+            row[mean_key] = min(_up(mean), row[max_key])
+    return row
+
+
+def combine_roundoff(records, *, windows, renormalised=False):
+    """Sum window bounds or pool shard bounds by voxel, weighted by their spin-weight sums.
+
+    ``renormalised`` states that the merge replaced the shards' weights by the union's: the pooled mean is then
+    the maximum (``weights = "union_renormalised"``), a bound under any weights.
+    """
     if not records or any(record is None for record in records):
         return None
     grouped = {}
@@ -63,23 +139,28 @@ def combine_roundoff(records, *, windows):
             grouped.setdefault(voxel, []).append(row)
     result = {}
     for voxel, rows in grouped.items():
-        counts = [row["n_walkers"] for row in rows]
-        if windows and (len(rows) != len(records) or len(set(counts)) != 1):
-            raise ValueError("field_roundoff: window voxel censuses disagree")
-        count = counts[0] if windows else sum(counts)
-        row = dict(n_walkers=count)
-        for family in ("iso", "aniso"):
-            mean_key, max_key = f"{family}_mean", f"{family}_max"
-            if windows:
-                row[mean_key] = _upper_sum(r[mean_key] for r in rows)
-                row[max_key] = _upper_sum(r[max_key] for r in rows)
-            else:
-                mean = _upper_sum(_up(r[mean_key] * n) for r, n in zip(rows, counts)) / count
-                row[max_key] = max(r[max_key] for r in rows)
-                row[mean_key] = min(_up(mean), row[max_key])
+        if windows:
+            counts = [row["n_walkers"] for row in rows]
+            if len(rows) != len(records) or len(set(counts)) != 1:
+                raise ValueError("field_roundoff: window voxel censuses disagree")
+            sums = [row["weight_sum"] for row in rows]
+            if max(sums) - min(sums) > 1e-9 * max(sums):
+                raise ValueError("field_roundoff: window voxel weights disagree")
+            row = dict(n_walkers=counts[0], weight_sum=sums[0])
+            for family in FAMILIES:
+                for kind in ("mean", "max"):
+                    row[f"{family}_{kind}"] = _upper_sum(r[f"{family}_{kind}"] for r in rows)
+        else:
+            row = _pool_rows(rows, renormalised)
+            held = [r.get("columns") for r in rows]
+            if all(c is not None for c in held):
+                names = set.intersection(*(set(c) for c in held))
+                if names:
+                    row["columns"] = {name: _pool_rows([c[name] for c in held], renormalised) for name in sorted(names)}
         result[voxel] = row
-    n_walkers = sum(row["n_walkers"] for row in result.values())
-    return dict(n_walkers=n_walkers, per_voxel=result)
+    sources = {record.get("weights") for record in records}
+    source = "union_renormalised" if renormalised else (sources.pop() if len(sources) == 1 else "mixed")
+    return dict(n_walkers=sum(row["n_walkers"] for row in result.values()), weights=source, per_voxel=result)
 
 
 def _upper_sum(values):

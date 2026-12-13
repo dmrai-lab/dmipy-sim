@@ -326,13 +326,34 @@ the largest fraction of its own floor.
 
 `fidelity.terms.field_roundoff` records the ordinary field's integrated
 roundoff bound in field units times seconds. Its `per_voxel` mapping uses
-decimal C-order starting voxel labels. Each row gives the walker count
-`n_walkers`, the unweighted walker means `iso_mean` and `aniso_mean`, and the
-walker maxima `iso_max` and `aniso_max`. The top-level `n_walkers` is the
-shard's census. A whole-cell walk uses voxel zero. The JAX bound covers the
-sum of the actual trapezoid increments at the walk's accumulation precision.
-A backend with a spatial field-read bound supplies its integrated evidence.
-The term uses physical units and is stored alongside the signal-error terms.
+decimal C-order starting voxel labels of the pack's own certificate grid. Each
+row gives the walker count `n_walkers`, the spin-weight sum `weight_sum`, the
+weighted walker means `iso_mean` and `aniso_mean`, and the walker maxima
+`iso_max` and `aniso_max`. The means are taken under the same per-walker spin
+weights the replay's signal is the mean under (the pack's float32
+`spin_weights`; the top-level `weights` says `spin_weights`, or `uniform` when
+the pack has none, where the weighted and unweighted means coincide). The bound
+on a weighted mean of per-walker errors is the weighted mean of their bounds;
+the mean is enclosed from above. The replay's relaxation weights are applied
+at replay time and are not in the mean; the maximum bounds any weighting. When
+a merge replaces the shards' weights by the union's, the pooled mean is the
+maximum and `weights` is `union_renormalised`. The top-level `n_walkers` is the
+shard's census. A whole-cell pack has one voxel, label `0`, holding every
+walker (including starts outside an open face), whatever labels the walk was
+partitioned by; a gridded pack's labels are the C-order voxels of its grid and
+a walk whose `start_voxel` labels are not those is refused. The JAX bound covers
+the sum of the actual trapezoid increments at the walk's accumulation
+precision. A backend with a spatial field-read bound supplies its integrated
+evidence. The term uses physical units and is stored alongside the signal-error
+terms.
+
+A weighted column (a weighted-field walk) is scaled and summed per source and
+is charged its own weight casts and products, and compact isotropic outputs are
+twice the per-channel bound, so its bound is not implied by the ordinary one.
+A backend that supplies per-column bounds has them stored in the same layout
+under `per_voxel[v]["columns"][c]`, over the walkers that read column `c`,
+under the same weights. The in-process JAX producer states the ordinary bound
+only, and then no `columns` entry is written.
 
 A field-bearing walk with `walk_params.block.field_roundoff_version` equal to
 1 requires the term. The producer refuses an incomplete certificate with

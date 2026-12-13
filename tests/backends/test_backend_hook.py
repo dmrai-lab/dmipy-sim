@@ -496,15 +496,17 @@ def test_backend_field_roundoff_reduces_ordinary_rows_into_shard_voxels(monkeypa
             indices = np.arange(self.n_seen + 1, self.n_seen + len(r0) + 1, dtype=np.float64)
             self.n_seen += len(r0)
             ordinary = np.column_stack((indices, 3 * indices)) * 1e-14
-            walker = np.stack((ordinary, 100 * ordinary), axis=1)
+            walker = np.stack((ordinary, 100 * ordinary, 7 * ordinary), axis=1)
             active = np.ones(walker.shape[:2], dtype=bool)
+            active[:, 2] = indices % 2 == 0                 # the second weighted column is read by every other walker
+            walker[~active] = 0
             voxels, counts = np.unique(roundoff_voxel, return_counts=True)
             selected = [walker[roundoff_voxel == voxel] for voxel in voxels]
             batch = RoundoffBatch(*coefficient_batch(request, r0))
             batch.roundoff = SimpleNamespace(
                 walker=walker, active=active, voxel=voxels, voxel_sum=np.stack([a.sum(axis=0) for a in selected]),
                 voxel_max=np.stack([a.max(axis=0) for a in selected]), voxel_mean=np.stack([a.mean(axis=0) for a in selected]),
-                voxel_count=np.repeat(counts[:, None], 2, axis=1),
+                voxel_count=np.repeat(counts[:, None], 3, axis=1),
             )
             return batch
 
@@ -520,11 +522,19 @@ def test_backend_field_roundoff_reduces_ordinary_rows_into_shard_voxels(monkeypa
     np.testing.assert_array_equal(np.concatenate(backend.labels), labels)
     pack = build_replay_pack(walked, envelope=envelope, id="backend-field", license="CC0-1.0", citation="Field test",
                              K=4, susc_path_K=4, position_container=None, field_container=None, device="numpy")
+    # The pack is a whole-cell one: its certificate has ONE voxel, so the term has one voxel (0) holding all
+    # eight walkers, whatever labels the launch was partitioned by.
     term = pack.fidelity["terms"]["field_roundoff"]
-    assert term["n_walkers"] == 8
-    for voxel, mean, maximum in ((4, 4, 7), (9, 5, 8)):
-        row = term["per_voxel"][str(voxel)]
-        assert row["n_walkers"] == 4
-        for family, scale in (("iso", 1e-14), ("aniso", 3e-14)):
-            assert row[f"{family}_mean"] == pytest.approx(mean * scale, rel=1e-12, abs=0)
-            assert row[f"{family}_max"] == pytest.approx(maximum * scale, rel=1e-12, abs=0)
+    assert term["n_walkers"] == 8 and term["weights"] == "uniform"
+    assert list(term["per_voxel"]) == ["0"]
+    row = term["per_voxel"]["0"]
+    assert row["n_walkers"] == 8 and row["weight_sum"] == 8.0
+    for family, scale in (("iso", 1e-14), ("aniso", 3e-14)):
+        assert row[f"{family}_mean"] == pytest.approx(4.5 * scale, rel=1e-12, abs=0)
+        assert row[f"{family}_max"] == pytest.approx(8 * scale, rel=1e-12, abs=0)
+    # The backend's weighted columns are serialised with their own bounds over the walkers that read them.
+    first, second = row["columns"]["0"], row["columns"]["1"]
+    assert first["n_walkers"] == 8 and second["n_walkers"] == 4
+    assert first["iso_max"] == pytest.approx(100 * 8e-14, rel=1e-12, abs=0)
+    assert second["iso_mean"] == pytest.approx(7 * 5 * 1e-14, rel=1e-12, abs=0)     # walkers 2, 4, 6, 8
+    assert second["iso_max"] == pytest.approx(7 * 8e-14, rel=1e-12, abs=0)

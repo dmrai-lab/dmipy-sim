@@ -51,8 +51,12 @@ def test_the_merged_pack_states_the_coarsest_read_and_its_term(shards, order):
     source = [s.fidelity["terms"]["field_roundoff"]["per_voxel"]["0"] for s in shards]
     for family in ("iso", "aniso"):
         mean, maximum = f"{family}_mean", f"{family}_max"
-        assert merged[mean] == pytest.approx(np.average([row[mean] for row in source], weights=n), rel=1e-12, abs=0)
+        # The recertifying merge replaces the shards' weights by the union's, which the shards' means cannot be
+        # re-weighted to: the pooled mean is the maximum, a bound under any weights, and the record says so.
         assert merged[maximum] == max(row[maximum] for row in source)
+        assert merged[mean] == merged[maximum]
+    assert bounds["weights"] == "union_renormalised"
+    assert merged["n_walkers"] == m.n_walkers
     t = terms
     assert m.meta["fidelity"]["err_max"] >= t["truncation"] + sum(t["quadrature"].values()) + t["field_read"] + t["rounding"] - 1e-15
     own = [s["field_read_interval"] for s in m.meta["provenance"]["shards"]]       # each shard's own read stays on record

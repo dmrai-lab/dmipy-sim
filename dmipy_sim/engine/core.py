@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 from dmipy_replay.acquisition.waveforms import band_hz
 from .accumulate import default_K
 from .field_roundoff import (FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,
-                             backend_roundoff_kwargs)
+                             backend_roundoff_columns, backend_roundoff_kwargs)
 from .physics import (make_myelin_traj_step_fn, make_packed_myelin_traj_step_fn,
                       seed_walkers, pair_step, start_record as _start_record, transient_error as _transient_error)
 from ..geometry._boundary import LOCAL_TIME_RULE
@@ -2988,6 +2988,9 @@ def _walk_geometry(
                 if bound is None:
                     raise ValueError("field_roundoff_missing: backend returned no requested roundoff evidence")
                 got["field_roundoff"] = bound
+                columns = backend_roundoff_columns(batch)
+                if columns is not None:
+                    got["field_roundoff_columns"], got["field_roundoff_active"] = columns
             if production and weighted:
                 got.update(_backend_weighted_modes(weighted_result, sel, req, keys_b, batch.field_bands))
             sv = batch.saves
@@ -3216,6 +3219,7 @@ def _walk_geometry(
 
         rows = {k: _Rows(n_walkers) for k in names}
         roundoff_rows = _Rows(n_walkers)
+        roundoff_column_rows, roundoff_active_rows = _Rows(n_walkers), _Rows(n_walkers)
         group_keys, reference_keys = [], []
         if weighted:
             group_keys = [("weighted_field", g) for g in range(len(groups))]
@@ -3244,6 +3248,9 @@ def _walk_geometry(
                         got[key] = np.concatenate(pieces)
                 if "field_roundoff" in lo[0]:
                     got["field_roundoff"] = np.concatenate([lo[0]["field_roundoff"], hi[0]["field_roundoff"]])
+                    for key in ("field_roundoff_columns", "field_roundoff_active"):
+                        if key in lo[0]:
+                            got[key] = np.concatenate([lo[0][key], hi[0][key]])
                 if "pc" in lo[0]:
                     got["pc"] = np.concatenate([lo[0]["pc"], hi[0]["pc"]])
                 for key in ("ev_c", "ev_b"):
@@ -3277,6 +3284,9 @@ def _walk_geometry(
                     roundoff_rows.append(accumulation_roundoff(got["qv_f"], read_count, field_basis.channel_names))
                 elif "field_roundoff" in got:
                     roundoff_rows.append(got["field_roundoff"])
+                    if "field_roundoff_columns" in got:
+                        roundoff_column_rows.append(got["field_roundoff_columns"])
+                        roundoff_active_rows.append(got["field_roundoff_active"])
                 if raw:
                     raw_rows["pos"].append(np.asarray(got["pos"], np.float32))
                     raw_rows["dlog"].append(np.asarray(got["dlog"], np.float32))
@@ -3430,6 +3440,8 @@ def _walk_geometry(
             field_basis=(field_basis if _sampling else None),
             field_coeffs=(rows["fc"].array() if _sampling else None),
             field_roundoff=(roundoff_rows.array() if roundoff_rows.filled == n_walkers else None),
+            field_roundoff_columns=(roundoff_column_rows.array() if roundoff_column_rows.filled == n_walkers else None),
+            field_roundoff_active=(roundoff_active_rows.array() if roundoff_column_rows.filled == n_walkers else None),
             K_c3=K_c3_, field_read_interval=(float(_dt_f) if _sampling else None),
             qv_field=(rows["qv_f"].array() if _sampling else None),
             qv_field_increments=(rows["qv_d"].array() if _sampling else None),

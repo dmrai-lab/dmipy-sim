@@ -45,7 +45,7 @@ from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_
 from . import compression as _cx
 from dmipy_replay.acquisition.rf import RFEvent
 from .container import write_rpk
-from .field_roundoff import combine_roundoff, field_roundoff_term, validate_field_roundoff, walk_roundoff_term
+from .field_roundoff import spin_weights_f32, combine_roundoff, field_roundoff_term, validate_field_roundoff, walk_roundoff_term
 from .reencode import stated_envelope
 from dmipy_replay import ReplayPack, read_rpk
 from dmipy_replay.replay.field import CHANNEL_NAMES as _PATH_CHANNELS, ISO_CHANNEL_NAMES as _ISO_PATH_CHANNELS
@@ -1948,6 +1948,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         contact_index = ([_contact_block_index(pk, f_["surface_quantisation_sums"]) for pk, f_ in zip(pks, window_fids[0])]
                          if all(f_.get("surface_quantisation_sums") is not None for f_ in window_fids[0]) else None)
         unions = [_union_window_fidelity(f_i, v_i, w_final, n, env_, device, ids=ids_, stated=envelope is not None,
+                                         renormalised=overlap == "recertify" and "spin_weights" in arrays,
                                          contact_index=contact_index)
                   for f_i, v_i in zip(window_fids, views)]
         cell_rows = []
@@ -1965,7 +1966,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                     store_voxel_rows({}, union, grid, rows, cell_wide=True, shards=len(pks), recertified=True)
         fid.update(_round_certificate(combine_window_fidelity(unions)) if n_win > 1 else unions[0])
         if n_win > 1:
-            field_roundoff = combine_roundoff([(f.get("terms") or {}).get("field_roundoff") for f in fids], windows=False)
+            field_roundoff = combine_roundoff([(f.get("terms") or {}).get("field_roundoff") for f in fids], windows=False,
+                                              renormalised=overlap == "recertify" and "spin_weights" in arrays)
             if field_roundoff is not None:
                 fid["terms"]["field_roundoff"] = field_roundoff
         if cell_rows:
@@ -3067,7 +3069,7 @@ def _window_view(pk, i, n_windows):
                                  window=int(i))
 
 
-def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated, contact_index=None):
+def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated, contact_index=None, renormalised=False):
     """The certificate of the union of shards ``pks`` (one window of each, or whole packs; in walker order; ``fids`` their
     fidelity records, ``n`` their walker counts) as one pack, under the weights ``w``: the errors the largest over
     the shards (bias bounds); the floor the union's own (:func:`_union_floor`), with the contact tier's walk-free
@@ -3081,7 +3083,8 @@ def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated, contact
     fid = {k: v for k, v in fids[0].items() if k != "per_voxel"}     # the union's voxel census is certified separately
     if isinstance(fid.get("terms"), dict):
         fid["terms"] = dict(fid["terms"])
-        field_roundoff = combine_roundoff([(f.get("terms") or {}).get("field_roundoff") for f in fids], windows=False)
+        field_roundoff = combine_roundoff([(f.get("terms") or {}).get("field_roundoff") for f in fids], windows=False,
+                                          renormalised=renormalised)
         if field_roundoff is None:
             fid["terms"].pop("field_roundoff", None)
         else:
@@ -3732,15 +3735,18 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     n = int(cw.n_windows)
     roundoff_labels = None
     if cw.has_field and cw.field_roundoff is not None:
-        roundoff_labels = cw.start_voxel
-        if roundoff_labels is None:
-            if cell_wide:
-                roundoff_labels = np.zeros(cw.n_walkers, np.int64)
-            else:
-                ijk, inside = voxel_grid.bin(cw.position_coeffs[:, 0, 0, :])
-                if not inside.all():
-                    raise ValueError("field_roundoff: a start is outside voxel_grid")
-                roundoff_labels = np.ravel_multi_index(ijk.T, voxel_grid.shape)
+        # The term's voxels are the certificate's: a whole-cell pack has ONE voxel (label 0, every walker including
+        # starts outside an open face); a gridded pack's are its grid's C-order voxels of the walkers' starts.
+        if cell_wide:
+            roundoff_labels = np.zeros(cw.n_walkers, np.int64)
+        else:
+            ijk, inside = voxel_grid.bin(cw.position_coeffs[:, 0, 0, :])
+            if not inside.all():
+                raise ValueError("field_roundoff: a start is outside voxel_grid")
+            roundoff_labels = np.ravel_multi_index(ijk.T, voxel_grid.shape)
+            if cw.start_voxel is not None and not np.array_equal(np.asarray(cw.start_voxel), roundoff_labels):
+                raise ValueError("field_roundoff: the walk's start_voxel labels are not the C-order voxels of voxel_grid; "
+                                 "pack the walk on the grid it was seeded on")
     kw["roundoff_labels"] = roundoff_labels
     misread_times = None
     if link_field and cw.field_coeffs is not None:
@@ -3793,7 +3799,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                 packs.append(pk)
             fid = combine_window_fidelity([pk.meta["fidelity"] for pk in packs])
             if roundoff_labels is not None:
-                fid["terms"]["field_roundoff"] = walk_roundoff_term(cw.field_roundoff, roundoff_labels)
+                fid["terms"]["field_roundoff"] = walk_roundoff_term(cw.field_roundoff, roundoff_labels, spin_weights_f32(weights),
+                                                                         columns=cw.field_roundoff_columns,
+                                                                         active=cw.field_roundoff_active)
             voxel_table = _combine_window_certificates(voxel_rows)
             pv = per_voxel_summary(voxel_grid.to_meta(), voxel_table[1], voxel_table[2],
                                    windows_combined="worst over windows")
@@ -4152,7 +4160,8 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                              err_interpolation=float(fid["err_quadrature"]))
     fid["terms"] = _terms_of(dict(fid, has_contact=cw.boundary_bands is not None, field=field_terms))
     if roundoff_labels is not None:
-        fid["terms"]["field_roundoff"] = field_roundoff_term(cw.field_roundoff[:, 0], roundoff_labels)
+        fid["terms"]["field_roundoff"] = field_roundoff_term(cw.field_roundoff[:, 0], roundoff_labels, spin_weights_f32(weights),
+                                                         columns=cw.field_roundoff_columns, active=cw.field_roundoff_active)
     _cover_terms(_measured_truncation(fid) if fid.get("measured_by") == "raw_subset" else fid)
     env_acq = _envelope_summary(envelope, env, T, float(K) / (2.0 * T))
     if channels["susceptibility"]:

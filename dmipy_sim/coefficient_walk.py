@@ -82,6 +82,13 @@ class CoefficientWalk:
     field_roundoff
         Float64 integrated field bounds in field units times seconds, with
         shape (walkers, windows, 2) and isotropic then anisotropic entries.
+        The bound of the ORDINARY field only.
+    field_roundoff_columns, field_roundoff_active
+        The same bound for each weighted column of a weighted-field walk, float64 (walkers, columns, 2) over the
+        whole path, and the bool (walkers, columns) mask of the walkers that read the column. A weighted column is
+        scaled and summed per source and is charged its own weight casts and products, so it is serialised, not
+        inferred from the ordinary bound. None when the producer states none (the in-process JAX producer states
+        the ordinary bound only).
         A single interval can bound the full walk for a backend that reports
         only full-path evidence.
     field_basis, field_coeffs, K_c3, field_read_interval, qv_field, qv_field_increments
@@ -129,6 +136,8 @@ class CoefficientWalk:
     field_basis: object = field(default=None, compare=False, repr=False)
     field_coeffs: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    field_roundoff_columns: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    field_roundoff_active: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     K_c3: Optional[int] = None
     field_read_interval: Optional[float] = None
     qv_field: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
@@ -287,7 +296,7 @@ class CoefficientWalk:
 
     #: the per-walker arrays, walker first: what :meth:`take` reorders
     _WALKER_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "bound_start", "field_coeffs",
-                      "field_roundoff", "qv_field", "qv_field_increments", "qv_positions", "qv_boundary", "weights", "pool_changed", "segment_rows",
+                      "field_roundoff", "field_roundoff_columns", "field_roundoff_active", "qv_field", "qv_field_increments", "qv_positions", "qv_boundary", "weights", "pool_changed", "segment_rows",
                       "permeability_factor", "object_node_index", "start_voxel")
 
     def start_error(self, t, *, per_face_local_time=False):
@@ -385,6 +394,7 @@ class CoefficientWalk:
             field_coeffs=sl(self.field_coeffs), qv_field=sl(self.qv_field), qv_field_increments=sl(self.qv_field_increments),
             field_roundoff=(sl(self.field_roundoff) if self.field_roundoff is not None
                             and self.field_roundoff.shape[1] == n else self.field_roundoff),
+            field_roundoff_columns=None, field_roundoff_active=None,    # full-path bounds: the walk's, never a window's
             weighted_field_coeffs=sl(self.weighted_field_coeffs), weighted_field_sample=sl(self.weighted_field_sample),
             weighted_field_reference=sl(self.weighted_field_reference),
             weighted_groups=[dict(group, **{k: sl(group[k]) for k in ("coeffs", "sample", "reference") if k in group})
@@ -407,7 +417,7 @@ class CoefficientWalk:
 
     #: the arrays a walk file holds (those present); the events as three tensors each; the rest in the header
     _FILE_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "bound_start", "field_coeffs",
-                    "field_roundoff", "qv_field", "qv_field_increments", "raw_positions", "raw_boundary", "raw_compartment", "raw_bound", "raw_field", "qv_positions",
+                    "field_roundoff", "field_roundoff_columns", "field_roundoff_active", "qv_field", "qv_field_increments", "raw_positions", "raw_boundary", "raw_compartment", "raw_bound", "raw_field", "qv_positions",
                     "qv_boundary", "weights", "segment_rows", "permeability_factor", "object_node_index", "start_voxel",
                     "weighted_field_coeffs", "weighted_field_rows", "weighted_field_indices", "weighted_field_sample",
                     "weighted_field_reference", "weighted_field_keys", "weighted_ordinary_indices")
