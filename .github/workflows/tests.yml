@@ -26,6 +26,10 @@ jobs:
     name: test (${{ matrix.python-version }}, ${{ matrix.group }})
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    # Last-resort limit for the whole job: the measured maximum of a healthy run of this job is
+    # 45 minutes (Python 3.11, group 2); 60 leaves headroom for a busy runner and cancels a job
+    # that is stuck instead of letting it wait for hours.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -106,7 +110,14 @@ jobs:
           # A test that is merely expensive is slimmed or deleted, not marked (tests/test_no_tiers.py).
           python tools/ci_groups.py 8 --check
           PATHS=$(python tools/ci_groups.py 8 ${{ matrix.group }})
-          JAX_PLATFORMS=cpu pytest $PATHS -q --tb=short -m "not gpu" --durations=25 --durations-min=1.0 --junitxml=junit-test.xml
+          # Each test's name is printed as it finishes (the -v in addopts), so the last line of a
+          # log is the test that never finished. A test that runs past the per-test limit has
+          # every thread's stack dumped to stderr and the process exits at once with a non-zero
+          # status, so a stuck test names itself and this job ends in minutes, not hours. The
+          # limit is on this command line only, never in the project config, so a local run is
+          # never limited. The limit is the larger of 600 s and 3x the longest single test; the
+          # longest in one local run of a group was 173 s (3x = 519 s), so the floor of 600 s holds.
+          JAX_PLATFORMS=cpu pytest $PATHS --tb=short -m "not gpu" --durations=25 --durations-min=1.0 --junitxml=junit-test.xml -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
 
       - name: Upload JUnit
         if: always()
@@ -149,6 +160,10 @@ jobs:
     # On a failure the job prints the head's FAMILIES entry and the base's FIXED_STEP_DEFAULT entry for recording.
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    # Last-resort limit for the whole job: the measured maximum of this whole job over the last
+    # eight successful runs is 3.1 minutes (installs included); 3x that is below the 15-minute
+    # floor, so the limit is 15.
+    timeout-minutes: 15
     env:
       JAX_PLATFORMS: cpu
       # The default walk's baseline must come from before fixed-step calibration reuse.
@@ -208,7 +223,8 @@ jobs:
           python -c "import jax, jaxlib; assert (jax.__version__, jaxlib.__version__) == ('0.10.2', '0.10.2'), (jax.__version__, jaxlib.__version__)"
           export DMIPY_SIM_FIXED_STEP_BASELINE="$RUNNER_TEMP/fixed-step-default.json"
           status=0
-          DMIPY_SIM_RECORDED_BITS=1 pytest tests/geometry/test_mixed_myelinated_plain_cell.py tests/test_trial_record.py tests/test_fixed_step_read_calibration.py -k "test_recorded_bits" -q -rs --tb=short | tee out.txt || status=$?
+          # the same per-test limit as the other job, and each test's name printed as it finishes
+          DMIPY_SIM_RECORDED_BITS=1 pytest tests/geometry/test_mixed_myelinated_plain_cell.py tests/test_trial_record.py tests/test_fixed_step_read_calibration.py -k "test_recorded_bits" -rs --tb=short -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true | tee out.txt || status=$?
           if [ "$status" -eq 0 ] && grep -qw "6 passed" out.txt && ! grep -q "skipped" out.txt; then exit 0; fi
           exit 1
       - name: Print the runner's recorded family entry
