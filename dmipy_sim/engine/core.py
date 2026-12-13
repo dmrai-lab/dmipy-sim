@@ -27,6 +27,8 @@ log = logging.getLogger(__name__)
 
 from dmipy_replay.acquisition.waveforms import band_hz
 from .accumulate import default_K
+from .field_roundoff import (FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,
+                             backend_roundoff_kwargs)
 from .physics import (make_myelin_traj_step_fn, make_packed_myelin_traj_step_fn,
                       seed_walkers, pair_step, start_record as _start_record, transient_error as _transient_error)
 from ..geometry._boundary import LOCAL_TIME_RULE
@@ -2926,16 +2928,19 @@ def _walk_geometry(
             r0_b = np.ascontiguousarray(np.asarray(r0_all[sel]), np.float32)
             keys_b = np.ascontiguousarray(np.asarray(walker_keys_all[sel]), np.uint32)
             brem_b = np.ascontiguousarray(np.asarray(brem0_all[sel]), np.float32) if binding else None
+            roundoff_kw = {}
+            if production and req.K_c3:
+                method = _backend.walk_weighted if weighted else _backend.walk_batch
+                roundoff_kw = backend_roundoff_kwargs(method, n_b, None if start_voxel is None else start_voxel[sel])
             if production and weighted:
                 batch, weighted_result = _backend.walk_weighted(
                     req, r0_b, keys_b, mask=membership[sel, 0] if field_selections is None else None,
                     selections=groups if field_selections is not None else None, weights=matrix,
                     digest=matrix_digest, start_voxel=None if start_voxel is None else start_voxel[sel],
                     sketch=field_sketch, partition=partition,
-                    **({"near_far_tables": hybrid_tables} if hybrid_field else {}))
+                    **({"near_far_tables": hybrid_tables} if hybrid_field else {}), **roundoff_kw)
             else:
-                batch = (_backend.walk_batch(req, r0_b, keys_b, dwell0=brem_b) if binding
-                         else _backend.walk_batch(req, r0_b, keys_b))
+                batch = _backend.walk_batch(req, r0_b, keys_b, **({"dwell0": brem_b} if binding else {}), **roundoff_kw)
             if not isinstance(batch, CoefficientBatch):
                 raise ValueError(f"backend {_backend_name!r} returned a {type(batch).__name__} for the coefficient walk; the "
                                  f"producer takes a CoefficientBatch (the bands accumulated in the walk) and converts "
@@ -2978,6 +2983,11 @@ def _walk_geometry(
                    "chk": np.zeros((n_b, n_win, 2, 0, 0), np.float32),
                    "qv_pos": (np.zeros((n_b, n_win, 3), np.float32) if batch.qv_positions is None else np.asarray(batch.qv_positions, np.float32)),
                    "qv_blt": (zw if batch.qv_boundary is None else np.asarray(batch.qv_boundary, np.float32))}
+            if roundoff_kw:
+                bound = backend_roundoff(batch, roundoff_kw["roundoff_voxel"])
+                if bound is None:
+                    raise ValueError("field_roundoff_missing: backend returned no requested roundoff evidence")
+                got["field_roundoff"] = bound
             if production and weighted:
                 got.update(_backend_weighted_modes(weighted_result, sel, req, keys_b, batch.field_bands))
             sv = batch.saves
@@ -3205,6 +3215,7 @@ def _walk_geometry(
             K_c3_ = None
 
         rows = {k: _Rows(n_walkers) for k in names}
+        roundoff_rows = _Rows(n_walkers)
         group_keys, reference_keys = [], []
         if weighted:
             group_keys = [("weighted_field", g) for g in range(len(groups))]
@@ -3218,8 +3229,7 @@ def _walk_geometry(
 
         def _run(a, b, raw):
             try:
-                return (_walk_batch(a, b, raw, cap, K_c3_, production=True) if weighted
-                        else _walk_batch(a, b, raw, cap, K_c3_))
+                return _walk_batch(a, b, raw, cap, K_c3_, production=True)
             except Exception as e:
                 msg = str(e)
                 if not ("OOM" in msg or "out of memory" in msg.lower() or "RESOURCE_EXHAUSTED" in msg) or b - a < 2000:
@@ -3232,6 +3242,8 @@ def _walk_geometry(
                     pieces = [part[0][key] for part in (lo, hi) if key in part[0]]
                     if pieces:
                         got[key] = np.concatenate(pieces)
+                if "field_roundoff" in lo[0]:
+                    got["field_roundoff"] = np.concatenate([lo[0]["field_roundoff"], hi[0]["field_roundoff"]])
                 if "pc" in lo[0]:
                     got["pc"] = np.concatenate([lo[0]["pc"], hi[0]["pc"]])
                 for key in ("ev_c", "ev_b"):
@@ -3260,6 +3272,11 @@ def _walk_geometry(
                     if k == "chk" or (k in ("fc", "qv_f", "qv_d") and not _sampling):
                         continue
                     rows[k].append(got[k])
+                if _sampling and _backend is None:
+                    read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
+                    roundoff_rows.append(accumulation_roundoff(got["qv_f"], read_count, field_basis.channel_names))
+                elif "field_roundoff" in got:
+                    roundoff_rows.append(got["field_roundoff"])
                 if raw:
                     raw_rows["pos"].append(np.asarray(got["pos"], np.float32))
                     raw_rows["dlog"].append(np.asarray(got["dlog"], np.float32))
@@ -3402,6 +3419,8 @@ def _walk_geometry(
                 work["weighted_field"]["selector"] = selector
             if groups_digest is not None:
                 work["weighted_field"]["selections_digest"] = groups_digest
+        if _sampling:
+            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
@@ -3410,6 +3429,7 @@ def _walk_geometry(
             compartment=comp, comp_events=comp_events, bound_start=bound_start, bound_events=bound_events,
             field_basis=(field_basis if _sampling else None),
             field_coeffs=(rows["fc"].array() if _sampling else None),
+            field_roundoff=(roundoff_rows.array() if roundoff_rows.filled == n_walkers else None),
             K_c3=K_c3_, field_read_interval=(float(_dt_f) if _sampling else None),
             qv_field=(rows["qv_f"].array() if _sampling else None),
             qv_field_increments=(rows["qv_d"].array() if _sampling else None),

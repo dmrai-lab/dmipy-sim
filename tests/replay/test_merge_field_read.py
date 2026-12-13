@@ -45,6 +45,14 @@ def test_the_merged_pack_states_the_coarsest_read_and_its_term(shards, order):
     assert terms["field_read"] == pytest.approx(expect) and terms["field_read"] > fine.meta["fidelity"]["terms"]["field_read"]
     from dmipy_sim.engine.accumulate import field_read_limit_B0_chi
     assert env["read_limit_B0_chi_T"] == pytest.approx(field_read_limit_B0_chi(cr["walk_params"]["field_read_interval"], qv, at["floor"], consts))
+    bounds = terms["field_roundoff"]
+    assert bounds["n_walkers"] == m.n_walkers
+    merged = bounds["per_voxel"]["0"]
+    source = [s.fidelity["terms"]["field_roundoff"]["per_voxel"]["0"] for s in shards]
+    for family in ("iso", "aniso"):
+        mean, maximum = f"{family}_mean", f"{family}_max"
+        assert merged[mean] == pytest.approx(np.average([row[mean] for row in source], weights=n), rel=1e-12, abs=0)
+        assert merged[maximum] == max(row[maximum] for row in source)
     t = terms
     assert m.meta["fidelity"]["err_max"] >= t["truncation"] + sum(t["quadrature"].values()) + t["field_read"] + t["rounding"] - 1e-15
     own = [s["field_read_interval"] for s in m.meta["provenance"]["shards"]]       # each shard's own read stays on record

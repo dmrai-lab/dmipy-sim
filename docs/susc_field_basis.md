@@ -324,6 +324,21 @@ the largest fraction of its own floor.
   (`_susc_path_fidelity`) and the vector-Bloch path (`_susc_path_bloch_fidelity`), recorded as
   `err_susc_path` / `err_susc_bloch` with `susc_path_measured_on: "raw_subset"`.
 
+`fidelity.terms.field_roundoff` records the ordinary field's integrated
+roundoff bound in field units times seconds. Its `per_voxel` mapping uses
+decimal C-order starting voxel labels. Each row gives the walker count
+`n_walkers`, the unweighted walker means `iso_mean` and `aniso_mean`, and the
+walker maxima `iso_max` and `aniso_max`. The top-level `n_walkers` is the
+shard's census. A whole-cell walk uses voxel zero. The JAX bound covers the
+sum of the actual trapezoid increments at the walk's accumulation precision.
+A backend with a spatial field-read bound supplies its integrated evidence.
+The term uses physical units and is stored alongside the signal-error terms.
+
+A field-bearing walk with `walk_params.block.field_roundoff_version` equal to
+1 requires the term. The producer refuses an incomplete certificate with
+`field_roundoff_missing`. Earlier packs without the walk contract version
+retain their original certificate.
+
 ## Limitations
 
 - The path channel is **tied to its walk**. Arbitrary spatial questions (re-seeding, sampling the field at

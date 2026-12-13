@@ -303,7 +303,14 @@ class CoefficientBatch(NamedTuple):
     one): window ``w`` is the walk over ``[w T_w, (w + 1) T_w]`` (``T_w`` = :attr:`WalkRequest.T_window`), its start and
     endpoint exact, its bands on the window's own basis, its local time starting at 0 at the window's start, its
     quadratic variations the window's own steps' (RPK.md 4.3). The walker's start pool, its events (on the walk's own
-    clock), its counters and its saves are the walk's."""
+    clock), its counters and its saves are the walk's.
+
+    A backend exposing the optional ``roundoff_voxel`` keyword attaches
+    ``roundoff`` to its batch. Its ``walker`` and ``active`` arrays are indexed
+    by input walker and field column (ordinary first), with a final length-two
+    axis on ``walker`` for the integrated isotropic and anisotropic bounds in
+    field units times seconds. ``voxel`` is the sorted list of launch labels
+    and ``voxel_count`` counts active walkers by label and column."""
     position_coeffs: np.ndarray       #: (n, n_windows, K + 2, 3) floats in the batch's ``precision``: per axis x(start),
                                       #: x(end) - x(start) (exact) and the K bands; the walk stores them float32
     boundary_start: object            #: (n, n_windows) the local time at each window's start (0), or None

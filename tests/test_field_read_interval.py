@@ -104,6 +104,9 @@ def test_the_pack_records_the_read_and_the_replay_gates_on_it(walks, tmp_path):
         term = field_read_term(w.field_read_interval, qv, at["B0"], at["chi"], fr["constants"])
         assert pk.fidelity["terms"]["field_read"] == pytest.approx(term, rel=1e-4) and term > 0
         assert pm["max_refocus_pulses"] == 2 and np.isfinite(pk.fidelity["terms"]["quadrature"]["field"])
+        roundoff = pk.fidelity["terms"]["field_roundoff"]
+        assert roundoff["n_walkers"] == w.n_walkers
+        assert 0 < roundoff["per_voxel"]["0"]["aniso_mean"] <= roundoff["per_voxel"]["0"]["aniso_max"]
     assert pks["derived"].fidelity["terms"]["field_read"] >= pks["fine"].fidelity["terms"]["field_read"]
     pk = pks["derived"]
     pm = pk.meta["compression"]["channels"]["susc_field_basis"]
@@ -124,6 +127,7 @@ def test_the_pack_records_the_read_and_the_replay_gates_on_it(walks, tmp_path):
     np.testing.assert_allclose(child.meta["walk_params"]["qv"]["field_increments"],
                                0.5 * np.asarray(pk.meta["walk_params"]["qv"]["field_increments"]), rtol=1e-6)
     assert child.fidelity["terms"]["field_read"] == pytest.approx(0.5 * pk.fidelity["terms"]["field_read"], rel=1e-4)
+    assert child.fidelity["terms"]["field_roundoff"] == pk.fidelity["terms"]["field_roundoff"]
 
 
 def test_the_read_interval_needs_the_adaptive_producer(spec):

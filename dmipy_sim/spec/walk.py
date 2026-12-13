@@ -1180,6 +1180,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
     agree, ``"mixed"`` when every pool states one and they differ, ``None`` when any pool states none; the raw arrays are the walk's float32."""
     import dataclasses
     from ..coefficient_walk import merge_work
+    from ..engine.field_roundoff import FIELD_ROUNDOFF_VERSION, accumulation_roundoff
     walks = [w for _, w in parts if not isinstance(w, np.ndarray)]
     w0 = walks[0]
     acc = {np.asarray(w.position_coeffs).dtype for w in walks}
@@ -1207,6 +1208,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
     n_raw = sum(raw_counts.values())
     nb1 = int(w0.n_blocks) + 1                                         # the block ends of a raw walker
     rp, rb, rc, rf = [], [], [], []
+    field_bounds = []
     if n_raw and sampled:
         t_read = np.asarray(w_read.field_read_instants, np.float64)
     offset, raw_global = 0, []
@@ -1222,7 +1224,12 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
                 qb.append(np.zeros((n, n_win), acc))
             if sampled:
                 modes = np.zeros((n, n_win, K_f, n_ch), acc)
-                modes[:, :, 0, :] = (np.sqrt(T_w) * _frozen_channels(field, w))[:, None, :]
+                values = _frozen_channels(field, w)
+                modes[:, :, 0, :] = (np.sqrt(T_w) * values)[:, None, :]
+                # A frozen walker integrates a single constant field value over the window.
+                qv_constant = np.square(np.asarray(T_w * values, dtype=acc))
+                bound = accumulation_roundoff(qv_constant, 1, field.channel_names)
+                field_bounds.append(np.broadcast_to(bound[:, None, :], (n, n_win, 2)))
                 fc.append(modes); qf.append(np.zeros((n, n_win, n_ch), acc))
                 qd.append(np.zeros((n, n_win, n_ch), acc))                  # a frozen walker reads one value
             if n_r:
@@ -1256,6 +1263,8 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
             if sampled:
                 fc.append(np.asarray(w.field_coeffs, acc)); qf.append(np.asarray(w.qv_field, acc))
                 qd.append(np.asarray(w.qv_field_increments, acc))
+                if w.field_roundoff is not None:
+                    field_bounds.append(np.broadcast_to(w.field_roundoff, (n, n_win, 2)))
         ids.append(np.full(n, pid, np.int8))
         wts.append(np.asarray(weights_of[pid], float))
         rc.append(np.full((n_r, nb1), pid, np.int8))
@@ -1285,6 +1294,8 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
     if calibration_pools:
         block["calibration_pools"] = calibration_pools
     if sampled:
+        if any(w.block.get("field_roundoff_version") is not None for w in walks):
+            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
         # the coarsest pool's read; every pool's own record under ``pools``, and the largest trapezoid constant per
         # channel any pool's pilot charged
         reads = [w.block["field_read"] for w in walks]
@@ -1312,6 +1323,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         boundary_bands=(cat(bb) if surface else None), compartment=cat(ids), comp_events=None, bound_start=None, bound_events=None,
         field_basis=(field if sampled else None), field_coeffs=(cat(fc) if sampled else None), qv_field=(cat(qf) if sampled else None),
         qv_field_increments=(cat(qd) if sampled else None),
+        field_roundoff=(cat(field_bounds) if len(field_bounds) == len(parts) else None),
         field_read_interval=(w_read.field_read_interval if sampled else w0.field_read_interval),
         raw_positions=cat_raw(rp), raw_boundary=(cat_raw(rb) if surface else None), raw_compartment=cat_raw(rc), raw_bound=None,
         raw_field=(cat_raw(rf) if sampled else None), qv_positions=cat(qp),
@@ -1505,6 +1517,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
             w = simulate_trajectories_adaptive(n, float(pool.D), geo, T_max, block_h, seed=seed + 13 * pid, r0=r0, spec=spec,
                                                field_basis=sf, field_reuse_intervals=int(field_gather_every),
                                                spool=(pool.name if spool else None),
+                                               start_voxel=None if voxel_of is None else voxel_of[pid],
                                                **({} if sf is None else dict(field_kw,
                                                     field_calibration=(None if field_calibration is None else field_calibration[pool.name]),
                                                     calibration_floor=calibration_floor, query_scope=query_scope)),
@@ -1512,6 +1525,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
         else:
             w = _walk_geometry(n, float(pool.D), geo, T_max=T_max, block_h=block_h, seed=seed + 13 * pid, r0=r0,
                                       field_basis=fg, **({} if fg is None else fixed_kw), **walk_kw,
+                                      start_voxel=None if voxel_of is None else voxel_of[pid],
                                       **({} if drop_pool_changes is None else dict(drop_pool_changes=True)))
         if voxel_of is not None:
             w = dataclasses.replace(w, start_voxel=voxel_of[pid])

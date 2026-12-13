@@ -134,8 +134,16 @@ def fixed_step_default_hashes(path):
         w = walk(spec, 24, T_max=5e-4, block_h=1.25e-4, envelope=walk_envelope(of=spec), seed=3,
                  require_gpu=False, K=4, K_c3=4, field_read_interval=1.25e-4)
     w.save(path)
-    hashes = {name: hashlib.sha256(array.tobytes()).hexdigest() for name, array in load_file(str(path)).items()}
-    hashes["block"] = hashlib.sha256(canonical(w.block).encode()).hexdigest()
+    arrays = load_file(str(path))
+    # The versioned evidence extends the saved walk. Keep the recorded baseline
+    # for the original tensors and block, and check the new evidence here.
+    field_roundoff = arrays.pop("field_roundoff")
+    assert field_roundoff.dtype == np.float64 and field_roundoff.shape == (24, 1, 2)
+    assert np.isfinite(field_roundoff).all() and (field_roundoff > 0).any()
+    block = dict(w.block)
+    assert block.pop("field_roundoff_version") == 1
+    hashes = {name: hashlib.sha256(array.tobytes()).hexdigest() for name, array in arrays.items()}
+    hashes["block"] = hashlib.sha256(canonical(block).encode()).hexdigest()
     return hashes
 
 
