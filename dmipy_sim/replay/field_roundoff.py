@@ -148,12 +148,18 @@ def walk_roundoff_term(bounds, labels, weights=None, *, columns=None, active=Non
 
 def _pool_columns(held, renormalised):
     """Pool one voxel's column records of several shards. A column absent in any shard that holds it is absent in
-    the pool (the first reason); a column some shards do not hold is pooled over those that do."""
+    the pool, with the sorted distinct reasons joined by '; ' (independent of shard order, so two merges of the same
+    shards write the same bytes; an already pooled reason is split first); a column some shards do not hold is
+    pooled over those that do."""
     result = {}
     for name in sorted(set().union(*held)):
         rows = [c[name] for c in held if name in c]
         absent = [r["absent"] for r in rows if "absent" in r]
-        result[name] = dict(absent=absent[0]) if absent else _pool_rows(rows, renormalised)
+        if absent:
+            reasons = sorted({part for reason in absent for part in str(reason).split("; ") if part})
+            result[name] = dict(absent="; ".join(reasons))
+        else:
+            result[name] = _pool_rows(rows, renormalised)
     return result
 
 

@@ -178,3 +178,20 @@ def test_weighted_columns_are_serialised_per_voxel_over_their_active_walkers():
     assert term["per_voxel"]["1"]["columns"]["1"]["n_walkers"] == 2
     with pytest.raises(ValueError, match="column bounds"):
         _rows(bounds, np.array([0, 0, 1, 1]), columns=-columns, active=active)
+
+
+def test_pooled_absent_reasons_do_not_depend_on_shard_order():
+    """Two shards stating different reasons for an absent column pool to the same bytes in either order (a merge's
+    identity must not depend on shard order); a reason already pooled is not duplicated."""
+    import json
+    from dmipy_sim.replay.field_roundoff import _pool_columns
+    a = {"c3": {"absent": "hybrid read has no absolute-term block"}}
+    b = {"c3": {"absent": "backend reported no column bound"}}
+    ab = _pool_columns([a, b], False)
+    ba = _pool_columns([b, a], False)
+    assert json.dumps(ab, sort_keys=True) == json.dumps(ba, sort_keys=True)
+    assert ab["c3"]["absent"] == "backend reported no column bound; hybrid read has no absolute-term block"
+    again = _pool_columns([ab, a], False)
+    assert again == ab
+    one = _pool_columns([a, a], False)
+    assert one["c3"]["absent"] == "hybrid read has no absolute-term block"
