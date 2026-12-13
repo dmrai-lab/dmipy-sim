@@ -106,8 +106,9 @@ JAX_PLATFORMS=cpu pytest tests/ -q -m "not slow and not gpu"   # fast: every PR
 - **Pull requests run a light check** (`tools/select_tests.py`, `.github/workflows/tests.yml`): the test files the import
   graph reaches from the change, on one Python, or the full matrix when the change is anything but importable Python the
   graph resolves (`conftest.py`, data, fixtures, configuration, workflows, scripts, a deleted module). The selector is
-  fail-safe: an error in it, or a change it cannot place, selects everything. The full matrix runs once, on the merge
-  queue's push of the exact merge commit (`gate/**`), on `workflow_dispatch` and nightly on `main`. A new package module
+  fail-safe: an error in it, or a change it cannot place, selects everything. A Markdown change selects the tests that name the file; `tests/test_markdown_rule_guard.py` (a sentinel) fails a test that
+  builds a `.md` name from a value instead of naming it. The full matrix runs once, on the merge
+  queue's push of the exact merge commit (`gate/**`), on `workflow_dispatch` and nightly on `main` (05:07 UTC; a red nightly fails the `nightly-failed` job with an error annotation "nightly full matrix on main"). A new package module
   that loads code by a computed name makes every change select its importers; keep such loading out of the package.
 - Fast tier: primitives, geometry/waveform units, MC smoke — **~6 min on GPU** (405 tests,
   measured; CPU is several times slower, which is what CI pays). Runs on every push/PR

@@ -11,7 +11,9 @@ name: Tests
 #   push to gate/**         the FULL matrix, once, on the exact merge commit the queue fast-forwards main to.
 #   workflow_dispatch       the full matrix on any ref.
 #   schedule                the full matrix on main (it also writes the JAX compilation cache, which only main's runs may
-#                           read from a pull request) and the latest-dependencies smoke test.
+#                           read from a pull request) and the latest-dependencies smoke test. A red nightly fails the job
+#                           `nightly-failed`, which writes a summary and an error annotation naming "nightly full matrix
+#                           on main" for whoever watches main; nobody is notified by the pull-request flow.
 on:
   push:
     branches: [ 'gate/**' ]
@@ -19,7 +21,10 @@ on:
     branches: [ main ]
   workflow_dispatch: {}
   schedule:
-    - cron: "23 4 * * *"
+    # 05:07 UTC: the quietest hour of this repository's workflow runs over its last 1000 (four weeks, by creation hour:
+    # 19 at 05, against 23-61 at every other; 02 and 23 follow) and off the :00 spike where scheduled runs are delayed.
+    # Measured on this repository alone, not org-wide.
+    - cron: "7 5 * * *"
 
 # A newer push to the same pull request supersedes the run in flight; every other event runs to its end.
 concurrency:
@@ -414,3 +419,35 @@ jobs:
           PY
       - name: Smoke-test replay pack writing
         run: pytest tests/replay/test_host_dither.py -q --tb=short -m "not gpu"
+
+  nightly-failed:
+    # A red nightly has no pull request to show it on: this job makes it loud. It runs only on the schedule, only when
+    # the full matrix, the recorded-bits job or the latest-dependencies smoke test did not succeed, writes the failing
+    # lanes to the job summary and an error annotation naming "nightly full matrix on main", and fails itself so the
+    # run is red in the Actions list and in the failure notice of the scheduled workflow.
+    name: nightly-failed
+    needs: [test, recorded-bits, latest]
+    if: ${{ always() && github.event_name == 'schedule' && (needs.test.result != 'success' || needs.recorded-bits.result != 'success' || needs.latest.result != 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TEST: ${{ needs.test.result }}
+      BITS: ${{ needs.recorded-bits.result }}
+      LATEST: ${{ needs.latest.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Report the failed nightly
+        run: |
+          {
+            echo '## nightly full matrix on main: FAILED'
+            echo
+            echo "| lane | result |"
+            echo "| --- | --- |"
+            echo "| test matrix | $TEST |"
+            echo "| recorded-bits | $BITS |"
+            echo "| latest dependencies | $LATEST |"
+            echo
+            echo "Run: $RUN_URL (commit $GITHUB_SHA on $GITHUB_REF_NAME)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=nightly full matrix on main::nightly full matrix on main failed (test matrix: $TEST, recorded-bits: $BITS, latest dependencies: $LATEST) at $GITHUB_SHA: $RUN_URL"
+          exit 1
