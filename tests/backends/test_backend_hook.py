@@ -377,8 +377,11 @@ def test_the_adaptive_producer_takes_the_start_pool_from_the_batch():
     g = backends.parity_cases()["strands_intra"]()                     # every walker is seeded inside a tube:
     n = 32                                                              # classify_positions_exact would give pool 1 for all
     comp0 = np.zeros(n, np.int8); comp0[::2] = 1                        # a pattern no real classification of these starts gives
-    w = simulate_trajectories_adaptive(n, D, g, 1e-3, 2.5e-4, seed=3, require_gpu=False, walker_batch_size=n, backend=_Still(comp=comp0))
+    voxels = np.arange(n, dtype=np.int64) % 3
+    w = simulate_trajectories_adaptive(n, D, g, 1e-3, 2.5e-4, seed=3, require_gpu=False, walker_batch_size=n,
+                                       backend=_Still(comp=comp0), start_voxel=voxels)
     np.testing.assert_array_equal(np.asarray(w.compartment), comp0)
+    np.testing.assert_array_equal(w.start_voxel, voxels)
     assert w.illegal_crossings == 0
 
 
