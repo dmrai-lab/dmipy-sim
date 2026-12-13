@@ -352,8 +352,31 @@ is charged its own weight casts and products, and compact isotropic outputs are
 twice the per-channel bound, so its bound is not implied by the ordinary one.
 A backend that supplies per-column bounds has them stored in the same layout
 under `per_voxel[v]["columns"][c]`, over the walkers that read column `c`,
-under the same weights. The in-process JAX producer states the ordinary bound
-only, and then no `columns` entry is written.
+under the same weights.
+
+The in-process JAX producer computes each weighted column's bound too, with the
+ordinary bound's arithmetic applied to the column's own terms. The walk
+accumulates, beside each column, the trapezoid `A` of the absolute terms of its
+read, `sum_i |w_i| |f_i|` under the effective (salted) weights, so that the sum of
+the column's absolute increments is at most `A`. The column's bound per window
+is then `A` times `gamma(N + 4)` at the accumulation precision (the accumulation),
+plus `r / (1 - r)` (the float32 cast of the column's weights, `r` their largest
+relative cast error), plus `u_32` (the one rounding of each weight times field
+product), plus `gamma_32(adds)` (the float32 sum over the sources, one add per
+source less one, and the lattice tail's). Windows add. `A` is enclosed from above
+for its own rounding. A column the walk takes from the ordinary field's projection
+(a unit column, a sketch column) is charged this and also twice the ordinary
+isotropic bound, since both compact components are isotropic channels.
+Both compact components are reported as `iso_*` and `aniso_*` in that order.
+
+A path that cannot compute a column's bound states why rather than leaving the
+column out: `per_voxel[v]["columns"][c]` is `{"absent": reason}` for every column
+the voxel's walkers read (the near/far hybrid read of the JAX producer; the reason
+is also `CoefficientWalk.field_roundoff_absent`). A reader that certifies a weighted
+read calls `weighted_column_term` and is refused by name,
+`field_roundoff_column_missing`, where the term is needed and is absent or not
+held; a pack whose column record is neither a bound nor an absent record with a
+reason is refused on write.
 
 A field-bearing walk with `walk_params.block.field_roundoff_version` equal to
 1 requires the term. The producer refuses an incomplete certificate with

@@ -16,8 +16,34 @@ def validate_field_roundoff(meta):
         return
     fidelity = meta.get("fidelity") or {}
     for record in (fidelity, *fidelity.get("windows", ())):
-        if (record.get("terms") or {}).get("field_roundoff") is None:
+        term = (record.get("terms") or {}).get("field_roundoff")
+        if term is None:
             raise ValueError("field_roundoff_missing: a versioned field walk requires fidelity.terms.field_roundoff")
+        for voxel, row in term.get("per_voxel", {}).items():
+            for column, record_ in (row.get("columns") or {}).items():
+                if "absent" in record_:
+                    if not isinstance(record_["absent"], str) or not record_["absent"]:
+                        raise ValueError(f"field_roundoff_column_missing: voxel {voxel} column {column} is absent "
+                                         "without a reason")
+                elif not all(k in record_ for k in ("n_walkers", "weight_sum", "iso_mean", "iso_max", "aniso_mean", "aniso_max")):
+                    raise ValueError(f"field_roundoff_column_missing: voxel {voxel} column {column} is neither a bound "
+                                     "nor an absent record")
+
+
+def weighted_column_term(term, voxel, column):
+    """The roundoff row of weighted ``column`` in start ``voxel`` of a pack's ``field_roundoff`` term.
+
+    A reader that certifies a weighted read calls this where the column's term is needed: a column the term does
+    not hold, or states absent (with its reason), is refused by name, never read as zero.
+    """
+    row = ((term or {}).get("per_voxel") or {}).get(str(int(voxel)))
+    record = None if row is None else (row.get("columns") or {}).get(str(int(column)))
+    if record is None:
+        raise ValueError(f"field_roundoff_column_missing: no roundoff term for weighted column {column} in voxel {voxel}")
+    if "absent" in record:
+        raise ValueError(f"field_roundoff_column_missing: the roundoff term of weighted column {column} in voxel {voxel} "
+                         f"is absent: {record['absent']}")
+    return record
 
 
 _U64 = np.finfo(np.float64).eps / 2
@@ -69,13 +95,16 @@ def _voxel_rows(bounds, labels, weights):
     }
 
 
-def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None):
+def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None, absent=None):
     """Summarize field-unit seconds by C-order start voxel on the shard's walker census.
 
     ``weights`` are the walkers' spin weights, the ones the replay's signal is the mean under (None: all one,
     and the weighted and unweighted means coincide); the record states which. ``columns`` (walkers, columns, 2)
     with the bool ``active`` (walkers, columns) are the backend's own bounds of each weighted column, summarized
     per voxel over the walkers that read the column under the same weights, as ``per_voxel[v]["columns"][c]``.
+    A walk with weighted columns and no bound for them (``columns`` None, ``absent`` the reason) records each
+    column its walkers of a voxel read as ``{"absent": reason}``: a term that cannot be computed is stated absent,
+    never left out.
     """
     labels = np.asarray(labels)
     bounds = np.asarray(bounds, np.float64)
@@ -85,6 +114,15 @@ def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=No
         raise ValueError("field_roundoff: expected finite nonnegative isotropic and anisotropic walker bounds")
     w = _weight_vector(weights, len(labels))
     per_voxel = _voxel_rows(bounds, labels, w)
+    if columns is None and absent is not None:
+        if active is None:
+            raise ValueError("field_roundoff: an absent column bound needs the mask of the walkers that read each column")
+        active = np.asarray(active, bool)
+        if active.ndim != 2 or active.shape[0] != len(labels):
+            raise ValueError("field_roundoff: expected the (walkers, columns) mask of the walkers that read each column")
+        for c in range(active.shape[1]):
+            for voxel in np.unique(labels[active[:, c]]):
+                per_voxel[str(int(voxel))].setdefault("columns", {})[str(c)] = dict(absent=str(absent))
     if columns is not None:
         columns, active = np.asarray(columns, np.float64), np.asarray(active, bool)
         if (columns.ndim != 3 or columns.shape[0] != len(labels) or columns.shape[2] != 2
@@ -98,14 +136,25 @@ def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=No
     return dict(n_walkers=len(labels), weights="uniform" if weights is None else "spin_weights", per_voxel=per_voxel)
 
 
-def walk_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None):
+def walk_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None, absent=None):
     """Summarize the full-path bounds, adding separately measured windows in walker order."""
     n_windows = bounds.shape[1]
     if n_windows == 1:
-        return field_roundoff_term(bounds[:, 0], labels, weights, columns=columns, active=active)
+        return field_roundoff_term(bounds[:, 0], labels, weights, columns=columns, active=active, absent=absent)
     total = bounds.sum(axis=1) / (1 - n_windows * _U64)
     np.nextafter(total, np.inf, where=total > 0, out=total)
-    return field_roundoff_term(total, labels, weights, columns=columns, active=active)
+    return field_roundoff_term(total, labels, weights, columns=columns, active=active, absent=absent)
+
+
+def _pool_columns(held, renormalised):
+    """Pool one voxel's column records of several shards. A column absent in any shard that holds it is absent in
+    the pool (the first reason); a column some shards do not hold is pooled over those that do."""
+    result = {}
+    for name in sorted(set().union(*held)):
+        rows = [c[name] for c in held if name in c]
+        absent = [r["absent"] for r in rows if "absent" in r]
+        result[name] = dict(absent=absent[0]) if absent else _pool_rows(rows, renormalised)
+    return result
 
 
 def _pool_rows(rows, renormalised):
@@ -152,11 +201,9 @@ def combine_roundoff(records, *, windows, renormalised=False):
                     row[f"{family}_{kind}"] = _upper_sum(r[f"{family}_{kind}"] for r in rows)
         else:
             row = _pool_rows(rows, renormalised)
-            held = [r.get("columns") for r in rows]
-            if all(c is not None for c in held):
-                names = set.intersection(*(set(c) for c in held))
-                if names:
-                    row["columns"] = {name: _pool_rows([c[name] for c in held], renormalised) for name in sorted(names)}
+            held = [r["columns"] for r in rows if r.get("columns")]
+            if held:
+                row["columns"] = _pool_columns(held, renormalised)
         result[voxel] = row
     sources = {record.get("weights") for record in records}
     source = "union_renormalised" if renormalised else (sources.pop() if len(sources) == 1 else "mixed")

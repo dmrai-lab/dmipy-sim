@@ -87,8 +87,12 @@ class CoefficientWalk:
         The same bound for each weighted column of a weighted-field walk, float64 (walkers, columns, 2) over the
         whole path, and the bool (walkers, columns) mask of the walkers that read the column. A weighted column is
         scaled and summed per source and is charged its own weight casts and products, so it is serialised, not
-        inferred from the ordinary bound. None when the producer states none (the in-process JAX producer states
-        the ordinary bound only).
+        inferred from the ordinary bound. The in-process JAX producer computes it from the integral of each
+        column's absolute terms; a producer that cannot states why in ``field_roundoff_absent`` and the pack's term
+        records every active column as ``{"absent": reason}``.
+    field_roundoff_absent
+        The reason no weighted-column bound was computed for a weighted walk (None when one was, or the walk has
+        no weighted column).
         A single interval can bound the full walk for a backend that reports
         only full-path evidence.
     field_basis, field_coeffs, K_c3, field_read_interval, qv_field, qv_field_increments
@@ -138,6 +142,7 @@ class CoefficientWalk:
     field_roundoff: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff_columns: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff_active: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    field_roundoff_absent: Optional[str] = None
     K_c3: Optional[int] = None
     field_read_interval: Optional[float] = None
     qv_field: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
@@ -395,6 +400,7 @@ class CoefficientWalk:
             field_roundoff=(sl(self.field_roundoff) if self.field_roundoff is not None
                             and self.field_roundoff.shape[1] == n else self.field_roundoff),
             field_roundoff_columns=None, field_roundoff_active=None,    # full-path bounds: the walk's, never a window's
+            field_roundoff_absent=self.field_roundoff_absent,
             weighted_field_coeffs=sl(self.weighted_field_coeffs), weighted_field_sample=sl(self.weighted_field_sample),
             weighted_field_reference=sl(self.weighted_field_reference),
             weighted_groups=[dict(group, **{k: sl(group[k]) for k in ("coeffs", "sample", "reference") if k in group})
@@ -422,7 +428,7 @@ class CoefficientWalk:
                     "weighted_field_coeffs", "weighted_field_rows", "weighted_field_indices", "weighted_field_sample",
                     "weighted_field_reference", "weighted_field_keys", "weighted_ordinary_indices")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
-                     "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping")
+                     "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping", "field_roundoff_absent")
 
     def save(self, path):
         """The walk as one safetensors file: its arrays as tensors (an event list as ``<column>_events_offsets`` /
