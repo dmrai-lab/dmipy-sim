@@ -1,4 +1,4 @@
-"""The canonical pores as a reference family, run through the reference-pack protocol (#482, #480).
+"""The canonical pores as a reference publication, run through the reference-pack protocol (#482, #480).
 
 Three shapes -- a cylinder, a sphere and a pair of parallel plates -- at every diameter from 0.1 to 20 um in
 steps of 0.1 um, 600 packs in all, each walked to 100 ms at D = 2e-9 m^2/s and stored as one 100 ms window at
@@ -7,7 +7,7 @@ reference is the closed form these shapes have and no tissue substrate does: the
 the Bloch-Torrey equation for a reflecting planar, cylindrical or spherical pore under a generalised gradient
 waveform, Codd & Callaghan 1999. Its grade is therefore ``analytic`` by the rule of #459.
 
-**The declaration carries no list of 600 packs.** The family is its grid: :func:`grid_rows` gives every substrate,
+**The declaration carries no list of 600 packs.** The publication is its grid: :func:`grid_rows` gives every substrate,
 pack id and dataset path from the three shapes and the diameters, and the walk stage walks each pack through the
 producer at the design's band (``K`` bands over the 100 ms window, accumulated in the band's own blocks; no path
 is kept), at its own seed.
@@ -15,7 +15,7 @@ is kept), at its own seed.
 ::
 
     JAX_PLATFORMS=cpu OMP_NUM_THREADS=8 \\
-      nice -n 10 python examples/substrate_bank/build_canonical_pores.py --work <the family dir> \\
+      nice -n 10 python examples/substrate_bank/build_canonical_pores.py --work <the publication dir> \\
       --stage source        # then reference, spec, design, walk, pack, gate, card, publish
 """
 import argparse
@@ -31,23 +31,23 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 
 from dmipy_replay import envelope_of
 from examples.substrate_bank import common
-from dmipy_sim.replay.reference import (Build, Design, Direct, FreeParameter, Published, Reference, ReferenceFamily,
+from dmipy_sim.replay.reference import (Build, Design, Direct, FreeParameter, Published, Reference, SubstratePublication,
                                         pack_seed, ReferenceQuantity, Publication, Source, SourceFile, Systematic,
                                         Tier, Tolerance)
 
 REPO = "SubstrateCommons/canonical-pores"
 LICENCE = "CC-BY-4.0"
-CITATION = "Fick RHJ (2026), the canonical pores family of replay packs, SubstrateCommons"
+CITATION = "Fick RHJ (2026), the canonical pores publication of replay packs, SubstrateCommons"
 
 D0 = 2e-9           #: m^2/s, the walk's diffusivity, the same for all 600
 T = 0.1             #: s, the storage window: one window per pack
 K_BANDS = 256       #: bands per 100 ms window
-SIGMA = 5e-3        #: the floor every pack of this family was built to (`build_to_floor`'s sigma_star)
+SIGMA = 5e-3        #: the floor every pack of this publication was built to (`build_to_floor`'s sigma_star)
 BUDGET_BYTES = 60_000_000_000
 PILOT_N = 4000
 FALSE_FAILURE_RATE = 0.01
 
-#: The closed form. Codd & Callaghan extend Callaghan's matrix formalism to exactly the three pores this family
+#: The closed form. Codd & Callaghan extend Callaghan's matrix formalism to exactly the three pores this publication
 #: is made of, with wall relaxivity -- the observable of the C2 tier -- so ONE document covers every pack.
 REFERENCE_DOI = "10.1006/jmre.1998.1679"
 REFERENCE_TITLE = ("Spin Echo Analysis of Restricted Diffusion under Generalized Gradient Waveforms: Planar, "
@@ -58,7 +58,7 @@ VERBATIM = ("We have extended the method to the treatment of restricted diffusio
             "cylindrical, and spherical geometries, including the effects of fluid-surface interactions.")
 
 #: The reference's OWN uncertainty: it is a series, and truncating it is the only error it has. Measured on this
-#: family's grid by refining the mode counts (`ANALYTIC_MODES` against `ANALYTIC_MODES_FINE`), so the
+#: publication's grid by refining the mode counts (`ANALYTIC_MODES` against `ANALYTIC_MODES_FINE`), so the
 #: `published-` comparison can fail -- a closed form that states no uncertainty cannot be failed on at all.
 ANALYTIC_MODES = (24, 18)
 ANALYTIC_MODES_FINE = (30, 26)
@@ -66,7 +66,7 @@ ANALYTIC_MODES_FINE = (30, 26)
 #: The one measurement of the battery the quantity is read at, and the sampling the direct walk is measured on.
 #: `delta` 10 ms / `Delta` 40 ms / b = 1e9 s/m^2 is in the battery every pack was certified over; b = 1e9 rather
 #: than the battery's 3e9 because over a 100 ms window the high-b end of a 20 um pore is a nearly dephased
-#: signal whose modulus and real part part company (dmipy-sim#484), and that disagreement is not this family's.
+#: signal whose modulus and real part part company (dmipy-sim#484), and that disagreement is not this publication's.
 QUANTITY_GRID = dict(delta_s=10e-3, Delta_s=40e-3, b_s_per_m2=1e9, direction=[1, 0, 0], n_t=800,
                      solver=f"the eigenmode (matrix) solution of Codd & Callaghan 1999 at "
                             f"{ANALYTIC_MODES} modes, on a piecewise-constant PGSE")
@@ -78,7 +78,7 @@ QUANTITY_GRID = dict(delta_s=10e-3, Delta_s=40e-3, b_s_per_m2=1e9, direction=[1,
 QUANTITY_DIAMETERS_UM = (10.0, 20.0)
 DIRECT_N = 20_000
 
-#: The family's grid: three shapes at every diameter from 0.1 to 20 um in steps of 0.1 um.
+#: The publication's grid: three shapes at every diameter from 0.1 to 20 um in steps of 0.1 um.
 SHAPES = ("cylinder", "plane", "sphere")
 DIAMETERS_UM = tuple(round(0.1 * i, 1) for i in range(1, 201))
 
@@ -99,7 +99,7 @@ def pack_path(shape, d_um):
 
 
 def grid_rows(shapes=SHAPES, diameters_um=DIAMETERS_UM):
-    """Every pack of this family as a row ``{id, path, shape, d_um}`` by substrate name: the grid IS the
+    """Every pack of this publication as a row ``{id, path, shape, d_um}`` by substrate name: the grid IS the
     declaration, so the substrate list, the specs, the pack ids and the dataset paths all follow from it."""
     return {substrate_name(shape, d): dict(id=pack_id(shape, d), path=pack_path(shape, d), shape=shape, d_um=float(d))
             for shape in shapes for d in diameters_um}
@@ -120,13 +120,13 @@ def geometry(shape, d_um):
 
 
 def spec_of(shape, d_um):
-    """The pore's substrate spec. An analytic geometry writes its own situation, so this family cites no released
+    """The pore's substrate spec. An analytic geometry writes its own situation, so this publication cites no released
     file and the spec stage's digest check has nothing to check -- which it says."""
     return geometry(shape, d_um).spec
 
 
 def walk(spec, n, *, T, K, seed, sub_steps=None):
-    """The protocol's walk hook: :func:`examples.substrate_bank.common.walk` at this family's ``D0``, in ONE storage
+    """The protocol's walk hook: :func:`examples.substrate_bank.common.walk` at this publication's ``D0``, in ONE storage
     window spanning ``T``."""
     return common.walk(spec, n, D=D0, T=T, K=K, seed=seed, sub_steps=sub_steps, window_T=T)
 
@@ -141,7 +141,7 @@ BATTERY = dict(bvals=[0.0, 0.5e9, 1e9, 2e9, 3e9], dirs=[[0, 0, 1], [1, 0, 0], [1
                 ogse_periods=[1, 2, 3, 5], shortd_b=1e9, shortd_deltas_frac=[0.2, 0.1, 0.05, 0.025],
                 delta_frac=0.2, Delta_frac=0.5)
 
-#: The (delta, Delta) pairs the family DECLARES, in seconds. Every one fits inside the 100 ms window: the
+#: The (delta, Delta) pairs the publication DECLARES, in seconds. Every one fits inside the 100 ms window: the
 #: battery's own (10, 100) ms pair does not -- its TE is 110 ms -- and is refused rather than truncated.
 DECLARED_PAIRS = ((10e-3, 20e-3), (10e-3, 40e-3), (10e-3, 60e-3), (5e-3, 40e-3))
 
@@ -153,7 +153,7 @@ def sequence(delta, Delta, *, b=1e9, direction=(1, 0, 0), n_t=800):
 
 
 def waveforms():
-    """Every waveform the family declares, checked against ``waveform_band`` per pack by the pack stage."""
+    """Every waveform the publication declares, checked against ``waveform_band`` per pack by the pack stage."""
     return tuple((f"pgse-d{delta * 1e3:g}ms-D{Delta * 1e3:g}ms", sequence(delta, Delta))
                  for delta, Delta in DECLARED_PAIRS)
 
@@ -187,7 +187,7 @@ def analytic_signal(shape, d_um, grid, *, modes=ANALYTIC_MODES):
     g = np.asarray(seq.G_eff, np.float64)[0]
     axis = int(np.argmax(np.abs(np.asarray(grid["direction"], float))))
     # the plane's eigenfunctions carry one index: its count is the pair's product, the count every record of
-    # this family was computed at when the solver took one pair for every shape
+    # this publication was computed at when the solver took one pair for every shape
     n_modes = int(modes[0]) * int(modes[1]) if shape == "plane" else tuple(int(x) for x in modes)
     return float(abs(MatrixPore(shape, float(d_um) * 1e-6, D0, n_modes=n_modes).signal(g[:, axis], float(seq.dt))))
 
@@ -224,8 +224,8 @@ def reproduce(pack, quantity, grid):
 def served_vs_channel(pack):
     """How far the signal the pack SERVES (``ReplayPack.replay``, the consumer's route) is from the one its stored
     bands hold (``walker_primitives``: the bands contracted once per walker, the modulus of their mean), over every
-    declared waveform. A pore of this family has one pool at water fraction 1, so its walkers weigh alike and the
-    mean is the plain one. A family whose pools weigh differently reads ``walker_signals`` instead."""
+    declared waveform. A pore of this publication has one pool at water fraction 1, so its walkers weigh alike and the
+    mean is the plain one. A publication whose pools weigh differently reads ``walker_signals`` instead."""
     out = 0.0
     for _label, seq in waveforms():
         served = np.abs(np.asarray(pack.replay(seq), np.float64)).ravel()
@@ -250,7 +250,7 @@ print("S = %.6f" % float(np.abs(np.asarray(pk.replay(seq))).ravel()[0]))
 '''
 
 
-# ----------------------------------------------------------------- the family
+# ----------------------------------------------------------------- the publication
 def measured_quantities(work_dir, rows, grid):
     """The reference's quantities, every number in them MEASURED here at record time and cached on the inputs
     it was measured from: the closed form at two mode counts (its own truncation is the reference's
@@ -261,7 +261,7 @@ def measured_quantities(work_dir, rows, grid):
     for shape in ("cylinder", "plane", "sphere"):
         for d_um in QUANTITY_DIAMETERS_UM:
             name = substrate_name(shape, d_um)
-            if name not in rows:                       # a family of a sub-grid records the quantities it holds
+            if name not in rows:                       # a publication of a sub-grid records the quantities it holds
                 continue
             key = hashlib.sha256(json.dumps([shape, d_um, grid, ANALYTIC_MODES, ANALYTIC_MODES_FINE, DIRECT_N,
                                              "fused", pack_seed(pack_id(shape, d_um))], sort_keys=True).encode()).hexdigest()
@@ -287,7 +287,7 @@ def measured_quantities(work_dir, rows, grid):
                     printed_in=f"Codd SL & Callaghan PT (1999), {REFERENCE_TITLE}, J. Magn. Reson. 137:358-372",
                     document=REFERENCE_DOI,
                     locator="the abstract's statement of the formalism (p. 358); the planar, cylindrical and "
-                            "spherical matrix solutions of §2, evaluated on this family's own waveform",
+                            "spherical matrix solutions of §2, evaluated on this publication's own waveform",
                     verbatim=VERBATIM),
                 direct=Direct(
                     value=v["direct"], unit="-", se=v["direct_se"], se_kind="delta_method",
@@ -303,10 +303,10 @@ def measured_quantities(work_dir, rows, grid):
     return tuple(out)
 
 
-def family(work_dir, *, dry, create_dataset, rows=None):
+def publication(work_dir, *, dry, create_dataset, rows=None):
     rows = rows if rows is not None else grid_rows()
     grid = dict(QUANTITY_GRID)
-    text = common.cc_by_4_legal_code(os.path.join(work_dir, ".licence-cache"))   # the licence this family's packs carry
+    text = common.cc_by_4_legal_code(os.path.join(work_dir, ".licence-cache"))   # the licence this publication's packs carry
     import dmipy_sim
     from dmipy_sim.replay.reference import code_commit
     sources = [Source(
@@ -318,7 +318,7 @@ def family(work_dir, *, dry, create_dataset, rows=None):
                                             "geometry", "analytic.py"),
                           cite_as="dmipy_sim/geometry/analytic.py",
                           role="the three pores themselves: Cylinder, Sphere and Box1D, whose wall interaction "
-                               "and seeding ARE the released substrate -- this family has no released image or "
+                               "and seeding ARE the released substrate -- this publication has no released image or "
                                "mesh, its substrate is a radius and a shape"),
                SourceFile(path=os.path.join(os.path.dirname(os.path.abspath(dmipy_sim.__file__)),
                                             "geometry", "_boundary.py"),
@@ -333,19 +333,19 @@ def family(work_dir, *, dry, create_dataset, rows=None):
         quantities=measured_quantities(work_dir, rows, grid),
         parameters=(
             FreeParameter(name="D0", value=D0, unit="m^2/s", whose="ours",
-                          where="this family's own declaration", how="chosen once for all 600 packs: the "
+                          where="this publication's own declaration", how="chosen once for all 600 packs: the "
                                 "intra-axonal water value of Dhital 2019 / Veraart 2020, which is also the "
                                 "test suite's. The closed form takes it as a parameter, so it is not a free "
                                 "parameter OF the comparison -- both sides use this number"),
             FreeParameter(name="diameter", value="0.1 to 20.0 um in 0.1 um steps", unit="um", whose="ours",
-                          where="the sweep the dataset is", how="the family's own grid; the closed form is "
+                          where="the sweep the dataset is", how="the publication's own grid; the closed form is "
                                 "evaluated at each of them, so no interpolation enters the comparison"),
             FreeParameter(name="n_modes", value=str(ANALYTIC_MODES), unit="-", whose="ours",
                           where="dmipy_analytic/restricted/matrix_method.py", how="the eigenmode truncation of the "
                                 "reference's own series. Refining it is what measures the reference's "
                                 "uncertainty, which is why it is recorded rather than assumed converged"),
             FreeParameter(name="surface relaxivity", value=0.0, unit="m/s", whose="ours",
-                          where="this family's walk", how="none in the walk: the packs store the boundary "
+                          where="this publication's walk", how="none in the walk: the packs store the boundary "
                                 "local time as a channel and rho2 is a replay knob, so the closed form's "
                                 "wall-relaxivity case is a sweep over one pack rather than 600 more walks"),
             FreeParameter(name="block", value="the band's own, h = 0.8 T / (pi K): 99.5 us at K = 256 over 100 ms",
@@ -360,24 +360,24 @@ def family(work_dir, *, dry, create_dataset, rows=None):
         description=("Cylinders, spheres and parallel plates from 0.1 to 20 um, walked once each and stored so "
                      "that any waveform, any surface relaxivity and any per-pool relaxation can be replayed on "
                      "them. The three shapes whose restricted diffusion has a closed form, which is what makes "
-                     "this family the ruler the others are read against."),
+                     "this publication the ruler the others are read against."),
         source_note=("dmipy-sim itself: the substrate is a shape and a radius, so there is no released image or "
                      "mesh to cite. The reference is Codd & Callaghan 1999 (J. Magn. Reson. 137:358-372), the "
                      "matrix solution for exactly these three pores, after Callaghan 1997 and Caprihan 1996."),
         licence_note="CC-BY-4.0 packs; the substrate is dmipy-sim's own (CC-BY-4.0), and the reference paper's "
                      "numbers are computed from its formalism, never redistributed",
         caveats=dict(
-            seed=("Every pack of this family is walked at one seed of its own, derived from its id "
+            seed=("Every pack of this publication is walked at one seed of its own, derived from its id "
                   "(dmipy_sim.replay.reference.pack_seed), so the residuals of the packs against the reference "
                   "are independent draws. The packs of the release published before this rule were all walked "
                   "at seed 0, and packs of equal walker count therefore shared their walkers' random streams: "
                   "their residuals against the reference are correlated across packs, a pattern over several "
-                  "neighbouring diameters is one draw read many times, and the largest residual of the family "
+                  "neighbouring diameters is one draw read many times, and the largest residual of the publication "
                   "is not by itself evidence of a bias."),
             envelope=("The design's envelope is the default battery whole. Each pack was BUILT with that "
                       "battery's gradient directions restricted to the axes its pore confines -- a cylinder "
                       "across its section, the plates along their normal -- because a free axis' Monte-Carlo "
-                      "floor would have sized every cylinder at the walker cap for a signal this family does "
+                      "floor would have sized every cylinder at the walker cap for a signal this publication does "
                       "not certify. The floors on the card are therefore over the restricted battery, and the "
                       "declared waveforms are the ones the gate checks against each pack's own band."),
             quantities=(f"A closed form exists for all 600 packs, and the reference record carries a comparison "
@@ -419,25 +419,25 @@ def family(work_dir, *, dry, create_dataset, rows=None):
                               snippet_substrate=substrate_name("sphere", 10.0),
                               pack_path=lambda name, rows=rows: rows[name]["path"],
                               create_dataset=create_dataset, dry=dry)
-    return ReferenceFamily("canonical-pores", work_dir, sources=sources, reference=reference, design=design,
+    return SubstratePublication("canonical-pores", work_dir, sources=sources, reference=reference, design=design,
                            build=build, publication=publication)
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--work", required=True,
-                   help="the family directory (records/, previews/, README.md)")
+                   help="the publication directory (records/, previews/, README.md)")
     p.add_argument("--stage", default=None, help="run one stage (the protocol's order still holds)")
     p.add_argument("--dry", action="store_true", help="gate and render, upload nothing")
     p.add_argument("--create-dataset", action="store_true", help="create the dataset repository (explicit)")
     p.add_argument("--diameters", type=float, nargs="+", default=None,
-                   help="a sub-grid of diameters (um), every shape at each: a family of those packs only")
+                   help="a sub-grid of diameters (um), every shape at each: a publication of those packs only")
     a = p.parse_args(argv)
     import logging
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     logging.getLogger("dmipy_sim").setLevel(logging.INFO)
     rows = grid_rows(diameters_um=tuple(a.diameters)) if a.diameters else None
-    fam = family(os.path.abspath(a.work), dry=a.dry, create_dataset=a.create_dataset, rows=rows)
+    fam = publication(os.path.abspath(a.work), dry=a.dry, create_dataset=a.create_dataset, rows=rows)
     fam.stage(a.stage) if a.stage else fam.run()
     print(f"records in {fam.records.dir}")
 

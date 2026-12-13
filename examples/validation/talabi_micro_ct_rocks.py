@@ -141,7 +141,7 @@ def log_mean_gradient(t, S, T2_grid, lam=0.1):
     A fold spread or a split half estimates the same quantity by resampling ONE realisation, so it is
     seed-dependent and cannot be a gate threshold.
 
-    Verified against a finite difference of the estimator itself in ``tests/replay/test_reference_family.py``.
+    Verified against a finite difference of the estimator itself in ``tests/replay/test_substrate_publication.py``.
     """
     t, S, T2_grid = np.asarray(t, float), np.asarray(S, float), np.asarray(T2_grid, float)
     a = t2_distribution(t, S, T2_grid, lam=lam)

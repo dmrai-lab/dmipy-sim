@@ -1,8 +1,8 @@
-"""What the reference-family builders of this directory share: the CC BY 4.0 legal code a source record carries,
+"""What the reference-publication builders of this directory share: the CC BY 4.0 legal code a source record carries,
 the producer walk every pack is built from, and the T2 log-mean a pack's stored contact channel serves.
 
 Each builder binds its own constants (its diffusivity, its bulk T2, its storage windows) and passes them here; none
-of these functions holds a family's number.
+of these functions holds a publication's number.
 """
 import os
 
@@ -26,7 +26,7 @@ def cc_by_4_legal_code(cache_dir):
 
 
 def walk(spec, n, *, D, T, K, seed, sub_steps=None, window_T=None):
-    """The walk a family's pilot runs and its packs are built from: ``n`` walkers at diffusivity ``D`` over ``T``,
+    """The walk a publication's pilot runs and its packs are built from: ``n`` walkers at diffusivity ``D`` over ``T``,
     no relaxivity, every tier stored, ``K`` bands per storage window (``window_T``; None is the storage rule's 100 ms
     windows) in the band's own blocks, at the pack's own ``seed`` (``pack_seed`` of its id); ``sub_steps`` is the step
     pilot's coarse count, None the rule's. A :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`."""

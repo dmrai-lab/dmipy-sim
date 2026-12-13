@@ -1,0 +1,33 @@
+{
+ "body_sha256": "19eae7ca8be6543f8c5949f168099b77ad3a977736bc7a7071d28d63a3be1d10",
+ "family": "synthetic",
+ "inputs_sha256": "5bf32f2f1b9d5d87b682a4b4d2f53d5d83ec51206facf687178d32719690aee4",
+ "previous_sha256": null,
+ "sources": {
+  "synthetic": {
+   "files": [
+    {
+     "bytes": 128,
+     "cite_as": "grain.raw",
+     "path": "grain.raw",
+     "role": "the synthetic input",
+     "sha256": "7a0c83a70e1611abd0c5b17500659e853639c868b3a58af139d88e65fef5202e"
+    }
+   ],
+   "host_record": "synthetic v1",
+   "licence_copy": {
+    "bytes": 739,
+    "chars": 739,
+    "first_line": "SYNTHETIC LICENCE",
+    "path": "synthetic-SYNTHETIC-1.0.txt",
+    "sha256": "e50f69a88b95a52d7711113487832f408bd38b36827b204f42ebd9b537650e73"
+   },
+   "licence_id": "SYNTHETIC-1.0",
+   "licence_stated": true,
+   "licence_url": "https://example.invalid/licence",
+   "redistributes_bytes": false,
+   "url": "https://example.invalid/record"
+  }
+ },
+ "stage": "source"
+}
