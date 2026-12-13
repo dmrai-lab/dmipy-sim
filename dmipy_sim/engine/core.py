@@ -743,15 +743,17 @@ def _backend_refusal(backend, name, res, geometry, *, field_pilot=False):
 
 @dataclass(frozen=True)
 class WalkMeasured:
-    """A walk's cost measured on the real device and backend by :func:`walk_cost` (``measure=True``): the pilot timed at
-    two lengths, so that the per-call part (seeding, setup, the transfer to the host) is separated from the part that
-    grows with the blocks."""
+    """A walk's cost measured on the real device and backend by :func:`walk_cost` (``measure=True``).
+
+    Two pilot lengths separate fixed setup time from the time that grows with the blocks. A single valid length
+    gives the full duration's time per block, including setup.
+    """
     batch: int                        #: walkers of the pilot, the walk's real batch
     pilot_blocks: tuple                #: ``(n1, n2)``: the block counts of the two pilot lengths
-    seconds_per_block: float           #: ``(t(n2) - t(n1)) / (n2 - n1)``, each ``t`` the minimum of ``PILOT_TIMED_CALLS`` timed calls of its shape (compile excluded)
-    fixed_seconds_per_call: float     #: ``t(n1) - seconds_per_block``: what a call costs whatever its blocks
+    seconds_per_block: float           #: ``(t(n2) - t(n1)) / (n2 - n1)`` or ``t(n1) / n1`` at a single length
+    fixed_seconds_per_call: float     #: ``t(n1) - n1 * seconds_per_block``, or zero at a single length
     seconds_per_walker_step: float    #: ``seconds_per_block / (batch * sub_steps)``
-    projected_s: float                #: the full walk: ``walker_batches * (fixed_seconds_per_call + seconds_per_block * (n_blocks - 1))``
+    projected_s: float                #: the full walk: ``walker_batches * (fixed_seconds_per_call + seconds_per_block * n_blocks)``
 
 
 @dataclass(frozen=True)
@@ -808,6 +810,8 @@ class WalkCost:
     trial_record_bytes_per_walker: object = 0  #: the membrane-trial record's bytes per walker (in ``bytes_per_walker``), None for "a pilot sizes it" (no record: 0)
     measured: object = None           #: :class:`WalkMeasured`, or None when not measured
     profile: object = None            #: :class:`WalkProfile`, or None unless ``measure="profile"``
+    field_source_read: str | None = None  #: closed-form field read ("exact" or "near_far"), if present
+    seeding: dict | None = None       #: resolved spec seeding or stratified draw metadata, for a spec walk
 
 
 def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, itemsize, batch_rule="given", n_ch=0,
@@ -886,6 +890,14 @@ def _accumulator_bytes(res, *, itemsize, n_ch=0):
     return accumulator_bytes(res.K, res.block_order, res.record, K_c3=K_c3, n_ch=(n_ch if res.field_read is not None else 0),
                              events_cap=(cap * ((1 if res.crossing else 0) + (1 if res.binding_mt else 0))),
                              n_seg=(0 if res.segments is None else len(res.segments[0])), itemsize=itemsize)
+
+
+def _cost_field_channels(n_ch, weighted_columns, signed_partition, backend):
+    """Field channels sized in the largest lane, including the bounded JAX map sample."""
+    if weighted_columns is None:
+        return n_ch
+    sample_width = 12 * weighted_columns if backend is None else 0
+    return n_ch + 2 * weighted_columns + (2 if signed_partition else 0) + sample_width
 
 
 def _device_bytes_per_walker(res, *, itemsize, n_ch=0, trial_bytes=0):
@@ -978,22 +990,24 @@ def _pilot_seconds(call, clock=time.perf_counter):
     return min(samples)
 
 
-def _fit_blocks(seconds, batch, max_blocks):
+def _fit_blocks(seconds, batch, max_blocks, *, min_blocks=1):
     """``(seconds_per_block, fixed_seconds_per_call, (n1, n2))`` of a ``batch`` from ``seconds(batch, blocks)``, the
-    minimum of ``PILOT_TIMED_CALLS`` timed calls of each shape after one untimed call that holds the compile: n1 = 1 block, n2 from 2 doubling until ``t(n2) >= 2 t(n1)`` (the blocks then weigh at
-    least as much as the fixed part of a call), at most ``max_blocks``."""
-    t1 = seconds(batch, 1)
-    if max_blocks <= 1:
-        return t1, 0.0, (1, 1)
-    n2 = 2
+    minimum of ``PILOT_TIMED_CALLS`` timed calls of each shape after one untimed call that holds the compile. The
+    shortest valid length is ``min_blocks``. The second starts at twice that length and doubles until
+    ``t(n2) >= 2 t(n1)``, at most ``max_blocks``."""
+    n1 = min_blocks
+    t1 = seconds(batch, n1)
+    if max_blocks == n1:
+        return t1 / n1, 0.0, (n1, n1)
+    n2 = min(2 * n1, max_blocks)
     t2 = seconds(batch, n2)
     while t2 < 2 * t1 and n2 < max_blocks:
         n2 = min(2 * n2, max_blocks)
         t2 = seconds(batch, n2)
-    per = (t2 - t1) / (n2 - 1)
+    per = (t2 - t1) / (n2 - n1)
     if per <= 0:                                  # the blocks were lost in the timing noise: the longer call is the bound
         per = t2 / n2
-    return per, max(t1 - per, 0.0), (1, n2)
+    return per, max(t1 - n1 * per, 0.0), (n1, n2)
 
 
 def _walk_cost_batch_kwargs(walk_kwargs, n_walkers, batch):
@@ -1076,11 +1090,14 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
         to the same prefix of the caller's walkers. A timed call includes seeding, setup, the walk and the transfer
         to the host. Only the walk grows with the blocks; the rest is paid once per call, so one pilot
         length would multiply that fixed part by every block of the walk and flatten the rate curve. The pilot is
-        therefore timed at n1 = 1 block and at n2 blocks (the walk's own block, ``K`` and step), n2 starting at 2 and
-        doubling until ``t(n2) >= 2 t(n1)`` (the blocks weigh at least as much as the fixed part), at most the walk's
-        own blocks; the seconds per block are ``(t(n2) - t(n1)) / (n2 - n1)``, the fixed part ``t(n1)`` less one
-        block, and the projection is ``walker_batches * (fixed + seconds_per_block * n_blocks)``, linear in the
-        blocks. ``"profile"`` also times the pilot over the batch sizes above -- the sweep for a batch not given, else
+        therefore timed at the shortest valid length n1 (usually one block) and at n2 blocks, starting at twice n1 and
+        doubling until ``t(n2) >= 2 t(n1)``, at most the walk's own blocks. Both pilots keep the block, stated bands
+        and step. Any band or cadence left to a field pilot is derived on the timed shape.
+        For multi-window walks and inputs tied to the duration (field calibration, trial records or segments), the
+        pilot times the full duration and reports the time per block including setup. Otherwise the seconds per
+        block are ``(t(n2) - t(n1)) / (n2 - n1)``, and the fixed part is ``t(n1) - n1 * seconds_per_block``.
+        The projection is ``walker_batches * (fixed + seconds_per_block * n_blocks)``.
+        ``"profile"`` also times the pilot over the batch sizes above -- the sweep for a batch not given, else
         B/2, B, 2B and 4B for the given B (the larger sizes only where memory and supplied walker rows permit) -- and
         rates every batch by its seconds per block: :attr:`WalkCost.profile`. Its verdict asks whether more walkers
         are nearly free at the walk's batch B, with seconds per block at 2B under :data:`UNDERFILLED_DOUBLING`
@@ -1104,6 +1121,7 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
     itemsize = acc.itemsize
     trial_bytes = _trial_record_bytes(arg("record_trials"), _trial_record_dtype(arg("record_trials"), acc, be, name))
     from ..spec.build import as_geometry
+    from ..fields.hollow_cylinder import HollowCylinderField
     with _bounce_budget_override(geometry, arg("bounce_budget")):
         geometry = as_geometry(geometry)
         fb = arg("field_basis")
@@ -1115,10 +1133,23 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
                             window_T=arg("window_T"), K_c3=arg("K_c3"), field_read_interval=arg("field_read_interval"),
                             events_capacity=arg("events_capacity"), raw_subset=arg("raw_subset"), envelope=arg("envelope"),
                             segments=arg("segments"))
-        n_ch = 0 if fb is None else len(fb.channel_names)
+        read = fb.read if isinstance(fb, HollowCylinderField) else None
+        weighted_columns, signed_partition = None, False
+        if arg("field_weights") is not None:
+            from ..fields.weighted import weight_matrix, partition_weights
+
+            matrix = weight_matrix(arg("field_weights"))
+            partition = arg("field_partition")
+            unsigned = partition_weights(matrix, partition)
+            weighted_columns = matrix.shape[1]
+            signed_partition = unsigned is not None and np.any(matrix[:, partition] < 0)
+        n_ch = _cost_field_channels(0 if fb is None else len(fb.channel_names), weighted_columns, signed_partition, be)
         if be is not None:
             res = res._replace(request=res.request._replace(field=fb))          # the basis the walk reads, as handed to it
-            refusal = _backend_refusal(be, name, res, geometry)
+            refusal = None if weighted_columns is None else weighted_field_refusal(
+                be, name, weighted_columns, signed_partition=signed_partition, hybrid=read == "near_far")
+            if refusal is None:
+                refusal = _backend_refusal(be, name, res, geometry)
             if refusal:
                 raise ValueError(refusal)
         free = _free_device_bytes()
@@ -1127,16 +1158,24 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
         batch = int(walker_batch_size) if given else min(int(n_walkers), max_batch or int(n_walkers))
         cost = _cost_of(res, geometry, n_walkers, batch, name,
                         batch_rule="given" if given else "n_walkers capped by memory", n_ch=n_ch, itemsize=itemsize,
-                        trial_bytes=trial_bytes)
+                        trial_bytes=trial_bytes, weighted_columns=weighted_columns, signed_partition=signed_partition,
+                        hybrid_field=read == "near_far")
+        cost = dataclasses.replace(cost, field_source_read=read)
     if measure:
         gc.collect()
         max_blocks = cost.n_blocks
+        min_blocks = max(res.K + 1 if res.block_order == 0 else 1, res.K_c3 if res.K_c3 is not None else 1)
+        if res.n_windows > 1 or any(arg(k) is not None for k in ("field_calibration", "record_trials", "segments")):
+            min_blocks = max_blocks
+        if min_blocks > max_blocks:
+            raise ValueError(f"K_c3={res.K_c3} exceeds the walk's {max_blocks} blocks")
         kw.update(sub_steps=res.sub_steps, f_band=res.f_band, K=res.K, block_order=res.block_order)
 
         def seconds(b, blocks):
             """Seconds of this shape: the minimum of ``PILOT_TIMED_CALLS`` timed calls after one untimed call that holds the compile."""
             k, _ = _walk_cost_batch_kwargs(kw, n_walkers, b)
-            walk = lambda: _walk_geometry(b, diffusivity, geometry, blocks * res.block_h, res.block_h,
+            duration = T_max if blocks == max_blocks else blocks * res.block_h
+            walk = lambda: _walk_geometry(b, diffusivity, geometry, duration, res.block_h,
                                                  walker_batch_size=b, backend=backend, **k)
             return _pilot_seconds(walk)
 
@@ -1144,7 +1183,7 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
 
         def fit(b):
             if b not in fits:
-                fits[b] = _fit_blocks(seconds, b, max_blocks)
+                fits[b] = _fit_blocks(seconds, b, max_blocks, min_blocks=min_blocks)
             return fits[b]
 
         per_block_of = lambda b: fit(b)[0]
@@ -1816,7 +1855,6 @@ def _walk_geometry(
             raise ValueError("field_selections requires field_weights")
         if field_sketch is not None and not weighted:
             raise ValueError("field_sketch requires field_weights")
-        weighted_width = 0
         hybrid_field = False
         sketch_rule, sketch_G, sketch_grouped = None, None, False
         if weighted:
@@ -1858,7 +1896,6 @@ def _walk_geometry(
             if sketch_cols and not any(set(sketch_cols).issubset(group["columns"]) for group in groups):
                 raise ValueError("field_sketch.columns must lie inside one field_selections group")
             legacy_weighted = len(groups) == 1
-            weighted_width = 2 * n_channels + (2 if signed_partition else 0)
             matrix_digest = weight_digest(matrix, sketch_columns=() if sketch_grouped else sketch_cols)
             groups_digest = None if field_selections is None else selections_digest(groups)
             sketch_meta = {}
@@ -1963,12 +2000,12 @@ def _walk_geometry(
         # the cost: what this walk costs and which rule sized it, in the run's record before the walk starts
         cost_walkers = n_walkers if _measure_pilot_walkers is None else _measure_pilot_walkers
         # Price the largest per-lane state, including the bounded map sample when weights are present.
-        sample_width = 12 * n_channels if weighted and _backend is None else 0
+        columns = n_channels if weighted else None
+        signed = signed_partition if weighted else False
         cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
-                        n_ch=_n_ch + weighted_width + sample_width, itemsize=_acc.itemsize,
+                        n_ch=_cost_field_channels(_n_ch, columns, signed, _backend), itemsize=_acc.itemsize,
                         trial_bytes=_trial_record_bytes(record_trials, _trial_dtype),
-                        weighted_columns=n_channels if weighted else None, hybrid_field=hybrid_field,
-                        signed_partition=signed_partition if weighted else False)
+                        weighted_columns=columns, hybrid_field=hybrid_field, signed_partition=signed)
         _announce_cost(run, cost)
 
         permeability = geometry.permeability
