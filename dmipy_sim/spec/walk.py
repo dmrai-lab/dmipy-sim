@@ -227,12 +227,34 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     every finished walker batch is written into it at once, and a call with the same arguments and the same
     ``run_dir`` resumes: the batches found there are read back, the rest walked -- a killed walk costs the batch
     in progress, not the walk.
+
+    :func:`walk_cost` estimates or profiles this walk's resolved fixed-step request on a single geometry.
     """
     settings = locals().copy()
     settings.pop("run_dir")
     with Run("walk", params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
                                  adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker), run_dir=run_dir):
         return _walk_spec(**settings)
+
+
+def walk_cost(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, measure=False, **walk_settings):
+    """Return a :class:`~dmipy_sim.engine.core.WalkCost` for a fixed-step :func:`walk` on one geometry.
+
+    Give the same spec, envelope, optional battery, and either the walker count or the seeding.
+    ``T_max`` and ``block_h`` are in seconds. As in :func:`~dmipy_sim.engine.core.walk_cost`, ``measure=True`` times
+    pilots and ``measure="profile"`` also compares batch sizes. The pilots use prefixes of the resolved walker rows.
+    The cost records the seeding and the resolved closed-form field read, if present. Spec preparation, including
+    drawing stratified starts, precedes the timing. Adaptive stepping, pool-by-pool walks, ``run_dir`` and spooling
+    are refused.
+    """
+    from inspect import signature
+
+    signature(walk).bind(spec, n_walkers, T_max, block_h, envelope=envelope, **walk_settings)
+    if "run_dir" in walk_settings or walk_settings.get("spool"):
+        raise TypeError("spec walk_cost refuses run_dir and spool for timing pilots")
+    if measure not in (False, True, "profile"):
+        raise ValueError(f"spec walk_cost measure must be False, True or 'profile'; got {measure!r}")
+    return _walk_spec(spec, n_walkers, T_max, block_h, envelope=envelope, _cost_measure=measure, **walk_settings)
 
 
 def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed, K_c3=None,
@@ -294,9 +316,9 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
               field_source_read=None, field_sketch=None, _measure_read=False,
-              _measure_pilot_walkers=None):
-    import logging
-    from ..engine.core import _walk_geometry
+              _measure_pilot_walkers=None, _cost_measure=None):
+    import dataclasses
+    from ..engine.core import _walk_geometry, walk_cost as geometry_cost
     from ..engine.accumulate import accumulation_dtype as _accumulation_dtype
     from dmipy_replay.replay.envelope import Envelope
     from ..replay.compression import certificate_settings
@@ -321,6 +343,9 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
     if T_max is None:
         raise TypeError("walk needs T_max (seconds)")
     kind = field_source_kind(spec)
+    bundle = _needs_bundle_walk(spec)
+    if _cost_measure is not None and (bundle or adaptive_steps):
+        raise SpecError("spec walk_cost requires a fixed-step single geometry; pool-by-pool walks and adaptive_steps are refused")
     if field_selections is not None and (field_mask is not None or field_voxel_thresholds is not None):
         raise SpecError("field_selections cannot be combined with field_mask or field_voxel_thresholds")
     if field_selections is not None and field_weights is None:
@@ -380,7 +405,6 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if field_far is not None:
             raise TypeError("the context carries the far grid: give context= or field_far=, not both")
         context.check(spec)
-    bundle = _needs_bundle_walk(spec)
     if seeding is not None:
         from .seeding import DrawnSeeds, StratifiedByVoxel
         if not isinstance(seeding, (StratifiedByVoxel, DrawnSeeds)):
@@ -486,15 +510,14 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if adaptive_steps:
             raise SpecError(f"adaptive_steps=True: adaptive stepping is for a bundle of curved tubes, and this spec "
                             f"walks one {type(g).__name__} (fused steps)")
+        field_kw = {} if fb is None else dict(K_c3=K_c3, field_read_interval=field_read_interval,
+                                              field_target_floor=field_target_floor)
         if sub_steps is not None:
-            from ..engine.core import walk_cost
-            field_kw = {} if fb is None else dict(field_basis=fb, K_c3=K_c3, field_read_interval=field_read_interval,
-                                                  field_target_floor=field_target_floor)
-            law = walk_cost(1, float(D), g, T_max, block_h, tiers=tiers,
-                            **field_kw, **{k: v for k, v in walk_kw.items() if k not in ("sub_steps", "record_trials", "permeability_factor", "object_nodes",
-                                                                                 "field_weights", "field_partition", "field_mask",
-                                                                                 "field_voxel_thresholds", "field_selections", "field_sketch",
-                                                                                 "start_voxel")}).sub_steps
+            excluded = {"sub_steps", "record_trials", "r0", "permeability_factor", "object_nodes",
+                        "field_weights", "field_partition", "field_mask", "field_voxel_thresholds", "field_selections",
+                        "field_sketch", "start_voxel"}
+            law = geometry_cost(1, float(D), g, T_max, block_h, tiers=tiers, field_basis=fb,
+                                **field_kw, **{k: v for k, v in walk_kw.items() if k not in excluded}).sub_steps
             if int(sub_steps) < int(law):
                 raise SpecError(f"sub_steps={int(sub_steps)} is coarser than the step law's {int(law)} physics steps per "
                                 f"block for this walk; a pinned step may be finer, never coarser")
@@ -502,14 +525,15 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             walk_kw.update(field_calibration=field_calibration, _measure_read=_measure_read,
                            _calibration_spec=spec, walker_rule=walker_rule,
                            _measure_pilot_walkers=_measure_pilot_walkers)
-        w = _walk_geometry(int(n_walkers), float(D), g, T_max=T_max, block_h=block_h, seed=seed, tiers=tiers,
-                           first_walker=int(first_walker),
-                                  field_basis=fb, **({} if fb is None else dict(K_c3=K_c3, field_read_interval=field_read_interval,
-                                                                               field_target_floor=field_target_floor)),
-                                  **walk_kw)
+        walk_kw.update(seed=seed, tiers=tiers, first_walker=int(first_walker), field_basis=fb, **field_kw)
+        args = (int(n_walkers), float(D), g, T_max, block_h)
+        if _cost_measure is not None:
+            cost = geometry_cost(*args, measure=_cost_measure, **walk_kw)
+            resolved_seeding = spec.to_dict()["seeding"] if drawn is None else drawn.metadata()
+            return dataclasses.replace(cost, seeding=resolved_seeding)
+        w = _walk_geometry(*args, **walk_kw)
         if _measure_read:
             return w
-        import dataclasses
         rule = PERMEABLE_POOL_RULE if permeable else IMPERMEABLE_POOL_RULE
         work = dict(w.work or {}, pool_rule=rule)
         if drawn is not None:
