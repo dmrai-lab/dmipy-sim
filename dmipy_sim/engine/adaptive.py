@@ -39,6 +39,7 @@ import jax
 import jax.numpy as jnp
 
 from .backends import JAX, WalkRequest, FieldSampling, capability_refusal, resolve as resolve_backend
+from .field_roundoff import FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff, backend_roundoff_kwargs
 from .tables import jit_with_tables
 from .physics import seed_walkers, pair_step, start_record
 from ..math.step_law import LONGEST_STEP
@@ -121,10 +122,11 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                                    field_basis=None, field_reuse_intervals=4, field_read_interval=None, K_c3=None,
                                    field_list_k=256, spec=None, spool=None, backend=JAX, f_band=None, K=None, block_order=None,
                                    window_T=None, raw_subset=0, envelope=None, field_calibration=None, calibration_floor=None, query_scope=None,
-                                   step_refinement=1, calibration_reference=False, accumulation_dtype="float32"):
+                                   step_refinement=1, calibration_reference=False, accumulation_dtype="float32", start_voxel=None):
     """A :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` of ``geometry`` with adaptive stepping (module
     docstring). ``geometry`` must offer ``wall_scales``, ``reflect_with_log_weight`` and ``classify_positions_exact``
     and be impermeable (so the occupancy is one static label per walker).
+    Optional ``start_voxel`` gives one nonnegative C-order start voxel label per walker.
 
     The walk accumulates what the fused producer accumulates (:mod:`dmipy_sim.engine.accumulate`), per ROUND: a
     block of ``h`` (the band's own, :func:`~dmipy_sim.engine.accumulate.block_length`, unless ``block_h`` gives one)
@@ -602,6 +604,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                     out["chk"] = chk
                 if K_f:
                     out["fc"] = fc_out
+                    out["field_roundoff"] = accumulation_roundoff(qv_f, n_bw * rpb, field_basis.channel_names)
             if raw:
                 out.update(pos=pos, dlog=dlog_raw)
                 if sampling:
@@ -630,7 +633,9 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             n_read_, dt_f_, _checks, keep_reads = rd if rd is not None else _rd[0]
             rq = req._replace(raw_subset=(nb if raw else 0), K_c3=(0 if K_f is None else int(K_f)),
                               field_read_interval=(float(dt_f_) if sampling else 0.0))
-            batch = _backend.walk_batch(rq, r0_b, keys_b)
+            labels = None if start_voxel is None else start_voxel[sel]
+            roundoff_kw = backend_roundoff_kwargs(_backend.walk_batch, nb, labels) if K_f else {}
+            batch = _backend.walk_batch(rq, r0_b, keys_b, **roundoff_kw)
             if not isinstance(batch, CoefficientBatch):
                 raise ValueError(f"backend {_backend_name!r} returned a {type(batch).__name__} for the adaptive coefficient walk; "
                                  f"the producer takes a CoefficientBatch (the bands accumulated in the walk) and converts "
@@ -668,6 +673,11 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                         raise ValueError(f"backend {_backend_name!r} returned field modes of shape {None if fb is None else fb.shape}; "
                                          f"the batch of {nb} walkers in {n_win} windows at K_c3 = {K_f} has {(nb, n_win, n_ch, int(K_f))}")
                     out["fc"] = np.transpose(fb, (0, 1, 3, 2))
+                    if roundoff_kw:
+                        bound = backend_roundoff(batch, roundoff_kw["roundoff_voxel"])
+                        if bound is None:
+                            raise ValueError("field_roundoff_missing: backend returned no requested roundoff evidence")
+                        out["field_roundoff"] = np.broadcast_to(bound, (nb, n_win, 2))
             if raw:
                 sv = batch.saves
                 if sv is None or sv.positions is None:
@@ -760,6 +770,8 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             pieces = ([(s, min(e, n_raw), True)] if s < n_raw else []) + ([(max(s, n_raw), e, False)] if e > n_raw else [])
             for a, b_, raw in pieces:
                 name = f"{spool}-batch-{bi:04d}-{'raw' if raw else 'acc'}"
+                if sampling:
+                    name += f"-field-roundoff-{FIELD_ROUNDOFF_VERSION}"
                 got = None
                 if spool is not None:
                     found = run.spooled(name)
@@ -813,7 +825,12 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                      quadratic_variation=dict(positions_mean_m2=[float(x) for x in qv_p.sum(axis=1).mean(axis=0)],
                                               positions_over_2DT=[float(x) / (2.0 * D * float(T_max)) for x in qv_p.sum(axis=1).mean(axis=0)],
                                               boundary_mean_m2=float(cat("qv_blt").sum(axis=1).mean())))
+        roundoff = None
         if sampling:
+            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
+            pieces = rows.get("field_roundoff", ())
+            if sum(len(piece) for piece in pieces) == n_walkers:
+                roundoff = cat("field_roundoff")
             block["field_read"] = dict(field_read)
             block["field_band"] = dict(field_band) if field_band is not None else dict(rule="given", K=int(K_f))
             if calibration_scope is not None:
@@ -825,11 +842,12 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
         walk = CoefficientWalk(
             position_coeffs=cat("C"), T=float(T_max), K=K, m=m, block=block, n_windows=n_win, dt_sim=float(dt_min), sub_steps=int(n_min),
             boundary_endpoint=cat("blt_end"), boundary_bands=cat("blt_bands"), compartment=comp_all,
-            field_basis=(field_basis if sampling else None), field_coeffs=cat("fc"), K_c3=(int(K_f) if sampling else None),
+            field_basis=(field_basis if sampling else None), field_coeffs=cat("fc"), field_roundoff=roundoff,
+            K_c3=(int(K_f) if sampling else None),
             field_read_interval=(float(field_read["dt_f"]) if sampling else None), qv_field=cat("qv_f"), qv_field_increments=cat("qv_d"),
             raw_positions=cat("pos"), raw_boundary=cat("dlog"), raw_compartment=(None if not n_raw else np.repeat(comp_all[:n_raw, None], n_t, axis=1)),
             raw_field=cat("fs"), qv_positions=qv_p, qv_boundary=cat("qv_blt"), illegal_crossings=0, seed=int(seed), diffusivity=D,
-            geometry=geometry, spec=spec, stepping=stepping, work=work)
+            geometry=geometry, spec=spec, stepping=stepping, work=work, start_voxel=start_voxel)
         object.__setattr__(walk, "run", run)
         return walk
 

@@ -16,10 +16,17 @@ def assembly_walks():
     settings = dict(geometry=cell(static=True), window_T=8 * H, raw_subset=0)
     ordinary, env = run_walk(**settings)
     weights = caller_weights(ordinary.field_basis.outer_radii)
-    settings.update(field_weights=weights, field_partition=tuple(range(12)), start_voxel=np.zeros(N, np.int32))
-    sparse, _ = run_walk(**settings, field_voxel_thresholds=[2**63])
-    dense, _ = run_walk(**settings, field_voxel_thresholds=[2**64])
+    labels = voxel_labels(ordinary, assembly_grid(ordinary))
+    settings.update(field_weights=weights, field_partition=tuple(range(12)), start_voxel=labels)
+    sparse, _ = run_walk(**settings, field_voxel_thresholds=[2**63] * 2)
+    dense, _ = run_walk(**settings, field_voxel_thresholds=[2**64] * 2)
     return ordinary, sparse, dense, env, weights
+
+
+def voxel_labels(walk, grid):
+    ijk, inside = grid.bin(walk.position_coeffs[:, 0, 0])
+    assert inside.all()
+    return np.ravel_multi_index(ijk.T, grid.shape)
 
 
 def walk_layout(walk, env):
@@ -42,20 +49,24 @@ def assembly_plan():
     return plan_weighted_field(maxima, TEST_HOST, seed=dense.seed, a_max_source="pilot_max_abs_in_planned_windows")
 
 
-def assembly_shards(which, **kw):
-    """Two rounds with stable, disjoint ranges of the original walk's seed."""
+def assembly_grid(ordinary):
     from dmipy_replay.phantom.grid import Grid
 
-    ordinary, sparse, dense, env, _ = assembly_walks()
-    walk = {"ordinary": ordinary, "sparse": sparse, "dense": dense}[which]
     um = 1e-6
     starts = np.asarray(ordinary.position_coeffs[:, 0, 0], np.float64) / um
     centre_x = round(float(np.median(starts[:, 0])))
     width_x = int(np.ceil(np.abs(starts[:, 0] - centre_x).max())) + 1
     _, ymin, zmin = np.floor(starts.min(axis=0)).astype(int) - 1
     _, ymax, zmax = np.ceil(starts.max(axis=0)).astype(int) + 1
-    grid = Grid(shape=(2, 1, 1), voxel_size_m=(width_x * um, (ymax - ymin) * um, (zmax - zmin) * um),
+    return Grid(shape=(2, 1, 1), voxel_size_m=(width_x * um, (ymax - ymin) * um, (zmax - zmin) * um),
                 origin_m=((centre_x - width_x / 2) * um, (ymin + ymax) / 2 * um, (zmin + zmax) / 2 * um))
+
+
+def assembly_shards(which, **kw):
+    """Two rounds with stable, disjoint ranges of the original walk's seed."""
+    ordinary, sparse, dense, env, _ = assembly_walks()
+    walk = {"ordinary": ordinary, "sparse": sparse, "dense": dense}[which]
+    grid = assembly_grid(ordinary)
     halves = (np.arange(N // 2), np.arange(N // 2, N))
     if which != "ordinary":
         kw["weighted_field_plan"] = assembly_plan()
@@ -286,15 +297,29 @@ def grouped_grid(walk, n_cells):
 
 
 
-def grouped_shards(split, *, window_T=4 * H, **kwargs):
+def grouped_settings_on_grid(walk, settings, grid):
+    from dmipy_sim.fields.selections import SUBSET
+
+    selections = deepcopy(settings["field_selections"])
+    for group in selections:
+        selector = group["selector"]
+        if isinstance(selector, dict):
+            assert len(selector[SUBSET]) == 1
+            selector[SUBSET] *= int(np.prod(grid.shape))
+    return dict(settings, start_voxel=voxel_labels(walk, grid), field_selections=selections)
+
+
+def grouped_shards(split, *, window_T=4 * H, voxel_grid=None):
     from tests.replay.test_weighted_field import grouped_fixture
 
     walk, env, _, plan, settings = grouped_fixture(window_T)
+    if voxel_grid is not None:
+        settings = grouped_settings_on_grid(walk, settings, voxel_grid)
     shards = []
     for a, b in ((0, split), (split, N)):
-        shard_settings = dict(settings, first_walker=walk.first_walker + a, start_voxel=np.zeros(b - a, np.int32))
+        shard_settings = dict(settings, first_walker=walk.first_walker + a, start_voxel=settings["start_voxel"][a:b])
         piece, _ = run_walk(n=b - a, **shard_settings)
-        shards.append(make_pack(piece, env, weighted_field_plan=plan, blt_container=((None, 8),), **kwargs))
+        shards.append(make_pack(piece, env, weighted_field_plan=plan, blt_container=((None, 8),), voxel_grid=voxel_grid))
     return shards
 
 
@@ -353,8 +378,9 @@ def test_grouped_layout_sorts_dense_codes_with_ordinary_rows(tmp_path):
     from dmipy_sim.replay.weighted_field import counter_rows, decode_weighted_field, descriptor, is_weighted_tensor
     from tests.replay.test_weighted_field import grouped_fixture
 
-    walk, env, matrix, plan, _ = grouped_fixture(8 * H)
+    walk, env, matrix, plan, settings = grouped_fixture(8 * H)
     grid = grouped_grid(walk, 4)
+    walk, _ = run_walk(**grouped_settings_on_grid(walk, settings, grid))
     ijk, inside = grid.bin(np.asarray(walk.position_coeffs[:, 0, 0]))
     assert inside.all()
     layout = walk_layout(walk, env)

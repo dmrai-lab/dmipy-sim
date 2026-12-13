@@ -27,6 +27,9 @@ log = logging.getLogger(__name__)
 
 from dmipy_replay.acquisition.waveforms import band_hz
 from .accumulate import default_K
+from .field_roundoff import (FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,
+                             backend_roundoff_columns, backend_roundoff_kwargs, float32_cast_error,
+                             weighted_column_roundoff, WEIGHTED_COLUMN_ABSENT_NEAR_FAR)
 from .physics import (make_myelin_traj_step_fn, make_packed_myelin_traj_step_fn,
                       seed_walkers, pair_step, start_record as _start_record, transient_error as _transient_error)
 from ..geometry._boundary import LOCAL_TIME_RULE
@@ -892,12 +895,13 @@ def _accumulator_bytes(res, *, itemsize, n_ch=0):
                              n_seg=(0 if res.segments is None else len(res.segments[0])), itemsize=itemsize)
 
 
-def _cost_field_channels(n_ch, weighted_columns, signed_partition, backend):
-    """Field channels sized in the largest lane, including the bounded JAX map sample."""
+def _cost_field_channels(n_ch, weighted_columns, signed_partition, backend, *, hybrid_field, reference=True):
+    """Count ordinary and weighted lanes, including JAX map samples and absolute roundoff terms."""
     if weighted_columns is None:
         return n_ch
-    sample_width = 12 * weighted_columns if backend is None else 0
-    return n_ch + 2 * weighted_columns + (2 if signed_partition else 0) + sample_width
+    sample_width = 12 * weighted_columns if backend is None and reference else 0
+    absolute_width = 2 * weighted_columns if backend is None and not hybrid_field else 0
+    return n_ch + 2 * weighted_columns + (2 if signed_partition else 0) + sample_width + absolute_width
 
 
 def _device_bytes_per_walker(res, *, itemsize, n_ch=0, trial_bytes=0):
@@ -1143,7 +1147,8 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
             unsigned = partition_weights(matrix, partition)
             weighted_columns = matrix.shape[1]
             signed_partition = unsigned is not None and np.any(matrix[:, partition] < 0)
-        n_ch = _cost_field_channels(0 if fb is None else len(fb.channel_names), weighted_columns, signed_partition, be)
+        n_ch = _cost_field_channels(0 if fb is None else len(fb.channel_names), weighted_columns, signed_partition, be,
+                                    hybrid_field=read == "near_far")
         if be is not None:
             res = res._replace(request=res.request._replace(field=fb))          # the basis the walk reads, as handed to it
             refusal = None if weighted_columns is None else weighted_field_refusal(
@@ -1927,7 +1932,7 @@ def _walk_geometry(
                     active_weights[:, columns] = matrix[:, columns]
                 arrays, read, key = weighted_device_read(field_basis, active_weights,
                                                         unsigned if with_unsigned else None, sketch=active_sketch,
-                                                        sketch_rule=sketch_rule, sketch_G=sketch_G)
+                                                        sketch_rule=sketch_rule, sketch_G=sketch_G, absolute=True)
                 return arrays, read, key, active_partition, with_unsigned, active_sketch
 
             # Validate the source even if no walker is selected.
@@ -2003,7 +2008,8 @@ def _walk_geometry(
         columns = n_channels if weighted else None
         signed = signed_partition if weighted else False
         cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
-                        n_ch=_cost_field_channels(_n_ch, columns, signed, _backend), itemsize=_acc.itemsize,
+                        n_ch=_cost_field_channels(_n_ch, columns, signed, _backend, hybrid_field=hybrid_field),
+                        itemsize=_acc.itemsize,
                         trial_bytes=_trial_record_bytes(record_trials, _trial_dtype),
                         weighted_columns=columns, hybrid_field=hybrid_field, signed_partition=signed)
         _announce_cost(run, cost)
@@ -2478,6 +2484,10 @@ def _walk_geometry(
                     mask = voxel_mask(walker_keys_all, start_voxel, selector[SUBSET])
                 masks.append(mask)
             membership = np.stack(masks, axis=1)
+            # the walkers that read each weighted column: the columns of every group the walker belongs to
+            active_columns = np.zeros((n_walkers, n_channels), bool)
+            for g, group in enumerate(groups):
+                active_columns[np.ix_(membership[:, g], group["columns"])] = True
             selected_rows = [np.flatnonzero(mask) for mask in membership.T]
             sample_rows = [selected[:MAP_SAMPLE_WALKERS] for selected in selected_rows]
 
@@ -2821,7 +2831,8 @@ def _walk_geometry(
                     codes = signed_buckets(np.asarray(keys_b), matrix.shape[0], sketch_G, sketch_rule)
                     sketch_args = (jnp.asarray(codes),)
                 arrays = (_f_arrays, w_arrays)
-                width = (14 if reference else 2) * n_channels + 2 * with_unsigned
+                width = _cost_field_channels(0, n_channels, with_unsigned, None, hybrid_field=hybrid_field,
+                                             reference=reference)
             out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(
                 pad(r0_b), keys_b, pad(_side0(r0_b)),
                 pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays, *sketch_args)
@@ -2835,6 +2846,7 @@ def _walk_geometry(
                 # Each walker takes one set of steps with exactly the weighted columns it selected.
                 patterns, labels = np.unique(membership[a:b], axis=0, return_inverse=True)
                 parts = []
+                absolute_parts = []
                 group_parts = [[] for _ in groups]
                 reference_parts = [[] for _ in groups]
                 for pattern_id, pattern in enumerate(patterns):
@@ -2855,6 +2867,10 @@ def _walk_geometry(
                             out = out[:len(names)] + out[len(names) + 1:]
                             compact = modes[..., :2 * n_channels]
                             end = 2 * n_channels + 2 * with_unsigned
+                            if not hybrid_field:
+                                # the column's absolute-term integral: mode 0 of the block after the reference's
+                                start = end + (12 * n_channels if reference else 0)
+                                absolute_parts.append((batch, modes[..., 0, start:start + 2 * n_channels]))
                             columns = compact.reshape(*compact.shape[:-1], n_channels, 2)
                             if active_partition is not None:
                                 partition_modes = (modes[..., 2 * n_channels:end] if with_unsigned else
@@ -2868,7 +2884,7 @@ def _walk_geometry(
                                 if reference and len(sample_rows[g]):
                                     count = np.searchsorted(batch, sample_rows[g][-1] - a, side="right")
                                     if count:
-                                        host_modes = modes[:count, ..., end:].reshape(count, *compact.shape[1:-1], n_channels, 12)
+                                        host_modes = modes[:count, ..., end:end + 12 * n_channels].reshape(count, *compact.shape[1:-1], n_channels, 12)
                                         columns_g = list(range(n_channels)) if legacy_weighted else groups[g]["columns"]
                                         host_modes = host_modes[..., columns_g, :]
                                         reference_parts[g].append((batch[:count], host_modes.reshape(*host_modes.shape[:-2], -1)))
@@ -2889,6 +2905,12 @@ def _walk_geometry(
                         return restored
 
                     out = jax.tree_util.tree_map(restore_rows, *(part for _, part in parts))
+                if absolute_parts:
+                    # (walkers, windows, 2 * columns) in the batch's row order; a walker no group selected reads none
+                    absolute = np.zeros((b - a,) + absolute_parts[0][1].shape[1:], np.float64)
+                    for rows_, values in absolute_parts:
+                        absolute[rows_] = values
+                    extra["weighted_absolute"] = absolute
             else:
                 out = _device_batch(sel, raw, cap, K_c3, rd)
             *arrs, ev_c, ev_b, n_dev, bad_f, work_f = out
@@ -3004,16 +3026,19 @@ def _walk_geometry(
             r0_b = np.ascontiguousarray(np.asarray(r0_all[sel]), np.float32)
             keys_b = np.ascontiguousarray(np.asarray(walker_keys_all[sel]), np.uint32)
             brem_b = np.ascontiguousarray(np.asarray(brem0_all[sel]), np.float32) if binding else None
+            roundoff_kw = {}
+            if production and req.K_c3:
+                method = _backend.walk_weighted if weighted else _backend.walk_batch
+                roundoff_kw = backend_roundoff_kwargs(method, n_b, None if start_voxel is None else start_voxel[sel])
             if production and weighted:
                 batch, weighted_result = _backend.walk_weighted(
                     req, r0_b, keys_b, mask=membership[sel, 0] if field_selections is None else None,
                     selections=groups if field_selections is not None else None, weights=matrix,
                     digest=matrix_digest, start_voxel=None if start_voxel is None else start_voxel[sel],
                     sketch=field_sketch, partition=partition,
-                    **({"near_far_tables": hybrid_tables} if hybrid_field else {}))
+                    **({"near_far_tables": hybrid_tables} if hybrid_field else {}), **roundoff_kw)
             else:
-                batch = (_backend.walk_batch(req, r0_b, keys_b, dwell0=brem_b) if binding
-                         else _backend.walk_batch(req, r0_b, keys_b))
+                batch = _backend.walk_batch(req, r0_b, keys_b, **({"dwell0": brem_b} if binding else {}), **roundoff_kw)
             if not isinstance(batch, CoefficientBatch):
                 raise ValueError(f"backend {_backend_name!r} returned a {type(batch).__name__} for the coefficient walk; the "
                                  f"producer takes a CoefficientBatch (the bands accumulated in the walk) and converts "
@@ -3056,6 +3081,14 @@ def _walk_geometry(
                    "chk": np.zeros((n_b, n_win, 2, 0, 0), np.float32),
                    "qv_pos": (np.zeros((n_b, n_win, 3), np.float32) if batch.qv_positions is None else np.asarray(batch.qv_positions, np.float32)),
                    "qv_blt": (zw if batch.qv_boundary is None else np.asarray(batch.qv_boundary, np.float32))}
+            if roundoff_kw:
+                bound = backend_roundoff(batch, roundoff_kw["roundoff_voxel"])
+                if bound is None:
+                    raise ValueError("field_roundoff_missing: backend returned no requested roundoff evidence")
+                got["field_roundoff"] = bound
+                columns = backend_roundoff_columns(batch)
+                if columns is not None:
+                    got["field_roundoff_columns"], got["field_roundoff_active"] = columns
             if production and weighted:
                 got.update(_backend_weighted_modes(weighted_result, sel, req, keys_b, batch.field_bands))
             sv = batch.saves
@@ -3283,6 +3316,16 @@ def _walk_geometry(
             K_c3_ = None
 
         rows = {k: _Rows(n_walkers) for k in names}
+        column_cast = column_ordinary = None
+        if weighted:
+            # a column's weights as the device holds them (float32): salted sketch columns carry signs, exact
+            column_cast = float32_cast_error(matrix)
+            column_ordinary = np.all(matrix == 1, axis=0)
+            if sketch_cols:
+                column_cast[list(sketch_cols)] = 0.0
+                column_ordinary[list(sketch_cols)] = True      # a walker whose sources all share the bucket reads the ordinary field
+        roundoff_rows = _Rows(n_walkers)
+        roundoff_column_rows, roundoff_active_rows = _Rows(n_walkers), _Rows(n_walkers)
         group_keys, reference_keys = [], []
         if weighted:
             group_keys = [("weighted_field", g) for g in range(len(groups))]
@@ -3296,8 +3339,7 @@ def _walk_geometry(
 
         def _run(a, b, raw):
             try:
-                return (_walk_batch(a, b, raw, cap, K_c3_, production=True) if weighted
-                        else _walk_batch(a, b, raw, cap, K_c3_))
+                return _walk_batch(a, b, raw, cap, K_c3_, production=True)
             except Exception as e:
                 msg = str(e)
                 if not ("OOM" in msg or "out of memory" in msg.lower() or "RESOURCE_EXHAUSTED" in msg) or b - a < 2000:
@@ -3310,6 +3352,13 @@ def _walk_geometry(
                     pieces = [part[0][key] for part in (lo, hi) if key in part[0]]
                     if pieces:
                         got[key] = np.concatenate(pieces)
+                if "weighted_absolute" in lo[0]:
+                    got["weighted_absolute"] = np.concatenate([lo[0]["weighted_absolute"], hi[0]["weighted_absolute"]])
+                if "field_roundoff" in lo[0]:
+                    got["field_roundoff"] = np.concatenate([lo[0]["field_roundoff"], hi[0]["field_roundoff"]])
+                    for key in ("field_roundoff_columns", "field_roundoff_active"):
+                        if key in lo[0]:
+                            got[key] = np.concatenate([lo[0][key], hi[0][key]])
                 if "pc" in lo[0]:
                     got["pc"] = np.concatenate([lo[0]["pc"], hi[0]["pc"]])
                 for key in ("ev_c", "ev_b"):
@@ -3338,6 +3387,23 @@ def _walk_geometry(
                     if k == "chk" or (k in ("fc", "qv_f", "qv_d") and not _sampling):
                         continue
                     rows[k].append(got[k])
+                if _sampling and _backend is None:
+                    read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
+                    ordinary_bound = accumulation_roundoff(got["qv_f"], read_count, field_basis.channel_names)
+                    roundoff_rows.append(ordinary_bound)
+                    if weighted and not hybrid_field:
+                        absolute = got.get("weighted_absolute", np.zeros((b - a, n_win, 2 * n_channels)))
+                        column_bound = weighted_column_roundoff(
+                            absolute, T=T_win, n_reads=read_count, n_sources=int(matrix.shape[0]),
+                            periodic=field_basis.L is not None, cast_error=column_cast, acc_dtype=_acc,
+                            served_by_ordinary=column_ordinary, ordinary=ordinary_bound)
+                        roundoff_column_rows.append(np.where(active_columns[a:b, :, None], column_bound, 0.0))
+                        roundoff_active_rows.append(active_columns[a:b])
+                elif "field_roundoff" in got:
+                    roundoff_rows.append(got["field_roundoff"])
+                    if "field_roundoff_columns" in got:
+                        roundoff_column_rows.append(got["field_roundoff_columns"])
+                        roundoff_active_rows.append(got["field_roundoff_active"])
                 if raw:
                     raw_rows["pos"].append(np.asarray(got["pos"], np.float32))
                     raw_rows["dlog"].append(np.asarray(got["dlog"], np.float32))
@@ -3480,6 +3546,8 @@ def _walk_geometry(
                 work["weighted_field"]["selector"] = selector
             if groups_digest is not None:
                 work["weighted_field"]["selections_digest"] = groups_digest
+        if _sampling:
+            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
@@ -3488,6 +3556,11 @@ def _walk_geometry(
             compartment=comp, comp_events=comp_events, bound_start=bound_start, bound_events=bound_events,
             field_basis=(field_basis if _sampling else None),
             field_coeffs=(rows["fc"].array() if _sampling else None),
+            field_roundoff=(roundoff_rows.array() if roundoff_rows.filled == n_walkers else None),
+            field_roundoff_columns=(roundoff_column_rows.array() if roundoff_column_rows.filled == n_walkers else None),
+            field_roundoff_active=(roundoff_active_rows.array() if roundoff_column_rows.filled == n_walkers
+                                   else active_columns if weighted and _sampling and _backend is None else None),
+            field_roundoff_absent=(WEIGHTED_COLUMN_ABSENT_NEAR_FAR if weighted and hybrid_field and _backend is None else None),
             K_c3=K_c3_, field_read_interval=(float(_dt_f) if _sampling else None),
             qv_field=(rows["qv_f"].array() if _sampling else None),
             qv_field_increments=(rows["qv_d"].array() if _sampling else None),

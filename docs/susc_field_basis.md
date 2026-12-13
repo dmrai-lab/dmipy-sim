@@ -324,6 +324,65 @@ the largest fraction of its own floor.
   (`_susc_path_fidelity`) and the vector-Bloch path (`_susc_path_bloch_fidelity`), recorded as
   `err_susc_path` / `err_susc_bloch` with `susc_path_measured_on: "raw_subset"`.
 
+`fidelity.terms.field_roundoff` records the ordinary field's integrated
+roundoff bound in field units times seconds. Its `per_voxel` mapping uses
+decimal C-order starting voxel labels of the pack's own certificate grid. Each
+row gives the walker count `n_walkers`, the spin-weight sum `weight_sum`, the
+weighted walker means `iso_mean` and `aniso_mean`, and the walker maxima
+`iso_max` and `aniso_max`. The means are taken under the same per-walker spin
+weights the replay's signal is the mean under (the pack's float32
+`spin_weights`; the top-level `weights` says `spin_weights`, or `uniform` when
+the pack has none, where the weighted and unweighted means coincide). The bound
+on a weighted mean of per-walker errors is the weighted mean of their bounds;
+the mean is enclosed from above. The replay's relaxation weights are applied
+at replay time and are not in the mean; the maximum bounds any weighting. When
+a merge replaces the shards' weights by the union's, the pooled mean is the
+maximum and `weights` is `union_renormalised`. The top-level `n_walkers` is the
+shard's census. A whole-cell pack has one voxel, label `0`, holding every
+walker (including starts outside an open face), whatever labels the walk was
+partitioned by; a gridded pack's labels are the C-order voxels of its grid and
+a walk whose `start_voxel` labels are not those is refused. The JAX bound covers
+the sum of the actual trapezoid increments at the walk's accumulation
+precision. A backend with a spatial field-read bound supplies its integrated
+evidence. The term uses physical units and is stored alongside the signal-error
+terms.
+
+A weighted column (a weighted-field walk) is scaled and summed per source and
+is charged its own weight casts and products, and compact isotropic outputs are
+twice the per-channel bound, so its bound is not implied by the ordinary one.
+A backend that supplies per-column bounds has them stored in the same layout
+under `per_voxel[v]["columns"][c]`, over the walkers that read column `c`,
+under the same weights.
+
+The in-process JAX producer computes each weighted column's bound too, with the
+ordinary bound's arithmetic applied to the column's own terms. The walk
+accumulates, beside each column, the trapezoid `A` of the absolute terms of its
+read, `sum_i |w_i| |f_i|` under the effective (salted) weights, so that the sum of
+the column's absolute increments is at most `A`. The column's bound per window
+is then `A` times `gamma(N + 4)` at the accumulation precision (the accumulation),
+plus `r / (1 - r)` (the float32 cast of the column's weights, `r` their largest
+relative cast error), plus `u_32` (the one rounding of each weight times field
+product), plus `gamma_32(adds)` (the float32 sum over the sources, one add per
+source less one, and the lattice tail's). Windows add. `A` is enclosed from above
+for its own rounding. A column the walk takes from the ordinary field's projection
+(a unit column, a sketch column) is charged this and also twice the ordinary
+isotropic bound, since both compact components are isotropic channels.
+Both compact components are reported as `iso_*` and `aniso_*` in that order.
+
+A path that cannot compute a column's bound states why rather than leaving the
+column out: `per_voxel[v]["columns"][c]` is `{"absent": reason}` for every column
+the voxel's walkers read (the near/far hybrid read of the JAX producer; the reason
+is also `CoefficientWalk.field_roundoff_absent`). A reader that certifies a weighted
+read calls `weighted_column_term` and is refused by name,
+`field_roundoff_column_missing`, where the term is needed and is absent or not
+held; a pack whose column record is neither a bound nor an absent record with a
+reason is refused on write.
+
+A field-bearing walk with `walk_params.block.field_roundoff_version` equal to
+1 requires the term. The producer refuses an incomplete certificate with
+`field_roundoff_missing`. Earlier packs without the walk contract version
+retain their original certificate.
+
 ## Limitations
 
 - The path channel is **tied to its walk**. Arbitrary spatial questions (re-seeding, sampling the field at

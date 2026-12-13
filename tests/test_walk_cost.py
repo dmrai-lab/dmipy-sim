@@ -215,6 +215,7 @@ def test_profile_times_the_pilot_at_several_batches(monkeypatch):
 @pytest.mark.parametrize("selection", ["field_mask", "start_voxel"])
 def test_weighted_profile_walks_the_selected_prefix(monkeypatch, selection):
     from dmipy_sim.engine import core
+    from dmipy_sim.engine.accumulate import accumulator_bytes
     from dmipy_sim.engine.physics import ObjectNodes, seed_walkers
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
     from tests.replay.test_weighted_field import H, cell
@@ -252,6 +253,15 @@ def test_weighted_profile_walks_the_selected_prefix(monkeypatch, selection):
     monkeypatch.setattr(core, "_free_device_bytes", lambda: None)
     monkeypatch.setattr(core, "_pilot_seconds", time_walk)
     result = cost(geometry, blocks * H, H, n, walker_batch_size=batch, measure="profile", **settings)
+    ordinary = cost(geometry, blocks * H, H, n, field_basis=field, K=result.K, K_c3=result.K_c3,
+                    block_order=result.block_order, f_band=settings["f_band"], field_read_interval=H,
+                    events_capacity=result.events_capacity)
+    # Each column adds two compact, twelve map-sample and two absolute-term lanes.
+    field_lanes = (2 + 12 + 2) * weights.shape[1]
+    with_lanes = accumulator_bytes(result.K, result.block_order, False, K_c3=result.K_c3, n_ch=field_lanes,
+                                   itemsize=np.dtype(np.float32).itemsize)
+    without_lanes = accumulator_bytes(result.K, result.block_order, False, itemsize=np.dtype(np.float32).itemsize)
+    assert result.accumulator_bytes_per_walker - ordinary.accumulator_bytes_per_walker == with_lanes - without_lanes
     assert result.measured.batch == batch
     assert set(result.profile.seconds_per_block) == {1, batch}
     assert set(pilots) == {(1, blocks), (batch, blocks)}

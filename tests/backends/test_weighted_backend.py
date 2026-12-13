@@ -18,6 +18,10 @@ N = 16
 FIRST = 17
 
 
+class _RoundoffBatch(backends.CoefficientBatch):
+    pass
+
+
 class _Reference(_Still):
     """A host backend that walks each supplied batch with the CPU reference kernels."""
     name = "weighted-reference"
@@ -31,7 +35,8 @@ class _Reference(_Still):
         self.next_walker = FIRST
         self.weighted_requests = []
 
-    def walk_weighted(self, request, r0, keys, *, mask, selections, weights, digest, start_voxel, sketch, partition):
+    def walk_weighted(self, request, r0, keys, *, mask, selections, weights, digest, start_voxel, sketch, partition,
+                      roundoff_voxel):
         first = self.next_walker
         self.next_walker += len(r0)
         self.weighted_requests.append((request, weights.copy(), selections, start_voxel, sketch))
@@ -67,11 +72,20 @@ class _Reference(_Still):
         elif self.with_reference:
             result.reference = walk.weighted_field_reference
         batch = coefficient_batch(request, r0, precision="float32", comp=np.zeros(len(r0), np.int8))
-        return batch._replace(position_coeffs=walk.position_coeffs,
-                              boundary_endpoint=walk.boundary_endpoint, boundary_bands=walk.boundary_bands,
-                              qv_positions=walk.qv_positions, qv_boundary=walk.qv_boundary,
-                              field_bands=walk.field_coeffs.swapaxes(-1, -2), field_qv=walk.qv_field,
-                              field_qv_increments=walk.qv_field_increments), result
+        batch = batch._replace(position_coeffs=walk.position_coeffs,
+                               boundary_endpoint=walk.boundary_endpoint, boundary_bands=walk.boundary_bands,
+                               qv_positions=walk.qv_positions, qv_boundary=walk.qv_boundary,
+                               field_bands=walk.field_coeffs.swapaxes(-1, -2), field_qv=walk.qv_field,
+                               field_qv_increments=walk.qv_field_increments)
+
+        batch = _RoundoffBatch(*batch)
+        ordinary = np.nextafter(walk.field_roundoff.sum(axis=1), np.inf)
+        bounds = np.concatenate((ordinary[:, None, :], walk.field_roundoff_columns), axis=1)
+        active = np.column_stack((np.ones(len(r0), bool), walk.field_roundoff_active))
+        voxels = np.unique(roundoff_voxel)
+        voxel_count = np.stack([active[roundoff_voxel == voxel].sum(axis=0) for voxel in voxels])
+        batch.roundoff = SimpleNamespace(walker=bounds, active=active, voxel=voxels, voxel_count=voxel_count)
+        return batch, result
 
 
 @pytest.fixture(scope="module")
@@ -217,8 +231,8 @@ def test_weighted_backend_refuses_wrong_result(layout, field, corrupt, message):
     class WrongResult(_Reference):
         with_reference = True
 
-        def walk_weighted(self, *args, **kwargs):
-            batch, result = super().walk_weighted(*args, **kwargs)
+        def walk_weighted(self, *args, roundoff_voxel, **kwargs):
+            batch, result = super().walk_weighted(*args, roundoff_voxel=roundoff_voxel, **kwargs)
             group = result.weighted_groups[0]
             if field is None:
                 return batch, corrupt(result)
@@ -236,8 +250,8 @@ def test_weighted_backend_refuses_wrong_result(layout, field, corrupt, message):
 
 def test_weighted_backend_refuses_wrong_partition_modes(layout):
     class WrongPartition(_Reference):
-        def walk_weighted(self, *args, **kwargs):
-            batch, result = super().walk_weighted(*args, **kwargs)
+        def walk_weighted(self, *args, roundoff_voxel, **kwargs):
+            batch, result = super().walk_weighted(*args, roundoff_voxel=roundoff_voxel, **kwargs)
             result.coeffs[0, 0, 0, 0, 0] += 1
             return batch, result
 
@@ -255,8 +269,8 @@ def test_weighted_backend_writer_checks_reference(layout, evidence):
     class Reference(_Reference):
         with_reference = True
 
-        def walk_weighted(self, *args, **kwargs):
-            batch, result = super().walk_weighted(*args, **kwargs)
+        def walk_weighted(self, *args, roundoff_voxel, **kwargs):
+            batch, result = super().walk_weighted(*args, roundoff_voxel=roundoff_voxel, **kwargs)
             if len(self.weighted_requests) == 1:
                 group = result.weighted_groups[0]
                 if evidence == "perturbed":

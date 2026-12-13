@@ -103,7 +103,8 @@ def check_modes(actual, expected, what):
         raise ValueError(f"{what}: field modes differ by more than {FLOAT_RTOL:g} of the row peak")
 
 
-def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None, dtype=np.float32):
+def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None, dtype=np.float32,
+                         absolute=False):
     """Exact device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
 
     The field supplies the source geometry. A hybrid reader uses this same exact read for its sketch columns.
@@ -114,6 +115,11 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
     is the column's (the column is a zero placeholder). Under ``salted-hash/2`` the columns are the groups' blocks of
     ``sketch_G`` (column ``(q, j)`` is ``sketch[q sketch_G + j]``, bucket ``j``), and the salted sign multiplies the
     column's weight, the group's 0/1 mask: ``sign_i [bucket_i == j] W[i, col]``.
+
+    With ``absolute`` the read ends with one more block of ``2 * columns`` values, the compact components of
+    ``sum_i |w_i| (|local_i| + |tail_i|)`` under the same effective (salted) weights: the sum of the absolute
+    terms of each column's read, from which the walk bounds the column's roundoff. Its trapezoid is accumulated
+    beside the column's modes and its mode 0 is the integral.
     """
     import jax
     import jax.numpy as jnp
@@ -172,6 +178,12 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
                 im = im - jnp.sum(w * pi)
             return jnp.stack((-2 * re, 2 * im))
 
+        def compact_abs(w):
+            aw = jnp.abs(w)
+            re = jnp.abs(local[:, 1]) + (jnp.abs(pr) if periodic else 0)
+            im = jnp.abs(local[:, 3]) + (jnp.abs(pi) if periodic else 0)
+            return jnp.stack((2 * jnp.sum(aw * re), 2 * jnp.sum(aw * im)))
+
         def weighted_columns(project):
             if codes is None:
                 return jax.lax.map(project, weights)
@@ -198,10 +210,12 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
                     value = value + jnp.stack((z, p, -p, -q, z, z, u, -u, z, -v, z, z))
                 return value
             parts.append(weighted_columns(full).reshape(-1))
+        if absolute:
+            parts.append(weighted_columns(compact_abs).reshape(-1))
         return jnp.concatenate(parts)
 
     key = ("weighted cylinder field", field.summation, np.dtype(dtype).name, weights.shape,
-           None if unsigned is None else unsigned.shape[1], sketch)
+           None if unsigned is None else unsigned.shape[1], sketch, bool(absolute))
     if sketch and grouped:
         key += ((RULE_GROUPED, int(sketch_G)),)
     return arrays, read, key
