@@ -25,7 +25,8 @@ def _pack(tmp_path, n_walkers=400):
     g = d.PackedCylinders([1e-6], [[0.0, 0.0]], 10e-6, pool="extra")
     walk = _walk_geometry(n_walkers, 2e-9, g, 4e-3, 5e-4, seed=0, require_gpu=False)
     out = tmp_path / "tiny.rpk"
-    build_replay_pack(walk, id="test/tiny", license="x", citation="x", K=8, out_path=str(out), **stated(of=walk))
+    grid = Grid(shape=(2, 2, 2), voxel_size_m=(5e-6,) * 3, origin_m=(-5e-6,) * 3)
+    build_replay_pack(walk, id="test/tiny", license="x", citation="x", K=8, out_path=str(out), voxel_grid=grid, **stated(of=walk))
     return str(out)
 
 

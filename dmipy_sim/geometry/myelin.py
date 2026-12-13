@@ -12,7 +12,7 @@ import numpy as np
 from ._boundary import (vdot, keep_side_radial, specular, off_wall, ray_sphere_t, transmit_probability, trial_granted,
                         BounceLoop, TrialLog, wall_push, bounce_budget)
 
-from .base import Geometry, LengthScales, acquisition_rotation
+from .base import Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
 from ..compartments import Compartments, Pool
 
 _TINY = 1e-30
@@ -65,6 +65,15 @@ PERMEABILITY_FACTOR_RULE = ("PackedMyelinatedCylinders: walker w meets plain cyl
                             "trial's kappa/D is float32(kappa_w / D), D the float32 diffusivity of the pool it leaves; "
                             "the sheathed cylinders' walls keep their stated kappa_inner and kappa_outer")
 
+#: How a walker's node factor at an object enters a :class:`PackedMyelinatedCylinders` walk with object nodes (the
+#: walk's ``work["object_nodes"]["rule"]``): the factor rule with the node's factor in place of the walker's.
+OBJECT_NODES_RULE = ("PackedMyelinatedCylinders: a walker w under the object nodes' mask meets plain cylinder k's wall "
+                     "at kappa_wk = float32(float32(kappa_outer[k]) * float32(factors[node(seed, w, k)])) (m/s), w the "
+                     "walker's stable index first_walker + row; the trial's kappa/D is float32(kappa_wk / D), D the "
+                     "float32 diffusivity of the pool it leaves; the sheathed cylinders' walls keep their stated "
+                     "kappa_inner and kappa_outer; a walker outside the mask reads its permeability_factor rule, or "
+                     "the stated kappa_outer")
+
 
 def pin_to_pool(xy, q, R_in, R_out, pool, nudge):
     """``xy`` pulled strictly onto the side of the concentric walls (radii ``R_in < R_out``) that ``pool`` (0 extra,
@@ -82,8 +91,13 @@ def _pin_seeds(xy, centers, L, R_in, R_out, pool, nudge):
 
     A seeder accepts a point by a float64 test and casts it to float32; a draw within half a float32 ulp of a wall
     can round onto or past it, where the first step reads it as the neighbouring pool for good. ``centers``,
-    ``R_in``, ``R_out`` and ``pool`` are per point; ``L`` is the periodic cell edge (``None`` when there is none)."""
+    ``R_in``, ``R_out`` and ``pool`` are per point; ``L`` is the periodic cell edge (``None`` when there is none).
+
+    The points are padded to :func:`~dmipy_sim.geometry.base.seed_rows` rows (pool ``-1``: no wall pins them), so
+    every call of a placement runs the same shapes and its eager primitives compile once."""
     f32 = jnp.float32
+    n = len(xy)
+    rows = seed_rows(n)
 
     def _one(p, c, ri, ro, pl):
         q = p - c
@@ -91,8 +105,10 @@ def _pin_seeds(xy, centers, L, R_in, R_out, pool, nudge):
             q = q - f32(L) * jnp.floor(q / f32(L) + f32(0.5))
         return pin_to_pool(p, q, ri, ro, pl, f32(nudge))
 
-    return np.asarray(jax.vmap(_one)(jnp.asarray(xy, f32), jnp.asarray(centers, f32), jnp.asarray(R_in, f32),
-                                     jnp.asarray(R_out, f32), jnp.asarray(pool, jnp.int32)))
+    out = jax.vmap(_one)(jnp.asarray(pad_rows(xy, rows, 0), f32), jnp.asarray(pad_rows(centers, rows, 0), f32),
+                         jnp.asarray(pad_rows(R_in, rows, 1), f32), jnp.asarray(pad_rows(R_out, rows, 1), f32),
+                         jnp.asarray(pad_rows(pool, rows, -1), jnp.int32))
+    return np.asarray(out)[:n]
 
 
 #: The byte cap of a wall-search grid's cell table (int32 entries): a layout priced above it is not built.
@@ -222,7 +238,7 @@ def _wall_search(search, centers, outer, L, N, n_cand):
 
 def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
                            kappa_inner, kappa_outer, rho_weights, eps, nudge, step_max, min_gap, count=False, budget=None,
-                           trials=False, search=None):
+                           trials=False, search=None, nodes=None):
     """The wall interaction of a concentric-cylinder substrate, in its cross-section plane.
 
     Cylinder ``k`` is the pair of coaxial circles ``|q - c_k| = inner_k`` (the axon membrane) and
@@ -251,7 +267,7 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     within reach of one step are those of at most ``pi (1 + step_max / R_min)`` disjoint disks, ``R_min`` the
     smallest lumen. ``budget=`` overrides the derived budget for one walk.
 
-    Returns ``wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None)`` giving a :class:`ConcentricHit`: the end position,
+    Returns ``wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None, node_key=None, node_on=None)`` giving a :class:`ConcentricHit`: the end position,
     the pool and owning / nearest cylinder after the step, the four boundary local-time channels ``-2 d_perp``
     (inner wall met from the lumen, inner wall met from the sheath, outer wall met from the sheath, outer wall
     met from outside; a plain cylinder's wall met from its lumen is the first channel, from outside the fourth),
@@ -265,7 +281,13 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     ``factor`` (a float32 scalar, or None) is the walker's permeability factor: the walker meets plain cylinder ``k``'s
     wall at the permeability ``kappa_outer_k * factor`` (the float32 product), and a sheathed cylinder's two walls at
     their stated values; ``None`` is the factor 1 and the same program as before. A cell without a plain cylinder
-    refuses a factor.
+    refuses a factor. ``nodes`` (an :class:`~dmipy_sim.engine.physics.ObjectNodeTable`, or None) is the node table of
+    a walk with object nodes, closed over as the cell's arrays are; with ``node_key`` (four uint32,
+    :func:`~dmipy_sim.engine.physics.object_node_keys`) the walker meets plain cylinder ``k``'s wall at
+    ``float32(kappa_outer_k * factors[node(node_key, k)])``, the node computed once per candidate cylinder per call,
+    where ``node_on`` (a bool, None for True) holds; where it does not, at exactly the permeability of the call
+    without ``node_key`` (a ``jnp.where`` on the threshold). The sheathed walls keep their stated values.
+    ``node_key=None`` is the kernel without object nodes, the same program as before.
 
     The candidate search. A step searches the cylinders twice: at its start, for the nearest cylinder (``argmin``
     of the wall distance ``d_k = |_wrap(xy - c_k)| - outer_k`` in float32, a padding slot at infinity) and the
@@ -391,9 +413,12 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
         dist_f = jnp.where(real, jnp.sqrt(jnp.sum(q_all_f * q_all_f, -1)) - outer, jnp.inf)
         return jnp.argmin(dist_f).astype(jnp.int32)
 
-    def wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None):
+    def wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None, node_key=None, node_on=None):
         if factor is not None and not any_plain:
             raise ValueError("a permeability factor scales the plain cylinders' walls; this cell has no plain cylinder")
+        if node_key is not None and (nodes is None or not any_plain):
+            raise ValueError("a node key scales the plain cylinders' walls by the kernel's node table; this kernel has "
+                             + ("no node table" if nodes is None else "no plain cylinder"))
         if any_plain and words is None:
             raise ValueError("a cell with a plain cylinder (g-ratio 1) takes the 32-bit words of its plain walls' trials, "
                              f"words of shape ({loop.budget},), uint32")
@@ -405,8 +430,12 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
         real_c = out_c > 0
         plain_c = plain[idx]
         ki_c, ko_c = kappa_inner[idx], kappa_outer[idx]
+        ko_stated = ko_c
         if factor is not None:                                                 # the walker's own plain-wall permeability
             ko_c = jnp.where(plain_c, ko_c * factor, ko_c)
+        if node_key is not None:                                               # the walker's node factor per candidate
+            ko_n = jnp.where(plain_c, ko_stated * nodes.factors[nodes.node_of(node_key, idx)], ko_stated)
+            ko_c = ko_n if node_on is None else jnp.where(node_on, ko_n, ko_c)
         Di_c, Dm_c, De_c = D_intra[idx], D_myelin[idx], D_extra[idx]
         w_c = rho_weights[idx]                                                 # (n_cand, 4)
 
@@ -522,6 +551,8 @@ def _pool_t2(compartments):
 
 
 _POOL_NAMES = ("extra", "intra", "myelin")
+_SPLIT_LUMENS = ("intra_sealed", "intra_exchanging")
+_SEED_POOL_NAMES = (*_POOL_NAMES, *_SPLIT_LUMENS)
 
 
 def _wet_pools(comps):
@@ -532,19 +563,22 @@ def _wet_pools(comps):
 
 def _seed_pools(seed_pools, wet):
     """The pools a packed cell seeds as given: ``None`` (every pool that holds water, ``wet``) or a tuple / list of
-    distinct names of :data:`_POOL_NAMES`, returned in that order, and ``None`` when they are exactly the pools that
-    hold water (one spelling of the default). A name outside :data:`_POOL_NAMES`, a repeated name or another type is a
+    distinct names of :data:`_SEED_POOL_NAMES`, returned in that order, and ``None`` when they are exactly the pools that
+    hold water (one spelling of the default). A name outside :data:`_SEED_POOL_NAMES`, a repeated name or another type is a
     ValueError naming the spelling; a pool that holds no water is a ValueError naming the pool."""
     if seed_pools is None:
         return None
     names = list(seed_pools) if isinstance(seed_pools, (tuple, list)) else None
-    if not names or any(n not in _POOL_NAMES for n in names) or len(set(names)) != len(names):
+    if not names or any(n not in _SEED_POOL_NAMES for n in names) or len(set(names)) != len(names):
         raise ValueError(f"seed_pools is None (every pool that holds water, by area) or distinct names among "
-                         f"{_POOL_NAMES}; got {seed_pools!r}")
-    dry = [n for n in _POOL_NAMES if n in names and n not in wet]
+                         f"{_SEED_POOL_NAMES}; got {seed_pools!r}")
+    split = [n for n in _SPLIT_LUMENS if n in names]
+    if "intra" in names and split:
+        raise ValueError(f"seed_pools: 'intra' cannot be combined with {split!r}")
+    dry = [n for n in names if ("intra" if n in _SPLIT_LUMENS else n) not in wet]
     if dry:
         raise ValueError(f"seed_pools={tuple(seed_pools)!r}: pool {dry[0]!r} is seeded but has water_fraction 0")
-    names = tuple(n for n in _POOL_NAMES if n in names)
+    names = tuple(n for n in _SEED_POOL_NAMES if n in names)
     return None if names == wet else names
 
 
@@ -697,7 +731,7 @@ class MyelinatedCylinder(Geometry):
         n_myelin = int(round(n_walkers * w_myelin / w_total))
         n_extra = n_walkers - n_intra - n_myelin
 
-        rng = np.random.default_rng(int(jax.random.randint(key, (), 0, 2**30)))
+        rng = np.random.default_rng(placement_seed(key))
 
         positions = np.zeros((n_walkers, 3), dtype=np.float32)
         compartments = np.zeros(n_walkers, dtype=np.int32)
@@ -1013,23 +1047,43 @@ class PackedMyelinatedCylinders(Geometry):
     seed_pools : sequence of str or None
         The pools the walkers start in, by area among them: ``None`` (every pool that holds water, i.e. whose
         ``Pool.water_fraction`` is not 0) or names among ``"extra"``, ``"intra"``, ``"myelin"`` (``("extra",
-        "intra")``: no walker starts in a sheath). A pool of water fraction 0 holds no walker: naming one is a
+        "intra")``: no walker starts in a sheath). Use ``"intra_sealed"`` for the sheathed lumens and
+        ``"intra_exchanging"`` for the plain lumens. ``"intra"`` seeds both and is exclusive with the split names.
+        A pool of water fraction 0 holds no walker: naming one is a
         ValueError. Naming exactly the pools that hold water is the default, kept as ``None``. The spec states the
         seeded pools (:attr:`seeded_pools`) as its ``seeding.pools``.
+    split_lumens : bool
+        Whether the spec names the sheathed and plain lumens separately. Naming either split seed pool enables this.
     """
 
     _is_packed_myelinated = True
     has_walls = False                 #: stepped by its own kernel, never by `_wall`
 
     @property
+    def spec(self):
+        """The source spec or a spec with the cell's pool names and seeding."""
+        if self.split_lumens and self._spec_source is None:
+            from ..spec.build import spec_of
+            return spec_of(self, split_lumens=True)
+        return super().spec
+
+    @property
     def seeded_pools(self):
-        """The pools the walkers start in, in ``("extra", "intra", "myelin")`` order: ``seed_pools`` when given, else
-        every pool that holds water."""
-        return self.seed_pools if self.seed_pools is not None else _wet_pools(self.compartments)
+        """The pools the walkers start in, by name. With no explicit selection, every pool that holds water is seeded."""
+        seeded = self.seed_pools if self.seed_pools is not None else _wet_pools(self.compartments)
+        if self.split_lumens and "intra" in seeded:
+            return tuple(n for n in seeded if n != "intra") + tuple(
+                name for name, present in zip(_SPLIT_LUMENS, (self.sheathed.any(), self.has_plain)) if present
+            )
+        return seeded
+
+    def _lumen_names(self):
+        """Pool names of the sheathed and plain lumens, in that order."""
+        return _SPLIT_LUMENS if self.split_lumens else ("intra", "intra")
 
     @property
     def reachable_pools(self):
-        """The pools a seeded walker can reach, in ``("extra", "intra", "myelin")`` order: the seeded pools
+        """The pools a seeded walker can reach: the seeded pools
         (:attr:`seeded_pools`) and every pool joined to one of them by a chain of open faces. A face between two pools is
         the axolemma (lumen | sheath, ``kappa_inner``) or the sheath's outer face (sheath | extra, ``kappa_outer``) of a
         myelinated cylinder, or the one wall (lumen | extra, ``kappa_outer``) of a plain cylinder; it is open when the
@@ -1037,21 +1091,22 @@ class PackedMyelinatedCylinders(Geometry):
         (a schedule is refused at construction), so these are every face the walk can open."""
         N = self.N_actual
         sheathed = ~np.asarray(self.plain_mask[:N], bool)
+        sealed, exchanging = self._lumen_names()
         k_in = np.asarray(self._kappa_inner_jax)[:N]; k_out = np.asarray(self._kappa_outer_jax)[:N]
         faces = []                                                     # the pairs of pools a walker can cross between
         if np.any(k_in[sheathed] > 0):
-            faces.append(("intra", "myelin"))
+            faces.append((sealed, "myelin"))
         if np.any(k_out[sheathed] > 0):
             faces.append(("myelin", "extra"))
         if np.any(k_out[~sheathed] > 0):
-            faces.append(("intra", "extra"))
+            faces.append((exchanging, "extra"))
         reach = set(self.seeded_pools)
         while True:
             more = {q for f in faces for p, q in (f, f[::-1]) if p in reach and q not in reach}
             if not more:
                 break
             reach |= more
-        return tuple(n for n in _POOL_NAMES if n in reach)
+        return tuple(n for n in _SEED_POOL_NAMES if n in reach)
 
     @property
     def sheath_in_reach(self):
@@ -1067,11 +1122,21 @@ class PackedMyelinatedCylinders(Geometry):
         seeded pools is among the :attr:`reachable_pools`. A pool that holds no water is no exception: a walker
         crosses into it as into any pool (the crossing reads the diffusivity of the side it leaves), so an unseeded
         dry pool behind an open face fills during the walk."""
-        N = self.N_actual
-        inner = self._inner_radii_np[:N]; outer = self._outer_radii_np[:N]
-        area = {"extra": self._L_float ** 2 - float(np.sum(np.pi * outer ** 2)),
-                "intra": float(np.sum(np.pi * inner ** 2)), "myelin": float(np.sum(np.pi * (outer ** 2 - inner ** 2)))}
-        return not any(area[n] > 0.0 for n in set(self.reachable_pools) - set(self.seeded_pools))
+        return not any(self.volume_fraction(n) > 0.0 for n in set(self.reachable_pools) - set(self.seeded_pools))
+
+    def check_connected_field_starts(self, encoded):
+        """Require starts in extra water or open plain lumens, with closed outer sheath walls."""
+        n = self.N_actual
+        plain = np.asarray(self.plain_mask[:n], bool)
+        outer = np.asarray(self._kappa_outer_jax)[:n]
+        if np.any(outer[~plain] > 0):
+            raise ValueError("field_weights requires closed outer sheath walls")
+        if encoded is None:
+            raise ValueError("field_weights requires encoded start compartments")
+        connected = np.r_[True, plain & (outer > 0)]
+        ids = np.asarray(encoded)
+        if np.any((ids < 0) | (ids > n)) or not connected[ids].all():
+            raise ValueError("field_weights starts must be in extra water or open plain lumens")
 
     def water_domains(self):
         """The water domains of the seeded walkers, when no sheath is among the :attr:`reachable_pools`.
@@ -1110,18 +1175,20 @@ class PackedMyelinatedCylinders(Geometry):
         plain = np.asarray(self.plain_mask[:N], bool)
         open_plain = plain & (np.asarray(self._kappa_outer_jax, np.float64)[:N] > 0.0)
         seeded = self.seeded_pools
+        sealed, exchanging = self._lumen_names()
         domains = []
-        if "intra" in seeded:
-            for k in np.flatnonzero(~open_plain):                     # a sealed lumen: its own wall, from inside
+        for k in np.flatnonzero(~open_plain):
+            name = exchanging if plain[k] else sealed
+            if name in seeded:
                 V = float(np.pi * a[k] ** 2)
-                domains.append(WaterDomain(("intra",), (int(k),), V, float(2.0 * np.pi * a[k]), float(2.0 / a[k]), V))
+                domains.append(WaterDomain((name,), (int(k),), V, float(2.0 * np.pi * a[k]), float(2.0 / a[k]), V))
         closed = ~open_plain
         V = float(self._L_float ** 2 - np.sum(np.pi * b[closed] ** 2))
         S = float(2.0 * np.pi * np.sum(b[closed]) + 2.0 * (2.0 * np.pi * np.sum(b[open_plain])))
         seeded_area = ((float(self._L_float ** 2 - np.sum(np.pi * b ** 2)) if "extra" in seeded else 0.0)
-                       + (float(np.sum(np.pi * b[open_plain] ** 2)) if "intra" in seeded else 0.0))
+                       + (float(np.sum(np.pi * b[open_plain] ** 2)) if exchanging in seeded else 0.0))
         if seeded_area > 0.0:
-            pools = ("extra", "intra") if np.any(open_plain) else ("extra",)
+            pools = ("extra", exchanging) if np.any(open_plain) else ("extra",)
             domains.append(WaterDomain(pools, tuple(int(k) for k in np.flatnonzero(open_plain)), V, S, S / V,
                                        seeded_area))
         return tuple(domains)
@@ -1157,9 +1224,11 @@ class PackedMyelinatedCylinders(Geometry):
         rho_outer=0.0,
         compartments=None,
         seed_pools=None,
+        split_lumens=False,
     ):
         self.compartments, t2 = _pool_t2(compartments)
         self.seed_pools = _seed_pools(seed_pools, _wet_pools(self.compartments))
+        self.split_lumens = split_lumens or any(n in _SPLIT_LUMENS for n in self.seed_pools or ())
         #: The wall kernel's candidate search (:func:`concentric_wall_kernel` ``search=``): None for its stated rule,
         #: ``"dense"`` or ``"grid"`` to force one. Both return the same integers; a program built after a change is
         #: a new one (a string of the instance is part of the compiled-program key).
@@ -1240,6 +1309,7 @@ class PackedMyelinatedCylinders(Geometry):
         D_extra_arr   = _bcast(D_extra,  'D_extra')
         kappa_inner_arr = _axolemma(kappa_inner, 'kappa_inner') if plain.any() else _bcast_kappa(kappa_inner, 'kappa_inner')
         kappa_outer_arr = _bcast_kappa(kappa_outer, 'kappa_outer')
+        self._sheathed_walls_open = bool(np.any(kappa_inner_arr[~plain] != 0) or np.any(kappa_outer_arr[~plain] != 0))
         rho_inner_arr   = _axolemma(rho_inner, 'rho_inner') if plain.any() else _bcast_kappa(rho_inner, 'rho_inner')
         rho_outer_arr   = _bcast_kappa(rho_outer,   'rho_outer')
         T2_intra_arr  = _bcast_opt(T2_intra,  'T2_intra')
@@ -1351,6 +1421,10 @@ class PackedMyelinatedCylinders(Geometry):
         """:data:`PERMEABILITY_FACTOR_RULE`."""
         return PERMEABILITY_FACTOR_RULE
 
+    def object_nodes_rule(self):
+        """:data:`OBJECT_NODES_RULE`."""
+        return OBJECT_NODES_RULE
+
     def trial_objects(self, diffusivity):
         """The cell's cylinders, in their order, when it holds a plain one: ``(radii, D)``, each cylinder's outer
         radius and the larger of its lumen's and the extra pool's diffusivity (a plain wall separates those two; a
@@ -1378,6 +1452,34 @@ class PackedMyelinatedCylinders(Geometry):
             N_actual=int(self.N_actual), N_max=int(self.N_max), eps=float(self._eps), nudge=float(self._nudge),
             min_gap=float(self.min_gap), bounce_budget=(None if self.bounce_budget is None else int(self.bounce_budget)))
 
+    def cylinder_sections(self):
+        """Centres (n, 2), inner radii (n,) and outer radii (n,) in metres, as float64 arrays."""
+        n = self.N_actual
+        return tuple(a[:n].copy() for a in (self._centers_np, self._inner_radii_np, self._outer_radii_np))
+
+    def split_lumen_transport_gap(self):
+        """Reason a transport-only backend cannot distinguish the split lumens, or None."""
+        if self.split_lumens:
+            if "intra_sealed" in self.seeded_pools:
+                return "intra_sealed is seeded"
+            if self._sheathed_walls_open:
+                return "a sheathed cylinder has nonzero inner or outer permeability"
+        return None
+
+    def transport_to_spec_pools(self):
+        """Spec IDs for backend transport labels (extra, lumen, sheath) in a supported split cell.
+
+        A lumen label is impossible in a cell with no plain cylinders and is represented by -1.
+        """
+        gap = self.split_lumen_transport_gap()
+        if gap is not None:
+            raise ValueError(f"split lumen transport labels are ambiguous: {gap}")
+        ids = {p.name: p.id for p in self.spec.pools}
+        extra = ids["extra"]
+        lumen = ids["intra_exchanging"] if self.has_plain else -1
+        (sheath,) = set(ids.values()) - {extra, lumen} - {p.id for p in self.spec.pools if p.name == "intra_sealed"}
+        return np.array([extra, lumen, sheath], dtype=np.int8)
+
     @property
     def has_plain(self):
         """Whether the cell holds a plain cylinder (g-ratio 1)."""
@@ -1400,7 +1502,7 @@ class PackedMyelinatedCylinders(Geometry):
         Parameters
         ----------
         compartment : str
-            One of 'intra', 'myelin', or 'extra'.
+            One of 'intra', 'intra_sealed', 'intra_exchanging', 'myelin', or 'extra'.
         """
         L = self._L_float
         N = self.N_actual
@@ -1409,19 +1511,25 @@ class PackedMyelinatedCylinders(Geometry):
         cell_area = L * L
         if compartment == 'intra':
             return float(np.pi * np.sum(inner ** 2) / cell_area)
+        elif compartment in _SPLIT_LUMENS:
+            select = self.sheathed if compartment == "intra_sealed" else ~self.sheathed
+            return float(np.pi * np.sum(inner[select] ** 2) / cell_area)
         elif compartment == 'myelin':
             return float(np.pi * np.sum(outer ** 2 - inner ** 2) / cell_area)
         elif compartment == 'extra':
             total_cyl = np.pi * np.sum(outer ** 2)
             return float((cell_area - total_cyl) / cell_area)
         else:
-            raise ValueError(
-                f"compartment must be 'intra', 'myelin', or 'extra'; got {compartment!r}")
+            raise ValueError(f"compartment must be one of {_SEED_POOL_NAMES}; got {compartment!r}")
 
     def init_positions(self, n_walkers, key):
-        """Distribute walkers proportional to compartment area in the periodic cell.
+        """Distribute walkers by compartment area in the periodic cell: each walker's pool is drawn by area (one
+        multinomial draw of the pools' counts per seeding, from the seeding's key), its start uniform in that pool, so
+        the rows of one call are, as a set, independent draws of the area law over the seeded pools. The rows are returned
+        grouped by pool; :func:`~dmipy_sim.geometry.base.placement` permutes them, and
+        through it every walker's start is an independent draw.
 
-        Walker allocation (area-weighted):
+        Pool areas:
           - Extra-axonal : area = L^2 - sum(pi*R_outer_k^2)
           - Intra_k      : area = pi*R_inner_k^2  (zero for dummy cylinders)
           - Myelin_k     : area = pi*(R_outer_k^2 - R_inner_k^2)
@@ -1444,7 +1552,13 @@ class PackedMyelinatedCylinders(Geometry):
 
         seeded = self.seeded_pools
         if seeded != _POOL_NAMES:                          # the pools not seeded hold no walker at the start
-            area_intra = area_intra * ("intra" in seeded)
+            sealed, exchanging = self._lumen_names()
+            if self.split_lumens:
+                plain = self.plain_mask[:N]
+                area_intra[~plain] *= sealed in seeded
+                area_intra[plain] *= exchanging in seeded
+            else:
+                area_intra = area_intra * ("intra" in seeded)
             area_myelin = area_myelin * ("myelin" in seeded)
             area_extra = area_extra * ("extra" in seeded)
         total_area = area_extra + np.sum(area_intra) + np.sum(area_myelin)
@@ -1452,32 +1566,16 @@ class PackedMyelinatedCylinders(Geometry):
             raise ValueError(f"the seeded pools {seeded!r} (seed_pools={self.seed_pools!r}) hold no pool of positive "
                              f"area in this cell")
 
-        n_intra  = np.array([int(round(n_walkers * a / total_area))
-                             for a in area_intra], dtype=int)
-        n_myelin = np.array([int(round(n_walkers * a / total_area))
-                             for a in area_myelin], dtype=int)
-
-        # Extra fills remainder (handles rounding); without an extra pool to seed, the largest seeded lumen or sheath does
-        n_extra = n_walkers - int(np.sum(n_intra)) - int(np.sum(n_myelin))
-        if not area_extra > 0.0 and n_extra != 0:            # largest remainders: whole counts summing to n_walkers
-            share = n_walkers * np.concatenate([area_intra, area_myelin]) / total_area
-            counts = np.floor(share).astype(int)
-            short = n_walkers - int(counts.sum())
-            counts[np.argsort(-(share - counts), kind="stable")[:short]] += 1
-            n_intra, n_myelin = counts[:N].copy(), counts[N:].copy()
-            n_extra = 0
-        if n_extra < 0:
-            excess = -n_extra
-            for k in range(N):
-                trim = min(excess, n_intra[k])
-                n_intra[k] -= trim
-                excess -= trim
-                if excess == 0:
-                    break
-            n_extra = 0
-
-        rng = np.random.default_rng(
-            int(jax.random.randint(key, (), 0, 2 ** 30)))
+        # each walker's pool drawn by area (one multinomial draw per seeding): every pool's expected count is its area
+        # share of n_walkers EXACTLY, whatever the share; rounding each pool's share to a whole count would give every
+        # pool below half a walker none in every block (a 10^4-cylinder cell's lumens), the remainder to the outside
+        rng = np.random.default_rng(placement_seed(key))
+        shares = np.concatenate([[area_extra], area_intra, area_myelin]) / total_area
+        counts = rng.multinomial(n_walkers, shares)
+        if np.any(counts[shares == 0.0]):                       # the draw's rounding remainder falls to the last pool
+            raise RuntimeError("init_positions: the area draw gave a walker to a pool of zero seeded area; "
+                               "re-seed with another key")
+        n_extra, n_intra, n_myelin = int(counts[0]), counts[1:N + 1], counts[N + 1:]
 
         positions    = np.zeros((n_walkers, 3), dtype=np.float32)
         compartments = np.zeros(n_walkers, dtype=np.int32)
@@ -1544,6 +1642,21 @@ class PackedMyelinatedCylinders(Geometry):
         return jnp.array(r_lab, dtype=jnp.float32)
 
     def pool_of(self, encoded):
+        """Spec pool id of an encoded compartment id, elementwise."""
+        pool = self.transport_pool_of(encoded)
+        if not self.split_lumens:
+            return pool
+        spec = self.spec
+        ids = {p.name: p.id for p in spec.pools if p.name in _SPLIT_LUMENS}
+        (myelin,) = {p.id for p in spec.pools} - {0, *ids.values()}
+        k = jnp.clip(jnp.asarray(encoded) - 1, 0, self.N_max - 1)
+        if len(ids) == 1:
+            (lumen,) = ids.values()
+        else:
+            lumen = jnp.where(jnp.asarray(self.plain_mask)[k], ids["intra_exchanging"], ids["intra_sealed"])
+        return jnp.where(pool == 0, 0, jnp.where(pool == 1, lumen, myelin)).astype(jnp.int32)
+
+    def transport_pool_of(self, encoded):
         """Pool id (0 extra, 1 intra, 2 myelin) of an encoded compartment id
         (0 extra, ``1..N_max`` lumen of axon k, ``N_max+1..2N_max`` its sheath)."""
         enc = jnp.asarray(encoded)

@@ -56,12 +56,14 @@ def test_a_written_pack_reads_back_bit_identically_through_dmipy_replay(packs):
     np.testing.assert_array_equal(np.asarray(fixed.replay(seq)), np.asarray(coded.replay(seq)))
     np.testing.assert_array_equal(fixed.spin_weights, coded.spin_weights)
     assert fixed.meta["fidelity"] == coded.meta["fidelity"]
-    for k, v in fixed.arrays.items():
+    assert fixed.arrays.keys() == coded.arrays.keys()
+    for k, expected in fixed.arrays.items():
         got = coded.arrays[k]
-        if isinstance(got, codec.CodecRange):
-            assert np.array_equal(got.fixed_width(), np.asarray(v)), k          # the container's own bytes, re-packed
-        else:
-            assert np.array_equal(np.asarray(got), np.asarray(v)), k
+        actual = np.asarray(got.fixed_width() if isinstance(got, codec.CodecRange) else got)
+        expected = np.asarray(expected)
+        assert actual.dtype == expected.dtype and actual.shape == expected.shape, k
+        # A voxel certificate can carry NaNs for unavailable errors. Compare their stored bits too.
+        assert actual.tobytes() == expected.tobytes(), k
 
 
 def test_the_returned_pack_is_the_one_on_disk(walk, tmp_path):

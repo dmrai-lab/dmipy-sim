@@ -22,6 +22,7 @@ import jax.numpy as jnp
 
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
 from .build import file_unit_scale, geometry_from_spec
+from .validation import validate
 
 
 def _spec_of_door(substrate):
@@ -44,13 +45,15 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
               window_T=None, raw_subset=0, battery=None, field_calibration=None, calibration_floor=None, query_scope=None,
               field_target_floor=None, field_cache=None, drop_pool_changes=None, pool_checkpoint=None,
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
-              permeability_factor=None):
+              permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
+              field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
+              field_source_read=None, field_sketch=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
     walked for and what a pack built from it is certified for: :func:`dmipy_replay.envelope_of` of a scanner class, or
     an ``Envelope`` stated directly. The walk carries it (``CoefficientWalk.envelope``). A spec with a susceptibility
-    field needs the envelope's ``chi_max`` and ``B0_list``, which the field tier is certified at. ``battery`` is where
+    field needs the envelope's ``chi_max`` and its one maximum field strength (``B0_list`` of one entry), which the field tier is certified at. ``battery`` is where
     the field pilot and a pack's certificate read their floors (:func:`~dmipy_sim.replay.compression.default_battery`
     when None).
 
@@ -87,23 +90,31 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     goes with a gridded field source whose band is derived (``K_c3`` None), and is the budget of the fixed-step
     walk's pilot as ``calibration_floor`` is of the adaptive strand walk's.
 
-    ``field_calibration`` maps every diffusing seeded pool name to its validated
+    For a fixed-step field walk of one geometry with both ``K_c3`` and ``field_read_interval`` given,
+    ``field_calibration`` takes a :class:`~dmipy_sim.engine.calibration.FieldReadCalibration` from
+    :func:`measure_field_read_calibration`. The walk checks its scope before stepping, skips the field pilot
+    and records the stated constants and their digest. With ``permeability_factor`` or ``object_nodes``,
+    give the same ``walker_rule`` used to measure the calibration. This string or canonical JSON value
+    identifies the assignment rule and its parameters across walker ranges and seeds.
+
+    For an adaptive walk, ``field_calibration`` maps every diffusing seeded pool name to its validated
     :class:`~dmipy_sim.engine.calibration.FieldCalibration`. Reuse checks physical, numerical,
     query and backend scope before walking; records never cross pools. ``query_scope`` states
     the scanner-capability/tissue identity, absolute complex-signal target and confidence.
     ``calibration_floor`` sets the numerical field budget independently of walker count.
-    These options require adaptive strand fields; see ``docs/field-calibration.md``.
+    The adaptive calibration is described in ``docs/field-calibration.md``.
 
     ``adaptive_steps`` walks every pool whose geometry offers ``wall_scales`` (the curved tubes) with the adaptive
     producer (:func:`dmipy_sim.engine.adaptive.simulate_trajectories_adaptive`): free steps away from every
     wall, the R/6 step of the walker's own nearest tube near one, the same channels accumulated per round; the walk
     records how it stepped (``CoefficientWalk.stepping``).
 
-    ``seeding`` replaces the spec's uniform rule with :class:`~dmipy_sim.spec.seeding.StratifiedByVoxel`: the
-    same number of walkers of every seeded pool in each voxel of a grid the pool occupies, weighted by the
-    pool's measured volume fraction in that voxel over the count -- what a pack meant for ``Phantom.partition``
-    needs, its per-voxel floor set by the certificate rather than by Poisson chance. ``n_walkers`` is then
-    what the grid and the counts give, and is not passed.
+    ``seeding`` sets the number of walkers per seeded pool and voxel with
+    :class:`~dmipy_sim.spec.seeding.StratifiedByVoxel` or its pre-drawn seeds. Each walker's weight is the
+    pool's share of the voxel's volume times its water fraction, divided by its count there. Packed
+    myelinated cells use exact periodic disc and annulus areas. Their grid covers the primary cell
+    in-plane and the open axis in one layer. The walk carries ``start_voxel`` in walker order and records
+    the original draw's positions digest under ``work["seeding"]``. Omit ``n_walkers`` for a stratified walk.
 
     The spec decides whether there is a susceptibility field to walk, through its pools alone
     (:func:`~dmipy_sim.spec.substrate.susceptibility_field_of`: some pool magnetic), whatever its surface kinds;
@@ -117,7 +128,11 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     the basis records, with the change the last doubling still made when the bound stopped it (``converged:
     False``). With ``field_far`` the part beyond the grid's ``near_m`` is read from that grid instead of summed, and
     the cutoff is the grid's. A strand source needs ``adaptive_steps=True`` (the reads are the adaptive producer's)
-    and is refused otherwise. Every other field-source substrate rasterises the field basis on the domain grid at the
+    and is refused otherwise. A myelinated cylinder and a packed myelinated cell take the closed form of their sheaths
+    (:meth:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField.of`: read at the walker's position, a cell's summed over
+    its lattice or, from 512 sheaths, read near and far), which has no node spacing: ``field_res`` is refused for them, and ``field_budget`` and
+    ``field_cache`` are a raster's settings, without effect on a closed form. Every other
+    field-source substrate rasterises the field basis on the domain grid at the
     node spacing the field source's thinnest shell sets (:func:`~dmipy_sim.fields.susceptibility_field.field_resolution`
     of ``spec.validity.thinnest_shell``: :data:`~dmipy_sim.fields.susceptibility_field.FIELD_NODES_ACROSS` nodes
     across it, measured; ``field_res`` in metres overrides it, and a spec that records no shell needs it) within
@@ -149,13 +164,22 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
 
     ``first_walker`` is the index of the walk's first walker in its ``seed``: the walk of a single geometry is the
     seed's walkers ``first_walker .. first_walker + n_walkers - 1``, each a function of the seed and its index alone
-    (:func:`~dmipy_sim.engine.physics.seed_walkers`), so the walks of contiguous ranges joined in order
-    (:func:`~dmipy_sim.coefficient_walk.join_walks`) are the walk of their union, bit for bit. What a walk derives
-    from its own walkers (the events buffer's and the field's pilots) a walk in pieces states instead
-    (``K_c3``, ``field_read_interval``); the pool-by-pool walk of a multi-surface spec seeds its pools from the walk's
-    count and is refused with ``first_walker`` > 0. With ``context`` the single geometry is the context's
+    (:func:`~dmipy_sim.engine.physics.seed_walkers`). For :func:`~dmipy_sim.coefficient_walk.join_walks`, walk
+    contiguous ranges in order with the same seed, ``K``, envelope, spec and other walk settings. State
+    ``events_capacity``, ``K_c3`` and ``field_read_interval`` for the channels that need them and reuse the same measured
+    ``field_calibration`` for a sampled field. Keep any raw subset on the first piece alone.
+    The pool-by-pool walk of a multi-surface spec seeds its pools from the walk's count and is refused with
+    ``first_walker`` > 0. With ``context`` the single geometry is the context's
     (:meth:`WalkContext.geometry`: built and compiled once) and its walkers may be placed ahead
     (:meth:`WalkContext.place`).
+
+    ``events_capacity`` sets the buffer size per walker and per event column for a single-geometry walk that
+    records crossings or binding events. Give a positive integer (Python or NumPy), or None to size the buffer
+    with a pilot. With recording enabled, a stated capacity appears in ``block["events"]`` under the
+    ``"given"`` rule. The walk refuses an overflow. With sealed walls and no binding, or with ``tiers=()`` even
+    on permeable walls, JAX uses capacity zero and omits ``block["events"]``. A compute backend still receives
+    the supplied capacity in its request. A pool-by-pool walk accepts an explicit None and refuses a stated
+    capacity. The existing refusal of a permeable bundle takes precedence.
 
     ``accumulation_dtype`` (``"float32"``, the production precision, or ``"float64"``, the reference precision) is the
     dtype the walk accumulates its coefficients and quadratic variations in, for the same float32 walk
@@ -173,6 +197,11 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     sheathed and plain cylinders, the walls of a packed-cylinder cell); a multi-surface bundle and the adaptive walk
     refuse it by name.
 
+    ``object_nodes`` (an :class:`~dmipy_sim.engine.physics.ObjectNodes`, or None) is a permeability node per (walker,
+    object) on the walls ``permeability_factor`` scales, drawn by a keyed hash of the seed, the walker's stable index
+    and the object's index (:func:`~dmipy_sim.engine.core._walk_geometry`'s ``object_nodes``); a multi-surface bundle
+    and the adaptive walk refuse it by name (``object_nodes_geometry``).
+
     ``sub_steps`` (None: the step law's count) pins the physics steps per block, so the walk steps at
     ``dt_sim = block / sub_steps`` seconds (:func:`~dmipy_sim.engine.core.walk_cost` states the step law's own count and
     the bound a pinned one is held to, ``sub_step_rules``). It is the lever of a walk matched to another walk's step: a
@@ -181,172 +210,322 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     (:data:`~dmipy_sim.engine.physics.MEMBRANE_COEFFICIENT`). The adaptive producer sizes its own steps and refuses
     it; a multi-surface bundle, which steps each pool at its own D, refuses it too.
 
+    ``field_weights``, ``field_partition``, ``field_mask``, ``field_voxel_thresholds`` and ``field_selections`` select native weighted
+    susceptibility channels as in :func:`~dmipy_sim.engine.core._walk_geometry`. Mask order is input walker order,
+    with explicit draws concatenated by pool name. Per-voxel thresholds require stratified start labels.
+    ``field_selections`` assigns disjoint weight columns to all walkers or to a per-voxel subset.
+    ``field_sketch`` supplies per-walker ``salted-hash/1`` weights for ordered zero columns in a single selection group,
+    or ``salted-hash/2`` weights (one sketch per outer-radius quartile) on ordered columns that carry the group masks.
+    ``field_source_read`` selects the exact or near/far closed-form cylinder read. On JAX, the near/far read
+    uses a far series for each fixed-weight column and reads the key-dependent sketch columns exactly.
+    A backend that declares the weighted capability accepts these inputs through
+    :meth:`~dmipy_sim.engine.backends.Backend.walk_weighted`, within its declared ``weighted_capacity``.
+    The CPU JAX producer supports signed ``field_partition`` checks and supplies the independent map reference
+    required by the weighted replay writer. A weighted backend may supply the same reference for each group.
+
     ``run_dir`` is where the walk's record goes (:mod:`dmipy_sim.run`; the default root otherwise); with ``spool``
     every finished walker batch is written into it at once, and a call with the same arguments and the same
     ``run_dir`` resumes: the batches found there are read back, the rest walked -- a killed walk costs the batch
     in progress, not the walk.
     """
+    settings = locals().copy()
+    settings.pop("run_dir")
     with Run("walk", params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
-                                      adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker), run_dir=run_dir) as run:
-        import logging
-        from ..engine.core import _walk_geometry
-        from ..engine.accumulate import accumulation_dtype as _accumulation_dtype
-        from dmipy_replay.replay.envelope import Envelope
-        from ..replay.compression import certificate_settings
-        _accumulation_dtype(accumulation_dtype)            # refused by name before anything is walked or read back
-        if not isinstance(envelope, Envelope):
-            raise TypeError(f"walk(spec, ..., envelope=) takes an Envelope: dmipy_replay.envelope_of(scanner, ...) for a "
-                            f"scanner class, or dmipy_replay.Envelope(...); got {type(envelope).__name__}")
-        settings = certificate_settings(envelope, battery)
-        spec = _spec_of_door(spec)
-        spec.validate()
-        _refuse_permeable_bundle(spec)
-        if int(first_walker) and _needs_bundle_walk(spec):
-            raise SpecError("first_walker is a range of a single geometry's walk; the pool-by-pool walk of a multi-surface "
-                            "spec deals its walkers to the pools from the walk's own count, so a range of it is not a "
-                            "range of one walk")
-        if T_max is None:
-            raise TypeError("walk needs T_max (seconds)")
-        kind = field_source_kind(spec)
-        if kind is not None and (envelope.chi_max is None or not envelope.B0_list):
-            raise SpecError(f"spec {spec.id!r} has a susceptibility field, and the envelope states no "
-                            + ("chi_max" if envelope.chi_max is None else "B0_list")
-                            + ": the field tier is certified at a stated susceptibility scale and field strengths "
-                              "(envelope_of(..., chi_max=..., B0_list=...))")
-        if any(value is not None for value in (field_calibration, calibration_floor, query_scope)):
-            if not adaptive_steps or kind != "strands":
-                raise SpecError("scoped field calibration requires an adaptive strand-field walk")
-            from collections.abc import Mapping
-            from ..engine.calibration import FieldCalibration
-            if field_calibration is not None:
-                if not isinstance(field_calibration, Mapping):
-                    raise TypeError("walk field_calibration maps pool names to FieldCalibration records")
-                expected = {p.name for p in spec.pools if p.id in spec.seeding.pools and p.D}
-                if set(field_calibration) != expected:
-                    raise ValueError(f"field calibration must cover exactly the diffusing seeded pools: {sorted(expected)}")
-                if not all(isinstance(c, FieldCalibration) for c in field_calibration.values()):
-                    raise TypeError("each pool needs a validated FieldCalibration")
-                bands = {c.record["band"]["K"] for c in field_calibration.values()}
-                if len(bands) != 1:
-                    raise ValueError("pool calibrations need a common field band; regenerate their evidence at that band")
-        if field_target_floor is not None:
-            if kind != "grid" or adaptive_steps:
-                raise SpecError("field_target_floor is the numerical budget of a gridded field's band in the fixed-step walk "
-                                "(the adaptive strand walk takes calibration_floor)")
-            if K_c3 is not None:
-                raise SpecError("field_target_floor is the budget of a field band the walk derives; K_c3 was given")
-        if kind == "strands" and not adaptive_steps:
-            raise SpecError(f"spec {spec.id!r} has a strand field source, which the adaptive producer reads along the walk: "
-                            "pass adaptive_steps=True (a fixed-step walk of a strand substrate carries no field)")
-        if context is not None:
-            if not isinstance(context, WalkContext):
-                raise TypeError(f"context must be a WalkContext, got {type(context).__name__}")
-            if field_far is not None:
-                raise TypeError("the context carries the far grid: give context= or field_far=, not both")
-            context.check(spec)
-        if seeding is not None:
-            from .seeding import DrawnSeeds, StratifiedByVoxel
-            if not isinstance(seeding, (StratifiedByVoxel, DrawnSeeds)):
-                raise TypeError(f"seeding must be a StratifiedByVoxel or the DrawnSeeds of one, got {type(seeding).__name__}")
-            if n_walkers is not None:
-                raise TypeError("n_walkers is what a stratified seeding produces: give seeding= or n_walkers=, not both")
-            if not _needs_bundle_walk(spec):
-                raise SpecError("stratified seeding is for the pool-by-pool walk of a multi-surface spec")
+                                 adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker), run_dir=run_dir):
+        return _walk_spec(**settings)
+
+
+def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed, K_c3=None,
+                                   field_read_interval=None, pilot_walkers=None, n_walkers=None,
+                                   walker_rule=None, **walk_settings):
+    """Measure a fixed-step field read on one geometry and return its FieldReadCalibration.
+
+    Give the walk's envelope, K_c3 and field_read_interval (s) along with its geometry,
+    physics and backend settings, including ``field_source_read`` for a closed-form cylinder field. The pilot
+    compares fine and coarse trapezoids of the same ordinary read, including for a weighted production walk.
+    For near/far this measures cadence error, with the spatial remainder bounded separately by the field
+    tables. The field pilot runs on the selected field_pilot engine
+    over T_max seconds. ``pilot_walkers`` defaults to the walk's pilot cap and must be at least two.
+    With ``n_walkers=None``, the pilot is the walk of that many walkers from walker zero of seed.
+    Give an integer ``n_walkers`` at least as large as ``pilot_walkers`` to spread the pilot evenly
+    over a walk of ``n_walkers`` from walker zero, using the walk's pilot selection rule.
+    Only the selected walkers take steps. Per-walker settings have one row per walker of
+    the walk and require a ``walker_rule`` (a string or canonical JSON value) describing the
+    assignment rule and its parameters over the entire walk, including all ``n_walkers``
+    in a spread measurement. Standard errors are dimensionless, one per channel.
+    The walk's walker count and the pilot's selection rule are recorded as evidence, not as
+    scope: a walk of another size under the same ``walker_rule`` accepts the calibration, which
+    is right for equal pieces of one population and is the caller's statement otherwise.
+    """
+    from ..engine.accumulate import PILOT_WALKERS
+    count = PILOT_WALKERS if pilot_walkers is None else pilot_walkers
+    if (not isinstance(count, (int, np.integer)) or isinstance(count, (bool, np.timedelta64)) or count < 2):
+        raise ValueError("pilot_walkers must be an integer of at least two")
+    if not isinstance(seed, (int, np.integer)) or isinstance(seed, (bool, np.timedelta64)):
+        raise ValueError("field calibration pilot seed must be an integer")
+    count, seed = int(count), int(seed)
+    spread = n_walkers is not None
+    if spread:
+        if (not isinstance(n_walkers, (int, np.integer)) or isinstance(n_walkers, (bool, np.timedelta64))
+                or n_walkers < count):
+            raise ValueError(f"n_walkers must be an integer of at least pilot_walkers ({count})")
+        n_walkers = int(n_walkers)
+    else:
+        n_walkers = count
+    run_dir = walk_settings.pop("run_dir", None)
+    with Run("measure_field_read_calibration",
+             params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
+                         adaptive_steps=walk_settings.get("adaptive_steps", False), seed=seed, first_walker=0,
+                         **({"pilot_walkers": count} if spread else {})),
+             run_dir=run_dir):
+        return _walk_spec(spec, n_walkers, T_max, block_h, envelope=envelope, seed=seed, first_walker=0,
+                          K_c3=K_c3, field_read_interval=field_read_interval, walker_rule=walker_rule,
+                          _measure_read=True, _measure_pilot_walkers=count if spread else None, **walk_settings)
+
+
+def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivity=None,
+              seed=0, n_probe=200_000, field_res=None, field_budget=None, field_cutoff_m=25e-6,
+              field_cutoff_tol=0.02, field_cutoff_max_m=50e-6, require_gpu=None, walker_batch_size=50_000, tiers="all",
+              seeding=None, adaptive_steps=False, field_read_interval=None, K_c3=None, field_far=None, field_gather_every=4,
+              spool=False, context=None, bounce_budget=None, backend="jax", K=None, block_order=None,
+              window_T=None, raw_subset=0, battery=None, field_calibration=None, calibration_floor=None, query_scope=None,
+              field_target_floor=None, field_cache=None, drop_pool_changes=None, pool_checkpoint=None,
+              field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
+              permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
+              field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
+              field_source_read=None, field_sketch=None, _measure_read=False,
+              _measure_pilot_walkers=None):
+    import logging
+    from ..engine.core import _walk_geometry
+    from ..engine.accumulate import accumulation_dtype as _accumulation_dtype
+    from dmipy_replay.replay.envelope import Envelope
+    from ..replay.compression import certificate_settings
+    _accumulation_dtype(accumulation_dtype)            # refused by name before anything is walked or read back
+    if not isinstance(envelope, Envelope):
+        raise TypeError(f"walk(spec, ..., envelope=) takes an Envelope: dmipy_replay.envelope_of(scanner, ...) for a "
+                        f"scanner class, or dmipy_replay.Envelope(...); got {type(envelope).__name__}")
+    settings = certificate_settings(envelope, battery)
+    spec = _spec_of_door(spec)
+    validate(spec)
+    _refuse_permeable_bundle(spec)
+    if events_capacity is not None:
+        if _needs_bundle_walk(spec):
+            raise SpecError("events_capacity requires a single geometry. This spec is walked pool by pool")
+        if (not isinstance(events_capacity, (int, np.integer))
+                or isinstance(events_capacity, (bool, np.timedelta64)) or events_capacity < 1):
+            raise ValueError(f"events_capacity must be a positive integer; got {events_capacity!r}")
+    if int(first_walker) and _needs_bundle_walk(spec):
+        raise SpecError("first_walker is a range of a single geometry's walk; the pool-by-pool walk of a multi-surface "
+                        "spec deals its walkers to the pools from the walk's own count, so a range of it is not a "
+                        "range of one walk")
+    if T_max is None:
+        raise TypeError("walk needs T_max (seconds)")
+    kind = field_source_kind(spec)
+    if field_selections is not None and (field_mask is not None or field_voxel_thresholds is not None):
+        raise SpecError("field_selections cannot be combined with field_mask or field_voxel_thresholds")
+    if field_selections is not None and field_weights is None:
+        raise SpecError("field_selections requires field_weights")
+    if field_sketch is not None and field_weights is None:
+        raise SpecError("field_sketch requires field_weights")
+    weighted_options = (field_weights, field_partition, field_mask, field_voxel_thresholds, field_selections, field_sketch)
+    if any(v is not None for v in (*weighted_options, field_source_read)):
+        if kind != "grid" or _needs_bundle_walk(spec) or adaptive_steps:
+            raise SpecError("weighted field options require a fixed-step cylinder field")
+        if field_weights is None and any(v is not None for v in weighted_options[1:]):
+            raise SpecError("weighted field subset and partition require field_weights")
+    if kind is not None and (envelope.chi_max is None or envelope.B0_max is None):
+        raise SpecError(f"spec {spec.id!r} has a susceptibility field, and the envelope states no "
+                        + ("chi_max" if envelope.chi_max is None else "B0_list")
+                        + ": the field tier is certified at a stated susceptibility scale and field strengths "
+                          "(envelope_of(..., chi_max=..., B0_list=(B0_max,)))")
+    fixed_read = _measure_read or (field_calibration is not None and not adaptive_steps)
+    if fixed_read:
+        from ..engine.calibration import FieldReadCalibration
+        if adaptive_steps or kind != "grid" or _needs_bundle_walk(spec):
+            raise SpecError("field_calibration requires a fixed-step walk with a sampled field on one geometry")
+        if K_c3 is None or field_read_interval is None:
+            raise SpecError("field_calibration requires both K_c3 and field_read_interval")
+        if _measure_read and field_calibration is not None:
+            raise SpecError("measure_field_read_calibration needs a fresh field pilot")
+        if not _measure_read and not isinstance(field_calibration, FieldReadCalibration):
+            raise TypeError("fixed-step field_calibration needs a FieldReadCalibration")
+    if ((field_calibration is not None and not fixed_read) or calibration_floor is not None or query_scope is not None):
+        if not adaptive_steps or kind != "strands":
+            raise SpecError("scoped field calibration requires an adaptive strand-field walk")
+        from collections.abc import Mapping
+        from ..engine.calibration import FieldCalibration
+        if field_calibration is not None:
+            if not isinstance(field_calibration, Mapping):
+                raise TypeError("walk field_calibration maps pool names to FieldCalibration records")
+            expected = {p.name for p in spec.pools if p.id in spec.seeding.pools and p.D}
+            if set(field_calibration) != expected:
+                raise ValueError(f"field calibration must cover exactly the diffusing seeded pools: {sorted(expected)}")
+            if not all(isinstance(c, FieldCalibration) for c in field_calibration.values()):
+                raise TypeError("each pool needs a validated FieldCalibration")
+            bands = {c.record["band"]["K"] for c in field_calibration.values()}
+            if len(bands) != 1:
+                raise ValueError("pool calibrations need a common field band; regenerate their evidence at that band")
+    if field_target_floor is not None:
+        if kind != "grid" or adaptive_steps:
+            raise SpecError("field_target_floor is the numerical budget of a gridded field's band in the fixed-step walk "
+                            "(the adaptive strand walk takes calibration_floor)")
+        if K_c3 is not None:
+            raise SpecError("field_target_floor is the budget of a field band the walk derives; K_c3 was given")
+    if kind == "strands" and not adaptive_steps:
+        raise SpecError(f"spec {spec.id!r} has a strand field source, which the adaptive producer reads along the walk: "
+                        "pass adaptive_steps=True (a fixed-step walk of a strand substrate carries no field)")
+    if context is not None:
+        if not isinstance(context, WalkContext):
+            raise TypeError(f"context must be a WalkContext, got {type(context).__name__}")
+        if field_far is not None:
+            raise TypeError("the context carries the far grid: give context= or field_far=, not both")
+        context.check(spec)
+    bundle = _needs_bundle_walk(spec)
+    if seeding is not None:
+        from .seeding import DrawnSeeds, StratifiedByVoxel
+        if not isinstance(seeding, (StratifiedByVoxel, DrawnSeeds)):
+            raise TypeError(f"seeding must be a StratifiedByVoxel or the DrawnSeeds of one, got {type(seeding).__name__}")
+        if n_walkers is not None:
+            raise TypeError("n_walkers is what a stratified seeding produces: give seeding= or n_walkers=, not both")
+        if bundle:
             n_walkers = (int(seeding.n_walkers) if isinstance(seeding, DrawnSeeds)
                          else int(sum(seeding.count_for(p.name).sum() for p in spec.pools if p.id in spec.seeding.pools)))
-        elif n_walkers is None:
-            raise TypeError("walk needs n_walkers, or a seeding= that sets the count per voxel")
-        if diffusivity is not None and _needs_bundle_walk(spec):
-            # one number has nothing to mean for a walk that steps each pool at that pool's own D
-            stepped = [spec.pool(i).name for i in spec.seeding.pools if spec.pool(i).D]     # a D = 0 pool is frozen
-            stepped = stepped or [spec.pool(i).name for i in spec.seeding.pools]
-            raise SpecError(
-                f"walk: diffusivity={diffusivity!r} was given for a multi-surface spec, which walks each pool "
-                f"at its own D (" + ", ".join(f"{p.name}={p.D!r}" for p in spec.pools) + "). Set the D of the pools "
-                f"in the spec -- the producer's own argument, or SubstrateSpec.replace, e.g. "
-                f"spec.replace(D={{{', '.join(f'{n!r}: {diffusivity!r}' for n in stepped)}}}) -- rather than beside "
-                f"it; a number here reaches the walk's resolution and nothing else.")
-        if K is None:                                        # the envelope's band per storage window (#643)
-            from ..engine.accumulate import window_count
-            K = envelope.mode_count(window_count(T_max, window_T)[1])
-        walk_kw = dict(K=K, block_order=block_order, window_T=window_T, raw_subset=raw_subset, envelope=settings, bounce_budget=bounce_budget,
-                       backend=backend, require_gpu=require_gpu, walker_batch_size=walker_batch_size, f_band=float(envelope.band_hz),
-                       accumulation_dtype=accumulation_dtype)
+    elif n_walkers is None:
+        raise TypeError("walk needs n_walkers, or a seeding= that sets the count per voxel")
+    if diffusivity is not None and _needs_bundle_walk(spec):
+        # one number has nothing to mean for a walk that steps each pool at that pool's own D
+        stepped = [spec.pool(i).name for i in spec.seeding.pools if spec.pool(i).D]     # a D = 0 pool is frozen
+        stepped = stepped or [spec.pool(i).name for i in spec.seeding.pools]
+        raise SpecError(
+            f"walk: diffusivity={diffusivity!r} was given for a multi-surface spec, which walks each pool "
+            f"at its own D (" + ", ".join(f"{p.name}={p.D!r}" for p in spec.pools) + "). Set the D of the pools "
+            f"in the spec -- the producer's own argument, or SubstrateSpec.replace, e.g. "
+            f"spec.replace(D={{{', '.join(f'{n!r}: {diffusivity!r}' for n in stepped)}}}) -- rather than beside "
+            f"it; a number here reaches the walk's resolution and nothing else.")
+    if K is None:                                        # the envelope's band per storage window (#643)
+        from ..engine.accumulate import window_count
+        K = envelope.mode_count(window_count(T_max, window_T)[1])
+    walk_kw = dict(K=K, block_order=block_order, window_T=window_T, raw_subset=raw_subset, envelope=settings, bounce_budget=bounce_budget,
+                   backend=backend, require_gpu=require_gpu, walker_batch_size=walker_batch_size, f_band=float(envelope.band_hz),
+                   accumulation_dtype=accumulation_dtype)
+    if events_capacity is not None:
+        walk_kw["events_capacity"] = int(events_capacity)
+    if sub_steps is not None:
+        if adaptive_steps:
+            raise SpecError("sub_steps pins the fixed-step walk's physics step; the adaptive producer sizes its own steps")
+        if not (isinstance(sub_steps, (int, np.integer)) and not isinstance(sub_steps, bool) and sub_steps >= 1):
+            raise SpecError(f"sub_steps is a whole number of physics steps per block, at least 1; got {sub_steps!r}")
+        walk_kw["sub_steps"] = int(sub_steps)
+    if field_pilot is not None:
+        if adaptive_steps:
+            raise SpecError("field_pilot is the engine the fixed-step walk's field pilot walks on; the adaptive walk "
+                            "calibrates its field reads on its own backend")
+        walk_kw["field_pilot"] = field_pilot
+    if record_trials is not None:
+        if _needs_bundle_walk(spec):
+            raise ValueError("trial_record: the membrane trials are recorded on a spec of one geometry with plain "
+                             "walls; a multi-surface bundle walks its pools one by one and records none")
+        walk_kw["record_trials"] = record_trials
+    if permeability_factor is not None:
+        if _needs_bundle_walk(spec) or adaptive_steps:
+            raise ValueError("permeability_factor: a permeability per walker is walked on a spec of one geometry with "
+                             "the fixed-step walk; a multi-surface bundle and the adaptive walk walk every walker at "
+                             "the spec's stated permeability")
+        walk_kw["permeability_factor"] = permeability_factor
+    if object_nodes is not None:
+        if _needs_bundle_walk(spec) or adaptive_steps:
+            raise ValueError("object_nodes_geometry: a permeability node per (walker, object) is walked on a spec of "
+                             "one geometry with the fixed-step walk; a multi-surface bundle and the adaptive walk walk "
+                             "every walker at the spec's stated permeability")
+        walk_kw["object_nodes"] = object_nodes
+    if not bundle:
+        permeable = bool(_permeable_walls(spec))
+        if drop_pool_changes is not None:
+            raise SpecError("drop_pool_changes excludes the walkers of a multi-surface bundle walk; this spec walks one "
+                            "geometry, " + ("whose walkers cross its permeable walls: a pool change is an event of "
+                                            "the walker's occupancy and excludes no walker" if permeable else
+                                            "which refuses a walker that changes pool"))
+        g = context.geometry() if context is not None else geometry_from_spec(spec)
+        drawn = None
+        if seeding is not None:
+            from ..geometry.myelin import PackedMyelinatedCylinders
+            from .packed_seeding import draw_packed_seeds
+            if not isinstance(g, PackedMyelinatedCylinders):
+                raise SpecError("stratified seeding requires PackedMyelinatedCylinders or a multi-surface spec")
+            drawn = seeding if isinstance(seeding, DrawnSeeds) else draw_packed_seeds(spec, g, seeding, seed)
+            if drawn.voxel_by_pool is None:
+                raise SpecError("packed stratified DrawnSeeds require start_voxel labels")
+            seeded = {spec.pool(pid).name for pid in spec.seeding.pools}
+            for name in drawn.positions.keys() - seeded:
+                if len(drawn.positions[name]):
+                    raise SpecError(f"pool {name!r} is not in spec.seeding.pools")
+            names = sorted(drawn.positions)
+            n_walkers = drawn.n_walkers
+            if not n_walkers:
+                raise SpecError("the seeding holds no seed of any pool; nothing to walk")
+            walk_kw["r0"] = np.concatenate([drawn.positions[name] for name in names])
+        gap = g.trajectory_walk_gap()
+        if gap is not None:
+            raise SpecError(f"walk cannot walk spec {getattr(spec, 'id', None)!r}: its "
+                            f"geometry ({type(g).__name__}) has no persistent walk -- {gap}")
+        D = diffusivity
+        if D is None:                         # reference D of the lumens, else of the first seeded pool
+            lumen_names = ("intra", "intra_sealed", "intra_exchanging")
+            pool = next((p for p in spec.pools if p.name in lumen_names and p.D is not None),
+                        spec.pool(spec.seeding.pools[0]))
+            D = pool.D
+        if D is None:
+            raise SpecError("the spec's seeded pool has no D and no diffusivity= was given")
+        fb = None
+        if kind == "grid":
+            fb = _single_geometry_field(spec, g, field_res, field_budget, field_cache, read=field_source_read)
+        if field_weights is not None:
+            walk_kw.update(field_weights=field_weights, field_partition=field_partition, field_mask=field_mask,
+                           field_voxel_thresholds=field_voxel_thresholds, field_selections=field_selections, field_sketch=field_sketch,
+                           start_voxel=None if drawn is None else drawn.start_voxel)
+        if adaptive_steps:
+            raise SpecError(f"adaptive_steps=True: adaptive stepping is for a bundle of curved tubes, and this spec "
+                            f"walks one {type(g).__name__} (fused steps)")
         if sub_steps is not None:
-            if adaptive_steps:
-                raise SpecError("sub_steps pins the fixed-step walk's physics step; the adaptive producer sizes its own steps")
-            if not (isinstance(sub_steps, (int, np.integer)) and not isinstance(sub_steps, bool) and sub_steps >= 1):
-                raise SpecError(f"sub_steps is a whole number of physics steps per block, at least 1; got {sub_steps!r}")
-            walk_kw["sub_steps"] = int(sub_steps)
-        if field_pilot is not None:
-            if adaptive_steps:
-                raise SpecError("field_pilot is the engine the fixed-step walk's field pilot walks on; the adaptive walk "
-                                "calibrates its field reads on its own backend")
-            walk_kw["field_pilot"] = field_pilot
-        if record_trials is not None:
-            if _needs_bundle_walk(spec):
-                raise ValueError("trial_record: the membrane trials are recorded on a spec of one geometry with plain "
-                                 "walls; a multi-surface bundle walks its pools one by one and records none")
-            walk_kw["record_trials"] = record_trials
-        if permeability_factor is not None:
-            if _needs_bundle_walk(spec) or adaptive_steps:
-                raise ValueError("permeability_factor: a permeability per walker is walked on a spec of one geometry with "
-                                 "the fixed-step walk; a multi-surface bundle and the adaptive walk walk every walker at "
-                                 "the spec's stated permeability")
-            walk_kw["permeability_factor"] = permeability_factor
-        if not _needs_bundle_walk(spec):
-            permeable = bool(_permeable_walls(spec))
-            if drop_pool_changes is not None:
-                raise SpecError("drop_pool_changes excludes the walkers of a multi-surface bundle walk; this spec walks one "
-                                "geometry, " + ("whose walkers cross its permeable walls: a pool change is an event of "
-                                                "the walker's occupancy and excludes no walker" if permeable else
-                                                "which refuses a walker that changes pool"))
-            g = context.geometry() if context is not None else geometry_from_spec(spec)
-            gap = g.trajectory_walk_gap()
-            if gap is not None:
-                raise SpecError(f"walk cannot walk spec {getattr(spec, 'id', None)!r}: its "
-                                f"geometry ({type(g).__name__}) has no persistent walk -- {gap}")
-            D = diffusivity
-            if D is None:                                   # the walk's reference diffusivity: the intra pool's when
-                names = {p.name: p for p in spec.pools}     # there is one (multi-pool kernels carry per-pool D), else
-                pool = names.get("intra") if names.get("intra") is not None and names["intra"].D is not None \
-                    else spec.pool(spec.seeding.pools[0])   # the seeded pool's
-                D = pool.D
-            if D is None:
-                raise SpecError("the spec's seeded pool has no D and no diffusivity= was given")
-            fb = None
-            if kind == "grid":
-                fb = _single_geometry_field_grid(spec, g, field_res, field_budget, field_cache)
-            if adaptive_steps:
-                raise SpecError(f"adaptive_steps=True: adaptive stepping is for a bundle of curved tubes, and this spec "
-                                f"walks one {type(g).__name__} (fused steps)")
-            if sub_steps is not None:
-                from ..engine.core import walk_cost
-                field_kw = {} if fb is None else dict(field_basis=fb, K_c3=K_c3, field_read_interval=field_read_interval,
-                                                      field_target_floor=field_target_floor)
-                law = walk_cost(1, float(D), g, T_max, block_h, tiers=tiers,
-                                **field_kw, **{k: v for k, v in walk_kw.items() if k not in ("sub_steps", "record_trials", "permeability_factor")}).sub_steps
-                if int(sub_steps) < int(law):
-                    raise SpecError(f"sub_steps={int(sub_steps)} is coarser than the step law's {int(law)} physics steps per "
-                                    f"block for this walk; a pinned step may be finer, never coarser")
-            w = _walk_geometry(int(n_walkers), float(D), g, T_max=T_max, block_h=block_h, seed=seed, tiers=tiers,
-                               first_walker=int(first_walker),
-                                      field_basis=fb, **({} if fb is None else dict(K_c3=K_c3, field_read_interval=field_read_interval,
-                                                                                   field_target_floor=field_target_floor)),
-                                      **walk_kw)
-            import dataclasses
-            rule = PERMEABLE_POOL_RULE if permeable else IMPERMEABLE_POOL_RULE
-            return dataclasses.replace(w, geometry=g, spec=spec, envelope=envelope,
-                                       work=dict(w.work or {}, pool_rule=rule))
-        if sub_steps is not None:
-            raise SpecError("sub_steps pins one geometry's physics step; a multi-surface bundle steps each pool at its own D")
-        return _walk_bundle(spec, int(n_walkers), float(T_max), (None if block_h is None else float(block_h)), seed, n_probe, field_res,
-                            field_budget=field_budget, envelope=envelope, field_cutoff_m=field_cutoff_m, field_cutoff_tol=field_cutoff_tol, seeding=seeding,
-                            field_cutoff_max_m=field_cutoff_max_m, adaptive_steps=adaptive_steps, field_read_interval=field_read_interval, K_c3=K_c3,
-                            field_far=field_far, field_gather_every=int(field_gather_every), context=context, spool=bool(spool), walk_kw=walk_kw,
-                            field_calibration=field_calibration, calibration_floor=calibration_floor, query_scope=query_scope,
-                            field_target_floor=field_target_floor, field_cache=field_cache,
-                            drop_pool_changes=drop_pool_changes, pool_checkpoint=pool_checkpoint)
+            from ..engine.core import walk_cost
+            field_kw = {} if fb is None else dict(field_basis=fb, K_c3=K_c3, field_read_interval=field_read_interval,
+                                                  field_target_floor=field_target_floor)
+            law = walk_cost(1, float(D), g, T_max, block_h, tiers=tiers,
+                            **field_kw, **{k: v for k, v in walk_kw.items() if k not in ("sub_steps", "record_trials", "permeability_factor", "object_nodes",
+                                                                                 "field_weights", "field_partition", "field_mask",
+                                                                                 "field_voxel_thresholds", "field_selections", "field_sketch",
+                                                                                 "start_voxel")}).sub_steps
+            if int(sub_steps) < int(law):
+                raise SpecError(f"sub_steps={int(sub_steps)} is coarser than the step law's {int(law)} physics steps per "
+                                f"block for this walk; a pinned step may be finer, never coarser")
+        if fixed_read:
+            walk_kw.update(field_calibration=field_calibration, _measure_read=_measure_read,
+                           _calibration_spec=spec, walker_rule=walker_rule,
+                           _measure_pilot_walkers=_measure_pilot_walkers)
+        w = _walk_geometry(int(n_walkers), float(D), g, T_max=T_max, block_h=block_h, seed=seed, tiers=tiers,
+                           first_walker=int(first_walker),
+                                  field_basis=fb, **({} if fb is None else dict(K_c3=K_c3, field_read_interval=field_read_interval,
+                                                                               field_target_floor=field_target_floor)),
+                                  **walk_kw)
+        if _measure_read:
+            return w
+        import dataclasses
+        rule = PERMEABLE_POOL_RULE if permeable else IMPERMEABLE_POOL_RULE
+        work = dict(w.work or {}, pool_rule=rule)
+        if drawn is not None:
+            w = dataclasses.replace(w, weights=np.concatenate([drawn.weights[name] for name in names]),
+                                    start_voxel=drawn.start_voxel)
+            work["seeding"] = drawn.metadata()
+        return dataclasses.replace(w, geometry=g, spec=spec, envelope=envelope, work=work)
+    if sub_steps is not None:
+        raise SpecError("sub_steps pins one geometry's physics step; a multi-surface bundle steps each pool at its own D")
+    return _walk_bundle(spec, int(n_walkers), float(T_max), (None if block_h is None else float(block_h)), seed, n_probe, field_res,
+                        field_budget=field_budget, envelope=envelope, field_cutoff_m=field_cutoff_m, field_cutoff_tol=field_cutoff_tol, seeding=seeding,
+                        field_cutoff_max_m=field_cutoff_max_m, adaptive_steps=adaptive_steps, field_read_interval=field_read_interval, K_c3=K_c3,
+                        field_far=field_far, field_gather_every=int(field_gather_every), context=context, spool=bool(spool), walk_kw=walk_kw,
+                        field_calibration=field_calibration, calibration_floor=calibration_floor, query_scope=query_scope,
+                        field_target_floor=field_target_floor, field_cache=field_cache,
+                        drop_pool_changes=drop_pool_changes, pool_checkpoint=pool_checkpoint)
 
 
 #: The rule a walk states when it excludes the walkers that changed pool (``walk(drop_pool_changes=)``).
@@ -391,8 +570,9 @@ def field_source_kind(spec):
     magnetic, :func:`~dmipy_sim.spec.substrate.susceptibility_field_of`); ``"strands"`` when the magnetic pool lies
     between two swept-polyline walls (the per-segment closed form,
     :class:`~dmipy_sim.fields.strand_field.StrandFieldBasis`); ``"grid"`` when it is a shell between two cylinder
-    walls (the analytic raster, :func:`~dmipy_sim.fields.susceptibility_field.field_grid_of`) or is bounded by
-    surfaces of :data:`RASTERISED_KINDS` (the spec's own raster, :func:`field_grid_of_spec`). Any other magnetic
+    walls (the closed form, :class:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField`) or is bounded by
+    surfaces of :data:`RASTERISED_KINDS` (the spec's own raster, :func:`field_grid_of_spec`); either is read by the fixed-step walk once per field
+    read interval (``field_read_interval`` where given, else the interval the field pilot's rule derives). Any other magnetic
     pool is refused, naming its surfaces: a field the walk cannot compute is never left out of the pack. So is a
     second magnetic pool, since a walk computes the field of one."""
     if susceptibility_field_of(spec) == "absent":
@@ -420,14 +600,22 @@ def field_source_kind(spec):
           "or describe the magnetic pool with surfaces a field route computes")
 
 
-def _single_geometry_field_grid(spec, g, field_res, field_budget, field_cache=None):
-    """The :class:`~dmipy_sim.fields.susceptibility_field.FieldGrid` a single-geometry walk of ``spec`` samples: the
-    analytic raster of a myelinated cylinder or packed cell (:func:`~dmipy_sim.fields.susceptibility_field.field_grid_of`;
-    the cell's grid periodic), else the spec's own raster (:func:`field_grid_of_spec`)."""
+def _single_geometry_field(spec, g, field_res, field_budget, field_cache=None, *, read=None):
+    """The field basis a single-geometry walk of ``spec`` reads in the walk: the closed form of a
+    :class:`~dmipy_sim.geometry.MyelinatedCylinder` or :class:`~dmipy_sim.geometry.PackedMyelinatedCylinders`
+    (:meth:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField.of`; a packed cell's over every image of its
+    lattice), else the spec's own raster (:func:`field_grid_of_spec`, a
+    :class:`~dmipy_sim.fields.susceptibility_field.FieldGrid`). ``field_res`` is a raster's node spacing: given for a
+    geometry read in closed form it is refused by name."""
     from ..geometry.myelin import MyelinatedCylinder, PackedMyelinatedCylinders
-    from ..fields.susceptibility_field import field_grid_of
+    from ..fields.hollow_cylinder import HollowCylinderField
     if isinstance(g, (MyelinatedCylinder, PackedMyelinatedCylinders)):
-        return field_grid_of(g, res=field_res)
+        if field_res is not None:
+            raise SpecError(f"field_res={field_res!r} is the node spacing of a field raster; the field of a "
+                            f"{type(g).__name__} is read in closed form (HollowCylinderField.of), which has no nodes")
+        return HollowCylinderField.of(g, read=read)
+    if read is not None:
+        raise SpecError("field_source_read requires a closed-form cylinder field")
     return field_grid_of_spec(spec, field_res=field_res, field_budget=field_budget, cache_dir=field_cache)
 
 
@@ -896,7 +1084,9 @@ def draw_seeds(spec, seeding, seed, *, context=None, backend="jax"):
     """The stratified seeds of ``spec`` drawn on the CPU: every seeded pool's start positions and weights on
     ``seeding``'s grid, as a :class:`~dmipy_sim.spec.seeding.DrawnSeeds` that :func:`walk` takes in place
     of the :class:`~dmipy_sim.spec.seeding.StratifiedByVoxel` they were drawn from, with the same result to the
-    bit; ``context`` is a :class:`WalkContext` of the spec whose pool tests the draw uses. A pool the seeding
+    bit. The draw includes int32 start-voxel labels and a digest over positions and labels. Packed myelinated
+    cells draw independently in each voxel and use exact periodic cross-sectional volume fractions.
+    ``context`` is a :class:`WalkContext` of the spec whose pool tests the draw uses. A pool the seeding
     wants nowhere is drawn empty, and the walk leaves it out (a round of a pass may hold none of a sparse pool);
     a pool wanted somewhere that no draw lands in is refused. What a producer draws for its next block while the device walks this one (dmipy-sim#258): the draw of
     a DiSCo block is 20 s of CPU the walk otherwise waits for. Pool ``pid`` is drawn from ``seed + 13 pid``.
@@ -917,7 +1107,16 @@ def draw_seeds(spec, seeding, seed, *, context=None, backend="jax"):
         if backend != context.tests.backend:
             raise ValueError(f"draw_seeds(backend={backend!r}) does not match the context's "
                              f"backend={context.tests.backend!r}")
-    g = context.tests if context is not None else _PoolTests(spec, backend=backend); grid = seeding.grid; positions, weights = {}, {}
+    if not _needs_bundle_walk(spec):
+        from ..geometry.myelin import PackedMyelinatedCylinders
+        from .packed_seeding import draw_packed_seeds
+        geom = context.geometry() if context is not None else geometry_from_spec(spec)
+        if not isinstance(geom, PackedMyelinatedCylinders):
+            raise SpecError("stratified seeding requires PackedMyelinatedCylinders or a multi-surface spec")
+        return draw_packed_seeds(spec, geom, seeding, seed)
+    g = context.tests if context is not None else _PoolTests(spec, backend=backend)
+    grid = seeding.grid
+    positions, weights, labels = {}, {}, {}
     with Run("draw_seeds", params=dict(seed=int(seed), n_voxels=int(grid.n_voxels))) as run:
         for pid in g.seeded:
             name = g.pools[pid].name; s = int(seed) + 13 * pid
@@ -937,8 +1136,10 @@ def draw_seeds(spec, seeding, seed, *, context=None, backend="jax"):
             log.info("walk: %d seeds in %d voxels from %d draws", len(P), int(np.bincount(v, minlength=grid.n_voxels).astype(bool).sum()), n_drawn)
             n_have = np.bincount(v, minlength=grid.n_voxels)
             positions[name] = P
+            labels[name] = v.astype(np.int32)
             weights[name] = f[v] * g.wf[pid] / np.maximum(n_have[v], 1)  # f_pool,v x water fraction / n_pool,v: volume-correct per voxel
-    return DrawnSeeds(positions=positions, weights=weights, grid=grid, seed=int(seed), drawn_from=seeding)
+    return DrawnSeeds(positions=positions, weights=weights, grid=grid, seed=int(seed), drawn_from=seeding,
+                      voxel_by_pool=labels)
 
 
 def _frozen_channels(field, p0):
@@ -963,7 +1164,7 @@ def _raw_allocation(counts, n_raw):
     return got
 
 
-def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_counts=None):
+def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_counts=None, voxel_of=None):
     """The pools' coefficient walks of a bundle as one :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`:
     ``parts`` is ``(pool id, walk or seats)`` per pool, a frozen pool (``D = 0``) its seats ``(n, 3)``, held there
     over every window (its displacement and bands zero, no contact, the field at its seat: the ``k = 0`` mode alone,
@@ -1116,6 +1317,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         raw_field=(cat_raw(rf) if sampled else None), qv_positions=cat(qp),
         qv_boundary=(cat(qb) if surface else None), seed=int(seed), diffusivity=D_ref, geometry=None, spec=spec,
         weights=(None if np.allclose(wts, 1.0) else wts), block=block, work=merge_work(works), envelope=envelope,
+        start_voxel=None if voxel_of is None else cat([voxel_of[pid] for pid, _ in parts]),
         stepping=(dict(rule="adaptive", pools=stepping) if stepping else None),
         illegal_crossings=int(sum(w.illegal_crossings for w in walks)))
 
@@ -1128,7 +1330,7 @@ class _PoolCheckpoint:
     of walking it; a file whose key differs, or whose pool was accumulated in another dtype than the walk asks for, is
     refused by name, never reused."""
 
-    def __init__(self, directory, name, spec, seed, n, T_max, drop_bound):
+    def __init__(self, directory, name, spec, seed, n, T_max, drop_bound, positions_sha256=None):
         import hashlib, json, os
         self.dir, self.name = str(directory), str(name)
         self.path = os.path.join(self.dir, f"pool-{self.name}.safetensors")
@@ -1137,6 +1339,8 @@ class _PoolCheckpoint:
         spec_sha = hashlib.sha256(json.dumps(_spec_identity(spec), sort_keys=True, default=str).encode()).hexdigest()
         self.key = dict(spec_sha256=spec_sha, seed=int(seed), n_walkers=int(n), T_max=float(T_max),
                         drop_pool_changes=(None if drop_bound is None else float(drop_bound)))
+        if positions_sha256 is not None:
+            self.key["positions_sha256"] = positions_sha256
 
     def load(self):
         """``(walk, weights, exclusion record)`` of the kept pool, ``None`` when none is kept."""
@@ -1170,6 +1374,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     outside-walls (extra); a shell pool at D = 0 (myelin) is frozen where it was seeded; the field basis is
     rasterised from the same membership tests (or the strands' closed form), and READ by every pool's walk at one
     band and interval (the first walked pool's pilot sets them for the rest)."""
+    import dataclasses
     from ..engine.core import _walk_geometry
     walk_kw = dict(walk_kw or {})
     log = logging.getLogger("dmipy_sim")
@@ -1178,6 +1383,8 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     g = ctx.tests
     pools, inside_w, outside_w, boundary, member, sampler = g.pools, g.inside_w, g.outside_w, g.boundary, g.member, g.sampler
     lo, hi, periodic, reflect, seeded, wf = g.lo, g.hi, g.periodic, g.reflect, g.seeded, g.wf
+    voxel_of = None
+    seeding_record = None
     if seeding is None and spec.seeding.rule == "explicit":
         def seeds(pid, s):                                 # the cited list, read for this pool: n_walkers of it
             return _explicit_seeds(spec, pid, int(n_walkers), member(pid))
@@ -1204,6 +1411,9 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     else:
         from .seeding import DrawnSeeds
         drawn = seeding if isinstance(seeding, DrawnSeeds) else draw_seeds(spec, seeding, seed, context=ctx)
+        seeding_record = drawn.metadata()
+        if drawn.voxel_by_pool is not None:
+            voxel_of = {pid: drawn.voxel_by_pool[pools[pid].name] for pid in seeded}
 
         def seeds(pid, s):
             return drawn.positions[pools[pid].name], drawn.weights[pools[pid].name]
@@ -1220,7 +1430,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     if not seeded:
         raise SpecError("the seeding holds no seed of any pool; nothing to walk")
     # the field basis is built before the walk and read by it: a strand field certified on the start positions (read
-    # by the adaptive producer), a gridded one rasterised from the membership tests (read at every step)
+    # by the adaptive producer), a gridded one rasterised from the membership tests (read once per field read interval)
     current().phase("field basis")
     kind = field_source_kind(spec)                         # None when no pool is magnetic
     sf = fg = None
@@ -1233,7 +1443,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     elif kind == "grid":
         if adaptive_steps:
             raise SpecError("adaptive_steps reads a strand field in the walk; this spec's field source is gridded, which "
-                            "the fixed-step walk reads at every step (adaptive_steps=False)")
+                            "the fixed-step walk reads once per field read interval (adaptive_steps=False)")
         fg = field_grid_of_spec(spec, field_res=field_res, field_budget=field_budget, context=ctx, cache_dir=field_cache)
     works = []
     dropped = {}                                            # pool name -> its exclusion record (drop_pool_changes)
@@ -1261,11 +1471,14 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
         if shell:
             raise SpecError(f"pool {pool.name!r} diffuses between two surfaces; a diffusing shell pool is not "
                             f"implemented (set D = 0 for a stuck pool)")
-        ck = None if pool_checkpoint is None else _PoolCheckpoint(pool_checkpoint, pool.name, spec, seed + 13 * pid, n, T_max,
-                                                                   drop_pool_changes)
+        ck = None if pool_checkpoint is None else _PoolCheckpoint(
+            pool_checkpoint, pool.name, spec, seed + 13 * pid, n, T_max, drop_pool_changes,
+            None if seeding_record is None else seeding_record["positions_sha256"])
         held = None if ck is None else ck.load()
         if held is not None:                                       # this pool was walked by an earlier run of the same walk
             w, weights_of[pid], kept_drop = held
+            if voxel_of is not None:
+                voxel_of[pid] = w.start_voxel
             if w.block.get("precision") != walk_kw["accumulation_dtype"]:
                 raise SpecError(f"pool {pool.name!r}: the checkpoint {ck.path} was accumulated in "
                                 f"{w.block.get('precision')!r}, not this walk's accumulation_dtype="
@@ -1300,9 +1513,13 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
             w = _walk_geometry(n, float(pool.D), geo, T_max=T_max, block_h=block_h, seed=seed + 13 * pid, r0=r0,
                                       field_basis=fg, **({} if fg is None else fixed_kw), **walk_kw,
                                       **({} if drop_pool_changes is None else dict(drop_pool_changes=True)))
+        if voxel_of is not None:
+            w = dataclasses.replace(w, start_voxel=voxel_of[pid])
         if drop_pool_changes is not None:
             w, weights_of[pid], dropped[pool.name] = _drop_pool_changes(w, weights_of[pid], raw_counts[pid], pool.name,
                                                                         float(drop_pool_changes))
+            if voxel_of is not None:
+                voxel_of[pid] = w.start_voxel
         if ck is not None:
             ck.save(w, weights_of[pid], dropped.get(pool.name))
         if w.field_coeffs is not None and field_kw.get("K_c3") is None:
@@ -1316,8 +1533,9 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     if walked is None:
         raise SpecError("no seeded pool diffuses; nothing to walk")
     current().phase("finalize")
-    walk = _join_pool_walks(parts, weights_of, seed, spec, sf if sf is not None else fg, works, envelope, raw_counts)
-    import dataclasses
+    walk = _join_pool_walks(parts, weights_of, seed, spec, sf if sf is not None else fg, works, envelope, raw_counts, voxel_of)
+    if seeding_record is not None:
+        walk = dataclasses.replace(walk, work=dict(walk.work or {}, seeding=seeding_record))
     if drop_pool_changes is not None:
         n_drop = sum(r["n_dropped"] for r in dropped.values()); n_all = sum(r["n_walked"] for r in dropped.values())
         record = dict(rule=DROP_POOL_CHANGE_RULE, max_fraction=float(drop_pool_changes), n_dropped_pool_change=int(n_drop),

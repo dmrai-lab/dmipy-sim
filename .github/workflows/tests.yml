@@ -2,20 +2,29 @@ name: Tests
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'gate/**' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch: {}
+  schedule:
+    - cron: "23 4 * * *"
 
 env:
   # the forms and the reader at the commits this revision was tested against: dmipy-analytic main
   # through dmrai-lab/dmipy-analytic#23 (permeable_shell, its convention and surface tests), and
-  # dmipy-replay at the head of dmrai-lab/dmipy-replay#35 (a time view at any diffusivity), on its main at that merge
+  # dmipy-replay main through dmrai-lab/dmipy-replay#45 (release 0.3.4's feature gate, which refuses a header
+  # stating "requires" by name on the read path, plus host_dither.decode_position_coeffs, which the
+  # dithered certificate positions decode through)
   DMIPY_ANALYTIC_REF: be8ece558451389fbf9303981b78cfc1dade3aea
-  DMIPY_REPLAY_REF: 116ee0de7ab22bdaf2c1a0994dcf0915286c8372
+  DMIPY_REPLAY_REF: 5807befb8b8d61a164b89352c5230a83119933ce
+  # bump this number by hand to drop every group's compile cache: the key changes, the entries of
+  # the older number are never read again and leave by eviction
+  JAX_CACHE_EPOCH: "1"
 
 jobs:
   test:
+    name: test (${{ matrix.python-version }}, ${{ matrix.group }})
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     # Last-resort limit for the whole job: the measured maximum of a healthy run of this job is
     # 45 minutes (Python 3.11, group 2); 60 leaves headroom for a busy runner and cancels a job
@@ -41,18 +50,16 @@ jobs:
 
       - name: Install dependencies (CPU JAX only)
         run: |
-          python -m pip install --upgrade pip
-          pip install pytest pytest-cov
-          pip install "dmipy-analytic[special,jax] @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"
-          pip install "dmipy-replay[torch] @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
-          # Base install pulls plain (CPU) jax; the [cuda12] extra is NOT installed,
-          # so GitHub's CPU runners resolve JAX's CPU backend. [interop] adds dipy, which
-          # nothing in the package imports -- it is the ORACLE the normative SH basis is
-          # checked against (RPH.md Sec. 4.1). Without it those tests skip and the claim
-          # goes unverified, so CI installs it even though [dev] deliberately does not.
-          pip install -e ".[dev,interop]"
-          # the torch backend of the shape-moment image is checked against the JAX one (dmipy-sim#510): the CPU wheel
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --require-hashes -r ci/locks/cpu.lock
+          pip install --no-deps --no-build-isolation "dmipy-analytic @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"
+          pip install --no-deps --no-build-isolation "dmipy-replay @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
+          pip install --no-deps --no-build-isolation -e ".[dev,interop]"
+
+      - name: Verify pinned installs
+        run: >-
+          python -I ci/check_pinned_installs.py
+          "dmipy-analytic=${DMIPY_ANALYTIC_REF}"
+          "dmipy-replay=${DMIPY_REPLAY_REF}"
 
       # The suite is COMPILE-bound, not compute-bound: every jax.jit in the package is built
       # inside a function body over a fresh closure, so jit's in-memory cache can never hit
@@ -60,19 +67,44 @@ jobs:
       # on the HLO instead, and restoring it across runs is what makes that win real on CI:
       # measured locally, the full fast tier went 1,030 s cold -> 670 s warm.
       #
-      # The key carries the Python version and a hash of the sources that shape the compiled
-      # programs, so a change to the engine or geometries invalidates it rather than serving
-      # a stale executable. `restore-keys` lets an edited run start from the nearest previous
-      # cache and re-fill only what actually changed.
+      # The cache is one entry per Python version AND per test group. With one key per version,
+      # all eight groups of that version compute the same key: the first job to end well writes
+      # the entry and the other seven never save their own programs. The key below therefore
+      # carries the group next to the Python version, the epoch and a hash of the sources that
+      # shape the compiled programs, so a change to the engine or geometries misses the exact
+      # key, restores the newest entry of the same group and epoch (restore-keys below, the
+      # group number followed by a dash, so g1- never matches another group) and the save
+      # writes a new entry under the new hash: only what changed is re-filled.
+      #
+      # The save is its own step, directly after the test step, and its condition begins with
+      # always(): it also runs after a failed or a timed-out test step, which the combined
+      # action's post-job save does not (that one is skipped when the job fails or is
+      # cancelled). The save still runs only when the test step actually ran (its outcome is
+      # not 'skipped'), only on refs/heads/main (a pull request reads the entries main saved
+      # and never writes its own), and only when the exact key missed, so an existing entry is
+      # never written again.
+      #
+      # Size budget: sixteen live entries per source hash (two Python versions times eight
+      # groups), each expected at about one eighth of a whole-version entry, about 0.18 GB for
+      # 3.11 and 0.04 GB for 3.12 if the programs split evenly -- a guess until measured,
+      # because a whole-version entry holds whichever group wrote it, not an even share. The
+      # repository store is capped at 10 GB and GitHub evicts the least recently used entries
+      # above that cap, so entries of older source hashes and of older epochs leave by
+      # eviction; no step here deletes anything and no extra permission is needed. Accepted
+      # consequence of having no delete step: an entry written by a main run whose test step
+      # failed or timed out stays partial until the sources change or the epoch is bumped; it
+      # still holds more than the combined action stores after a failed run, which is nothing.
       - name: Restore JAX compilation cache
-        uses: actions/cache@v4
+        id: jaxcache
+        uses: actions/cache/restore@v4
         with:
           path: .jax_cache
-          key: jax-${{ matrix.python-version }}-${{ hashFiles('dmipy_sim/**/*.py') }}
+          key: jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-${{ hashFiles('ci/constraints.txt', 'ci/locks/cpu.lock') }}-${{ hashFiles('dmipy_sim/**/*.py') }}
           restore-keys: |
-            jax-${{ matrix.python-version }}-
+            jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-${{ hashFiles('ci/constraints.txt', 'ci/locks/cpu.lock') }}-
 
       - name: Run tests (CPU)
+        id: tests
         run: |
           # GitHub runners have no GPU, so JAX is pinned to the CPU and the `gpu` tier (gpu-tier.yml) is deselected.
           # A test that is merely expensive is slimmed or deleted, not marked (tests/test_no_tiers.py).
@@ -85,7 +117,23 @@ jobs:
           # limit is on this command line only, never in the project config, so a local run is
           # never limited. The limit is the larger of 600 s and 3x the longest single test; the
           # longest in one local run of a group was 173 s (3x = 519 s), so the floor of 600 s holds.
-          JAX_PLATFORMS=cpu pytest $PATHS --tb=short -m "not gpu" -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
+          JAX_PLATFORMS=cpu pytest $PATHS --tb=short -m "not gpu" --durations=25 --durations-min=1.0 --junitxml=junit-test.xml -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
+
+      - name: Upload JUnit
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-test (${{ matrix.python-version }}, ${{ matrix.group }})
+          path: junit-test.xml
+          retention-days: 30
+
+      - name: Save JAX compilation cache
+        if: always() && steps.tests.outcome != 'skipped' && github.ref == 'refs/heads/main' && steps.jaxcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .jax_cache
+          key: jax-${{ matrix.python-version }}-g${{ matrix.group }}-e${{ env.JAX_CACHE_EPOCH }}-${{ hashFiles('ci/constraints.txt', 'ci/locks/cpu.lock') }}-${{ hashFiles('dmipy_sim/**/*.py') }}
 
       - name: Collect the whole suite
         run: |
@@ -103,12 +151,14 @@ jobs:
 
   recorded-bits:
     # Recorded bits are bits of one JAX build (jax / jaxlib 0.10.2, tests/recorded_bits.py RECORDED_WITH) and of the
-    # arithmetic XLA's CPU backend emits for a family of CPUs: the all-myelinated walks, and the walk with and without
-    # the trial record. The recorded values are kept per family, selected by the canary (a small fixed walk;
-    # tests/recorded_bits.py FAMILIES). This job installs that build, prints the runner's CPU model, its flags, numpy's
-    # SIMD dispatch and the canary, and runs the tests named test_recorded_bits_* with DMIPY_SIM_RECORDED_BITS=1, which
-    # makes a canary of no recorded family a failure that names it (elsewhere such a host skips). On a failure it prints
-    # this runner's entry (tools/record_recorded_bits.py), the values a new family would be recorded with.
+    # arithmetic XLA's CPU backend emits for a family of CPUs: the all-myelinated walks, the walk with and without
+    # the trial record, and the default fixed-step field read. The recorded values are kept per family, selected by
+    # the canary (a small fixed walk; tests/recorded_bits.py FAMILIES). This job installs that build, prints the runner's
+    # CPU model, its flags, numpy's SIMD dispatch and the canary, and runs test_recorded_bits_* with DMIPY_SIM_RECORDED_BITS=1, which
+    # makes a canary of no recorded FAMILIES entry a failure that names it (elsewhere such a host skips).
+    # A runner family without a FIXED_STEP_DEFAULT entry is compared against the base revision on that same runner.
+    # On a failure the job prints the head's FAMILIES entry and the base's FIXED_STEP_DEFAULT entry for recording.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     # Last-resort limit for the whole job: the measured maximum of this whole job over the last
     # eight successful runs is 3.1 minutes (installs included); 3x that is below the 15-minute
@@ -116,6 +166,8 @@ jobs:
     timeout-minutes: 15
     env:
       JAX_PLATFORMS: cpu
+      # The default walk's baseline must come from before fixed-step calibration reuse.
+      FIXED_STEP_BASE_REF: d2867a9ac4ee74d8351d8910dbd926a47762e38f
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -123,26 +175,122 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies (the recording JAX build, CPU)
         run: |
-          python -m pip install --upgrade pip
-          pip install pytest
-          pip install "dmipy-analytic[special,jax] @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"
-          pip install "dmipy-replay @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
-          pip install -e . "jax==0.10.2" "jaxlib==0.10.2"
+          pip install --require-hashes -r ci/locks/cpu-core.lock
+          pip install --no-deps --no-build-isolation "dmipy-analytic @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"
+          pip install --no-deps --no-build-isolation "dmipy-replay @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
+          pip install --no-deps --no-build-isolation -e .
+      - name: Verify pinned installs
+        run: >-
+          python -I ci/check_pinned_installs.py
+          "dmipy-analytic=${DMIPY_ANALYTIC_REF}"
+          "dmipy-replay=${DMIPY_REPLAY_REF}"
       - name: The runner's CPU and canary
+        id: runner
         run: |
           grep -m1 "^model name" /proc/cpuinfo
           grep -m1 "^flags" /proc/cpuinfo
           python -c "import jax, jaxlib, numpy; print('jax', jax.__version__, 'jaxlib', jaxlib.__version__, 'numpy', numpy.__version__); numpy.show_runtime()"
-          python -c "from tests.recorded_bits import FAMILIES, canary; c = canary(); print('canary', c, 'recorded family' if c in FAMILIES else 'NO recorded family')"
+          python - <<'PY'
+          import os
+          from tests.recorded_bits import FAMILIES, FIXED_STEP_DEFAULT, canary
+
+          c = canary()
+          print('canary', c, 'recorded family' if c in FAMILIES else 'NO recorded family')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as outputs:
+              print(f'canary={c}', file=outputs)
+              print(f'needs_fixed_step_baseline={str(c not in FIXED_STEP_DEFAULT).lower()}', file=outputs)
+          PY
+      - name: Check out the independent fixed-step baseline
+        if: steps.runner.outputs.needs_fixed_step_baseline == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIXED_STEP_BASE_REF }}
+          path: recorded-bits-base
+      - name: Compute the fixed-step baseline for this runner
+        if: steps.runner.outputs.needs_fixed_step_baseline == 'true'
+        env:
+          RUNNER_CANARY: ${{ steps.runner.outputs.canary }}
+        run: |
+          cp tools/record_recorded_bits.py recorded-bits-base/tools/
+          cp tests/recorded_bits.py recorded-bits-base/tests/
+          cd recorded-bits-base
+          python tools/record_recorded_bits.py --fixed-step-default "$RUNNER_CANARY" > "$RUNNER_TEMP/fixed-step-default.json"
       - name: Run the recorded-bits tests
+        id: recorded
         shell: bash
         run: |
           set -o pipefail
           python -c "import jax, jaxlib; assert (jax.__version__, jaxlib.__version__) == ('0.10.2', '0.10.2'), (jax.__version__, jaxlib.__version__)"
+          export DMIPY_SIM_FIXED_STEP_BASELINE="$RUNNER_TEMP/fixed-step-default.json"
           status=0
           # the same per-test limit as the other job, and each test's name printed as it finishes
-          DMIPY_SIM_RECORDED_BITS=1 pytest tests/geometry/test_mixed_myelinated_plain_cell.py tests/test_trial_record.py -k "test_recorded_bits" -rs --tb=short -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true | tee out.txt || status=$?
-          if [ "$status" -eq 0 ] && grep -q "5 passed" out.txt && ! grep -q "skipped" out.txt; then exit 0; fi
-          # a recorded test failed (or was skipped): print this runner's entry, the values its family would be recorded with
-          python tools/record_recorded_bits.py || true
+          DMIPY_SIM_RECORDED_BITS=1 pytest tests/geometry/test_mixed_myelinated_plain_cell.py tests/test_trial_record.py tests/test_fixed_step_read_calibration.py -k "test_recorded_bits" -rs --tb=short -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true | tee out.txt || status=$?
+          if [ "$status" -eq 0 ] && grep -qw "6 passed" out.txt && ! grep -q "skipped" out.txt; then exit 0; fi
           exit 1
+      - name: Print the runner's recorded family entry
+        if: failure() && steps.recorded.outcome == 'failure'
+        run: python tools/record_recorded_bits.py
+      - name: Check out the independent fixed-step baseline for the failure report
+        if: failure() && steps.recorded.outcome == 'failure' && steps.runner.outputs.needs_fixed_step_baseline == 'false'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIXED_STEP_BASE_REF }}
+          path: recorded-bits-base
+      - name: Print the runner's fixed-step baseline entry
+        if: failure() && steps.recorded.outcome == 'failure'
+        env:
+          RUNNER_CANARY: ${{ steps.runner.outputs.canary }}
+        run: |
+          if [ -s "$RUNNER_TEMP/fixed-step-default.json" ]; then
+            echo "# the entry of this host's family in tests/recorded_bits.py FIXED_STEP_DEFAULT"
+            cat "$RUNNER_TEMP/fixed-step-default.json"
+            exit 0
+          fi
+          cp tools/record_recorded_bits.py recorded-bits-base/tools/
+          cp tests/recorded_bits.py recorded-bits-base/tests/
+          cd recorded-bits-base
+          python tools/record_recorded_bits.py --fixed-step-default "$RUNNER_CANARY"
+
+  latest:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # Use the newest Python in the test matrix.
+          python-version: "3.12"
+      - name: Install latest compatible numeric dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest
+          pip install "dmipy-analytic[special,jax] @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "dmipy-replay[torch] @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"
+          pip install -e .
+      - name: Verify pinned installs
+        run: >-
+          python -I ci/check_pinned_installs.py
+          "dmipy-analytic=${DMIPY_ANALYTIC_REF}"
+          "dmipy-replay=${DMIPY_REPLAY_REF}"
+      - name: Report numeric dependency drift
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          from importlib.metadata import version
+          from pathlib import Path
+
+          print("### Numeric dependency drift")
+          print("| Package | CI pin | Resolved | Changed |")
+          print("| --- | --- | --- | --- |")
+          for line in Path("ci/constraints.txt").read_text().splitlines():
+              if line and not line.startswith("#"):
+                  name, pinned = line.split("==")
+                  resolved = version(name)
+                  changed = "yes" if resolved != pinned else "no"
+                  print(f"| {name} | {pinned} | {resolved} | {changed} |")
+          PY
+      - name: Smoke-test replay pack writing
+        run: pytest tests/replay/test_host_dither.py -q --tb=short -m "not gpu"

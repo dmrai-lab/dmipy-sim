@@ -6,13 +6,16 @@ is set by the emptiest voxel; stratification puts the walkers where the certific
 """
 from __future__ import annotations
 
+import hashlib
 import logging
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 import numpy as np
 
 from dmipy_replay.phantom.grid import Grid
+
+POSITIONS_DIGEST_LAYOUT = ("SHA-256 of C-order little-endian float64 XYZ positions followed by C-order "
+                           "little-endian int32 start-voxel labels, both in lexicographic pool-name order")
 
 
 @dataclass(frozen=True)
@@ -20,24 +23,61 @@ class DrawnSeeds:
     """The seeds of a :class:`StratifiedByVoxel` already drawn (:func:`~dmipy_sim.spec.walk.draw_seeds`): per seeded
     pool name its start positions ``(n, 3)`` in substrate coordinates and its walker weights ``(n,)``, the grid
     they were stratified on, the seed they were drawn from and the seeding they realise. :func:`walk` takes
-    one in place of the ``StratifiedByVoxel`` with the same result to the bit."""
+    one in place of the ``StratifiedByVoxel`` with the same result to the bit. ``voxel_by_pool`` maps each pool
+    to its int32 labels (the grid's C-order flat tile index), in that pool's position order."""
     positions: dict
     weights: dict
     grid: Grid
     seed: int
     drawn_from: object = None
+    voxel_by_pool: dict | None = None
+    pool_record: dict | None = None
 
     def __post_init__(self):
         if set(self.positions) != set(self.weights):
             raise ValueError("positions and weights name different pools")
+        if self.voxel_by_pool is not None and set(self.voxel_by_pool) != set(self.positions):
+            raise ValueError("positions and start_voxel name different pools")
         for name in self.positions:
             P, w = np.asarray(self.positions[name]), np.asarray(self.weights[name])
             if P.ndim != 2 or P.shape[1] != 3 or w.shape != (P.shape[0],):
                 raise ValueError(f"pool {name!r}: positions must be (n, 3) and weights (n,)")
+            if self.voxel_by_pool is not None:
+                v = np.asarray(self.voxel_by_pool[name])
+                if (v.dtype != np.int32 or v.shape != w.shape
+                        or np.any((v < 0) | (v >= self.grid.n_voxels))):
+                    raise ValueError(f"pool {name!r}: start_voxel must hold one valid int32 tile index per position")
 
     @property
     def n_walkers(self):
         return int(sum(len(P) for P in self.positions.values()))
+
+    @property
+    def start_voxel(self):
+        """One int32 C-order tile index per walker in the digest's pool order, or None without labels."""
+        if self.voxel_by_pool is None:
+            return None
+        arrays = [self.voxel_by_pool[name] for name in sorted(self.voxel_by_pool)]
+        return np.concatenate(arrays) if arrays else np.empty(0, dtype=np.int32)
+
+    @property
+    def positions_sha256(self):
+        """Digest of positions and start labels in :data:`POSITIONS_DIGEST_LAYOUT`, or None without labels."""
+        if self.voxel_by_pool is None:
+            return None
+        h = hashlib.sha256()
+        for arrays, dtype in ((self.positions, "<f8"), (self.voxel_by_pool, "<i4")):
+            for name in sorted(arrays):
+                h.update(np.ascontiguousarray(arrays[name], dtype=dtype))
+        return h.hexdigest()
+
+    def metadata(self):
+        """The draw's grid, seed, positions digest and any measured pool evidence, or None without labels."""
+        if self.voxel_by_pool is None:
+            return None
+        return dict(grid=self.grid.to_meta(), seed=self.seed, n_walkers=self.n_walkers,
+                    positions_sha256=self.positions_sha256, positions_digest_layout=POSITIONS_DIGEST_LAYOUT,
+                    pools=self.pool_record)
 
 
 @dataclass(frozen=True)
@@ -48,7 +88,8 @@ class StratifiedByVoxel:
     the grid's shape (a per-voxel budget, what :func:`plan_seeding` returns from a pilot's per-voxel floor); a
     pool whose array is zero in every voxel is not walked by that call (a round of a pass may hold none of a
     sparse pool), and the walk records only the pools it walked.
-    ``trials_per_voxel_max`` bounds the rejection sampling per voxel: a voxel holding a sliver of a pool is
+    ``trials_per_voxel_max`` bounds the rejection sampling per voxel. A packed myelinated cell uses exact
+    volume fractions and refuses a positive count it cannot fill. For a bundle, a voxel holding a sliver of a pool is
     left with what it got, its walkers weighted by the sliver's measured volume fraction, rather than drawn
     for ever. ``census_draws`` is the least number of draws the per-voxel volume fraction of a swept-polyline
     pool is read on (:func:`fill_swept_by_voxel`): its relative spread is ``sqrt((1 - p) / (N p))`` with ``p``
@@ -82,8 +123,8 @@ class StratifiedByVoxel:
         arr = np.asarray(w)
         if arr.ndim == 0:
             n = int(arr)
-            if n < 1:
-                raise ValueError("walkers_per_voxel must be at least 1")
+            if n < 0:
+                raise ValueError("walkers_per_voxel cannot be negative")
             return np.full(self.grid.n_voxels, n, np.int64)
         arr = self.grid.check_volume(arr, "walkers_per_voxel")
         if (arr < 0).any():

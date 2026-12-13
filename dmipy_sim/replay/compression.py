@@ -54,6 +54,7 @@ def _idst(x, **kw):
     return _scipy_idst(x, workers=FFT_WORKERS, **kw)
 
 from dmipy_analytic.constants import GAMMA
+from ..math.portable import abs2, complex_mul, ordered_matmul
 
 
 _F16, _F32 = 2, 4
@@ -158,22 +159,21 @@ radian of rms quantisation phase noise (:func:`derive_container`)."""
 
 
 class DerivedContainer:
-    """The default container, derived per pack by :func:`derive_container` from the band scales the encoder measures
-    and the floor the pack is ordered at. ``floor`` None is filled by the builder (``sigma_star``, else the walk's own
-    measured floor); ``dt`` the battery grid's interval and ``env`` the acquisition envelope the phase weights are read on;
-    ``weight`` the contact channel's ``rho2 / D`` ceiling (None: positions, weighted by the envelope's waveforms)."""
+    """The derived bridge container. For positions, ``floor``, ``dt`` (seconds) and ``env`` specify the target
+    and acquisition grid for :func:`derive_container`. For contact, the builder uses ``budget`` with the gated
+    surface signal and its split-half floor."""
 
-    def __init__(self, floor=None, dt=None, env=None, budget=BUDGET, weight=None):
-        self.floor, self.dt, self.env, self.budget, self.weight = floor, dt, env, float(budget), weight
+    def __init__(self, floor=None, dt=None, env=None, budget=BUDGET):
+        self.floor, self.dt, self.env, self.budget = floor, dt, env, float(budget)
 
     def bound(self, **kw):
-        d = dict(floor=self.floor, dt=self.dt, env=self.env, budget=self.budget, weight=self.weight); d.update(kw)
+        d = dict(floor=self.floor, dt=self.dt, env=self.env, budget=self.budget); d.update(kw)
         return DerivedContainer(**d)
 
     def ranges(self, K, scales, n_t):
-        if self.floor is None or (self.weight is None and self.dt is None):
+        if self.floor is None or self.dt is None:
             raise ValueError("a derived container needs the pack's floor target and battery grid; the builder supplies them")
-        return derive_container(scales, K, self.floor, n_t=n_t, dt=self.dt, env=self.env, budget=self.budget, weight=self.weight)
+        return derive_container(scales, K, self.floor, n_t=n_t, dt=self.dt, env=self.env, budget=self.budget)
 
     def __repr__(self):
         return f"DerivedContainer(floor={self.floor}, budget={self.budget:g})"
@@ -207,14 +207,14 @@ def container_eps(floor_target, *, budget=BUDGET, kappa=KAPPA):
 
 
 def derive_container(scales, K, floor_target, *, n_t=None, dt=None, env=None, budget=BUDGET, kappa=KAPPA, b_min=3,
-                     b_max=16, weight=None, phase=None):
+                     b_max=16, phase=None):
     """The ranges ``[{"bands": [k0, k1], "bits": b}, ...]`` of one common quantisation step across the bands.
 
     A band quantised at ``b`` bits against its scale ``a_k`` (the block's maximum) has step ``a_k / (2^(b-1) - 1)``
     and noise ``step^2 / 12``. The noise is a random phase per walker with variance
     ``eps^2 = S step^2 / 12`` for one step common to the bands, ``S`` the phase variance per unit step variance of
-    the envelope's worst waveform (:func:`_phase_weight`; a contact channel: ``weight^2 K``; a channel that states its
-    own, such as the field's ``gamma^2 T``: ``phase``). It costs the mean signal
+    the envelope's worst waveform (:func:`_phase_weight` or an explicit ``phase``, such as the field's
+    ``gamma^2 T``). It costs the mean signal
     two ways: a random term, ``kappa * eps`` times the walkers' standard-error floor, which does not depend on the number
     of walkers, and a bias ``eps^2 / 2``, which does not fall with them while the floor does. Holding both under
     ``budget`` x ``floor_target`` (each at its share, so that the two sum in quadrature to at most ``budget``)::
@@ -223,17 +223,33 @@ def derive_container(scales, K, floor_target, *, n_t=None, dt=None, env=None, bu
         b_k  = ceil(log2(a_k / step)) + 1,    clipped to [b_min, b_max].
 
     A band below the step keeps ``b_min`` (an empty range is not carried), and so does every band of a channel no
-    waveform of the envelope weighs (``S = 0``: a contact certified at no relaxivity). Equal-bit runs form ranges grown forward
+    waveform of the envelope weighs (``S = 0``). Equal-bit runs form ranges grown forward
     to whole bytes, the last taking the remainder, as :func:`band_curve`."""
     scales = np.asarray(scales, np.float64).ravel()[:int(K)]
     eps = container_eps(floor_target, budget=budget, kappa=kappa)
-    S = (float(phase) if phase is not None else float(weight) ** 2 * int(K) if weight is not None
-         else _phase_weight(int(K), int(n_t), float(dt), _env_key(env)))
-    if not S > 0.0:                    # no waveform of the envelope reads the channel (an empty rho2_list): any depth
+    S = float(phase) if phase is not None else _phase_weight(int(K), int(n_t), float(dt), _env_key(env))
+    if not S > 0.0:
         return _group_bits(np.full(scales.shape, int(b_min)))
     step = float(np.sqrt(12.0) * eps / np.sqrt(S))
     bits = np.clip(np.ceil(np.log2(np.maximum(scales, 1e-300) / step)) + 1, b_min, b_max).astype(int)
     return _group_bits(bits)
+
+
+def contact_band_containers(sensitivity):
+    """Yield byte-aligned contact layouts from 3 bits per band, raising depths one bit at a time as the
+    maximum permitted projected step halves. ``sensitivity[k]`` is the maximum absolute contribution of
+    band ``k`` to the gated log-weight before quantisation, dimensionless. Groups of eight bands share
+    the depth needed by their largest contribution. A band group with zero contribution stays at 3 bits."""
+    K = len(sensitivity)
+    bits = np.full(K, MIN_BITS, dtype=int)
+    yield _group_bits(bits)
+    groups = np.maximum.reduceat(sensitivity, np.arange(0, K, 8))
+    active = groups > 0
+    exponents = np.frexp(groups)[1]
+    increments = np.arange(16 - MIN_BITS)
+    for level in np.unique(exponents[active, None] - increments)[::-1]:
+        group_bits = np.where(active, MIN_BITS + np.clip(exponents - level + 1, 0, 16 - MIN_BITS), MIN_BITS)
+        yield _group_bits(np.repeat(group_bits, 8)[:K])
 
 
 def _env_key(env):
@@ -283,16 +299,48 @@ def band_curve(K, b1, taper=1.0, b_min=3, b_max=16):
     return _group_bits(bits)
 
 
+def packed_row_bytes(ranges):
+    """The bytes of one walker's row of the bit-packed container of ``ranges``: the sum over the ranges of
+    ``ceil((k1 - k0) * bits / 8)``, in integer arithmetic. ``ranges`` is a list of range entries as a pack's metadata
+    records them -- dicts with ``"bands": [k0, k1]`` or ``"modes": [k0, k1]`` and ``"bits": b``. A range that names
+    neither ``"bands"`` nor ``"modes"``, that ends before it starts (``k1 < k0``), or whose ``bits`` is below 1 is
+    refused naming the entry."""
+    total = 0
+    for r in ranges:
+        if "bands" in r:
+            k0, k1 = r["bands"]
+        elif "modes" in r:
+            k0, k1 = r["modes"]
+        else:
+            raise ValueError(f"a band range names neither 'bands' nor 'modes': {r!r}")
+        k0, k1, bits = int(k0), int(k1), int(r["bits"])
+        if k1 < k0:
+            raise ValueError(f"a band range ends before it starts: {r!r}")
+        if bits < 1:
+            raise ValueError(f"a band range has fewer than 1 bit: {r!r}")
+        total += -(-(k1 - k0) * bits // 8)
+    return total
+
+
 def pack_bits(u, bits):
     """Unsigned integers ``u`` ``(N, m)`` below ``2**bits`` as ``(N, ceil(m*bits/8))`` ``uint8``: each row's values
     side by side, MSB first, the last byte zero-padded."""
     u = np.asarray(u)
     shifts = np.arange(bits - 1, -1, -1, dtype=np.uint32)
-    out = np.empty((u.shape[0], -(-u.shape[1] * bits // 8)), np.uint8)
+    out = np.empty((u.shape[0], packed_row_bytes([{"bands": [0, u.shape[1]], "bits": bits}])), np.uint8)
     for i in range(0, u.shape[0], _PACK_ROWS):
         c = u[i:i + _PACK_ROWS].astype(np.uint32)
         out[i:i + _PACK_ROWS] = np.packbits(((c[:, :, None] >> shifts) & 1).astype(np.uint8).reshape(c.shape[0], -1), axis=1)
     return out
+
+
+def field_step(a_max, bits):
+    """Divide field magnitudes by the largest signed code to obtain steps in coefficient units.
+
+    A zero step uses the smallest normal float32 value, the host field's step for zero modes.
+    """
+    step = np.asarray(a_max) / (2 ** (bits - 1) - 1)
+    return np.where(step == 0, np.finfo(np.float32).tiny, step)
 
 
 def _store_range(q, bits):
@@ -308,21 +356,34 @@ def _store_range(q, bits):
     return np.stack([pack_bits(u[..., a], bits) for a in range(q.shape[2])], axis=2)
 
 
-def quantise_bands(B, container, key, scale_key):
+def quantise_bands(B, container, key, scale_key, dither=None):
     """The integer container of sine bands ``B`` (``(N_w, K)`` or ``(N_w, K, n_axes)``): per band (and axis) a
     scale ``max |B| / (2^(bits-1) - 1)`` and the rounded integers, one tensor per band range at its depth, under
     :func:`range_name` (a depth other than 8 or 16 is bit-packed, ``(N_w, ceil(m*bits/8)[, n_axes])`` ``uint8``);
     the scales under ``scale_key`` as ``(1, K)`` or ``(1, n_axes, K)`` float32 -- the leading axis is
     the walker BLOCK: a merged pack stacks its shards' scales there and carries ``band_block`` ``(N_w,)``, the
-    block of each walker (absent: block 0). Returns ``(arrays, meta)`` with ``meta["container"]`` the ranges."""
+    block of each walker (absent: block 0). Returns ``(arrays, meta)`` with ``meta["container"]`` the ranges.
+
+    ``dither`` (the shape of ``B``, uniform on ``[-1/2, 1/2)``) stores the bands with SUBTRACTIVE dither at the same
+    ranges and bits: ``q = rint(B / step + u)`` with the step ``max |B| / (2^(bits-1) - 3/2)`` rounded up to float32
+    (:func:`~dmipy_sim.replay.host_dither.dither_step`), so no value clips and the stored scale is the step used."""
     B = np.asarray(B, np.float64)
     K = B.shape[1]
     ranges = _band_ranges(container, K)
     amax = np.abs(B).max(axis=0)                                      # (K,) or (K, n_axes)
     arrays, cont = {}, []
     scale = np.zeros(amax.shape, np.float64)
+    if dither is not None and np.shape(dither) != B.shape:
+        raise ValueError(f"the dither's shape {np.shape(dither)} is not the bands' {B.shape}")
     for i, (k0, k1, bits) in enumerate(ranges):
         lim = 2 ** (bits - 1) - 1
+        if dither is not None:
+            from .host_dither import dither_step, quantise
+            scale[k0:k1] = dither_step(amax[k0:k1], bits)
+            q = quantise(B[:, k0:k1], scale[None, k0:k1], np.asarray(dither)[:, k0:k1], bits, key)
+            arrays[range_name(key, i, bits)] = _store_range(q, bits)
+            cont.append({"bands": [int(k0), int(k1)], "bits": int(bits)})
+            continue
         scale[k0:k1] = np.maximum(amax[k0:k1], 1e-300) / lim
         q = np.rint(B[:, k0:k1] / scale[None, k0:k1])
         arrays[range_name(key, i, bits)] = _store_range(q, bits)
@@ -413,7 +474,7 @@ def coded_phases(C, dt, G, n_t, *, device="auto", chunk_bytes=None, projection=N
     W2 = coded_projection(dt, G, n_t, K) if projection is None else projection                      # ((K+2)*3, n_meas)
     Cf = C.reshape(C.shape[0], -1)
     if resolve_device(device) == "numpy":
-        return np.asarray(Cf, np.float64) @ W2
+        return ordered_matmul(Cf, W2)
     import jax
     import jax.numpy as jnp
     Wd = jnp.asarray(W2, jnp.float32)
@@ -451,7 +512,7 @@ def floor_sums(phi, w=None, logw=None):
     s = np.exp(lw[:, None] + 1j * phi)
     w2 = ww ** 2
     return dict(n=int(nw), W=float(ww.sum()), Q=float(w2.sum()), A=(s * ww[:, None]).sum(0), B=(s * w2[:, None]).sum(0),
-                Qs=((np.abs(s) ** 2) * w2[:, None]).sum(0))
+                Qs=(abs2(s) * w2[:, None]).sum(0))
 
 
 def add_floor_sums(a, b):
@@ -467,7 +528,7 @@ def floor_from_sums(sums, meta):
     ``floor_max`` (the battery maximum of ``SE_m``), ``per_family`` (the same per family), ``floor_estimator``,
     ``noise_floor`` ``1 / sqrt(N_w)`` and the walkers' effective count ``n_eff = (sum w)^2 / sum w^2``."""
     S = sums["A"] / sums["W"]
-    var = sums["Qs"] - 2.0 * np.real(np.conj(S) * sums["B"]) + (np.abs(S) ** 2) * sums["Q"]
+    var = sums["Qs"] - 2.0 * complex_mul(np.conj(S), sums["B"]).real + abs2(S) * sums["Q"]
     se = np.sqrt(np.clip(var, 0.0, None)) / sums["W"]
     fams = sorted({m["fam"] for m in meta})
     per_fam = {f: float(se[[i for i, m in enumerate(meta) if m["fam"] == f]].max()) for f in fams}
@@ -574,16 +635,18 @@ def encode_events_occupancy(columns, *, t0=0.0):
 #
 
 
-def pack_position_arrays(C, dtype=np.float32, container=None):
+def pack_position_arrays(C, dtype=np.float32, container=None, dither=None):
     """(n_w, K+2, 3) coefficients -> the position tensors: the float container ``pos_x``, ``pos_y``, ``pos_z`` (each
     ``(n_w, K+2)``), or with ``container`` the integer one -- the two exact endpoints per axis under ``pos_x_ends``
     etc. (float32) and the bands quantised per band under ``pos_x_b<i>`` with the scales in ``pos_band_scale``
-    (:func:`quantise_bands`)."""
+    (:func:`quantise_bands`; ``dither`` ``(n_w, K, n_axes)`` stores the bands with subtractive dither)."""
     C = np.asarray(C)
     if container is None:
+        if dither is not None:
+            raise ValueError("the float position container has no quantisation to dither")
         return {POSITION_AXES[i]: np.ascontiguousarray(C[:, :, i]).astype(dtype) for i in range(C.shape[2])}
     out = {f"{POSITION_AXES[i]}_ends": np.ascontiguousarray(C[:, :2, i]).astype(np.float32) for i in range(C.shape[2])}
-    q, _ = quantise_bands(C[:, 2:, :], container, "pos", "pos_band_scale")
+    q, _ = quantise_bands(C[:, 2:, :], container, "pos", "pos_band_scale", dither=dither)
     for i in range(C.shape[2]):
         for k in [k for k in q if re.fullmatch("pos" + _RANGE_RE, k)]:
             out[f"{POSITION_AXES[i]}{k[3:]}"] = np.ascontiguousarray(q[k][:, :, i])
@@ -639,9 +702,11 @@ RHO2_READ_FRACTIONS = (0.1, 0.3, 1.0)
 def certificate_settings(envelope, battery=None):
     """What every certificate term reads, from an :class:`~dmipy_replay.replay.envelope.Envelope` and a ``battery``
     (:func:`default_battery` when None; its keys :data:`BATTERY_KEYS` only): the battery with the envelope's ``name``,
-    ``band_hz``, ``G_max``, ``B0_list``, the contact tier's read points ``rho2_list`` (:data:`RHO2_READ_FRACTIONS` of
+    ``band_hz``, ``G_max``, ``B0_max`` (T; None where the envelope states none), the contact tier's read points ``rho2_list`` (:data:`RHO2_READ_FRACTIONS` of
     ``rho2_max``; none when the envelope states none), ``chi_max`` and the refocusing depth ``max_refocus_pulses``
-    where it states them. A battery that states one of the envelope's bounds is refused: the bound is the envelope's."""
+    where it states them. A pack states ONE maximum field strength: an envelope whose ``B0_list`` holds more than one
+    entry is refused, naming the largest as the one to pass. A battery that states one of the envelope's bounds is
+    refused: the bound is the envelope's."""
     from dmipy_replay.replay.envelope import Envelope
     if not isinstance(envelope, Envelope):
         raise TypeError(f"a pack is certified for an Envelope (dmipy_replay.envelope_of(scanner, ...) or "
@@ -652,8 +717,11 @@ def certificate_settings(envelope, battery=None):
         raise ValueError(f"the battery states {stray}, which are not a battery's ({sorted(BATTERY_KEYS)}): the field "
                          "strengths, the susceptibility, the surface relaxivity, the refocusing depth and the gradient "
                          "bound are the Envelope's")
+    if len(envelope.B0_list) > 1:
+        raise ValueError(f"a pack states one maximum field strength; the envelope states {len(envelope.B0_list)} "
+                         f"(B0_list={tuple(envelope.B0_list)}): pass the largest alone, B0_list=({float(envelope.B0_max)},)")
     env = dict(b, name=envelope.name, band_hz=float(envelope.band_hz), G_max=float(envelope.G_max),
-               B0_list=[float(x) for x in envelope.B0_list],
+               B0_max=(None if envelope.B0_max is None else float(envelope.B0_max)),
                rho2_list=([] if envelope.rho2_max is None else [f * float(envelope.rho2_max) for f in RHO2_READ_FRACTIONS]))
     if envelope.chi_max is not None:
         env["chi_max"] = float(envelope.chi_max)
@@ -662,26 +730,26 @@ def certificate_settings(envelope, battery=None):
     return env
 
 
-def acquisition_envelope(waveform, *, band_hz, rho2_max=None, B0_list=(), chi_max=None):
+def acquisition_envelope(waveform, *, band_hz, rho2_max=None, B0_max=None, chi_max=None):
     """The :class:`~dmipy_replay.replay.envelope.Envelope` of a pack built for ``waveform`` alone (``simulate``'s): named
     ``"acquisition"``, its ``G_max`` the acquisition's largest per-axis played gradient and its band ``band_hz`` the band
     the walk for it stores, so the reader's check holds for ``waveform`` by construction and refuses a waveform that
-    plays more. ``waveform`` is a sequence or a ``Protocol`` of them; the field and contact bounds are stated beside
-    it."""
+    plays more. ``waveform`` is a sequence or a ``Protocol`` of them; the maximum field strength ``B0_max`` (T) and the
+    contact bound are stated beside it."""
     from dmipy_replay.replay.envelope import Envelope
     seqs = list(waveform) if hasattr(waveform, "scatter") else [waveform]
     g = 0.0
     for q in seqs:
         played = np.asarray(getattr(q, "played_gradient", q.G), np.float64)
         g = max(g, float(np.abs(played).max(initial=0.0)))
-    return Envelope(name="acquisition", band_hz=float(band_hz), G_max=g, B0_list=tuple(B0_list), chi_max=chi_max,
+    return Envelope(name="acquisition", band_hz=float(band_hz), G_max=g, B0_list=(() if B0_max is None else (float(B0_max),)), chi_max=chi_max,
                     rho2_max=rho2_max, max_refocusing_pulses=None)
 
 
 def certified_envelope(envelope=None, spec=None):
     """The certificate settings a pack is walked, built and certified under, normalised: ``envelope`` (the settings
-    :func:`certificate_settings` gives; :func:`default_battery` when None) with ``rho2_list`` and ``B0_list`` as floats
-    (the defaults below where the settings state none: a floor read on a battery alone) and ``chi_max``, the
+    :func:`certificate_settings` gives; :func:`default_battery` when None) with ``rho2_list`` and ``B0_max`` as floats
+    (the defaults below where the settings state none: a floor read on a battery alone; ``B0_max`` None states no field tier) and ``chi_max``, the
     susceptibility scale ``|chi_iso| + |chi_aniso|`` the field tier is certified at (the substrate ``spec``'s magnetic
     pools', :func:`~dmipy_sim.engine.accumulate.spec_chi_scale`, where it states none). Settings with a ``G_max`` are
     certified for every waveform within it on the gradient side: the position terms are its bounds rather than the b
@@ -691,10 +759,14 @@ def certified_envelope(envelope=None, spec=None):
     from ..engine.accumulate import spec_chi_scale, FIELD_RULE_B0
     env = dict(default_battery() if envelope is None else envelope)
     env.setdefault("rho2_list", [1e-5, 3e-5, 1e-4])
-    env.setdefault("B0_list", [3.0, float(FIELD_RULE_B0)])
+    if "B0_list" in env:
+        raise ValueError("a pack states one maximum field strength: the settings carry the key 'B0_list'; "
+                         "state B0_max (T) instead")
+    env.setdefault("B0_max", float(FIELD_RULE_B0))
     env.setdefault("chi_max", spec_chi_scale(spec))
     env["rho2_list"] = envelope_rho2_list(env)
-    env["B0_list"] = envelope_B0_list(env, empty=True)
+    if env["B0_max"] is not None:
+        env["B0_max"] = envelope_B0_max(env)
     env["chi_max"] = envelope_chi_max(env)
     if env.get("G_max") is not None:
         env["G_max"] = envelope_G_max(env)
@@ -760,18 +832,34 @@ def envelope_rho2_max(env):
     return max(envelope_rho2_list(env), default=0.0)
 
 
-def envelope_B0_list(env, *, empty=False):
-    """The field strengths (T) envelope ``env`` certifies the field tier at: its ``B0_list`` as floats, finite and
-    positive; an envelope stating none (or, unless ``empty``, an empty list) is refused by name."""
-    out = [float(b) for b in _stated(env, "B0_list")]
-    if not all(np.isfinite(b) and b > 0.0 for b in out) or not (out or empty):
-        raise ValueError(f"the envelope's B0_list {out} is not a list of finite positive field strengths (T)")
+def envelope_B0_max(env):
+    """The one maximum field strength (T) envelope ``env`` certifies the field tier at: its ``B0_max`` as a finite,
+    positive float; an envelope stating none (``B0_max`` absent or None) is refused by name."""
+    v = _stated(env, "B0_max")
+    out = float(v)
+    if not (np.isfinite(out) and out > 0.0):
+        raise ValueError(f"the envelope's B0_max {out} is not a finite positive field strength (T)")
     return out
 
 
-def envelope_B0_max(env):
-    """The largest field strength (T) envelope ``env`` certifies (:func:`envelope_B0_list`)."""
-    return max(envelope_B0_list(env))
+def read_envelope(pack):
+    """The :class:`~dmipy_replay.replay.envelope.Envelope` of a pack read from its header, stating its one maximum field
+    strength: ``pack.envelope`` with ``B0_list`` reduced to its largest entry (empty stays empty). A published header may
+    list several strengths; every producer and certificate reads the pack at the largest."""
+    e = pack.envelope
+    return e if len(e.B0_list) <= 1 else e.replace(B0_list=(float(e.B0_max),))
+
+
+def restate_one_maximum(meta):
+    """``meta`` (a pack header a producer derives from a parent's) with ``replay_envelope.acquisition.B0_list`` reduced
+    to the one entry that is the parent's largest strength, returned: the pack states ONE maximum field strength, and a
+    derived pack is certified at it alone. Only ``meta``'s own ``replay_envelope`` entry is replaced, never the parent's
+    nested dictionaries. A header that states no list, or one entry, is unchanged."""
+    env = meta.get("replay_envelope") or {}
+    acq = env.get("acquisition") or {}
+    if len(acq.get("B0_list") or ()) > 1:
+        meta["replay_envelope"] = dict(env, acquisition=dict(acq, B0_list=[float(max(acq["B0_list"]))]))
+    return meta
 
 
 def envelope_chi_max(env):
@@ -805,7 +893,8 @@ def acquisition_battery(n_t, dt, env):
 
     def add(prof, fam, d, bs, **extra):
         q = GAMMA * dt * np.cumsum(prof); b_unit = dt * np.sum(q ** 2)
-        dv = np.asarray(d, float); dv = dv / np.linalg.norm(dv)
+        dv = np.asarray(d, float)
+        dv = dv / np.sqrt(ordered_matmul(dv, dv))
         top = None if G_max is None else float(G_max) / float(np.abs(dv).max() * np.abs(prof).max())
         amps = [0.0 if b <= 0 else float(np.sqrt(b / b_unit)) for b in bs]
         if top is not None:
@@ -839,8 +928,7 @@ def _walker_phases(pos, dt, G):
     from dmipy_replay.replay._replay_kernel import effective_gradient
     pos = np.asarray(pos, np.float64); G = np.asarray(G, np.float64)
     W = effective_gradient(G, dt, pos.shape[1], dt)                           # (n_meas, n_t, 3)
-    # one GEMM over the flattened (block end, axis) index, on BLAS's threads
-    return (GAMMA * dt) * (pos.reshape(pos.shape[0], -1) @ W.reshape(W.shape[0], -1).T)
+    return (GAMMA * dt) * ordered_matmul(pos.reshape(pos.shape[0], -1), W.reshape(W.shape[0], -1).T)
 
 
 def _phases_by_chunk(pos, dt, G, shape=None):

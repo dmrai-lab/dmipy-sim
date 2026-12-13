@@ -14,6 +14,7 @@ import numpy as np
 from dmipy_replay.replay.compression import c2_bands_K as _cx_bands_K
 from dmipy_replay.replay.hub import sha256_of
 
+from .compression import read_envelope, restate_one_maximum
 from .container import save_pack, write_rpk
 
 __all__ = ["truncate_pack", "rewindow_pack", "prefix_pack", "stated_envelope", "restate_surface_envelope"]
@@ -24,7 +25,8 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     nothing is re-encoded (RPK.md 8.3). The windows keep their certificates and the whole's is the bound
     over them (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`)."""
     import copy
-    from .bank import combine_window_fidelity
+    from .bank import combine_window_fidelity, recertify_voxel_windows, spatial_voxel_summary
+    from .weighted_field import CHANNEL, descriptors
     seg = pack.windows; n = int(seg["n"]); n_keep = int(n_keep)
     if n_keep < 1 or n_keep > n:
         raise ValueError(f"keep between 1 and {n} windows; got {n_keep}")
@@ -33,6 +35,8 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     keep = {k: v for k, v in pack.arrays.items()
             if "/" not in k or int(k[1:k.index("/")]) < n_keep}
     meta = copy.deepcopy(pack.meta)
+    if descriptors(meta):
+        meta["compression"]["channels"][CHANNEL]["windows"] = descriptors(meta)[:n_keep]
     wp = meta["walk_params"]; T_seg = float(seg["T"])
     walks = [dict(w, last=min(int(w["last"]), n_keep - 1)) for w in seg.get("walks") or [] if int(w["first"]) < n_keep]
     wp.update(T_max=n_keep * T_seg, windows=dict(n=n_keep, T=T_seg, walks=walks))
@@ -43,7 +47,9 @@ def truncate_pack(pack, n_keep, *, id=None, out_path=None):
     meta.setdefault("provenance", {})["truncated"] = dict(parent_id=pack.meta.get("id"), windows_kept=n_keep, of=n)
     if id is not None:
         meta["id"] = id
+    restate_one_maximum(meta)
     out = type(pack)(keep, meta, source=None)
+    recertify_voxel_windows(out, spatial_voxel_summary(pack.meta))
     if out_path is not None:
         save_pack(out, out_path)
     return out
@@ -64,9 +70,11 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
     (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`); a window outside ``tol`` times its floor is
     refused. ``provenance.rewindowed`` records the parent (id, sha256 of its file, certificate), ``T_seg``, the
     bands and ``time_dropped``. ``envelope`` is the certificate settings every window is certified under: by default
-    :func:`stated_envelope`, the parent's envelope on the default battery."""
+    :func:`stated_envelope`, the parent's envelope on the default battery. A pack with a contact channel under an envelope
+    with a positive relaxivity is refused by name (``contact_budget_uncertified``): the windows carry neither the walk's
+    contact layout nor the sums their quantisation is certified from."""
     import copy
-    from .bank import window_of_pack, combine_window_fidelity, join_windows
+    from .bank import window_of_pack, combine_window_fidelity, declare_whole_cell_fidelity, join_windows
     if pack.n_windows != 1:
         raise ValueError(f"this pack already stores its walk in {pack.n_windows} windows of "
                          f"{float(pack.windows['T']) * 1e3:.3f} ms; rewindow reads a one-window walk")
@@ -80,6 +88,8 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
         raise ValueError(f"windows of {T_seg * 1e3:.3f} ms leave {dropped * 1e3:.3f} ms of the {T * 1e3:.3f} ms walk uncovered, "
                          f"more than {max_dropped_fraction:g} of it; give a T_seg that divides it, or a larger max_dropped_fraction")
     env = dict(envelope) if envelope is not None else stated_envelope(pack)
+    from .bank import refuse_uncertified_contact
+    refuse_uncertified_contact(pack, env, "rewindow_pack")
     K = max(2, int(np.ceil(pack.K * T_seg / T)))
     stamp = id or f"{pack.meta.get('id')}/seg{T_seg * 1e3:.0f}ms"
     packs, tried = [], []
@@ -105,6 +115,7 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
     wp = pack.meta.get("walk_params", {}) or {}
     arrays, meta = join_windows(packs, fidelity=fid, walks=[dict(first=0, last=n - 1, seed=wp.get("seed"))],
                                  walkers_shuffled=bool(pack.meta.get("compression", {}).get("precision_tiers", {}).get("walkers_shuffled", False)))
+    declare_whole_cell_fidelity(meta)
     src = pack.source
     parent_sha = sha256_of(src) if src is not None and not str(src).startswith("hf://") else None
     pf = pack.meta.get("fidelity") or {}
@@ -118,7 +129,8 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
     meta["id"] = id if id is not None else stamp
     meta["license"], meta["citation"] = pack.license, pack.citation
     out = type(pack)(arrays, meta, source=None)
-    if out.has_surface:
+    # an envelope of zero relaxivity states no surface edge to restate; one that states none is refused there by name
+    if out.has_surface and (out.rho2_over_D_max is None or float(out.rho2_over_D_max) > 0.0):
         restate_surface_envelope(out, reference=pack, tol=tol)
     save_pack(out, out_path)
     return out
@@ -127,13 +139,12 @@ def rewindow_pack(pack, T_seg, *, out_path, id=None, max_dropped_fraction=1e-3, 
 def stated_envelope(pack):
     """The certificate settings a re-encoding of this pack (a window, a prefix) is certified under: the pack's
     :attr:`envelope` on :func:`~dmipy_sim.replay.compression.default_battery` -- its name, band, ``G_max`` and field
-    strengths (``acquisition.B0_list``) -- with the refocusing depth its field channel serves
+    strength (``acquisition.B0_list``'s largest entry, ``B0_max``) -- with the refocusing depth its field channel serves
     (``max_refocus_pulses``), its contact envelope as ``rho2_list`` (over the walk's ``D``) and its ``chi_max``."""
     from .compression import default_battery
-    e = pack.envelope
+    e = read_envelope(pack)
     env = dict(default_battery(), name=e.name, band_hz=e.band_hz, G_max=e.G_max)
-    if e.B0_list:
-        env["B0_list"] = [float(b) for b in e.B0_list]
+    env["B0_max"] = None if e.B0_max is None else float(e.B0_max)
     pm = ((pack.meta.get("compression") or {}).get("channels") or {}).get("susc_field_basis")
     if pm is not None and pm.get("max_refocus_pulses"):
         env["max_refocus_pulses"] = int(pm["max_refocus_pulses"])
@@ -155,7 +166,8 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
     ``out_path`` writes the pack with its tensors as they are. ``provenance.surface_envelope_restated`` records
     the edges, the battery's top and the reference."""
     import copy
-    from .bank import surface_envelope, restate_maxima, combine_window_fidelity
+    from .bank import (bound_cell_floor, combine_window_fidelity, declare_whole_cell_fidelity,
+                       is_cell_grid, restate_maxima, spatial_voxel_summary, surface_envelope)
     from dmipy_replay.replay.compression import local_time_at
     if not pack.has_surface:
         raise ValueError("this pack carries no contact channel (C2): there is no surface envelope to state")
@@ -189,11 +201,15 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
                 for ell, ref in reads]
     del reads
     fid = copy.deepcopy(pack.meta.get("fidelity") or {})
+    summary = spatial_voxel_summary(pack.meta)
     segs = fid.get("windows")
     if segs:
         for f_i, (e, f) in zip(segs, restated):
             f_i.update(err_surface=e, floor_surface=f, surface_rho2_over_D_max=edge)
             restate_maxima(f_i)
+            pv = spatial_voxel_summary({"fidelity": f_i})
+            if pv is not None and is_cell_grid(pv["grid"], pack.meta["substrate"]["domain"]):
+                bound_cell_floor(pv, f_i["floor_max"])
         if fid.get("combined") == "bound_over_windows":
             fid = combine_window_fidelity(segs)
         else:
@@ -202,8 +218,13 @@ def restate_surface_envelope(pack, *, reference=None, tol=2.0, out_path=None):
     else:
         fid.update(err_surface=restated[0][0], floor_surface=restated[0][1])
         restate_maxima(fid)
+    if summary is not None:
+        fid["per_voxel"] = dict(summary)
+        if is_cell_grid(summary["grid"], pack.meta["substrate"]["domain"]):
+            bound_cell_floor(fid["per_voxel"], fid["floor_max"])
     fid["surface_rho2_over_D_max"] = edge
     pack.meta["fidelity"] = fid
+    declare_whole_cell_fidelity(pack.meta)
     env = pack.meta.setdefault("replay_envelope", {})
     env.setdefault("tissue", {})["rho2_over_D_max"] = edge
     pack.meta.setdefault("provenance", {})["surface_envelope_restated"] = dict(

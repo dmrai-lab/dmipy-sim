@@ -398,6 +398,7 @@ def tier_quantisation_terms(pack, gate_seq, env, *, slice_bytes=None):
     walker range at a time (``slice_bytes``, :func:`~dmipy_sim.replay.compression.slice_walkers`)."""
     from dmipy_analytic.constants import GAMMA
     from . import compression as cx
+    from .weighted_field import ordinary_tensors
     from dmipy_replay.replay.field import susc_path_coeffs
     from dmipy_replay.replay.replay import surface_logweight
     chi = np.asarray(gate_seq.chi_perp if gate_seq.chi_perp is not None else np.ones(gate_seq.n_t), np.float64)
@@ -407,11 +408,12 @@ def tier_quantisation_terms(pack, gate_seq, env, *, slice_bytes=None):
     for win, t0, T_w in pack._windows():
         if t0 >= gate_seq.T:
             break
+        arrays = ordinary_tensors(win.arrays)
         cm = ch.get("boundary_local_time")
-        if cm and "blt_band_scale" in win.arrays:
-            sc = np.asarray(win.arrays["blt_band_scale"], np.float64)
+        if cm and "blt_band_scale" in arrays:
+            sc = np.asarray(arrays["blt_band_scale"], np.float64)
             step2 = (sc.reshape(-1, sc.shape[-1]) ** 2).max(axis=0)
-            live = _walker_max(win.arrays, lambda a: np.abs(_r_compression.bridge_bands(a, cm)).max(axis=0), slice_bytes)[:step2.shape[0]] > 0
+            live = _walker_max(arrays, lambda a: np.abs(_r_compression.bridge_bands(a, cm)).max(axis=0), slice_bytes)[:step2.shape[0]] > 0
             step2 = np.where(live, step2, 0.0)
             K = step2.shape[0]
             a_, m_ = cx.encode_boundary_bands(np.zeros(K, np.float32), np.zeros(K, np.float32), np.eye(K), T=T_w,
@@ -419,11 +421,11 @@ def tier_quantisation_terms(pack, gate_seq, env, *, slice_bytes=None):
             w = np.asarray(surface_logweight(a_, 1.0, m_, chi, float(gate_seq.dt), t0=t0), np.float64)
             v_c += float(np.sum(w ** 2 * step2) / 12.0)
         pm = ch.get("susc_field_basis")
-        if pm and "susc_path_scale" in win.arrays:
-            S = np.asarray(win.arrays["susc_path_scale"], np.float64)
+        if pm and "susc_path_scale" in arrays:
+            S = np.asarray(arrays["susc_path_scale"], np.float64)
             step2 = (S.reshape((-1,) + S.shape[-2:]) ** 2).max(axis=0)          # (stored components, K)
-            full = susc_path_coeffs(_r_compression.walker_rows(win.arrays, 0, 1), pm)[1]
-            amax = _walker_max(win.arrays, lambda a: np.abs(susc_path_coeffs(a, pm)[0]).max(axis=0), slice_bytes)   # (full components, K)
+            full = susc_path_coeffs(_r_compression.walker_rows(arrays, 0, 1), pm)[1]
+            amax = _walker_max(arrays, lambda a: np.abs(susc_path_coeffs(a, pm)[0]).max(axis=0), slice_bytes)   # (full components, K)
             stored = list(pm["channels"])
             live = np.stack([amax[full.index(nm), :step2.shape[1]] > 0 for nm in stored])
             step2 = np.where(live, step2, 0.0)
@@ -494,7 +496,7 @@ def _envelope(meta, g_max):
     (:meth:`~dmipy_replay.replay.envelope.Envelope.from_header`: every level at most ``G_max`` per axis, ``b_max``
     None), ``G_max`` (``g_max``, at most the envelope's, else the envelope's), the largest ``rho2 / D`` (the contact
     tier's envelope, ``replay_envelope.tissue.rho2_over_D_max``; 0 for a pack with no contact channel, and a pack with
-    one that states none is refused) and the largest ``B0 chi``: the one certified field scale, the largest of
+    one that states none is refused) and the largest ``B0 chi``: the one certified field scale, the largest entry of
     ``replay_envelope.acquisition.B0_list`` times ``replay_envelope.tissue.chi_max`` (0 for a pack with no field
     channel, and a pack with one that states either not is refused). A header that states no envelope is refused."""
     from dmipy_replay.replay.envelope import Envelope
@@ -514,9 +516,9 @@ def _envelope(meta, g_max):
         rho = 0.0
     b0chi = b0max = 0.0
     if ((meta.get("compression") or {}).get("channels") or {}).get("susc_field_basis") is not None:
-        if e.chi_max is None or not e.B0_list:
+        if e.chi_max is None or e.B0_max is None:
             raise ValueError("the pack carries a field channel and states no certified susceptibility scale "
-                             "(replay_envelope.tissue.chi_max) or field strengths (replay_envelope.acquisition.B0_list): "
+                             "(replay_envelope.tissue.chi_max) or maximum field strength (replay_envelope.acquisition.B0_list): "
                              "the field's width is derived at the one certified B0 chi")
         b0max = float(e.B0_max)
         b0chi = b0max * float(e.chi_max)
@@ -526,13 +528,15 @@ def _envelope(meta, g_max):
 
 def _floor_target(meta, given):
     """The floor the widths are derived at: ``given``, else the pack's ``fidelity.target_floor``, else its median
-    per-voxel floor."""
+    spatial per-voxel floor."""
+    from .bank import spatial_voxel_summary
+
     if given is not None:
         return float(given)
     fid = meta.get("fidelity") or {}
     if fid.get("target_floor") is not None:
         return float(fid["target_floor"])
-    pv = fid.get("per_voxel") or {}
+    pv = spatial_voxel_summary(meta) or {}
     if pv.get("floor_median") is not None:
         return float(pv["floor_median"])
     raise ValueError("the pack declares no floor target (fidelity.target_floor) and no per-voxel certificate: give floor_target=")
@@ -687,7 +691,9 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
     by one range, not by the walker count."""
     from dmipy_analytic.constants import GAMMA
     from ..coefficient_walk import CoefficientWalk
+    from .bank import spatial_voxel_summary
     from .compression import slice_walkers
+    from .weighted_field import is_weighted_tensor, ordinary_tensors
     from dmipy_replay.phantom.grid import Grid
     from dmipy_replay import ReplayPack
     parts = _partitions(partitions)
@@ -707,13 +713,17 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
     elif isinstance(source, ReplayPack):
         if pack is not None:
             raise ValueError("pack= names a walk's sibling; a pack source is its own declaration")
+        from .host_dither import refuse_host_coding
+        refuse_host_coding(source.meta, "segment_rows of a quantised pack")
         view = decl = source; kind = "pack"
         src = dict(kind="pack", walk=None, pack=dict(id=source.id, digest=source.digest))
+        if any(is_weighted_tensor(k) for k in source.arrays):
+            view = ReplayPack(ordinary_tensors(source.arrays), source.meta, source=source.source)
     else:
         raise TypeError(f"segment rows are read from a CoefficientWalk (with its pack) or a ReplayPack; got {type(source).__name__}")
     meta = decl.meta
     if grid is None:
-        g_meta = ((meta.get("fidelity") or {}).get("per_voxel") or {}).get("grid")
+        g_meta = (spatial_voxel_summary(meta) or {}).get("grid")
         if g_meta is None:
             raise ValueError("the pack carries no per-voxel grid: give grid=")
         grid = Grid.from_meta(g_meta)

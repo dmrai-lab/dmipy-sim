@@ -18,6 +18,7 @@ import datetime as _dt
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import re
@@ -142,8 +143,10 @@ def pinned_stack():
     missing = [k for k, m in refs.items() if m is None]
     if missing:
         raise SystemExit(f"gpu tier: tests.yml states no {', '.join(missing)}")
-    return [f"dmipy-analytic[special,jax] @ git+https://github.com/dmrai-lab/dmipy-analytic@{refs['DMIPY_ANALYTIC_REF'].group(1)}",
-            f"dmipy-replay[torch] @ git+https://github.com/dmrai-lab/dmipy-replay@{refs['DMIPY_REPLAY_REF'].group(1)}"]
+    return {
+        "dmipy-analytic": refs["DMIPY_ANALYTIC_REF"].group(1),
+        "dmipy-replay": refs["DMIPY_REPLAY_REF"].group(1),
+    }
 
 
 try:
@@ -153,14 +156,28 @@ except ImportError:                                   # `budget` needs no Modal
 
 if modal is not None:
     app = modal.App("dmipy-sim-gpu-tier")
+    gpu_lock = "/tmp/dmipy-sim-gpu.lock"
+    # The container imports this module without a checkout of the workflows.
+    pins = pinned_stack() if modal.is_local() else {}
+    extras = {"dmipy-analytic": "special,jax", "dmipy-replay": "torch"}
+    requirements = [
+        f"{name}[{extras[name]}] @ git+https://github.com/dmrai-lab/{name}@{commit}"
+        for name, commit in pins.items()
+    ]
     image = (modal.Image.debian_slim(python_version="3.12")
              .apt_install("git")
-             .pip_install("jax[cuda12]", "torch", "pytest", "pytest-timeout")      # torch: the pose-series tests on a CUDA device
-             # the commits tests.yml pins, never the released packages; read where the app is launched, since the
-             # container imports its own copy of this file, beside no workflows
-             .pip_install(*(pinned_stack() if modal.is_local() else ()))
+             .add_local_file(str(ROOT / "ci/locks/gpu.lock"), gpu_lock, copy=True)
+             .run_commands(f"pip install --require-hashes -r {gpu_lock}")
              .add_local_dir(str(ROOT), "/repo", copy=True, ignore=[".git", "**/__pycache__", ".jax_cache", "docs"])
-             .run_commands('pip install -e "/repo[dev,interop]"'))
+             .run_commands('pip install --no-deps --no-build-isolation -e "/repo[dev,interop]"'))
+    if requirements:
+        image = image.run_commands(shlex.join([
+            "pip", "install", "--no-deps", "--no-build-isolation", *requirements,
+        ]))
+        image = image.run_commands(shlex.join([
+            "python", "-I", "/repo/ci/check_pinned_installs.py",
+            *(f"{name}={commit}" for name, commit in pins.items()),
+        ]))
 
     @app.function(image=image, gpu="T4", timeout=TIMEOUT_S, retries=0)
     def gpu_tests(beacon):

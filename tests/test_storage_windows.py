@@ -51,7 +51,7 @@ def _walk(window_T, K, *, n_w=N_W, seed=0, T_max=T, first_walker=0):
 
 
 def _kw(**more):
-    env = dict(_lean_env(), B0_list=[3.0], theta_deg=[0])
+    env = dict(_lean_env(), B0_max=3.0, theta_deg=[0])
     kw = dict(license="CC-BY-4.0", citation="test", envelope=env, blt_dtype=np.float32, field_container=((None, 16),), fidelity="measured")
     kw.update(more)
     return kw
@@ -91,7 +91,10 @@ def test_the_layout_and_the_table(packs):
     assert {"pos_x", "pos_y", "pos_z", "blt_bridge_dst", "blt_start", "blt_endpoint", "comp_events_offsets", "comp_events_t",
             "comp_events_label", "susc_path_dct", "susc_path_scale"} <= per_window
     shared = {k for k in two.arrays if "/" not in k and k not in per_window}
-    assert shared == set()                                                  # the field is the path channel's: no grid; both pools weigh 1
+    assert shared == {"voxel_ijk", "voxel_certificate"}
+    assert "scope" not in two.fidelity["per_voxel"]
+    np.testing.assert_array_equal(two.arrays["voxel_certificate"][0, :, 0],
+                                  np.unique(w2.compartment, return_counts=True)[1])
     assert "comp_static" not in two.arrays                                  # a walk that crosses stores events
     assert two.meta["compression"]["channels"]["compartment"]["columns"][0]["kind"] == "events"
     f = two.fidelity
@@ -107,8 +110,14 @@ def test_a_window_is_the_pack_a_fresh_walk_of_it_would_be(packs):
     npt.assert_array_equal(two.window(0).r0, np.asarray(w2.raw_positions)[:, 0])
     # the window's own walk object packs to the same tensors
     p1 = _float_pack(w2.window(1), id="t/two", K=19, blt_temporal_K=19, susc_path_K=16, window_T=0.01, **_kw())
-    for k in p1.arrays:
+    voxel_tables = {"voxel_ijk", "voxel_certificate"}
+    for k in p1.arrays.keys() - voxel_tables:
         npt.assert_array_equal(s1.arrays[k], p1.arrays[k], err_msg=k)
+    # A window view shares the parent's table. A standalone walk starts a new census.
+    for k in voxel_tables:
+        npt.assert_array_equal(s1.arrays[k], two.arrays[k], err_msg=k)
+    npt.assert_array_equal(p1.arrays["voxel_certificate"][0, :, 0],
+                           np.unique(w2.window(1).compartment, return_counts=True)[1])
     # the events of window 1 are the walk's within it, timed on the walk's clock, opened by the label at its start
     from dmipy_replay.replay.events import events_within
     ev, lab0 = events_within(w2.comp_events, w2.compartment, 0.01, 0.02)
@@ -258,10 +267,12 @@ def test_the_bloch_route_reads_at_the_acquisitions_readout(packs):
 def test_a_walk_continues_from_its_end_and_appends_as_windows():
     """A 10 ms pack extended by 10 ms with a fresh seed has the layout of a 20 ms walk stored in two windows, its
     second window starts exactly where the first ended, its table records both walks, its certificate is the bound
-    over the windows, and it replays a 20 ms acquisition as the one-walk pack does within the floor."""
+    over the windows, and it replays a 20 ms acquisition as the one-walk pack does within the floor. The packs state no
+    relaxivity: a continuation of a contact tier certified under one is refused (contact_budget_uncertified)."""
     from dmipy_sim.replay.continuation import append_windows, continue_walk, end_state
     g = d.Cylinder(2e-6, (0, 0, 1))
-    kw = dict(license="x", citation="x", blt_temporal_K=16, window_T=0.01)
+    kw = dict(license="x", citation="x", blt_temporal_K=16, window_T=0.01,
+              envelope=walk_envelope(G_max=battery_reach(0.01), band_hz=TEST_BAND_HZ, rho2_max=None, of=g))
     walk = dict(seed=0, require_gpu=False, K=16, window_T=0.01)
     two = _float_pack(_walk_geometry(2000, 2e-9, g, 0.02, 5e-4, **walk), id="t/two", **kw)
     one = _float_pack(_walk_geometry(2000, 2e-9, g, 0.01, 5e-4, **walk), id="t/one", **kw)
@@ -276,7 +287,7 @@ def test_a_walk_continues_from_its_end_and_appends_as_windows():
     assert ext.fidelity["combined"] == "bound_over_windows" and len(ext.fidelity["windows"]) == 2
     assert ext.meta["provenance"]["continuations"][0]["seed"] == 7
     seq = _seq()
-    tis = Tissue(T2={"extra": 0.05, "intra": 0.02}, rho2=1e-5)
+    tis = Tissue(T2={"extra": 0.05, "intra": 0.02})
     a, b = two.replay(seq, tissue=tis), ext.replay(seq, tissue=tis)
     assert np.abs(a - b).max() < 2.0 * max(two.fidelity["floor_max"], ext.fidelity["floor_max"])
     with pytest.raises(ValueError, match="whole number"):

@@ -121,15 +121,13 @@ def test_an_unknown_backend_is_refused_naming_what_is_installed():
 
 
 def test_the_request_names_the_walk_and_nothing_of_a_save_grid():
-    """The request's fields are the agreed names (#747): the block, the blocks, the steps
-    per block, the band, the order, the field's modes and read interval, the event capacity, the raw subset; no
-    ``n_t``, no ``dt_save``, no ``field_sample_every``."""
+    """A saved grid or pilot-only initial dwell on a production request would violate the request contract."""
     assert backends.WalkRequest._fields == ("geometry", "block_h", "n_blocks", "sub_steps", "dt_sim", "diffusivity", "record",
                                             "kappa_over_D", "count_walls", "bounce_budget", "seed", "K", "m", "K_c3",
                                             "field_read_interval", "events", "raw_subset", "stepping", "field",
                                             "drop_pool_changes", "n_windows", "kappa_MT_over_D", "dwell_time",
                                             "trial_record", "trial_steps", "trial_radii", "trial_u_max", "trial_slots",
-                                            "permeability_factor")
+                                            "permeability_factor", "object_nodes", "object_node_index", "dwell0")
     still = _Still()
     w = _walk(d.Sphere(R), backend=still, K=8, block_order=2, raw_subset=10, walker_batch_size=32)
     reqs = still.requests
@@ -139,7 +137,7 @@ def test_the_request_names_the_walk_and_nothing_of_a_save_grid():
     assert r.sub_steps == w.sub_steps and r.dt_sim == pytest.approx(w.dt_sim) and r.record and r.kappa_over_D == 0.0
     assert r.events == 0 and r.K_c3 == 0 and r.field_read_interval == 0.0 and r.stepping is None and r.field is None
     assert r.n_windows == 1 and r.blocks_per_window == 4 and r.T_window == pytest.approx(2e-3)
-    assert r.kappa_MT_over_D == 0.0 and r.dwell_time == 0.0                # a walk that binds nothing
+    assert r.dwell0 is None and r.kappa_MT_over_D == 0.0 and r.dwell_time == 0.0                # a walk that binds nothing
     perm = _Still()
     _walk(d.Sphere(R, permeability=1e-5), backend=perm)
     r = perm.requests[0]
@@ -302,13 +300,13 @@ def test_a_raster_field_is_the_backends_request_and_its_modes_are_checked():
     """A FieldGrid read along the fixed-step walk is handed to the backend as the request's own field, every batch at
     the walk's read interval and band (the field's pilot walked by the JAX kernels, ``field_pilot="jax"``: the read rule's
     checks and the band's block means are theirs); a backend that returns no modes for it, or modes at another read, is
-    refused by name, as is a pilot on a backend that cannot read the field at given positions."""
+    refused by name, as is a pilot on a backend that has not declared the field pilot capability."""
     fg = _layer_grid()
     still = _Still()
     kw = dict(field_basis=fg, K_c3=3, field_read_interval=4e-5, field_pilot="jax")
     w = _walk(d.Sphere(R), backend=still, **kw)
     assert w.block["field_read"]["pilot_backend"] == "jax"
-    with pytest.raises(ValueError, match="does not read a field at given positions"):
+    with pytest.raises(ValueError, match="backend 'still'.*requires capability 'field_pilot'"):
         _walk(d.Sphere(R), backend=_Still(), **dict(kw, field_pilot=None))
     with pytest.raises(ValueError, match="field_pilot is the engine"):
         _walk(d.Sphere(R), backend=_Still(), **dict(kw, field_pilot="cuda"))
@@ -423,15 +421,18 @@ def test_the_adaptive_producer_hands_a_backend_the_field_sampling_and_the_pilots
 
 
 def test_the_producer_reads_nothing_from_a_backend_but_the_interface():
-    """`core` may read `name`, call `refuses` and `walk_batch`, and nothing else of a backend."""
+    """Direct backend access by the producer uses declared protocol members."""
     src = inspect.getsource(_walk_geometry)
     used = set(re.findall(r"_backend\.([A-Za-z_]+)", src))
-    assert used <= {"name", "refuses", "walk_batch"}, used
+    assert used <= {"name", "refuses", "walk_batch", "walk_weighted"}, used
 
 
 def test_the_parity_harness_compares_the_coefficient_form():
-    """``parity_report`` on the JAX kernels against themselves (one walk, the same starts): every check passes with
-    z = 0, on the bands, the quadratic variation, the work, confinement and the replayed signal."""
+    """``parity_report`` on the JAX kernels against themselves: the "backend" walks the case's stream 0 from the
+    reference's starts, so it is the reference walk to the bit and the band-level checks (the bands, the quadratic
+    variation, the replayed signal) have z = 0 by construction. The count checks score that walk against the sweep's
+    spread, which excludes stream 0, so their t is an ordinary draw and not 0 by construction: the test is
+    deterministic at the stated seeds (the report's default ``seed=11``, 200 walkers), where every check passes."""
     report = backends.parity_report(None, cases={"sphere": backends.parity_cases()["sphere"]}, n_walkers=200)
     assert len(report) == 1 and report[0]["ok"] is True
     ch = report[0]["checks"]
@@ -463,8 +464,8 @@ def test_the_parity_statistics_read_the_references_own_spread():
     assert _spread_p(94400, sweep)[1] > 0.5 and _spread_p(80000, sweep)[1] < 1e-6
     assert _spread_p(0, [0, 0, 0]) == (0.0, 1.0, 0.0) and _spread_p(3, [0, 0, 0])[1] == 0.0  # no spread: its value alone
     assert _rate_p(0, 10, 0, 90) == 1.0 and _rate_p(1, 10, 9, 90) > 0.5 and _rate_p(30, 10, 3, 90) < 1e-10
-    shared = [(f"c{i}", -1.5, 8, -0.012) for i in range(15)]                          # each p = 0.17: passes alone
+    shared = [(f"c{i}", -1.5, 8, -0.012, 1000 + i, "Sphere") for i in range(15)]                          # each p = 0.17: passes alone
     got = pooled_bias(shared, 1e-2)
     assert got["ok"] is False and got["Z"] < -got["z_crit"] and got["sign_test"]["below"] == 15
-    mixed = [(f"c{i}", (-1.0) ** i * 1.2, 8, 0.0) for i in range(15)]
+    mixed = [(f"c{i}", (-1.0) ** i * 1.2, 8, 0.0, 2000 + i, "Sphere") for i in range(15)]
     assert pooled_bias(mixed, 1e-2)["ok"] is True

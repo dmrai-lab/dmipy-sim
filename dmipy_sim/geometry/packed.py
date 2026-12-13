@@ -11,7 +11,7 @@ import numpy as np
 from ..math.step_law import LONGEST_STEP
 from ._boundary import (keep_side_radial, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
                         BounceLoop, WallHit, TrialLog, bounce_budget, wall_push)
-from .base import permeability_of, Geometry, LengthScales, acquisition_rotation
+from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
 from .packing import periodic_min_gap
 
 _TINY = 1e-30
@@ -38,8 +38,16 @@ PERMEABILITY_FACTOR_RULE = ("PackedCylinders: walker w's trials at cylinder k re
                             "float32(kappa[k] / D) the float32 of the stated permeability over the walk's diffusivity "
                             "(one number, or one per cylinder)")
 
+#: How a walker's node factor at an object enters a :class:`PackedCylinders` walk with object nodes (the walk's
+#: ``work["object_nodes"]["rule"]``): the factor rule with the node's factor in place of the walker's.
+OBJECT_NODES_RULE = ("PackedCylinders: a walker w under the object nodes' mask reads, at cylinder k, "
+                     "kappa_over_D_wk = float32(float32(kappa[k] / D) * float32(factors[node(seed, w, k)])) (1/m), "
+                     "w the walker's stable index first_walker + row; a walker outside the mask reads its "
+                     "permeability_factor rule, or the stated kappa / D")
 
-def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=False, budget=None, trials=False):
+
+def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=False, budget=None, trials=False,
+                       nodes=None):
     """The wall interaction of a periodic pack of disjoint objects, in ``centers``' space.
 
     ``centers`` is ``(N, 2)`` for parallel cylinders (the cross-section plane) or ``(N, 3)`` for
@@ -67,7 +75,14 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     ``kappa_over_D`` is one number for every object or an array of one per object (``(N,)``, the order of
     ``centers``): the trial of an encounter reads the permeability of the object the ray meets.
 
-    Returns ``wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key)`` giving a
+    ``nodes`` (an :class:`~dmipy_sim.engine.physics.ObjectNodeTable`, or None) is the node table of a walk with
+    object nodes, closed over as the cell's arrays are: ``wall(..., node_key=, node_on=)`` then reads the trial at
+    object ``k`` at ``float32(kappa_over_D_k * factors[node(node_key, k)])``, the node computed once per candidate
+    object per call, where ``node_on`` (a bool, None for True) holds; where it does not, the trial reads exactly the
+    ``kappa_over_D`` of the call without ``node_key`` (a ``jnp.where`` on the threshold). ``node_key=None`` is the
+    kernel without object nodes, the same program as before.
+
+    Returns ``wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key, node_key=None, node_on=None)`` giving a
     :class:`~dmipy_sim.geometry._boundary.WallHit` in ``centers``' space: the end position, the surface
     log-weight increment ``-2 (rho/D) d_perp`` summed over every encounter that touches a wall, reflected or crossed (plus the nudge's push on a reflection), whether the side changed (an odd
     number of crossings), whether the end sentinel had to correct the side, the encounters when ``count``
@@ -85,7 +100,9 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     def _wrap(q):
         return q - L * jnp.floor(q / L + f32(0.5))
 
-    def wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key):
+    def wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key, node_key=None, node_on=None):
+        if node_key is not None and nodes is None:
+            raise ValueError("a node key is read against the kernel's node table; this kernel was built without one")
         words = jax.random.bits(key, (loop.budget,), dtype=jnp.uint32)      # one 32-bit word per encounter
         q_all = _wrap(p[None, :] - centers)                                    # (N, dim)
         dist_wall = jnp.sqrt(jnp.sum(q_all * q_all, -1)) - radii
@@ -96,6 +113,8 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
         c_c, R_c = centers[idx], radii[idx]
         per_object = jnp.ndim(kappa_over_D) == 1                               # static: one kappa per object
         k_c = kappa_over_D[idx] if per_object else kappa_over_D
+        if node_key is not None:                                               # the walker's node factor per candidate
+            k_n = k_c * nodes.factors[nodes.node_of(node_key, idx)]            # (n_cand,)
 
         def rule(pp, d, rem, state, i):
             q = _wrap(pp[None, :] - c_c)                                       # (n_cand, dim)
@@ -116,7 +135,10 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
             cos_a = jnp.sqrt(jnp.maximum(disc[kh], f32(0.0))) / R_hit
             d_perp = jnp.where(any_hit, rem_a * cos_a, f32(0.0))
             stay_in = in_own & (kh == kc)
-            transmit = any_hit & trial_granted(words[i], transmit_probability(k_c[kh] if per_object else k_c, d_perp))
+            k_hit = k_c[kh] if per_object else k_c
+            if node_key is not None:
+                k_hit = k_n[kh] if node_on is None else jnp.where(node_on, k_n[kh], k_hit)
+            transmit = any_hit & trial_granted(words[i], transmit_probability(k_hit, d_perp))
             d_refl = specular(d, n_out)
             d_refl = d_refl / jnp.maximum(jnp.linalg.norm(d_refl), _TINY)
             q_off = off_wall(R_hit * n_out, n_out, stay_in, nudge)
@@ -166,17 +188,13 @@ def _seed_periodic(n_walkers, key, L, radii, centers, ndim, pool, rng=None):
     NEAREST wall (:func:`keep_side_radial`) -- the same end-of-step sentinel :func:`packed_wall_kernel` applies --
     so the first step's classification can never disagree with the pool it was seeded into (#627)."""
     if rng is None:
-        rng = np.random.default_rng(int(jax.random.randint(key, (), 0, 2 ** 30)))
+        rng = np.random.default_rng(placement_seed(key))
     accepted, n_have = [], 0
     while n_have < n_walkers:
         batch = max(n_walkers * 4, 1024) if pool is not None else n_walkers
         pts = rng.uniform(-L / 2.0, L / 2.0, (batch, ndim))
         if pool is not None:
-            inside = np.zeros(batch, dtype=bool)
-            for k in range(len(radii)):
-                dq = pts - centers[k]
-                dq -= L * np.round(dq / L)   # minimum-image
-                inside |= np.sum(dq ** 2, axis=1) < radii[k] ** 2
+            inside = _inside_any(pts, L, radii, centers)
             pts = pts[inside if pool == "intra" else ~inside]
         accepted.append(pts)
         n_have += len(pts)
@@ -186,22 +204,142 @@ def _seed_periodic(n_walkers, key, L, radii, centers, ndim, pool, rng=None):
     return pts
 
 
+#: Points a seeding's object tests take at a time: bounds the (points, candidates) tables.
+_SEED_CHUNK = 4096
+
+
+def _near_objects(pts, centers, L, reach):
+    """``(idx, cell)`` for the points ``pts`` (n, ndim) of the periodic cell ``[-L/2, L/2)^ndim``: ``idx`` (n, K) holds,
+    ascending along each row and padded with ``-1``, the indices of every object whose centre lies within ``reach`` of
+    the point in the minimum image (and of some farther ones). An object a row leaves out is at least ``cell`` from
+    its point in the minimum image (``cell >= reach``); ``cell`` is ``inf`` when every row lists every object.
+
+    The objects are binned on a grid of side ``cell`` (at most about one cell per object) and a point lists the objects
+    of its own cell and of the cells around it; the binning only chooses which exact tests a seeding makes, so its
+    rounding is absorbed by the margins its callers keep (:func:`_inside_any`, :func:`_nearest_wall`)."""
+    pts = np.asarray(pts, np.float64)
+    centers = np.asarray(centers, np.float64)
+    n, ndim = pts.shape
+    N = len(centers)
+    G = int(np.ceil(N ** (1.0 / ndim)))
+    if reach > 0.0:
+        G = min(G, int(np.floor(L / reach)))
+    if G < 3:
+        return np.broadcast_to(np.arange(N), (n, N)), np.inf
+    cell = L / G
+    strides = G ** np.arange(ndim)
+
+    def cells(x):
+        return np.minimum((np.mod(x + L / 2.0, L) / cell).astype(np.int64), G - 1)
+
+    cid = cells(centers) @ strides
+    order = np.argsort(cid, kind="stable")
+    counts = np.bincount(cid, minlength=G ** ndim)
+    starts = np.cumsum(counts) - counts
+    j = np.arange(int(counts.max()))
+    pc = cells(pts)
+    cols = []
+    for off in np.array(np.meshgrid(*[(-1, 0, 1)] * ndim, indexing="ij")).reshape(ndim, -1).T:
+        nb = ((pc + off) % G) @ strides
+        cols.append(np.where(j < counts[nb][:, None], order[np.minimum(starts[nb][:, None] + j, N - 1)], N))
+    idx = np.sort(np.concatenate(cols, axis=1), axis=1)
+    idx = idx[:, :max(1, int((idx < N).sum(axis=1).max()))]
+    return np.where(idx < N, idx, -1), cell
+
+
+def _inside_any(pts, L, radii, centers):
+    """``(n,)`` bool: whether each float64 point of ``pts`` (n, ndim) lies inside any object, ``|dq|^2 < r_k^2`` with
+    ``dq`` its minimum-image offset ``dq - L round(dq / L)`` from object ``k``'s centre, every operation the
+    accept test's own in float64. The test is made against the objects near enough to hold the point
+    (:func:`_near_objects`, within 1.001 times the largest radius): every other test is false, so the answer is the
+    test of every object, without the (points, objects) table a cell of 10^4 objects would make."""
+    n, ndim = pts.shape
+    N = len(radii)
+    inside = np.zeros(n, dtype=bool)
+    if N == 0:
+        return inside
+    centers = np.asarray(centers)
+    r2 = np.array([radii[k] ** 2 for k in range(N)])         # each object's own radius ** 2, as the test squares it
+    idx, _ = _near_objects(pts, centers, L, 1.001 * float(np.max(np.abs(radii))))
+    for a in range(0, n, _SEED_CHUNK):
+        ib = idx[a:a + _SEED_CHUNK]
+        valid = ib >= 0
+        k = np.where(valid, ib, 0)
+        dq = (pts[a:a + _SEED_CHUNK, None, :] - centers[k]).reshape(-1, ndim)
+        dq -= L * np.round(dq / L)   # minimum-image
+        hit = (np.sum(dq ** 2, axis=1) < r2[k.ravel()]).reshape(k.shape)
+        inside[a:a + _SEED_CHUNK] = np.any(hit & valid, axis=1)
+    return inside
+
+
+def _wall_gaps(p, centers, radii, L, idx):
+    """``(q, gap)``: the float32 minimum-image offsets ``q`` (rows, K, ndim) of the points ``p`` (rows, ndim) from the
+    objects ``idx`` (rows, K; ``-1`` none) and their wall gaps ``sqrt(|q|^2) - r`` (rows, K; ``inf`` where none), every
+    operation rounded to float32 in the order of the eager JAX it replaces (``|q|^2`` summed in index order)."""
+    valid = idx >= 0
+    k = np.where(valid, idx, 0)
+    q = p[:, None, :] - centers[k]
+    q = q - L * np.round(q / L)                                  # minimum-image
+    d2 = q[..., 0] * q[..., 0]
+    for i in range(1, q.shape[-1]):
+        d2 = d2 + q[..., i] * q[..., i]
+    return q, np.where(valid, np.sqrt(d2) - radii[k], np.float32(np.inf))
+
+
+def _nearest_wall(p, centers, radii, L):
+    """``(k, q)``: for every float32 point of ``p`` (n, ndim), the object whose wall is nearest, ``argmin_k sqrt(|q_k|^2)
+    - r_k`` over every object (the first on a tie), and its float32 minimum-image offset ``q_k``; ``centers``, ``radii``
+    and ``L`` float32.
+
+    A point's nearest wall is searched among the objects of the grid cells around it (:func:`_near_objects`, a side of
+    at least three times the largest radius). Every object left out is at least ``cell`` from the point, so its gap is
+    at least ``cell - r_max``: when the nearest gap found is below that, by a margin of ``cell / 1000`` that no float32
+    rounding of these lengths approaches, the argmin over every object is among those searched, and their ascending order
+    keeps its first-on-a-tie choice. A point not certified so is searched over every object."""
+    n, ndim = p.shape
+    N = len(radii)
+    r_max = float(np.max(radii))
+    idx, cell = _near_objects(p, centers, float(L), 3.0 * r_max)
+    bound = cell - r_max - 1e-3 * cell if np.isfinite(cell) else np.inf     # every object searched: every point sure
+    k = np.empty(n, dtype=np.int64)
+    q = np.empty((n, ndim), dtype=np.float32)
+    rest = []
+    for a in range(0, n, _SEED_CHUNK):
+        rows = np.arange(a, min(n, a + _SEED_CHUNK))
+        qa, gap = _wall_gaps(p[rows], centers, radii, L, idx[rows])
+        j = np.argmin(gap, axis=1)
+        sure = gap[np.arange(len(rows)), j] < bound
+        k[rows] = idx[rows, j]
+        q[rows] = qa[np.arange(len(rows)), j]
+        rest.append(rows[~sure])
+    rest = np.concatenate(rest) if rest else np.zeros(0, dtype=np.int64)
+    step = max(1, (1 << 22) // max(1, N))
+    for a in range(0, len(rest), step):
+        rows = rest[a:a + step]
+        qa, gap = _wall_gaps(p[rows], centers, radii, L, np.broadcast_to(np.arange(N), (len(rows), N)))
+        j = np.argmin(gap, axis=1)
+        k[rows] = j
+        q[rows] = qa[np.arange(len(rows)), j]
+    return k, q
+
+
 def _seed_keep_side(pts, L, radii, centers, want_inside):
-    """Pull every point of ``pts`` (n, ndim) strictly onto ``want_inside``'s side of its nearest
-    object's wall, in the periodic minimum image -- the correction :func:`_seed_periodic` applies
-    once it has cast its float64 accept test down to float32 (#627)."""
-    L_j, radii_j, centers_j = jnp.float32(L), jnp.asarray(radii, jnp.float32), jnp.asarray(centers, jnp.float32)
+    """Pull every float32 point of ``pts`` (n, ndim) strictly onto ``want_inside``'s side of its nearest object's
+    wall, in the periodic minimum image -- the correction :func:`_seed_periodic` applies once it has cast its float64
+    accept test down to float32 (#627).
+
+    The nearest wall is found in NumPy float32 (:func:`_nearest_wall`), whose every operation rounds as the eager JAX
+    primitives that searched every object did; the pull is :func:`keep_side_radial`, run eagerly over the points padded
+    to :func:`~dmipy_sim.geometry.base.seed_rows` rows, so a placement's calls compile it once."""
+    pts = np.asarray(pts, np.float32)
+    n = len(pts)
+    radii_32 = np.asarray(radii, np.float32)
     nudge = jnp.float32(1e-4 * float(np.min(radii)))
-
-    def _one(p):
-        q = p[None, :] - centers_j
-        q = q - L_j * jnp.round(q / L_j)                        # minimum-image
-        d2 = jnp.sum(q * q, axis=-1)
-        k = jnp.argmin(jnp.sqrt(d2) - radii_j)                  # nearest wall
-        p_out, _ = keep_side_radial(p, q[k], radii_j[k], want_inside, nudge)
-        return p_out
-
-    return np.asarray(jax.vmap(_one)(jnp.asarray(pts)))
+    k, q = _nearest_wall(pts, np.asarray(centers, np.float32), radii_32, np.float32(L))
+    rows = seed_rows(n)
+    out, _ = jax.vmap(lambda p, qk, rk: keep_side_radial(p, qk, rk, want_inside, nudge))(
+        jnp.asarray(pad_rows(pts, rows, 0)), jnp.asarray(pad_rows(q, rows, 0)), jnp.asarray(pad_rows(radii_32[k], rows, 1)))
+    return np.asarray(out)[:n]
 
 
 class PackedCylinders(Geometry):
@@ -314,9 +452,9 @@ class PackedCylinders(Geometry):
         self.min_gap = self._compute_min_gap(centers, radii, float(L))
         # the wall kernel, built here (outside any trace) at the worst-case step the sub-step
         # rule allows, R_min / 6
-        self._build_kernel = lambda count, budget, trials=False: packed_wall_kernel(
+        self._build_kernel = lambda count, budget, trials=False, nodes=None: packed_wall_kernel(
             self._centers_jax, self._radii_jax, self._L_jax, self._eps_detect, self._nudge, step_max=LONGEST_STEP * min_r / 6.0,
-            min_gap=self.min_gap, count=count, budget=budget, trials=trials)
+            min_gap=self.min_gap, count=count, budget=budget, trials=trials, nodes=nodes)
         self._walls = {(c, None): self._build_kernel(c, None) for c in (False, True)}
 
     @property
@@ -342,9 +480,11 @@ class PackedCylinders(Geometry):
         sets the override): a kernel built lazily inside a trace closes over that trace's tracers (its candidate
         index) and leaks them into the next program."""
         key = (bool(self.count_walls), self.bounce_budget) + ((True,) if self.log_trials else ())
-        if key not in self._walls:
-            self._walls[key] = self._build_kernel(*key)
-        return self._walls[key]
+        table = self.object_node_table
+        full = key if table is None else key + (("object nodes",) + table.key,)
+        if full not in self._walls:
+            self._walls[full] = self._build_kernel(*key, **({} if table is None else dict(nodes=table)))
+        return self._walls[full]
 
     @property
     def bounce_loop(self):
@@ -357,6 +497,10 @@ class PackedCylinders(Geometry):
     def permeability_factor_rule(self):
         """:data:`PERMEABILITY_FACTOR_RULE`."""
         return PERMEABILITY_FACTOR_RULE
+
+    def object_nodes_rule(self):
+        """:data:`OBJECT_NODES_RULE`."""
+        return OBJECT_NODES_RULE
 
     def permeability_factor_gap(self):
         """``None`` when the cell's walls are stated permeable and constant in time: a walker's factor scales the
@@ -372,14 +516,14 @@ class PackedCylinders(Geometry):
                     "not walked")
         return None
 
-    def _wall(self, r, step, kappa_over_D, rho_over_D, perm_key, side=None):
+    def _wall(self, r, step, kappa_over_D, rho_over_D, perm_key, side=None, node_key=None, node_on=None):
         """Wall interaction in the pack: reflect off the cylinders the step meets, or cross one
         where its membrane grants it (a Powles trial at every encounter). Multi-bounce, so a step longer than the gap
         between two cylinders zig-zags across it instead of ending inside the neighbour.
 
         With ``side`` (int8, ``< 0`` intra, ``>= 0`` extra) the walker's own compartment rules
-        the sentinel; without it the side is read at the start of the step. Returns a
-        :class:`~dmipy_sim.geometry._boundary.WallHit`.
+        the sentinel; without it the side is read at the start of the step. ``node_key`` / ``node_on`` are the
+        walker's object nodes (:func:`packed_wall_kernel`). Returns a :class:`~dmipy_sim.geometry._boundary.WallHit`.
         """
         r_c, step_c = r, step
         r2, step_xy, step_z = r_c[:2], step_c[:2], step_c[2]
@@ -393,7 +537,7 @@ class PackedCylinders(Geometry):
             q_all = q_all - self._L_jax * jnp.floor(q_all / self._L_jax + jnp.float32(0.5))
             inside0 = jnp.any(jnp.sum(q_all * q_all, axis=1) < self._radii_jax ** 2)
         h = self._kernel(r2, d_hat_xy, step_l_xy, inside0, jnp.float32(kappa_over_D), jnp.float32(rho_over_D),
-                       perm_key)
+                         perm_key, **({} if node_key is None else dict(node_key=node_key, node_on=node_on)))
         return h._replace(r=jnp.stack([h.r[0], h.r[1], r_c[2] + step_z]))
 
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:

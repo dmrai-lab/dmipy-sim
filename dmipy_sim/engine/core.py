@@ -11,12 +11,16 @@ import jax
 import jax.numpy as jnp
 import contextlib
 import dataclasses
+import gc
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import NamedTuple
 import numpy as np
 
 from .backends import (JAX, WalkRequest, CoefficientBatch, capability_refusal, event_capacity, resolve as resolve_backend,
-                       PACKED_MYELINATED, FIELD_IN_WALK, TRIAL_RECORD, PERMEABILITY_FACTOR, JAX_CAPABILITIES)
+                       trial_sum_dtype, PACKED_MYELINATED, FIELD_IN_WALK, TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES,
+                       JAX_CAPABILITIES, weighted_field_refusal)
 import logging
 
 log = logging.getLogger(__name__)
@@ -66,6 +70,26 @@ def _bounce_budget_override(geometry, bounce_budget):
             geometry.bounce_budget = prev
         else:
             del geometry.bounce_budget
+
+
+@contextlib.contextmanager
+def _object_node_table(geometry, table):
+    """``geometry.object_node_table`` set to ``table`` for the walk and restored after it. Touches
+    ``geometry.bounce_loop`` once here, on the host, so a geometry that builds a kernel per setting (the packs) builds
+    it outside any trace."""
+    if table is None:
+        yield
+        return
+    had, prev = "object_node_table" in vars(geometry), geometry.object_node_table
+    geometry.object_node_table = table
+    geometry.bounce_loop                                 # built now, on the host
+    try:
+        yield
+    finally:
+        if had:
+            geometry.object_node_table = prev
+        else:
+            del geometry.object_node_table
 
 
 @contextlib.contextmanager
@@ -658,7 +682,35 @@ def _refuse_accumulation_dtype(name, backend, backend_name):
     return dtype
 
 
-def _backend_refusal(backend, name, res, geometry):
+def _trial_record_dtype(record_trials, acc, backend, backend_name):
+    """The dtype of the membrane-trial record's sums, the one statement the walk and its cost read: None without a
+    record, ``acc`` (the accumulation dtype) on the JAX kernels, else the dtype the backend states
+    (:func:`~dmipy_sim.engine.backends.trial_sum_dtype`, refused by name when it states none). A ``record_trials`` that
+    is not a :class:`~dmipy_sim.trial_record.TrialRecordSpec` and a backend that does not declare
+    :data:`~dmipy_sim.engine.backends.TRIAL_RECORD` are refused by name."""
+    if record_trials is None:
+        return None
+    from ..trial_record import TrialRecordSpec
+    if not isinstance(record_trials, TrialRecordSpec):
+        raise TypeError(f"record_trials is a TrialRecordSpec (dmipy_sim.trial_record) or None, got {type(record_trials).__name__}")
+    if backend is not None and TRIAL_RECORD not in getattr(backend, "capabilities", ()):
+        raise ValueError(f"trial_record: the membrane trials are recorded by the JAX kernels; the backend {backend_name!r} "
+                         f"walks without the record")
+    return acc if backend is None else trial_sum_dtype(backend, backend_name)
+
+
+def _trial_record_bytes(record_trials, trial_dtype):
+    """The device bytes per walker of the trial record (:func:`~dmipy_sim.trial_record.bytes_per_walker`): 0 without a
+    record, None when its capacity is not stated (``slots=None``: a pilot of the walk sizes it)."""
+    if record_trials is None:
+        return 0
+    if record_trials.slots is None:
+        return None
+    from ..trial_record import bytes_per_walker
+    return bytes_per_walker(record_trials.slots, record_trials.modes, trial_dtype.itemsize)
+
+
+def _backend_refusal(backend, name, res, geometry, *, field_pilot=False):
     """Why ``backend`` (named ``name``) does not walk the resolved request ``res``, or None: the paths only the JAX
     kernels implement are refused for any other backend rather than fallen back from, and the backend may refuse
     the walk itself. A permeability per object or over time is walked by a backend that declares
@@ -669,13 +721,18 @@ def _backend_refusal(backend, name, res, geometry):
     field read in the walk by one that declares :data:`~dmipy_sim.engine.backends.FIELD_IN_WALK`; the rest are
     refused together, in their order."""
     have = getattr(backend, "capabilities", ())
+    if geometry._is_packed_myelinated and PACKED_MYELINATED in have:
+        gap = geometry.split_lumen_transport_gap()
+        if gap is not None:
+            return f"backend {name!r}: split lumen pools require the jax backend when {gap}"
     jax_only = [what for what in res.jax_only if not (
         (what == "the myelinated substrates" and geometry._is_packed_myelinated and PACKED_MYELINATED in have)
         or (what.startswith("in-walk field sampling of a") and FIELD_IN_WALK in have))]
     if jax_only:
         return (f"backend {name!r}: this walk uses {', '.join(jax_only)}, which only the jax kernels "
                 f"implement; it does not fall back")
-    reason = capability_refusal(backend, name, res.request, permeability_table=geometry.permeability_table is not None)
+    reason = capability_refusal(backend, name, res.request, permeability_table=geometry.permeability_table is not None,
+                                field_pilot=field_pilot)
     if reason:
         return reason
     reason = backend.refuses(res.request)
@@ -691,7 +748,7 @@ class WalkMeasured:
     grows with the blocks."""
     batch: int                        #: walkers of the pilot, the walk's real batch
     pilot_blocks: tuple                #: ``(n1, n2)``: the block counts of the two pilot lengths
-    seconds_per_block: float           #: ``(t(n2) - t(n1)) / (n2 - n1)``, each ``t`` the second call of its shape (compile excluded)
+    seconds_per_block: float           #: ``(t(n2) - t(n1)) / (n2 - n1)``, each ``t`` the minimum of ``PILOT_TIMED_CALLS`` timed calls of its shape (compile excluded)
     fixed_seconds_per_call: float     #: ``t(n1) - seconds_per_block``: what a call costs whatever its blocks
     seconds_per_walker_step: float    #: ``seconds_per_block / (batch * sub_steps)``
     projected_s: float                #: the full walk: ``walker_batches * (fixed_seconds_per_call + seconds_per_block * (n_blocks - 1))``
@@ -700,7 +757,7 @@ class WalkMeasured:
 @dataclass(frozen=True)
 class WalkProfile:
     """How a walk's rate scales with the batch size, measured by :func:`walk_cost` (``measure="profile"``): the same
-    pilot at B/2, B, 2B and 4B (B the walk's batch), each the second call of its shape."""
+    pilot at B/2, B, 2B and 4B (B the walk's batch), each shape timed as the minimum of ``PILOT_TIMED_CALLS`` calls after one untimed call."""
     walker_steps_per_s: dict          #: batch size -> rate, from the seconds per block
     seconds_per_block: dict            #: batch size -> seconds per block of the pilot (the per-call part removed)
     plateau_walker_steps_per_s: float #: the largest rate
@@ -748,13 +805,15 @@ class WalkCost:
     field_read_interval: object = None  #: the field read's interval (s), or None without a field
     field_reads_per_block: object = None  #: reads per block (every ``n_read`` steps and the block's end), or None without a field
     events_capacity: object = None    #: the events buffer per walker and column, or None for "a pilot sizes it" (no events: 0)
+    trial_record_bytes_per_walker: object = 0  #: the membrane-trial record's bytes per walker (in ``bytes_per_walker``), None for "a pilot sizes it" (no record: 0)
     measured: object = None           #: :class:`WalkMeasured`, or None when not measured
     profile: object = None            #: :class:`WalkProfile`, or None unless ``measure="profile"``
 
 
-def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, itemsize, batch_rule="given", n_ch=0):
+def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, itemsize, batch_rule="given", n_ch=0,
+             trial_bytes=0, weighted_columns=None, signed_partition=False, hybrid_field=False):
     """The :class:`WalkCost` of a resolved walk (``walker_batch_size`` None is one batch) accumulated in a dtype of
-    ``itemsize`` bytes."""
+    ``itemsize`` bytes, its trial record (None: not yet sized) of ``trial_bytes`` per walker."""
     from .backends import installed
     n_walkers = int(n_walkers)
     size = n_walkers if (walker_batch_size is None or int(walker_batch_size) >= n_walkers) else int(walker_batch_size)
@@ -766,7 +825,11 @@ def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, items
     accepting, refusing = [], {}
     for other in sorted(set(installed()) - {backend_name}):
         try:
-            reason = _backend_refusal(resolve_backend(other), other, res, geometry)
+            backend = resolve_backend(other)
+            reason = None if weighted_columns is None else weighted_field_refusal(
+                backend, other, weighted_columns, signed_partition=signed_partition, hybrid=hybrid_field)
+            if reason is None:
+                reason = _backend_refusal(backend, other, res, geometry)
         except Exception as e:                               # an installed backend that cannot load costs nothing
             reason = f"backend {other!r} could not be loaded: {e!r}"
         if reason:
@@ -785,13 +848,14 @@ def _cost_of(res, geometry, n_walkers, walker_batch_size, backend_name, *, items
         length_scales=dict(min_feature=f(ls.min_feature), min_gap=f(ls.min_gap), lookup_cell=f(ls.lookup_cell),
                            surface_pore=f(ls.surface_pore)),
         walker_steps=n_walkers * int(res.n_blocks) * int(res.sub_steps),
-        bytes_per_walker=_device_bytes_per_walker(res, n_ch=n_ch, itemsize=itemsize),
+        bytes_per_walker=_device_bytes_per_walker(res, n_ch=n_ch, itemsize=itemsize, trial_bytes=trial_bytes),
         accumulator_bytes_per_walker=_accumulator_bytes(res, n_ch=n_ch, itemsize=itemsize),
         backend=backend_name, backends_accepting=accepting, backends_refusing=refusing,
         K_c3=(0 if res.field_read is None else res.K_c3),
         field_read_interval=(None if res.field_read is None else res.field_read["dt_f"]),
         field_reads_per_block=(None if res.field_read is None else int(res.field_read["reads_per_block"])),
-        events_capacity=(res.events_capacity if has_events else 0))
+        events_capacity=(res.events_capacity if has_events else 0),
+        trial_record_bytes_per_walker=trial_bytes)
 
 
 def _announce_cost(run, cost):
@@ -824,18 +888,20 @@ def _accumulator_bytes(res, *, itemsize, n_ch=0):
                              n_seg=(0 if res.segments is None else len(res.segments[0])), itemsize=itemsize)
 
 
-def _device_bytes_per_walker(res, *, itemsize, n_ch=0):
+def _device_bytes_per_walker(res, *, itemsize, n_ch=0, trial_bytes=0):
     """Bytes one walker holds on the device through a batch: its start (3 float32) and key (2 uint32), its
     accumulators (:func:`~dmipy_sim.engine.accumulate.accumulator_bytes`) and its coefficients per window (the bands
     per axis and channel, two exact endpoints each; the field's modes), the accumulators and coefficients of
     ``itemsize`` bytes each (the accumulation dtype's) -- independent of the block count. The output buffers only:
-    the walk's working set is not counted, so this is a lower bound."""
+    the walk's working set is not counted, so this is a lower bound. ``trial_bytes`` is the membrane-trial record's
+    bytes per walker (:func:`_trial_record_bytes`; None, a capacity a pilot sizes, adds nothing)."""
     ch = 3 + (1 if res.record else 0)
     w = int(itemsize)
     per_window = w * ch * (int(res.K) + 2) + w * 4
     if res.field_read is not None:
         per_window += w * int(n_ch) * ((res.K_c3 or 0) + 1)
-    return 20 + _accumulator_bytes(res, n_ch=n_ch, itemsize=w) + int(res.n_windows) * per_window
+    return (20 + _accumulator_bytes(res, n_ch=n_ch, itemsize=w) + int(res.n_windows) * per_window
+            + (trial_bytes or 0))
 
 
 def _free_device_bytes():
@@ -870,7 +936,7 @@ def _sweep(per_block_of, cap, limit):
     return per, limit
 
 
-def _profile(per_block, vb, res, max_batch, stopped_by, n_ch=0, *, itemsize):
+def _profile(per_block, vb, res, max_batch, stopped_by, n_ch=0, *, itemsize, trial_bytes=0):
     """The :class:`WalkProfile` of the seconds per block ``per_block`` ({batch: seconds}), the verdict read at batch ``vb``:
     the seconds per block of 2B against those of B."""
     rates = {b: b * res.sub_steps / tt for b, tt in sorted(per_block.items())}
@@ -883,15 +949,38 @@ def _profile(per_block, vb, res, max_batch, stopped_by, n_ch=0, *, itemsize):
                        plateau_walker_steps_per_s=plateau, batch_fraction_of_plateau=rates[vb] / plateau,
                        recommended_batch=int(_recommended(per_block)), stopped_by=stopped_by,
                        max_batch_memory=None if max_batch is None else int(max_batch),
-                       bytes_per_walker=_device_bytes_per_walker(res, n_ch=n_ch, itemsize=itemsize),
+                       bytes_per_walker=_device_bytes_per_walker(res, n_ch=n_ch, itemsize=itemsize, trial_bytes=trial_bytes),
                        memory_cap=("device free memory" if max_batch is not None
                                    else "unavailable: the device reports no memory statistics"),
                        verdict=verdict)
 
 
+#: The timed calls of one pilot shape; the minimum of them is the shape's seconds.
+PILOT_TIMED_CALLS = 3
+
+
+def _pilot_seconds(call, clock=time.perf_counter):
+    """Seconds of ``call()``: the minimum of ``PILOT_TIMED_CALLS`` timed calls made after one untimed call that holds
+    the compile. The garbage collector is disabled around the timed calls and left in the state it was found in; a stall
+    adds to a timing and never subtracts, so the minimum is the timing nearest the undisturbed call."""
+    call()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    samples = []
+    try:
+        for _ in range(PILOT_TIMED_CALLS):
+            t0 = clock()
+            call()
+            samples.append(clock() - t0)
+    finally:
+        if was_enabled:
+            gc.enable()
+    return min(samples)
+
+
 def _fit_blocks(seconds, batch, max_blocks):
     """``(seconds_per_block, fixed_seconds_per_call, (n1, n2))`` of a ``batch`` from ``seconds(batch, blocks)``, the
-    second call of each shape: n1 = 1 block, n2 from 2 doubling until ``t(n2) >= 2 t(n1)`` (the blocks then weigh at
+    minimum of ``PILOT_TIMED_CALLS`` timed calls of each shape after one untimed call that holds the compile: n1 = 1 block, n2 from 2 doubling until ``t(n2) >= 2 t(n1)`` (the blocks then weigh at
     least as much as the fixed part of a call), at most ``max_blocks``."""
     t1 = seconds(batch, 1)
     if max_blocks <= 1:
@@ -916,8 +1005,11 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
     ``walk_cost(...).sub_steps``) and refused where the walk refuses. ``walk_kwargs`` are the walk's other keywords
     (``K``, ``block_order``, ``tiers``, ``sub_steps``, ``f_band``, ``kappa_MT``, ``dwell_time``, ``seed``,
     ``bounce_budget``, ``field_basis``, ``K_c3``, ``field_read_interval``, ``events_capacity``, ``r0``, ...); a keyword
-    the walk does not take is refused. A band the walk would derive by a pilot (``K_c3``) or a buffer it would size by
-    one (``events_capacity``) is reported as None: the cost of a walk with those is stated once they are given.
+    the walk does not take is refused. A band the walk would derive by a pilot (``K_c3``), a buffer it would size by
+    one (``events_capacity``) or a trial record whose slots it would size by one (``record_trials`` with ``slots=None``,
+    :attr:`WalkCost.trial_record_bytes_per_walker`) is reported as None: the cost of a walk with those is stated once
+    they are given. A stated record is counted in the dtype the walk holds it in (the accumulation dtype on the JAX
+    kernels, the dtype a backend states).
 
     Parameters
     ----------
@@ -937,7 +1029,8 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
         The backend that would walk it (default the JAX kernels).
     measure : {False, True, "profile"}
         ``True`` walks the real batch (``min(walker_batch_size, n_walkers)`` walkers) on the real device and backend and
-        times it at two pilot lengths, each the second call of its shape (the compile is in the first):
+        times it at two pilot lengths, each the minimum of ``PILOT_TIMED_CALLS`` timed calls of its shape after one untimed
+        call that holds the compile; the collector is collected once before the pilot and held off around the timed calls:
         :attr:`WalkCost.measured`. The walk is the production program (``walk_kwargs`` included; ``r0`` is sliced
         to the batch). A timed call is the whole of :func:`_walk_geometry`: seeding, setup, the walk and the
         transfer to the host. Only the walk grows with the blocks; the rest is paid once per call, so one pilot
@@ -957,7 +1050,6 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
     WalkCost
     """
     import inspect
-    import time
     unknown = set(walk_kwargs) - set(inspect.signature(_walk_geometry).parameters)
     if unknown:
         raise TypeError(f"walk_cost got keywords _walk_geometry does not take: {sorted(unknown)}")
@@ -966,7 +1058,9 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
     arg = lambda k: kw[k] if k in kw else walk_defaults[k]                 # the walk's own default: one copy of it
     be = resolve_backend(backend)
     name = JAX if be is None else str(be.name)
-    itemsize = _refuse_accumulation_dtype(arg("accumulation_dtype"), be, name).itemsize
+    acc = _refuse_accumulation_dtype(arg("accumulation_dtype"), be, name)
+    itemsize = acc.itemsize
+    trial_bytes = _trial_record_bytes(arg("record_trials"), _trial_record_dtype(arg("record_trials"), acc, be, name))
     from ..spec.build import as_geometry
     with _bounce_budget_override(geometry, arg("bounce_budget")):
         geometry = as_geometry(geometry)
@@ -986,24 +1080,24 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
             if refusal:
                 raise ValueError(refusal)
         free = _free_device_bytes()
-        max_batch = None if free is None else max(1, free // _device_bytes_per_walker(res, n_ch=n_ch, itemsize=itemsize))
+        max_batch = None if free is None else max(1, free // _device_bytes_per_walker(res, n_ch=n_ch, itemsize=itemsize, trial_bytes=trial_bytes))
         given = walker_batch_size is not None
         batch = int(walker_batch_size) if given else min(int(n_walkers), max_batch or int(n_walkers))
         cost = _cost_of(res, geometry, n_walkers, batch, name,
-                        batch_rule="given" if given else "n_walkers capped by memory", n_ch=n_ch, itemsize=itemsize)
+                        batch_rule="given" if given else "n_walkers capped by memory", n_ch=n_ch, itemsize=itemsize,
+                        trial_bytes=trial_bytes)
     if measure:
+        gc.collect()
         max_blocks = cost.n_blocks
         r0 = None if kw.get("r0") is None else np.asarray(kw["r0"])
         kw.update(sub_steps=res.sub_steps, f_band=res.f_band, K=res.K, block_order=res.block_order)
 
         def seconds(b, blocks):
-            """Seconds of the second call of this shape (the first holds the compile)."""
+            """Seconds of this shape: the minimum of ``PILOT_TIMED_CALLS`` timed calls after one untimed call that holds the compile."""
             k = dict(kw, **({} if r0 is None else dict(r0=r0[:b])))
             walk = lambda: _walk_geometry(b, diffusivity, geometry, blocks * res.block_h, res.block_h,
                                                  walker_batch_size=b, backend=backend, **k)
-            walk()
-            t0 = time.perf_counter(); walk()
-            return time.perf_counter() - t0
+            return _pilot_seconds(walk)
 
         fits = {}
 
@@ -1022,7 +1116,7 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
             B = _recommended(per)
             if 2 * B not in per and (max_batch is None or 2 * B <= max_batch) and (available is None or 2 * B <= available):
                 per[2 * B] = per_block_of(2 * B)                 # the verdict's doubling, whatever n_walkers
-            profile = _profile(per, B, res, max_batch, stopped, n_ch=n_ch, itemsize=itemsize)
+            profile = _profile(per, B, res, max_batch, stopped, n_ch=n_ch, itemsize=itemsize, trial_bytes=trial_bytes)
             cost = dataclasses.replace(cost, walker_batch_size=int(B), walker_batch_rule="recommended by the sweep",
                                        walker_batches=-(-int(n_walkers) // int(B)))
         else:
@@ -1036,7 +1130,8 @@ def walk_cost(n_walkers, diffusivity, geometry, T_max, block_h=None, *, walker_b
                     if (max_batch is not None and m * B > max_batch) or (available is not None and m * B > available):
                         break
                     per[m * B] = per_block_of(m * B)
-                profile = _profile(per, B, res, max_batch, "given", n_ch=n_ch, itemsize=itemsize)
+                profile = _profile(per, B, res, max_batch, "given", n_ch=n_ch, itemsize=itemsize,
+                                   trial_bytes=trial_bytes)
         ps, fixed, pilot = fit(B)
         measured = WalkMeasured(batch=int(B), pilot_blocks=pilot, seconds_per_block=ps, fixed_seconds_per_call=fixed,
                                 seconds_per_walker_step=ps / (B * res.sub_steps),
@@ -1081,60 +1176,61 @@ def _compact_events(n, steps, labels, dt_sim):
     return keep, np.asarray(steps[mask], np.float64) * float(dt_sim), np.asarray(labels[mask], np.int8)
 
 
-def field_pilot_on_backend(backend, request, r0, keys, field_basis, *, blocks_per_window, checks, progress=None):
-    """A field pilot walked on ``backend``: the walkers ``r0`` / ``keys`` walked as ``request`` walks them but one
-    physics step a block (``n_blocks sub_steps`` blocks of ``dt_sim``: the same steps, keys and walls, no field
-    accumulated, ``K = 1`` at ``m = 0``), every walker in the raw subset, so that its saves are the positions after every step -- the
-    positions the backend's walk reads the field at; the field read there by the backend's own read
-    (``backend.sample_raster``); per walker the statistics the JAX pilot accumulates, of its definition
-    (:func:`~.accumulate.field_read_statistics` over ``request.sub_steps`` steps a block and ``blocks_per_window``
-    blocks a window, the trapezoid's ``checks``): ``fs`` ``(n, n_blocks + 1, n_ch)`` the start's read and the block
-    means, ``qv_d`` ``(n, n_win, n_ch)`` the read series' quadratic variation, ``chk`` ``(n, n_win, 2, n_checks, n_ch)``
-    the checks. Walked in batches of at most :data:`~.accumulate.PILOT_READ_BYTES` of positions and reads; an
-    impermeable recorded walk is asked for its pool changes (``drop_pool_changes``), which the pilot keeps."""
-    import time as _time
-    from .accumulate import field_read_statistics, PILOT_READ_BYTES
-    name = str(getattr(backend, "name", backend))
-    sample = getattr(backend, "sample_raster", None)
-    if not callable(sample):
-        raise ValueError(f"backend {name!r} does not read a field at given positions (sample_raster): the field pilot "
-                         f"walks on the walk's backend; field_pilot='jax' walks it by the JAX kernels")
-    sub_steps, n_ch = int(request.sub_steps), len(field_basis.channel_names)
-    n_steps = int(request.n_blocks) * sub_steps
-    record = bool(request.record)
-    impermeable = not float(request.kappa_over_D) > 0.0
-    size = max(1, int(PILOT_READ_BYTES) // ((n_steps + 1) * (3 + 2 * int(record) + n_ch) * 4))   # float32 positions, saves, reads
-    r0 = np.ascontiguousarray(r0, np.float32); keys = np.ascontiguousarray(keys, np.uint32)
-    n = int(r0.shape[0]); parts = []
-    for a in range(0, n, size):
-        if progress is not None:
-            progress(a, n)
-        n_b = min(size, n - a)
-        req = request._replace(block_h=float(request.dt_sim), n_blocks=n_steps, sub_steps=1, K=1, m=0, K_c3=0, field=None,
-                               field_read_interval=0.0, raw_subset=n_b, drop_pool_changes=bool(impermeable and record),
-                               permeability_factor=(None if request.permeability_factor is None
-                                                    else np.asarray(request.permeability_factor[a:a + n_b], np.float32)))
-        t0 = _time.perf_counter()
-        batch = backend.walk_batch(req, r0[a:a + n_b], keys[a:a + n_b])
-        t1 = _time.perf_counter()
-        sv = getattr(batch, "saves", None)
-        pos = None if sv is None else np.asarray(sv.positions, np.float32)
-        if pos is None or pos.shape != (n_b, n_steps + 1, 3):
-            raise ValueError(f"backend {name!r} returned raw-subset positions of shape {None if pos is None else pos.shape} "
-                             f"for the field pilot's {n_b} walkers over {n_steps} steps: {(n_b, n_steps + 1, 3)}")
-        del sv, batch
-        reads = np.asarray(sample(field_basis, pos.reshape(-1, 3)), np.float32).reshape(n_b, n_steps + 1, n_ch)
-        del pos
-        t2 = _time.perf_counter()
-        st = field_read_statistics(reads, step_s=float(request.dt_sim), rounds_per_block=sub_steps,
-                                   blocks_per_window=int(blocks_per_window), checks=checks)
-        log.info("field pilot on %s: %d walkers x %d steps walked in %.1f s, read in %.1f s, statistics in %.1f s",
-                 name, n_b, n_steps, t1 - t0, t2 - t1, _time.perf_counter() - t2)
-        parts.append(dict(fs=np.concatenate([reads[:, :1], st["means"]], axis=1), qv_d=st["qv_increments"], chk=st["checks"]))
-        del reads, st
-    if progress is not None:
-        progress(n, n)
-    return {k: np.concatenate([p[k] for p in parts], axis=0) for k in parts[0]}
+def _jax_field_pilot(call, indices, checks, dt_sim, keep_means):
+    """Per-walker fine-read QV and trapezoid checks from the JAX walk kernels."""
+    got, _, _, _ = call(indices, None, keep_means, 0, None, (1, float(dt_sim), checks, False))
+    return got
+
+
+def _jax_field_pilot_for_request(request, checks, r0=None, keys=None, *, call=None, indices=None, keep_means=True):
+    """Run the JAX field pilot on the request's block grid, using its prepared kernel when supplied.
+
+    Given explicit starts and keys, return the three arrays of the backend pilot interface.
+    """
+    if call is not None:
+        return _jax_field_pilot(call, indices, checks, request.dt_sim, keep_means)
+    got = _walk_geometry(
+        len(r0), request.diffusivity, request.geometry, request.T, request.block_h,
+        tiers="all" if request.record else (), sub_steps=request.sub_steps, K=request.K,
+        block_order=request.m, window_T=request.T_window, field_basis=request.field,
+        seed=request.seed, r0=r0, require_gpu=False, walker_batch_size=len(r0),
+        kappa_MT=request.kappa_MT_over_D * request.diffusivity, dwell_time=request.dwell_time,
+        permeability_factor=request.permeability_factor, object_nodes=request.object_nodes,
+        _pilot_only=(request, keys, checks),
+    )
+    return dict(fs=got["fs"].astype(np.float32), qv_d=got["qv_d"].astype(np.float64),
+                chk=got["chk"].astype(np.float64).reshape(
+                    len(r0), request.n_windows, 2, len(checks), len(request.field.channel_names)))
+
+
+def field_pilot_on_backend(backend, request, r0, keys, checks):
+    """Return the backend's fixed-step pilot arrays after checking the shapes and dtypes."""
+    name = str(backend.name)
+    pilot = getattr(backend, "field_pilot", None)
+    if not callable(pilot):
+        raise ValueError(f"backend {name!r} must implement field_pilot(request, r0, keys, checks)")
+    stats = pilot(request, r0, keys, checks)
+    if not isinstance(stats, Mapping):
+        raise ValueError(f"backend {name!r} field_pilot must return a mapping with fs, qv_d and chk")
+    n, n_win, n_ch = len(r0), request.n_windows, len(request.field.channel_names)
+    expected = {
+        "fs": ((n, request.n_blocks + 1, n_ch), np.dtype("float32")),
+        "qv_d": ((n, n_win, n_ch), np.dtype("float64")),
+        "chk": ((n, n_win, 2, len(checks), n_ch), np.dtype("float64")),
+    }
+    arrays = {}
+    for key, (shape, dtype) in expected.items():
+        if key not in stats:
+            raise ValueError(f"backend {name!r} field_pilot returned no {key!r} array")
+        try:
+            arr = np.asarray(stats[key])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"backend {name!r} field_pilot returned an invalid {key!r} array") from exc
+        if arr.shape != shape or arr.dtype != dtype:
+            raise ValueError(f"backend {name!r} field_pilot returned {key!r} with shape {arr.shape} and dtype "
+                             f"{arr.dtype}; expected shape {shape} and dtype {dtype}")
+        arrays[key] = arr
+    return arrays
 
 
 def _permeability_factor(factor, n_walkers, geometry, kappa_MT, backend_name, capabilities):
@@ -1170,6 +1266,68 @@ def _permeability_factor(factor, n_walkers, geometry, kappa_MT, backend_name, ca
     record = dict(rule=geometry.permeability_factor_rule(), values="CoefficientWalk.permeability_factor",
                   dtype="float32", n=int(n_walkers), given_dtype=given.dtype.name)
     return jnp.asarray(values), record
+
+
+class _NodesResolved(NamedTuple):
+    """A walk's object nodes as the walk reads them (:func:`_object_nodes`)."""
+    table: object        #: the :class:`~.physics.ObjectNodeTable` the wall kernel closes over
+    mask: np.ndarray     #: ``(n_walkers,)`` bool, the walkers that draw a node per object
+    keys: np.ndarray     #: ``(n_walkers, 4)`` uint32 each walker's node key (:func:`~.physics.object_node_keys`)
+    echo: object         #: the :class:`~.physics.ObjectNodes` the walk returns
+    record: dict         #: ``work["object_nodes"]``
+
+
+def _object_nodes(object_nodes, n_walkers, geometry, kappa_MT, backend_name, capabilities, factor, first_walker):
+    """The walk's object nodes (:class:`_NodesResolved`), or None for ``None``; refused by name (``object_nodes_*``)
+    where the walk cannot take them, before any walk. ``factor`` is the caller's ``permeability_factor`` as given (None,
+    or the array), which must be exactly 1.0 on every walker under the mask, compared before any cast."""
+    from .physics import ObjectNodes, OBJECT_NODES_MAX, check_object_node_fractions, object_node_keys, object_node_table
+    if object_nodes is None:
+        return None
+    if not isinstance(object_nodes, ObjectNodes):
+        raise TypeError(f"object_nodes_type: object_nodes is an ObjectNodes(factors, fractions, seed, walkers) "
+                        f"(dmipy_sim.engine.physics.ObjectNodes); got {type(object_nodes).__name__}")
+    if OBJECT_NODES not in capabilities:
+        raise ValueError(f"object_nodes_backend: the backend {backend_name!r} does not declare that it walks a "
+                         f"permeability node per (walker, object) (capability {OBJECT_NODES!r})")
+    if kappa_MT > 0.0:
+        raise ValueError("object_nodes_mt_binding: object nodes are not walked with MT binding (kappa_MT > 0)")
+    gap = geometry.permeability_factor_gap()
+    if gap is not None:
+        raise ValueError(f"object_nodes_geometry: {gap}")
+    fac = np.asarray(object_nodes.factors)
+    if fac.dtype != np.float32 or fac.ndim != 1 or not 1 <= fac.shape[0] <= OBJECT_NODES_MAX:
+        raise ValueError(f"object_nodes_factors: factors is a (K,) float32 array, K in 1..{OBJECT_NODES_MAX}; got "
+                         f"{fac.dtype} of shape {fac.shape}")
+    if not np.all(np.isfinite(fac)) or np.any(fac < 0.0) or np.any(fac > 1.0):
+        raise ValueError(f"object_nodes_factors: every factor is a fraction of the stated permeability, finite and in "
+                         f"[0, 1] (the walk's step and event capacity are sized at the stated permeability); got "
+                         f"[{float(np.nanmin(fac))!r}, {float(np.nanmax(fac))!r}]")
+    K = int(fac.shape[0])
+    frac = np.asarray(object_nodes.fractions)
+    if frac.dtype != np.float64 or frac.shape != (K,):
+        raise ValueError(f"object_nodes_fractions: fractions is a ({K},) float64 array, one per factor; got "
+                         f"{frac.dtype} of shape {frac.shape}")
+    check_object_node_fractions(frac)            # the one rule (physics.OBJECT_NODE_FRACTIONS_RULE)
+    seed = object_nodes.seed
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)) or not 0 <= int(seed) < 2 ** 64:
+        raise ValueError(f"object_nodes_seed: seed is an integer in [0, 2^64); got {seed!r}")
+    mask = np.asarray(object_nodes.walkers)
+    if mask.dtype != np.bool_ or mask.shape != (int(n_walkers),):
+        raise ValueError(f"object_nodes_walkers: walkers is a ({int(n_walkers)},) bool array, one per walker; got "
+                         f"{mask.dtype} of shape {mask.shape}")
+    if factor is not None:                       # the caller's values, before any cast
+        on_fac = np.asarray(factor)[mask]
+        if np.any(on_fac != 1.0):
+            raise ValueError(f"object_nodes_factor_conflict: a walker under the object nodes' mask has the "
+                             f"permeability_factor 1.0 exactly (its node's factor is its permeability); "
+                             f"{int(np.sum(on_fac != 1.0))} of them have another")
+    seed = int(seed)
+    echo = ObjectNodes(factors=fac.copy(), fractions=frac.copy(), seed=seed, walkers=mask.copy())
+    record = dict(rule=geometry.object_nodes_rule(), seed=seed, K=K, n=int(n_walkers),
+                  n_per_object=int(mask.sum()), realised_fractions=[float(x) for x in echo.realised_fractions])
+    return _NodesResolved(object_node_table(fac, frac), mask.copy(), object_node_keys(seed, first_walker, n_walkers),
+                          echo, record)
 
 
 def _walk_geometry(
@@ -1208,7 +1366,21 @@ def _walk_geometry(
     record_trials=None,
     segments=None,
     permeability_factor=None,
+    object_nodes=None,
     _trial_device=None,
+    field_calibration=None,
+    walker_rule=None,
+    field_weights=None,
+    field_partition=None,
+    field_mask=None,
+    field_voxel_thresholds=None,
+    field_selections=None,
+    field_sketch=None,
+    start_voxel=None,
+    _measure_read=False,
+    _measure_pilot_walkers=None,
+    _calibration_spec=None,
+    _pilot_only=None,
 ):
     """Walk the spins ONCE and keep, per walker, the bands a replay pack stores: the producer of the replay path.
 
@@ -1307,6 +1479,34 @@ def _walk_geometry(
         trapezoid of consecutive reads accumulated onto ``K_c3 + 1`` cosine modes per window
         (``CoefficientWalk.field_coeffs``), what the pack's field channel stores. A strand basis is read by
         :func:`~dmipy_sim.engine.adaptive.simulate_trajectories_adaptive`.
+    field_weights : (n_sources, C) float array, optional
+        Signed weights in hollow-cylinder source order. For the selected connected walkers the kernel stores
+        the field's real and imaginary cosine modes in the same pass as the ordinary field. Supported by CPU JAX
+        and backends declaring :data:`~dmipy_sim.engine.backends.WEIGHTED_FIELD` for the exact read. CPU JAX
+        also reads fixed columns near/far with the ordinary field and evaluates key-dependent columns exactly.
+    field_partition : sequence of int, optional
+        Weight columns forming a partition by magnitude (exactly one entry of magnitude one per source).
+        Their unsigned sum is checked against the ordinary field before encoding.
+    field_mask : (n_walkers,) bool array, optional
+        Explicit selection in input walker order for every weight column.
+    field_voxel_thresholds : sequence of int, optional
+        Select by the domain-separated SHA-256 prefix of the walker key against its start-voxel threshold.
+        See :func:`dmipy_sim.fields.weighted.voxel_mask` for the byte format.
+    field_selections : list of dict, optional
+        Ordered groups with ``columns`` and a ``selector`` of ``"all"`` or ``{"g-subset/1": thresholds}``.
+        Groups cover every weight column once. The magnitude-one partition lies in one group.
+        Supply one of ``field_selections``, ``field_mask`` and ``field_voxel_thresholds`` with a weight matrix.
+    field_sketch : dict, optional
+        ``rule="salted-hash/1"``, ``G`` (1 to 64) and ordered bucket ``columns``. These columns must be zero
+        in ``field_weights``, share a selection group and lie outside ``field_partition``. Their weights depend
+        on the original walker key and source index. The remaining columns are fixed moments in P1, P2, ... order.
+        ``rule="salted-hash/2"`` is one sketch per outer-radius quartile: ``G`` buckets per group, ``4 G`` ordered
+        ``columns`` (group ``q``'s block ``columns[q G:(q + 1) G]``) and the three quartile ``edges``; every column
+        of a block carries its group's 0/1 mask in ``field_weights`` (the blocks partition the sources), and the
+        walk multiplies it by the walker's salted sign where the source's bucket is the column's. The masks and
+        edges are checked against the field sources' outer radii. See :mod:`dmipy_sim.fields.salted`.
+    start_voxel : (n_walkers,) int array, optional
+        C-order start-voxel labels for threshold selection.
     K_c3 : int, optional
         The field's band (modes per window). None derives it on a pilot of
         :data:`~dmipy_sim.engine.accumulate.PILOT_WALKERS` walkers that keeps its block means
@@ -1336,12 +1536,10 @@ def _walk_geometry(
         certificate charges the term from the walk's own quadratic variation).
     field_pilot : str, optional
         The engine the field's pilot walks on: None the walk's own backend, ``"jax"`` the JAX kernels whatever the
-        backend. Either measures the same quantities of the same definition (per walker the block means of the field
-        channels, the read series' quadratic variation per window and the trapezoid's checks,
-        :func:`~dmipy_sim.engine.accumulate.field_read_statistics`): the JAX kernels accumulate them in the walk; a
-        backend walks the pilot's walkers one step a block, returns their positions at every step as the raw subset
-        and reads its own field there (``backend.sample_raster``, the read its walk takes), the statistics computed on
-        the host. A backend that cannot read the field at given positions is refused by name.
+        backend. Both accumulate the block means, the read series' quadratic variation and the trapezoid checks
+        at the walk's own field read position every step. A native pilot requires the backend's
+        :data:`~dmipy_sim.engine.backends.FIELD_PILOT` capability. A stated calibration reuses its measurements
+        without running a pilot.
         ``CoefficientWalk.block["field_read"]["pilot_backend"]`` records which engine walked it.
     events_capacity : int, optional
         The events buffer per walker and column, in place of the pilot's.
@@ -1398,13 +1596,19 @@ def _walk_geometry(
         returned as ``CoefficientWalk.trial_record``. None (the default) records nothing and the walk is
         the same program as before; with it, at the same counting (which the record turns on, ``Geometry.count_walls``),
         each step is the same arithmetic and the whole walk the same bits on the recording build (another JAX build may
-        compile the two programs to positions that differ in the last bits: two valid walks of one law). Refused by name: a geometry with no plain wall, a backend that
-        does not declare :data:`~dmipy_sim.engine.backends.TRIAL_RECORD`, the MT burn-in (``equilibrate_binding='burnin'``: a recorded walk's start is common to
+        compile the two programs to positions that differ in the last bits: two valid walks of one law). The stated bytes
+        per walker are those of the record returned: in the walk's accumulation dtype on the JAX kernels, in the dtype
+        a backend declares otherwise. Refused by name: a geometry with no plain wall, a backend that
+        does not declare :data:`~dmipy_sim.engine.backends.TRIAL_RECORD`, a backend that declares it but states no
+        ``Backend.trial_sum_dtype`` or one other than ``'float32'`` or ``'float64'`` (before the run starts), the MT
+        burn-in (``equilibrate_binding='burnin'``: a recorded walk's start is common to
         every reweighted read), a field channel whose ``K_c3`` or ``field_read_interval`` a pilot of this walk would
         choose, band edges that do not run from 0 to ``T_max`` or miss a storage window's boundary, slots above
-        :data:`~dmipy_sim.trial_record.MAX_BYTES_PER_WALKER` bytes per walker, a walker that met more (object, band)
+        :data:`~dmipy_sim.trial_record.MAX_BYTES_PER_WALKER` bytes per walker (with the record's own item size, before
+        any batch is walked), a walker that met more (object, band)
         pairs than the slots (after the walk, with the largest count and a suggested capacity; no trial is dropped),
-        and a walk in which a trial's overshoot exceeded its object's bound (after the walk, never clipped).
+        a batch whose ``S`` is of another dtype than the backend declared (on every batch), and a walk in which a
+        trial's overshoot exceeded its object's bound (after the walk, never clipped).
     segments : sequence of (a, b), optional
         Time segments (s, on the walk's clock from its first step) whose rows the walk accumulates beside the bands:
         per walker and segment ``int_a^b (x(t) - x(0)) dt`` per axis (m s), ``x(0)`` the walker's start, as the sum
@@ -1455,9 +1659,44 @@ def _walk_geometry(
         non-float array, a value that is negative, above 1 or not finite, MT binding (``kappa_MT > 0``), and any
         backend that does not declare ``PERMEABILITY_FACTOR`` (:data:`~dmipy_sim.engine.backends.PERMEABILITY_FACTOR`);
         a backend that declares it is handed each batch's own rows (``WalkRequest.permeability_factor``).
+    object_nodes : ObjectNodes, optional
+        A permeability node per (walker, object) (:class:`~dmipy_sim.engine.physics.ObjectNodes`: ``factors`` (K,)
+        float32 in ``[0, 1]``, ``1 <= K <= 4096``; ``fractions`` (K,) float64, positive, summing to 1 within 1e-9;
+        ``seed`` an integer in ``[0, 2^64)``; ``walkers`` (n_walkers,) bool). A walker with ``walkers[w]`` True meets
+        object ``k``'s permeable wall (``k`` the object's index as the trial record states it, ``obj``) at the factor
+        ``factors[node]`` of the node ``node = node(seed, first_walker + w, k)``: the hash of
+        :data:`~dmipy_sim.engine.physics.OBJECT_NODE_HASH` on the seed, the walker's stable index and the object's
+        index, exact on uint32 pairs whatever JAX's 64-bit mode, so the node never depends on a position, a step,
+        the walk's keys or the batch or piece a walker is in. The nodes are drawn with the realised masses
+        ``ObjectNodes.realised_fractions`` (the thresholds' differences times ``2^-53``), not the float64
+        ``fractions`` themselves; two objects' nodes are a mixing hash's, not exactly independent draws. The threshold is formed by the cell's factor rule with the node's factor in place of the
+        walker's (``Geometry.object_nodes_rule()``, the walk's ``work["object_nodes"]["rule"]``):
+        :class:`~dmipy_sim.geometry.PackedCylinders` ``float32(float32(kappa[k] / D) * factors[node])``;
+        :class:`~dmipy_sim.geometry.PackedMyelinatedCylinders` ``float32(float32(kappa_outer[k]) * factors[node])``
+        on the plain walls before the division by ``D``, the sheathed walls as stated. A walker with ``walkers[w]``
+        False walks as without the keyword (its ``permeability_factor[w]``, or the stated permeability), the same
+        threshold bit for bit. No draw is added and the trial record is the walk's own. The node is computed where
+        the candidate objects of a step are gathered, once per candidate per wall call. The walk returns
+        ``CoefficientWalk.object_nodes`` (the factors, fractions, seed and mask, float32 / float64 / int / bool),
+        ``CoefficientWalk.object_node_index`` (int64, each walker's stable index, which the node hash reads, kept
+        through ``take``, ``join_walks`` and the walk file), and states ``work["object_nodes"] = {rule, seed, K, n,
+        n_per_object, realised_fractions}`` (``n`` the walkers of the walk, ``n_per_object`` those under the mask,
+        each drawing one node at every object; a mask that selects none of the walk's walkers is a walk with object
+        nodes all the same, so the pieces of one masked walk join). The seed, the realised masses and the stable
+        index of each walker recompute every node from the walk's record alone. None (the default) is the walk
+        without it, the same program. Refused by name before any walk: a geometry that does not take a
+        permeability per walker (``object_nodes_geometry``, :meth:`~dmipy_sim.geometry.base.Geometry.permeability_factor_gap`),
+        MT binding (``object_nodes_mt_binding``), a backend that does not declare
+        :data:`~dmipy_sim.engine.backends.OBJECT_NODES` (``object_nodes_backend``), a malformed ``factors``,
+        ``fractions``, ``seed`` or ``walkers`` (``object_nodes_factors`` / ``_fractions`` / ``_seed`` /
+        ``_walkers``), and a walker under the mask whose ``permeability_factor``, as given and before any cast, is
+        not exactly 1.0 (``object_nodes_factor_conflict``). A backend that declares the capability is handed the
+        whole walk's in the request its ``refuses`` reads, and each batch's rows (``WalkRequest.object_nodes``, ``WalkRequest.object_node_index``).
     """
     _backend = resolve_backend(backend)
     _backend_name = JAX if _backend is None else str(_backend.name)
+    if field_weights is not None and _backend is None and jax.default_backend() != "cpu":
+        raise ValueError("field_weights requires the CPU JAX producer")
     _acc = _refuse_accumulation_dtype(accumulation_dtype, _backend, _backend_name)
     if field_pilot is not None and field_pilot not in (JAX, _backend_name):
         raise ValueError(f"field_pilot is the engine the field's pilot walks on: None (the walk's backend, {_backend_name!r}) "
@@ -1467,13 +1706,9 @@ def _walk_geometry(
         raise ValueError("drop_pool_changes asks a backend for the walkers of an impermeable walk that changed pool; the "
                          "JAX kernels carry each walker's label and report deviations (work['label_deviations']) instead")
     _trial_objects = None
+    # the record's item size, held once for the whole walk and read before any batch
+    _trial_dtype = _trial_record_dtype(record_trials, _acc, _backend, _backend_name)
     if record_trials is not None:
-        from ..trial_record import TrialRecordSpec
-        if not isinstance(record_trials, TrialRecordSpec):
-            raise TypeError(f"record_trials is a TrialRecordSpec (dmipy_sim.trial_record) or None, got {type(record_trials).__name__}")
-        if _backend is not None and TRIAL_RECORD not in getattr(_backend, "capabilities", ()):
-            raise ValueError(f"trial_record: the membrane trials are recorded by the JAX kernels; the backend {_backend_name!r} "
-                             f"walks without the record")
         if kappa_MT > 0.0 and equilibrate_binding == "burnin":
             raise ValueError("trial_record: the start of a recorded walk is common to every reweighted read: use "
                              "equilibrate_binding='fast' or 'off'")
@@ -1484,8 +1719,13 @@ def _walk_geometry(
     with Run("_walk_geometry", params=dict(n_walkers=n_walkers, diffusivity=diffusivity, geometry=type(geometry).__name__, T_max=T_max, block_h=block_h, backend=_backend_name, K=K)) as run, _bounce_budget_override(geometry, bounce_budget), contextlib.ExitStack() as _flags:
         from ..spec.build import as_geometry
         geometry = as_geometry(geometry)  # a SubstrateSpec or a Geometry
+        _caps = JAX_CAPABILITIES if _backend is None else getattr(_backend, "capabilities", ())
         _fac_all, _fac_record = _permeability_factor(permeability_factor, n_walkers, geometry, kappa_MT, _backend_name,
-                                                      JAX_CAPABILITIES if _backend is None else getattr(_backend, "capabilities", ()))
+                                                      _caps)
+        _nodes = _object_nodes(object_nodes, n_walkers, geometry, kappa_MT, _backend_name, _caps,
+                               None if _fac_all is None else permeability_factor, first_walker)
+        if _nodes is not None:
+            _flags.enter_context(_object_node_table(geometry, _nodes.table))
         if record_trials is not None:
             _trial_objects = geometry.trial_objects(diffusivity)
             if _trial_objects is None:
@@ -1501,6 +1741,9 @@ def _walk_geometry(
                             field_basis=field_basis, K=K, block_order=block_order, window_T=window_T, K_c3=K_c3,
                             field_read_interval=field_read_interval, events_capacity=events_capacity, raw_subset=raw_subset,
                             envelope=envelope, segments=segments)
+        if _pilot_only is not None:
+            pilot_request, pilot_keys, pilot_checks = _pilot_only
+            res = res._replace(block_h=pilot_request.block_h, dt_sim=pilot_request.dt_sim)
         if drop_pool_changes and (res.crossing or res.binding_mt):
             raise ValueError("drop_pool_changes is for an impermeable walk; this walk's walkers may change pool, and every "
                              "change is an event of its occupancy (RPK.md 9.5.7)")
@@ -1525,6 +1768,95 @@ def _walk_geometry(
                                  "and without K_c3 (a given band is held to nothing)")
             if not np.isfinite(field_target_floor) or field_target_floor <= 0:
                 raise ValueError(f"field_target_floor is a positive error budget, got {field_target_floor!r}")
+        weighted = field_weights is not None
+        if field_selections is not None and (field_mask is not None or field_voxel_thresholds is not None):
+            raise ValueError("field_selections cannot be combined with field_mask or field_voxel_thresholds")
+        if field_selections is not None and not weighted:
+            raise ValueError("field_selections requires field_weights")
+        if field_sketch is not None and not weighted:
+            raise ValueError("field_sketch requires field_weights")
+        weighted_width = 0
+        hybrid_field = False
+        sketch_rule, sketch_G, sketch_grouped = None, None, False
+        if weighted:
+            from functools import lru_cache
+            from ..fields.hollow_cylinder import HollowCylinderField
+            from ..fields.salted import RULE_GROUPED, signed_buckets, sketch_record, validate_sketch
+            from ..fields.selections import SUBSET, bind_group_rows, check_group_rows, selection_groups, selections_digest
+            from ..fields.weighted import (MAP_SAMPLE_WALKERS, check_modes, hybrid_device_read, partition_weights, voxel_mask,
+                                           weight_digest, weight_matrix, weighted_device_read)
+            if _pilot_only is not None or _measure_read:
+                raise ValueError("field_weights requires a production walk")
+            if field_selections is None and (field_mask is None) == (field_voxel_thresholds is None):
+                raise ValueError("field_weights requires exactly one of field_mask and field_voxel_thresholds")
+            if kappa_MT > 0 or tiers != "all":
+                raise ValueError("field_weights requires a connected walk with tiers='all' and no MT binding")
+            matrix = weight_matrix(field_weights)
+            hybrid_field = isinstance(field_basis, HollowCylinderField) and field_basis.read == "near_far"
+            n_channels = matrix.shape[1]
+            unsigned = partition_weights(matrix, field_partition)
+            partition = None if unsigned is None else np.array(field_partition, np.int32, copy=True)
+            signed_partition = partition is not None and np.any(matrix[:, partition] < 0)
+            if _backend is not None:
+                reason = weighted_field_refusal(_backend, _backend_name, n_channels, signed_partition=signed_partition,
+                                                hybrid=hybrid_field)
+                if reason:
+                    raise ValueError(reason)
+            sketch_cols = () if field_sketch is None else validate_sketch(
+                field_sketch, matrix, field_partition,
+                outer_radii=field_basis.outer_radii if isinstance(field_basis, HollowCylinderField) else None)
+            if sketch_cols:
+                sketch_rule, sketch_G = field_sketch["rule"], int(field_sketch["G"])
+                sketch_grouped = sketch_rule == RULE_GROUPED
+            if field_selections is None:
+                # The legacy explicit mask is a single selection in input walker order.
+                selector = "field_mask" if field_mask is not None else {SUBSET: tuple(field_voxel_thresholds)}
+                groups = [dict(columns=list(range(n_channels)), selector=selector)]
+            else:
+                groups = selection_groups(field_selections, n_channels, partition=partition)
+            if sketch_cols and not any(set(sketch_cols).issubset(group["columns"]) for group in groups):
+                raise ValueError("field_sketch.columns must lie inside one field_selections group")
+            legacy_weighted = len(groups) == 1
+            weighted_width = 2 * n_channels + (2 if signed_partition else 0)
+            matrix_digest = weight_digest(matrix, sketch_columns=() if sketch_grouped else sketch_cols)
+            groups_digest = None if field_selections is None else selections_digest(groups)
+            sketch_meta = {}
+            if sketch_grouped:
+                sketch_meta = sketch_record(sketch_cols, n_channels, rule=sketch_rule, G=sketch_G,
+                                            edges=field_sketch["edges"])
+            elif sketch_cols:
+                sketch_meta = sketch_record(sketch_cols, n_channels)
+            if hybrid_field:
+                if not np.all(np.abs(matrix) <= np.finfo(np.float32).max):
+                    raise ValueError("field_weights must be representable in the field read's float32 precision")
+                hybrid_tables = field_basis.weighted_near_far(matrix, sketch=sketch_cols)
+
+            @lru_cache(maxsize=32)
+            def weighted_kernel(active_groups):
+                columns = [col for g in active_groups for col in groups[g]["columns"]]
+                active_partition = partition if partition is not None and partition[0] in columns else None
+                with_unsigned = signed_partition and active_partition is not None
+                active_sketch = sketch_cols if sketch_cols and sketch_cols[0] in columns else ()
+                if hybrid_field:
+                    arrays, read, key = hybrid_device_read(field_basis, matrix, hybrid_tables, columns, with_unsigned,
+                                                           sketch=active_sketch, sketch_rule=sketch_rule, sketch_G=sketch_G)
+                    return arrays, read, key, active_partition, with_unsigned, active_sketch
+                # Keep the legacy read and projection layout even when only one column is active. Zero weights
+                # make the inactive channels accumulate zero and leave the active ones in their original lanes.
+                active_weights = matrix
+                if len(active_groups) != len(groups):
+                    active_weights = np.zeros_like(matrix)
+                    active_weights[:, columns] = matrix[:, columns]
+                arrays, read, key = weighted_device_read(field_basis, active_weights,
+                                                        unsigned if with_unsigned else None, sketch=active_sketch,
+                                                        sketch_rule=sketch_rule, sketch_G=sketch_G)
+                return arrays, read, key, active_partition, with_unsigned, active_sketch
+
+            # Validate the source even if no walker is selected.
+            weighted_kernel(tuple(range(len(groups))))
+        elif any(value is not None for value in (field_partition, field_mask, field_voxel_thresholds)):
+            raise ValueError("field_partition and subset selection require field_weights")
+
         if _sampling:
             if not hasattr(field_basis, "device_read"):
                 raise TypeError(f"field_basis must be read on the device in the walk (a FieldGrid or a HollowCylinderField, "
@@ -1536,13 +1868,67 @@ def _walk_geometry(
             if K_c3 is not None or field_read_interval is not None:
                 raise ValueError("K_c3 and field_read_interval are the field channel's band and read interval: they go with field_basis=")
             _f_arrays, _f_read, _f_key, _n_ch = (), None, None, 0
+        calibration_scope = None
+        if _measure_read or field_calibration is not None:
+            from .accumulate import read_checks
+            from .calibration import array_fingerprint, code_fingerprint, fingerprint, fixed_step_engine
+            from ..fields.susceptibility_field import FieldGrid
+
+            if walker_rule is None and (_fac_record is not None or _nodes is not None):
+                raise ValueError("field_calibration requires walker_rule with permeability_factor or object_nodes")
+            try:
+                walker_rule_digest = None if walker_rule is None else fingerprint(walker_rule)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("walker_rule must be a string or canonical JSON value") from exc
+
+            engine = fixed_step_engine(None if _measure_read and _pilot_name == JAX else _backend, _acc.name)
+            spec_doc = _calibration_spec.to_dict()
+            # A native pilot reads the raster on its own backend. Hash its source values as well as the
+            # device arguments to cover that read's inputs.
+            field_arrays = [array_fingerprint(a) for a in jax.tree.leaves(_f_arrays)]
+            if isinstance(field_basis, FieldGrid) and engine["name"] != JAX:
+                field_arrays.extend(array_fingerprint(a) for a in (field_basis.origin, field_basis.basis["voxel_size"]))
+                field_arrays.extend(array_fingerprint(field_basis.basis[key])
+                                    for key in ("iso_local", "iso_P", "aniso_G")
+                                    if field_basis.basis.get(key) is not None)
+            fr = res.field_read
+            calibration_scope = dict(
+                spec=fingerprint(spec_doc), diffusivity=float(diffusivity), dt_sim=float(dt_sim), sub_steps=int(sub_steps),
+                block_h=float(dt_actual), n_blocks=int(n_blocks), K=int(res.K), block_order=int(res.block_order),
+                window_T=float(fr["T_e"]), n_windows=int(res.n_windows), K_c3=int(res.K_c3),
+                channels=list(field_basis.channel_names),
+                field_basis=fingerprint(dict(read=_f_key, arrays=field_arrays)),
+                field_read_interval=fr["dt_f_rule"], n_read=fr["n_read"], dt_f=fr["dt_f"],
+                checks=list(read_checks(sub_steps)), B0=fr["B0"], chi=fr["chi"], floor=fr["floor"],
+                start_rule=spec_doc["seeding"], record=bool(record), bounce_budget=geometry.bounce_budget,
+                walker_rule=walker_rule_digest,
+                permeability_factor=None if _fac_record is None else _fac_record["rule"],
+                object_nodes=None if _nodes is None else dict(rule=_nodes.record["rule"],
+                    factors=_nodes.echo.factors.tolist(), realised_fractions=_nodes.record["realised_fractions"]),
+                backend=engine, code=code_fingerprint())
+            if field_calibration is not None:
+                stated = field_calibration.for_scope(calibration_scope)
+                read = {key: value for key, value in fr.items() if key != "pools"}
+                read.update(constants=stated["constants"], constants_measured=stated["rung"] is not None,
+                            channels=calibration_scope["channels"], reused=True, calibration_digest=stated["digest"])
+                res = res._replace(field_read=read)
+            n_bw = n_blocks // int(res.n_windows)
+            if not 1 <= res.K_c3 <= n_bw:
+                raise ValueError(f"K_c3 is the field's modes per window, 1..{n_bw} (the blocks of a window); got {res.K_c3}")
 
         def _reader(arrays):
             return (lambda r: _f_read(arrays, r)) if _sampling else None
 
         # the cost: what this walk costs and which rule sized it, in the run's record before the walk starts
-        _announce_cost(run, _cost_of(res, geometry, n_walkers, walker_batch_size, _backend_name, n_ch=_n_ch,
-                                     itemsize=_acc.itemsize))
+        cost_walkers = n_walkers if _measure_pilot_walkers is None else _measure_pilot_walkers
+        # Price the largest per-lane state, including the bounded map sample when weights are present.
+        sample_width = 12 * n_channels if weighted and _backend is None else 0
+        cost = _cost_of(res, geometry, cost_walkers, walker_batch_size, _backend_name,
+                        n_ch=_n_ch + weighted_width + sample_width, itemsize=_acc.itemsize,
+                        trial_bytes=_trial_record_bytes(record_trials, _trial_dtype),
+                        weighted_columns=n_channels if weighted else None, hybrid_field=hybrid_field,
+                        signed_partition=signed_partition if weighted else False)
+        _announce_cost(run, cost)
 
         permeability = geometry.permeability
         has_permeability = permeability is not None
@@ -1575,7 +1961,7 @@ def _walk_geometry(
             # the slots each walker carries: the spec's, or set by the pilot below (a pilot walks at its own)
             _slots0 = record_trials.slots if record_trials.slots is not None else min(
                 _tr.PILOT_SLOTS, len(_radii) * record_trials.n_bands)
-            _tr.check_bytes(_slots0, record_trials.modes, _acc.itemsize)
+            _tr.check_bytes(_slots0, record_trials.modes, _trial_dtype.itemsize)
             _trial = dict(radii=_radii, u_max=_u_max, slots=int(_slots0),
                           key=(tuple(int(x) for x in _steps), int(record_trials.modes), tuple(float(x) for x in _u_max),
                                _trial_device is not None))
@@ -1625,22 +2011,23 @@ def _walk_geometry(
             _carries_side = geometry.carries_side
             interact = geometry.interact
 
-            def inner_step(carry, step_index, factor=None):
+            def inner_step(carry, step_index, factor=None, node=None):
                 r, key, side, bad, work = carry
                 kappa_over_D = kappa_at(step_index)
                 if factor is not None:                  # the walker's own permeability (permeability_factor)
                     kappa_over_D = walker_kappa_over_D(kappa_over_D, factor)
+                nodes = {} if node is None else dict(node_key=node[0], node_on=node[1])   # its object nodes
                 key, step_key, perm_key = jax.random.split(key, 3)
                 unit_noise = pair_step(step_key)
                 step = unit_noise * step_l_sim
                 if _carries_side:
-                    hit = permeate(r, step, kappa_over_D, jnp.float32(0.0), perm_key, side)
+                    hit = permeate(r, step, kappa_over_D, jnp.float32(0.0), perm_key, side, **nodes)
                     # a granted crossing is the ONLY thing that flips the carried side
                     side = jnp.where(hit.crossed, -side, side)
                 else:
                     # `interact`, not `permeate`: a geometry that reports its own refusal returns it on the
                     # WallHit, and a mesh does (#479), so a step held still is counted here rather than lost.
-                    hit = interact(r, step, kappa_over_D=kappa_over_D, key=perm_key)
+                    hit = interact(r, step, kappa_over_D=kappa_over_D, key=perm_key, **nodes)
                 bad = bad + hit.illegal.astype(jnp.int32)
                 return (hit.r, key, side, bad, _work_add(work, hit, step_index)), None
         else:
@@ -1728,7 +2115,7 @@ def _walk_geometry(
         if record and uses_myelin_traj:
             # (Packed or isolated) myelinated cylinder: use the stripped trajectory step fn
             # (geometry + permeability only, rho/D=1 at all walls).  comp_id is the encoded id
-            # (0=extra, 1..N_max=intra, >N_max=myelin); compress to 0/1/2 at save.
+            # (0=extra, 1..N_max=intra, >N_max=myelin); map to the spec's pools at save.
             # The walk steps the in-cell position and records the continuous (unwrapped) one,
             # as every other periodic substrate's trajectory does (the isolated cylinder has no
             # cell to unwrap: the two are the same position).
@@ -1744,26 +2131,27 @@ def _walk_geometry(
             def _compress_comp_pm(comp_id):
                 return geometry.pool_of(comp_id).astype(jnp.int8)
 
-            def _inner_pm(carry, step_index, factor=None):
-                if factor is None:
+            def _inner_pm(carry, step_index, factor=None, node=None):
+                if factor is None and node is None:
                     return step_fn_traj_pm(carry, step_index)
-                return step_fn_traj_pm(carry, step_index, factor)
+                return step_fn_traj_pm(carry, step_index, factor, node)
 
         if record and not uses_myelin_traj and not _mt_walls:
             if has_permeability:
                 permeate_relax = geometry.permeate
                 interact_relax = geometry.interact
 
-                def inner_step_relax(carry, step_index, factor=None):
+                def inner_step_relax(carry, step_index, factor=None, node=None):
                     r, key, dlog_cum, side, bad, comp, work = carry
                     kappa_over_D_relax = kappa_at(step_index)
                     if factor is not None:              # the walker's own permeability (permeability_factor)
                         kappa_over_D_relax = walker_kappa_over_D(kappa_over_D_relax, factor)
+                    nodes = {} if node is None else dict(node_key=node[0], node_on=node[1])   # its object nodes
                     key, step_key, perm_key = jax.random.split(key, 3)
                     unit_noise = pair_step(step_key)
                     step = unit_noise * step_l_sim
                     if _carries_side:
-                        hit = permeate_relax(r, step, kappa_over_D_relax, jnp.float32(1.0), perm_key, side)
+                        hit = permeate_relax(r, step, kappa_over_D_relax, jnp.float32(1.0), perm_key, side, **nodes)
                         r_new, dlog_w_unit = hit.r, hit.dlog_w
                         side = jnp.where(hit.crossed, -side, side)
                         bad = bad + hit.illegal.astype(jnp.int32)
@@ -1774,7 +2162,7 @@ def _walk_geometry(
                         comp = jnp.where(side < 0, jnp.int32(1), jnp.int32(0))
                     else:
                         hit = interact_relax(r, step, kappa_over_D=kappa_over_D_relax,
-                                             rho_over_D=jnp.float32(1.0), key=perm_key)
+                                             rho_over_D=jnp.float32(1.0), key=perm_key, **nodes)
                         r_new, dlog_w_unit = hit.r, hit.dlog_w
                         bad = bad + hit.illegal.astype(jnp.int32)
                         comp = geometry.classify_position_carry(r_new, comp)
@@ -1945,7 +2333,35 @@ def _walk_geometry(
             def _side0(r_b):
                 return jnp.zeros((r_b.shape[0],), dtype=jnp.int8)
 
-        _, r0_all, walker_keys_all, labels0 = seed_walkers(geometry, n_walkers, seed, r0, first_walker=first_walker)
+        if _backend is not None:
+            # another execution of the same physics (#635): the paths only the JAX kernels implement are refused,
+            # never fallen back from; a backend walks each batch in the coefficient form (#747). It is handed the field
+            # basis the walk reads (a raster, or a closed form for a backend that declares FIELD_IN_WALK) and the
+            # resolved trial record (a backend that declares TRIAL_RECORD)
+            res = res._replace(request=res.request._replace(
+                field=field_basis,
+                **({} if _nodes is None else dict(
+                    object_nodes=_nodes.echo,
+                    object_node_index=np.int64(first_walker) + np.arange(int(n_walkers), dtype=np.int64))),
+                **({} if _trial is None else dict(trial_record=record_trials, trial_steps=np.asarray(_steps, np.int64),
+                                                  trial_radii=np.asarray(_trial["radii"], np.float64),
+                                                  trial_u_max=np.asarray(_trial["u_max"], np.float64),
+                                                  trial_slots=int(_trial["slots"])))))
+            reason = _backend_refusal(
+                _backend, _backend_name, res, geometry,
+                field_pilot=_sampling and field_calibration is None and _pilot_name != JAX)
+            if reason:
+                raise ValueError(reason)
+
+        if _pilot_only is None:
+            master_key, r0_all, walker_keys_all, labels0 = seed_walkers(
+                geometry, n_walkers, seed, r0, first_walker=first_walker)
+        else:
+            r0_all, walker_keys_all, labels0 = jnp.asarray(r0), jnp.asarray(pilot_keys), None
+            if _nodes is not None:
+                from .physics import object_node_key_rows
+                _nodes = _nodes._replace(keys=object_node_key_rows(
+                    pilot_request.object_nodes.seed, pilot_request.object_node_index))
         # whether the walkers start at spatial equilibrium (work["start"]); a start out of it across a permeable wall is
         # served with the step law's transient term and a flag, and said so now
         _start_rec = _start_record(geometry, r0 is not None, diffusivity, dt_sim)
@@ -1967,13 +2383,35 @@ def _walk_geometry(
             comp0_all = (jnp.asarray(labels0) if r0 is None
                          else jax.vmap(geometry.classify_position)(jnp.asarray(r0_all)).astype(jnp.int32))
 
+        if weighted:
+            geometry.check_connected_field_starts(comp0_all)
+            if any(isinstance(group["selector"], dict) for group in groups):
+                start_voxel = np.array(start_voxel, copy=True)
+            masks = []
+            for group in groups:
+                selector = group["selector"]
+                if selector == "all":
+                    mask = np.ones(n_walkers, dtype=bool)
+                elif selector == "field_mask":
+                    mask = np.asarray(field_mask)
+                    if mask.dtype != np.bool_ or mask.shape != (n_walkers,):
+                        raise ValueError("field_mask requires one boolean per walker")
+                else:
+                    mask = voxel_mask(walker_keys_all, start_voxel, selector[SUBSET])
+                masks.append(mask)
+            membership = np.stack(masks, axis=1)
+            selected_rows = [np.flatnonzero(mask) for mask in membership.T]
+            sample_rows = [selected[:MAP_SAMPLE_WALKERS] for selected in selected_rows]
+
         # ── MT bound-pool equilibration (kappa_MT > 0) ──
         # An all-free start under-fills the macromolecular pool and biases the transfer;
         # equilibrate the bound occupancy (and spatial state) to f_b BEFORE t=0 and discard
         # the preamble.  kappa_MT == 0 leaves brem0_all at zero and skips this entirely.
         brem0_all = jnp.zeros((n_walkers,), dtype=jnp.float32)
         _eq_record = None                       # the burn-in's criterion and outcome (work["mt_equilibration"])
-        if _mt_on:
+        if _mt_on and _pilot_only is not None:
+            brem0_all = jnp.asarray(pilot_request.dwell0)
+        elif _mt_on:
             from . import mt as _mt
             _mode = _mt.resolve_equilibrate_mode(equilibrate_binding, geometry)
             if _mode == "fast":                 # seed f_b walkers bound with a residual dwell (a known S/V)
@@ -1984,7 +2422,7 @@ def _walk_geometry(
                 else:                           # a cell's walkers: each its start domain's equilibrium
                     P_eq = _domain_bound_fractions(geometry, kappa_MT, dwell_time, r0_all)
                 from .physics import walker_keys as _walker_keys    # each walker's own draw: a function of its index
-                ek = _walker_keys(jax.random.fold_in(jax.random.PRNGKey(int(seed)), 0xB0117E), first_walker, n_walkers)
+                ek = _walker_keys(jax.random.fold_in(master_key, 0xB0117E), first_walker, n_walkers)
                 u_state, u_dwell = jax.vmap(lambda k: jax.random.uniform(k, (2,), dtype=jnp.float32))(ek).T
                 brem0_all = jnp.where(u_state < jnp.float32(P_eq),
                                       -jnp.log(jnp.maximum(u_dwell, jnp.float32(1e-20))) * jnp.float32(float(dwell_time) / dt_sim),
@@ -2075,6 +2513,8 @@ def _walk_geometry(
                         exhausted_steps=(int(_work[2]) if _work[3] else None))
             if _fac_record is not None:           # the walkers' own permeability: the rule (the values are a walker array)
                 work["permeability_factor"] = _fac_record
+            if _nodes is not None:                # the object nodes: the rule, the seed and the counts
+                work["object_nodes"] = dict(_nodes.record)
             if _mt_on:                            # the MT burn-in's stopping rule and where it stopped
                 work["mt_equilibration"] = _eq_record if _eq_record is not None else dict(kind=_mode)
             if _work[3] and _work[2]:
@@ -2085,20 +2525,6 @@ def _walk_geometry(
                     RuntimeWarning, stacklevel=3)
 
             return illegal, work
-
-        if _backend is not None:
-            # another execution of the same physics (#635): the paths only the JAX kernels implement are refused,
-            # never fallen back from; a backend walks each batch in the coefficient form (#747). It is handed the field
-            # basis the walk reads (a raster, or a closed form for a backend that declares FIELD_IN_WALK) and the
-            # resolved trial record (a backend that declares TRIAL_RECORD)
-            res = res._replace(request=res.request._replace(
-                field=field_basis,
-                **({} if _trial is None else dict(trial_record=record_trials, trial_steps=np.asarray(_steps, np.int64),
-                                                  trial_radii=np.asarray(_trial["radii"], np.float64),
-                                                  trial_u_max=np.asarray(_trial["u_max"], np.float64)))))
-            reason = _backend_refusal(_backend, _backend_name, res, geometry)
-            if reason:
-                raise ValueError(reason)
 
         from dmipy_replay.replay.compression import cosine_band_scale
         from ..coefficient_walk import CoefficientWalk
@@ -2137,7 +2563,9 @@ def _walk_geometry(
         ev_comp_on = has_lab and crossing
         ev_bound_on = kind.bound_of is not None and binding
 
-        def _walker(raw, cap, K_c3, rd):
+        exact_constant_checks = _measure_read or _pilot_only is not None
+
+        def _walker(raw, cap, K_c3, rd, width, reference, weighted_read, sketch):
             """One walker's walk, window by window: per window its coefficients, contact, field modes, quadratic
             variation and the accumulation chain's residual; the events of its label and bound state (a buffer of
             ``cap`` entries each, counted past it); for the raw subset its positions, contact, label and bound state
@@ -2147,13 +2575,30 @@ def _walk_geometry(
             reads at their instants (``reads``) or each block's mean (a pilot's, for the field band)."""
             _n_read, _dt_f, _checks, _keep_reads = rd
             def one(r0_w, key_w, side_w, comp0_w, brem0_w, *rest):
-                if _fac_all is None:
-                    (f_arrays,) = rest
+                rest = list(rest)
+                # the walker's permeability factor and its object nodes (key, mask): operands of its steps
+                fac_w = None if _fac_all is None else rest.pop(0)
+                node_w = None if _nodes is None else (rest.pop(0), rest.pop(0))
+                codes = rest.pop() if sketch else None
+                (f_arrays,) = rest
+                combined = bool(width and hybrid_field)
+                if width:
+                    f_arrays, w_arrays = f_arrays
+                    unit_columns = w_arrays[2] if combined else w_arrays[7]
+                    if sketch and not combined:
+                        unit_bucket = jnp.all(codes == codes[0]) & (codes[0] > 0)
+                        unit_sketch = unit_bucket & (w_arrays[-1] == codes[0])
+                        if sketch_grouped:                     # salted-hash/2: the mask must hold every source too
+                            unit_sketch = unit_sketch & w_arrays[-2]
+                        unit_columns = unit_columns | unit_sketch
+                if fac_w is None and node_w is None:
                     kind_w = kind
-                else:                                   # the walker's permeability factor: an operand of its steps
-                    fac_w, f_arrays = rest
-                    kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w)))
+                else:
+                    kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w, node_w)))
                 read = _reader(f_arrays)
+                read_weighted = (lambda r: weighted_read(w_arrays, r, reference, codes)) if width else None
+                if combined:
+                    read, read_weighted = read_weighted, None
                 if kind_name == "gen":
                     phys0 = (r0_w, key_w, side_w, jnp.int32(0), _work0())
                     lab0 = jnp.int8(0)
@@ -2176,16 +2621,26 @@ def _walk_geometry(
                              else (r0_w, r0_w, key_w, jnp.float32(0.0), comp0_w, _work0()))
                     lab0 = _compress_comp_pm(comp0_w)
                 bnd0 = (brem0_w > 0).astype(jnp.int8)
-                b_prev0 = read(kind.read_pos_of(phys0)) if read is not None else None
+                start_read = read(kind.read_pos_of(phys0)) if read is not None else None
+                if combined:
+                    b_prev0, bg_prev0 = start_read
+                else:
+                    b_prev0 = start_read
+                    if width:
+                        bg_prev0 = read_weighted(kind.read_pos_of(phys0))
                 ev_c0 = events_init(lab0, cap) if ev_comp_on else None
                 ev_b0 = events_init(bnd0, cap) if ev_bound_on else None
                 carry0 = (phys0, b_prev0, ev_c0, ev_b0)
+                if width:
+                    carry0 = carry0 + (bg_prev0,)
 
                 def interval(c, b):
                     phys_a = c[0]
                     blt_a = kind.blt_of(phys_a) if has_blt else None
                     c, mom = _moment_scan(kind_w, c, sub_steps, m, dtype=_acc, read=read, n_ch=_n_ch, n_read=_n_read, dt_f=_dt_f,
-                                          step0=b * sub_steps, checks=_checks, keep_reads=(raw and _keep_reads))
+                                          step0=b * sub_steps, checks=_checks, keep_reads=(raw and _keep_reads),
+                                          exact_constant_checks=exact_constant_checks, weighted_read=read_weighted,
+                                          combined_read=combined)
                     phys = c[0]
                     ys = (kind.pos_of(phys), (kind.blt_of(phys) - blt_a) if has_blt else None,
                           kind.label_of(phys) if has_lab else None, kind.bound_of(phys) if kind.bound_of is not None else None,
@@ -2197,17 +2652,29 @@ def _walk_geometry(
 
                 def window(c, w):
                     r_start = kind.pos_of(c[0])
-                    c, ap, ab, af, e, n, (qp, qb, qf, qd, ec), asg = ring_scan(interval, c, n_bw, K, m, has_blt=has_blt, dtype=_acc, K_c3=K_c3,
-                                                                               n_ch=_n_ch, emit=emit, count=count, offset=w * n_bw,
-                                                                               n_checks=len(_checks), segments=_seg)
+                    rs = ring_scan(interval, c, n_bw, K, m, has_blt=has_blt, dtype=_acc, K_c3=K_c3,
+                                   n_ch=_n_ch, emit=emit, count=count, offset=w * n_bw,
+                                   n_checks=len(_checks), segments=_seg, weighted_width=width)
+                    c, ap, ab, af, e, n, (qp, qb, qf, qd, ec), asg = rs[:8]
                     C, resid = coefficient_form(r_start, kind.pos_of(c[0]), ap, scale)
                     blt = (jnp.zeros((0,), _acc), jnp.zeros((), _acc)) if not has_blt else (scale * ab[1:], ab[0])
                     fc = jnp.zeros((0, 0), _acc) if af is None else field_mode_form(af, T_win)
-                    return c, (C, resid, blt, qp, (jnp.zeros((), _acc) if qb is None else qb), fc,
-                               (jnp.zeros((0,), _acc) if qf is None else qf), (jnp.zeros((0,), _acc) if qd is None else qd),
-                               (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg)
+                    out_w = (C, resid, blt, qp, (jnp.zeros((), _acc) if qb is None else qb), fc,
+                             (jnp.zeros((0,), _acc) if qf is None else qf), (jnp.zeros((0,), _acc) if qd is None else qd),
+                             (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg)
+                    if width:
+                        modes = field_mode_form(rs[8], T_win)
+                        compact = modes[:, :2 * n_channels].reshape(K_c3, n_channels, 2)
+                        total = jnp.stack((-2 * fc[:, 1], 2 * fc[:, 3]), axis=-1)
+                        # A unit weight at every source is the ordinary field in compact coordinates.
+                        # Use its projection directly to preserve the ordinary reduction's float32 bits.
+                        compact = jnp.where(unit_columns[None, :, None], total[:, None, :], compact)
+                        modes = jnp.concatenate((compact.reshape(K_c3, -1), modes[:, 2 * n_channels:]), axis=1)
+                        out_w += (modes,)
+                    return c, out_w
 
-                c, (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg) = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
+                c, outs = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
+                (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg), grp_out = outs[:12], outs[12:]
                 seg_out = ()
                 if _seg is not None:                       # the windows' rows in window order, then the block length
                     acc_s = asg[0]
@@ -2223,7 +2690,7 @@ def _walk_geometry(
                 bnd = jnp.concatenate([bnd0[None], e[3]]) if (raw and e[3] is not None) else jnp.zeros((0,), jnp.int8)
                 fs = (jnp.concatenate([b_prev0[None], e[4].reshape((-1, _n_ch))], axis=0) if (raw and e[4] is not None)
                       else jnp.zeros((0, 0), jnp.float32))         # the reads at their instants, or each block's mean
-                phys, _bp, ev_c, ev_b = c
+                phys, _bp, ev_c, ev_b = c[:4]
                 evz = (jnp.int32(0), jnp.zeros((0,), jnp.int32), jnp.zeros((0,), jnp.int8))
                 ev_c_out = evz if ev_c is None else (ev_c.n, ev_c.steps, ev_c.labels)
                 ev_b_out = evz if ev_b is None else (ev_b.n, ev_b.steps, ev_b.labels)
@@ -2233,17 +2700,23 @@ def _walk_geometry(
                 if _trial is not None:                                         # the record leaves the work as its own arrays
                     trial, work_f = tuple(jax.tree_util.tree_leaves(work_f[3])), work_f[:3]
                 return (C, resid, blt[1], blt[0], lab0, bnd0, fc, qf, qd, ec, occ, bnd, fs, pos, dlog, qp, qb, *seg_out, *trial,
-                        ev_c_out, ev_b_out, n.sum(), bad, work_f)
+                        *grp_out, ev_c_out, ev_b_out, n.sum(), bad, work_f)
             return one
 
-        def _batch_fn(raw, cap, K_c3, rd):
+        def _batch_fn(raw, cap, K_c3, rd, width, reference, weighted_read, weighted_key, sketch):
             return cached_batch(geometry, ("coefficient walk", kind_name, raw, cap, K_c3, crossing, binding, n_blocks, n_win,
                                            sub_steps, float(dt_sim), diffusivity, K, m, kappa_MT, dwell_time, _counting,
                                            _f_key, rd, _acc.name) + (() if _trial is None else (("trial record", _trial["slots"]) + _trial["key"],))
                                 + (() if _seg is None else (("segments", tuple(int(x) for x in _seg[0]), tuple(int(x) for x in _seg[1])),))
-                                + (() if _fac_all is None else (("permeability factor",),)),
-                                lambda: jax.jit(jax.vmap(_walker(raw, cap, K_c3, rd),
-                                                         in_axes=(0, 0, 0, 0, 0) + (() if _fac_all is None else (0,)) + (None,)),
+                                + (() if _fac_all is None else (("permeability factor",),))
+                                + (("exact constant checks",) if exact_constant_checks else ())
+                                + (() if _nodes is None else (("object nodes",) + _nodes.table.key,))
+                                + (() if not width else ((weighted_key, reference),)),
+                                lambda: jax.jit(jax.vmap(_walker(raw, cap, K_c3, rd, width, reference,
+                                                               weighted_read, sketch),
+                                                         in_axes=(0, 0, 0, 0, 0) + (() if _fac_all is None else (0,))
+                                                         + (() if _nodes is None else (0, 0)) + (None,)
+                                                         + ((0,) if sketch else ())),
                                                     compiler_options=walk_compiler_options()))
 
         names = ("C", "resid", "blt_end", "blt_bands", "lab", "bnd", "fc", "qv_f", "qv_d", "chk", "occ", "bound", "fs", "pos", "dlog",
@@ -2251,8 +2724,7 @@ def _walk_geometry(
         dev = [0]
         _rd = [(1, float(dt_sim), (), True)]                # the read the batches take: the step's, then the walk's
 
-        def _call(a, b, raw, cap, K_c3, rd=None):
-            sel = slice(a, b) if b is not None else np.asarray(a)          # a range of walkers, or a pilot's indices
+        def _device_batch(sel, raw, cap, K_c3, rd, kernel=None, reference=False):
             r0_b = r0_all[sel]
             comp0_b = (comp0_all[sel] if kind_name == "pm" else
                        jnp.asarray(geometry.classify_positions_exact(r0_b), jnp.int32) if kind_name in ("relax", "mt")
@@ -2261,20 +2733,184 @@ def _walk_geometry(
             pad = (lambda x: x) if n_b % WALKER_LANES == 0 else \
                 (lambda x: jnp.concatenate([x, jnp.repeat(x[-1:], WALKER_LANES - n_b % WALKER_LANES, axis=0)]))
             fac_b = () if _fac_all is None else (pad(_fac_all[sel]),)
-            out = _batch_fn(raw, cap, K_c3, _rd[0] if rd is None else rd)(pad(r0_b), pad(walker_keys_all[sel]), pad(_side0(r0_b)),
-                                                                       pad(comp0_b), pad(brem0_all[sel]), *fac_b, _f_arrays)
-            out = jax.tree_util.tree_map(lambda x: x[:n_b], out)          # the lanes the batch was padded with dropped
+            node_b = () if _nodes is None else (pad(jnp.asarray(_nodes.keys[sel])), pad(jnp.asarray(_nodes.mask[sel])))
+            arrays, width, read, key, sketch = _f_arrays, 0, None, None, ()
+            sketch_args = ()
+            keys_b = pad(walker_keys_all[sel])
+            if kernel is not None:
+                w_arrays, read, key, _, with_unsigned, sketch = kernel
+                if sketch:
+                    codes = signed_buckets(np.asarray(keys_b), matrix.shape[0], sketch_G, sketch_rule)
+                    sketch_args = (jnp.asarray(codes),)
+                arrays = (_f_arrays, w_arrays)
+                width = (14 if reference else 2) * n_channels + 2 * with_unsigned
+            out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(
+                pad(r0_b), keys_b, pad(_side0(r0_b)),
+                pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays, *sketch_args)
+            return jax.tree_util.tree_map(lambda x: x[:n_b], out)
+
+        def _call(a, b, raw, cap, K_c3, rd=None, production=False):
+            sel = slice(a, b) if b is not None else np.asarray(a)
+            rd = _rd[0] if rd is None else rd
+            extra = {}
+            if production and weighted and membership[a:b].any():
+                # Each walker takes one set of steps with exactly the weighted columns it selected.
+                patterns, labels = np.unique(membership[a:b], axis=0, return_inverse=True)
+                parts = []
+                group_parts = [[] for _ in groups]
+                reference_parts = [[] for _ in groups]
+                for pattern_id, pattern in enumerate(patterns):
+                    indices = np.flatnonzero(labels == pattern_id)
+                    active_groups = tuple(np.flatnonzero(pattern))
+                    kernel = weighted_kernel(active_groups) if active_groups else None
+                    last_sample = max((sample_rows[g][-1] for g in active_groups if len(sample_rows[g])), default=-1)
+                    n_sample = np.searchsorted(indices, last_sample - a, side="right")
+                    batches = ((indices[:n_sample], True), (indices[n_sample:], False))
+                    for batch, reference in batches:
+                        if not len(batch):
+                            continue
+                        out = jax.tree_util.tree_map(
+                            np.asarray, _device_batch(a + batch, raw, cap, K_c3, rd, kernel, reference))
+                        if kernel is not None:
+                            _, _, _, active_partition, with_unsigned, _ = kernel
+                            modes = out[len(names)]
+                            out = out[:len(names)] + out[len(names) + 1:]
+                            compact = modes[..., :2 * n_channels]
+                            end = 2 * n_channels + 2 * with_unsigned
+                            columns = compact.reshape(*compact.shape[:-1], n_channels, 2)
+                            if active_partition is not None:
+                                partition_modes = (modes[..., 2 * n_channels:end] if with_unsigned else
+                                                   columns[..., active_partition, :].sum(axis=-2, dtype=np.float64))
+                                total = out[names.index("fc")]
+                                host_pair = np.stack((-2 * total[..., 1], 2 * total[..., 3]), axis=-2)
+                                check_modes(partition_modes.swapaxes(-2, -1), host_pair, "field_partition")
+                            for g in active_groups:
+                                modes_g = columns[..., groups[g]["columns"], :]
+                                group_parts[g].append((batch, modes_g.reshape(*compact.shape[:-1], -1)))
+                                if reference and len(sample_rows[g]):
+                                    count = np.searchsorted(batch, sample_rows[g][-1] - a, side="right")
+                                    if count:
+                                        host_modes = modes[:count, ..., end:].reshape(count, *compact.shape[1:-1], n_channels, 12)
+                                        columns_g = list(range(n_channels)) if legacy_weighted else groups[g]["columns"]
+                                        host_modes = host_modes[..., columns_g, :]
+                                        reference_parts[g].append((batch[:count], host_modes.reshape(*host_modes.shape[:-2], -1)))
+                        parts.append((batch, out))
+                for key, pieces in zip((*group_keys, *reference_keys), (*group_parts, *reference_parts)):
+                    if len(pieces) == 1:
+                        extra[key] = pieces[0][1]
+                    elif pieces:
+                        row_order = np.argsort(np.concatenate([batch for batch, _ in pieces]))
+                        extra[key] = np.concatenate([modes for _, modes in pieces])[row_order]
+                if len(parts) == 1:
+                    out = parts[0][1]
+                else:
+                    def restore_rows(*arrays):
+                        restored = np.empty((b - a,) + arrays[0].shape[1:], dtype=arrays[0].dtype)
+                        for (indices, _), array in zip(parts, arrays):
+                            restored[indices] = array
+                        return restored
+
+                    out = jax.tree_util.tree_map(restore_rows, *(part for _, part in parts))
+            else:
+                out = _device_batch(sel, raw, cap, K_c3, rd)
             *arrs, ev_c, ev_b, n_dev, bad_f, work_f = out
             got = {k: np.asarray(v) for k, v in zip(names, arrs)}
+            got.update(extra)
             for key, ev in (("c", ev_c), ("b", ev_b)):                      # the events compacted per batch: (counts, t, label)
                 n_ev, steps_ev, labs_ev = (np.asarray(x) for x in ev)
                 got["ev_" + key] = _compact_events(n_ev, steps_ev, labs_ev, dt_sim)
                 got["ev_max_" + key] = int(n_ev.max()) if n_ev.size else 0  # the count reached, buffer or no buffer
             return got, int(jnp.sum(bad_f)), work_f, int(jnp.sum(n_dev))
 
+        if _pilot_only is not None:
+            return _jax_field_pilot(_call, np.arange(n_walkers), pilot_checks, pilot_request.dt_sim, True)
+
         _backend_block = {}                                                  # how the backend accumulated: precision, window, summation
 
-        def _backend_call(a, b, raw, cap, K_c3, rd=None):
+        def _node_rows(sel):
+            """The request's object nodes for the walkers ``sel`` (a slice or indices): their mask rows and their
+            stable indices ``first_walker + row``; nothing for a walk without them."""
+            if _nodes is None:
+                return {}
+            rows = np.arange(int(n_walkers), dtype=np.int64)[sel]
+            return dict(object_nodes=_nodes.echo._replace(walkers=_nodes.mask[sel].copy()),
+                        object_node_index=np.int64(first_walker) + rows)
+
+        transport_ids = (geometry.transport_to_spec_pools()
+                         if _backend is not None and geometry._is_packed_myelinated and geometry.split_lumens else None)
+        if transport_ids is not None and r0 is not None and comp0_all is not None:
+            explicit_lumens = np.asarray(geometry.transport_pool_of(comp0_all)) == 1
+            start_pool_ids = np.asarray(geometry.pool_of(comp0_all))
+            if np.any(explicit_lumens & (start_pool_ids != transport_ids[1])):
+                raise ValueError(f"backend {_backend_name!r}: explicit starts seed intra_sealed in a split lumen cell")
+
+        def spec_pool_labels(labels):
+            if np.any((labels < 0) | (labels >= len(transport_ids))) or np.any(transport_ids[labels] < 0):
+                raise ValueError(f"backend {_backend_name!r} returned invalid transport pool labels for the split lumen cell")
+            return transport_ids[labels]
+
+        def _backend_weighted_modes(result, sel, req, keys, field_bands):
+            """Check a weighted batch's layout and binding before storing its modes in walk order."""
+            prefix = f"field_weights: backend {_backend_name!r}"
+            if result is None:
+                raise ValueError(f"{prefix} returned no weighted result")
+            if result.digest != matrix_digest:
+                raise ValueError(f"{prefix} returned a weight digest different from the request")
+            if tuple(result.shape) != matrix.shape:
+                raise ValueError(f"{prefix} returned a weight shape different from the request")
+            if result.selections_digest != groups_digest:
+                raise ValueError(f"{prefix} returned a different selections_digest")
+            if any(result.metadata.get(key) != value for key, value in sketch_meta.items()):
+                raise ValueError(f"{prefix} did not return the requested sketch digest and layout")
+            if field_selections is None:
+                returned = [dict(rows=result.rows, coeffs=result.coeffs,
+                                 reference=getattr(result, "reference", None))]
+            else:
+                returned = result.weighted_groups
+                if returned is None or len(returned) != len(groups):
+                    raise ValueError(f"{prefix} returned a different number of selection groups")
+            output = {}
+            for g, (group, got) in enumerate(zip(groups, returned)):
+                columns = group["columns"]
+                selected = np.flatnonzero(membership[sel, g])
+                if not np.array_equal(got["rows"], selected):
+                    raise ValueError(f"{prefix} returned different rows for selection group {g}")
+                if field_selections is not None:
+                    check_group_rows(got, len(keys))
+                    if (got["columns"] != columns or got["selector"] != group["selector"]
+                            or got["dense"] != (group["selector"] == "all")
+                            or not np.array_equal(got["indices"], selected)
+                            or not np.array_equal(got["keys"], keys[selected])):
+                        raise ValueError(f"{prefix} returned a different binding for selection group {g}")
+                coeffs = np.asarray(got["coeffs"])
+                shape = (len(selected), n_win, len(columns), 2, req.K_c3)
+                if coeffs.shape != shape or coeffs.dtype.kind != "f":
+                    raise ValueError(f"{prefix} returned weighted coefficients of shape {coeffs.shape} and "
+                                     f"dtype {coeffs.dtype} for group {g}, expected floating-point {shape}")
+                reference = got.get("reference")
+                if reference is not None:
+                    reference = np.asarray(reference)
+                    reference_shape = (min(len(selected), MAP_SAMPLE_WALKERS), n_win, len(columns), 12, req.K_c3)
+                    if reference.shape != reference_shape or reference.dtype != np.dtype("float32"):
+                        raise ValueError(f"{prefix} returned weighted reference of shape {reference.shape} and "
+                                         f"dtype {reference.dtype} for group {g}, expected float32 {reference_shape}")
+                    # The walk-wide sample takes a prefix of each batch in ordinary row order.
+                    start, stop = np.searchsorted(sample_rows[g], [sel.start, sel.stop])
+                    count = stop - start
+                    output[reference_keys[g]] = reference[:count].transpose(0, 1, 4, 2, 3).reshape(
+                        count, n_win, req.K_c3, 12 * len(columns))
+                if len(selected):
+                    if partition is not None and partition[0] in columns:
+                        lanes = [columns.index(col) for col in partition]
+                        partition_modes = coeffs[:, :, lanes].sum(axis=2, dtype=np.float64)
+                        total = field_bands[selected]
+                        host_pair = np.stack((-2 * total[:, :, 1], 2 * total[:, :, 3]), axis=-2)
+                        check_modes(partition_modes, host_pair, "field_partition")
+                    output[group_keys[g]] = coeffs.transpose(0, 1, 4, 2, 3).reshape(
+                        len(selected), n_win, req.K_c3, 2 * len(columns))
+            return output
+
+        def _backend_call(a, b, raw, cap, K_c3, rd=None, production=False):
             """One batch through the backend (#747): its :class:`~dmipy_sim.engine.backends.CoefficientBatch` laid out
             under the names of the JAX batch, the walk converting nothing -- a backend that hands back a walk of saves
             is refused by name."""
@@ -2285,16 +2921,28 @@ def _walk_geometry(
                                        events=(int(cap) if cap else res.request.events),
                                        **({} if _trial is None else dict(trial_slots=int(_trial["slots"]))),
                                        field_read_interval=(float(res.field_read["dt_f"]) if res.field_read is not None else 0.0),
-                                       permeability_factor=(None if _fac_all is None else np.asarray(_fac_all[sel], np.float32)))
+                                       permeability_factor=(None if _fac_all is None else np.asarray(_fac_all[sel], np.float32)),
+                                       **_node_rows(sel))
             r0_b = np.ascontiguousarray(np.asarray(r0_all[sel]), np.float32)
             keys_b = np.ascontiguousarray(np.asarray(walker_keys_all[sel]), np.uint32)
             brem_b = np.ascontiguousarray(np.asarray(brem0_all[sel]), np.float32) if binding else None
-            batch = (_backend.walk_batch(req, r0_b, keys_b, dwell0=brem_b) if binding
-                     else _backend.walk_batch(req, r0_b, keys_b))
+            if production and weighted:
+                batch, weighted_result = _backend.walk_weighted(
+                    req, r0_b, keys_b, mask=membership[sel, 0] if field_selections is None else None,
+                    selections=groups if field_selections is not None else None, weights=matrix,
+                    digest=matrix_digest, start_voxel=None if start_voxel is None else start_voxel[sel],
+                    sketch=field_sketch, partition=partition,
+                    **({"near_far_tables": hybrid_tables} if hybrid_field else {}))
+            else:
+                batch = (_backend.walk_batch(req, r0_b, keys_b, dwell0=brem_b) if binding
+                         else _backend.walk_batch(req, r0_b, keys_b))
             if not isinstance(batch, CoefficientBatch):
                 raise ValueError(f"backend {_backend_name!r} returned a {type(batch).__name__} for the coefficient walk; the "
                                  f"producer takes a CoefficientBatch (the bands accumulated in the walk) and converts "
                                  f"nothing: a walk of saves is refused (dmipy-sim#747)")
+            if field_calibration is not None and batch.precision != calibration_scope["backend"]["precision"]:
+                raise ValueError(f"field_calibration: backend {_backend_name!r} returned precision {batch.precision!r} "
+                                 f"after declaring {calibration_scope['backend']['precision']!r}")
             if (int(batch.K), int(batch.m), int(batch.sub_steps)) != (K, m, int(sub_steps)):
                 raise ValueError(f"backend {_backend_name!r} accumulated (K, m, sub_steps) = {(batch.K, batch.m, batch.sub_steps)} "
                                  f"for a request of {(K, m, int(sub_steps))}")
@@ -2330,6 +2978,8 @@ def _walk_geometry(
                    "chk": np.zeros((n_b, n_win, 2, 0, 0), np.float32),
                    "qv_pos": (np.zeros((n_b, n_win, 3), np.float32) if batch.qv_positions is None else np.asarray(batch.qv_positions, np.float32)),
                    "qv_blt": (zw if batch.qv_boundary is None else np.asarray(batch.qv_boundary, np.float32))}
+            if production and weighted:
+                got.update(_backend_weighted_modes(weighted_result, sel, req, keys_b, batch.field_bands))
             sv = batch.saves
             got["pos"] = np.zeros((0,), np.float32) if sv is None else np.asarray(sv.positions, np.float32)
             got["dlog"] = np.zeros((0,), np.float32) if (sv is None or sv.boundary_local_time is None) else np.asarray(sv.boundary_local_time, np.float32)
@@ -2365,6 +3015,13 @@ def _walk_geometry(
                     return out
                 got["occ"] = _at_block_ends(got["lab"], got["ev_c"]) if ev_comp_on else np.repeat(got["lab"][:, None], n_t, axis=1)
                 got["bound"] = _at_block_ends(got["bnd"], got["ev_b"])
+            if transport_ids is not None and has_lab:
+                if batch.compartment is None:
+                    raise ValueError(f"backend {_backend_name!r} returned no transport pool labels for the split lumen cell")
+                got["lab"] = spec_pool_labels(got["lab"])
+                got["occ"] = spec_pool_labels(got["occ"])
+                counts, times, labels = got["ev_c"]
+                got["ev_c"] = (counts, times, spec_pool_labels(labels))
             if _trial is not None:
                 k, modes = int(_trial["slots"]), int(record_trials.modes)
                 want = ((n_b, k), (n_b, k), (n_b, k), (n_b, k, modes), (n_b,), (n_b,))
@@ -2389,6 +3046,10 @@ def _walk_geometry(
                 if not np.issubdtype(S_b.dtype, np.floating):
                     raise ValueError(f"backend {_backend_name!r} returned the trial record's S as {S_b.dtype}: the sums are "
                                      f"floating point, in the backend's accumulation precision")
+                if S_b.dtype != _trial_dtype:
+                    raise ValueError(f"backend {_backend_name!r} returned the trial record's S as {S_b.dtype} where it declared "
+                                     f"trial_sum_dtype '{_trial_dtype.name}': the sums of the record it returns are "
+                                     f"{_trial_dtype}, on every batch")
                 got.update(tr_key=counts["key"], tr_n=counts["n"], tr_N=counts["N"], tr_S=S_b, tr_c=counts["count"],
                            tr_x=counts["exceed"])
             work_b = tuple(None if w is None else np.asarray(w) for w in batch.work)
@@ -2405,10 +3066,17 @@ def _walk_geometry(
             """The field pilot on the backend (:func:`field_pilot_on_backend`) of the walkers ``idx``, with the
             pilot's start labels as the JAX pilot takes them."""
             idx = np.asarray(idx)
-            req = res.request._replace(events=(int(cap) if cap else res.request.events),
-                                       permeability_factor=(None if _fac_all is None else np.asarray(_fac_all[idx], np.float32)))
-            got = field_pilot_on_backend(_backend, req, np.asarray(r0_all[idx], np.float32), np.asarray(walker_keys_all[idx], np.uint32),
-                                         field_basis, blocks_per_window=int(n_bw), checks=checks, progress=run.progress)
+            req = res.request._replace(
+                events=(int(cap) if cap else res.request.events), raw_subset=0,
+                drop_pool_changes=bool(drop_pool_changes),
+                permeability_factor=(None if _fac_all is None else np.asarray(_fac_all[idx], np.float32)),
+                dwell0=(np.ascontiguousarray(brem0_all[idx], np.float32) if binding else None),
+                **({} if _trial is None else dict(trial_slots=int(_trial["slots"]))),
+                **_node_rows(idx))
+            run.progress(0, idx.size)
+            got = field_pilot_on_backend(_backend, req, np.ascontiguousarray(r0_all[idx], np.float32),
+                                         np.ascontiguousarray(walker_keys_all[idx], np.uint32), checks)
+            run.progress(idx.size, idx.size)
             if kind_name == "relax":
                 lab = np.minimum(np.asarray(geometry.classify_positions_exact(r0_all[idx]), np.int64), 1).astype(np.int8)
             elif kind_name == "pm":
@@ -2417,10 +3085,38 @@ def _walk_geometry(
                 lab = np.zeros((idx.shape[0],), np.int8)
             return dict(got, lab=lab)
 
+        def _read_pilot(indices, checks, cap):
+            if _pilot_name == JAX:
+                return _jax_field_pilot_for_request(res.request, checks, call=_call, indices=indices,
+                                                    keep_means=res.K_c3 is None)
+            return _backend_field_pilot(indices, checks, cap)
+
+        from .accumulate import pilot_walkers
+        if _measure_read:
+            from .accumulate import READ_CONSTANT
+            from .calibration import FieldReadCalibration, fixed_step_constants
+            if _measure_pilot_walkers is None:
+                indices = np.arange(n_walkers)
+                spread_evidence = {}
+            else:
+                indices = pilot_walkers(n_walkers, _measure_pilot_walkers)
+                spread_evidence = dict(walk_walkers=int(n_walkers), pilot_rule="pilot_walkers")
+            checks = tuple(calibration_scope["checks"])
+            run.phase("field pilot", walkers=len(indices))
+            got = _read_pilot(indices, checks, res.events_capacity)
+            rung = next((d for d in checks if d >= calibration_scope["n_read"]), None)
+            if rung is None:
+                constants, errors = [READ_CONSTANT] * _n_ch, [None] * _n_ch
+            else:
+                constants, errors = fixed_step_constants(got["chk"][:, :, :, checks.index(rung), :],
+                                                         float(dt_sim), rung, calibration_scope["channels"])
+            return FieldReadCalibration.create(scope=calibration_scope, rung=rung, constants=constants,
+                                               standard_error=errors, pilot_walkers=len(indices), seed=int(seed),
+                                               **spread_evidence)
+
         # ── The pilots: the events buffer's capacity (the largest count a pilot walker reached, with a margin) and
         # the field's band (the ladder on the pilot's block means), each a walk of PILOT_WALKERS walkers spread over the walk (accumulate.pilot_walkers)
         # thrown away afterwards; the production program is compiled once they are known.
-        from .accumulate import pilot_walkers
         pidx = pilot_walkers(n_walkers)                    # spread over the walk: its walkers are seeded pool by pool
         n_pilot = int(pidx.shape[0])
         cap = res.events_capacity
@@ -2440,7 +3136,7 @@ def _walk_geometry(
                     if top_pairs <= _trial["slots"]:
                         break
                     _trial["slots"] = min(n_pairs, 2 * top_pairs)
-                    _tr.check_bytes(_trial["slots"], record_trials.modes, _acc.itemsize)
+                    _tr.check_bytes(_trial["slots"], record_trials.modes, _trial_dtype.itemsize)
                 pilot_slots = int(_trial["slots"])
                 _trial["slots"] = _tr.pilot_capacity(top_pairs, n_pairs)
                 trial_slots_record = dict(rule="pilot", pilot_walkers=n_pilot, pilot_slots=pilot_slots,
@@ -2449,7 +3145,7 @@ def _walk_geometry(
             else:
                 trial_slots_record = dict(rule="given", pairs=n_pairs)
             trial_slots_record.update(capacity=int(_trial["slots"]), bytes_per_walker=_tr.check_bytes(
-                _trial["slots"], record_trials.modes, _acc.itemsize))
+                _trial["slots"], record_trials.modes, _trial_dtype.itemsize))
         if (ev_comp_on or ev_bound_on) and cap is None:
             if got_trial_pilot is not None:
                 got = got_trial_pilot
@@ -2467,7 +3163,7 @@ def _walk_geometry(
             cap = 0
         K_c3_ = res.K_c3
         field_band = None
-        if _sampling:
+        if _sampling and field_calibration is None:
             # the field's pilot reads every step: the read series' quadratic variation per pool (the read's rule), the
             # trapezoid's constant at every coarser read the block allows (what the walk's read is charged at, given
             # or derived), and the block means (the field band's ladder)
@@ -2476,10 +3172,7 @@ def _walk_geometry(
             checks = read_checks(sub_steps)
             run.phase("field pilot", walkers=n_pilot)
             _t0 = _time.time()
-            if _pilot_name == JAX:      # the JAX kernels accumulate the block means, the read series' variation and the checks
-                got, _, _, _ = _call(pidx, None, K_c3_ is None, 0, None, (1, float(dt_sim), checks, False))
-            else:                       # the backend's positions at every step, its own read there, the statistics on the host
-                got = _backend_field_pilot(pidx, checks, cap)
+            got = _read_pilot(pidx, checks, cap)
             B0, chi = field_rule_scale(geometry.spec, envelope)
             qd = np.asarray(got["qv_d"], np.float64)                                   # (n_pilot, n_win, n_ch)
             chk = np.asarray(got["chk"], np.float64)                                   # (n_pilot, n_win, 2, n_checks, n_ch)
@@ -2512,6 +3205,12 @@ def _walk_geometry(
             K_c3_ = None
 
         rows = {k: _Rows(n_walkers) for k in names}
+        group_keys, reference_keys = [], []
+        if weighted:
+            group_keys = [("weighted_field", g) for g in range(len(groups))]
+            weighted_rows = [_Rows(len(selected)) for selected in selected_rows]
+            reference_keys = [("weighted_reference", g) for g in range(len(groups))]
+            reference_rows = [_Rows(len(selected)) for selected in sample_rows]
         raw_rows = {k: _Rows(n_raw) for k in ("pos", "dlog", "occ", "bound", "fs")} if n_raw else None
         ev_parts = dict(c=[], b=[])
         pc_parts = []                                                     # the walkers that changed pool (drop_pool_changes)
@@ -2519,7 +3218,8 @@ def _walk_geometry(
 
         def _run(a, b, raw):
             try:
-                return _walk_batch(a, b, raw, cap, K_c3_)
+                return (_walk_batch(a, b, raw, cap, K_c3_, production=True) if weighted
+                        else _walk_batch(a, b, raw, cap, K_c3_))
             except Exception as e:
                 msg = str(e)
                 if not ("OOM" in msg or "out of memory" in msg.lower() or "RESOURCE_EXHAUSTED" in msg) or b - a < 2000:
@@ -2528,6 +3228,10 @@ def _walk_geometry(
                 log.info(f"  OOM: halving the batch to {mid - a}")
                 lo, hi = _run(a, mid, raw), _run(mid, b, raw)
                 got = {k: np.concatenate([lo[0][k], hi[0][k]], axis=0) for k in names}
+                for key in (*group_keys, *reference_keys):
+                    pieces = [part[0][key] for part in (lo, hi) if key in part[0]]
+                    if pieces:
+                        got[key] = np.concatenate(pieces)
                 if "pc" in lo[0]:
                     got["pc"] = np.concatenate([lo[0]["pc"], hi[0]["pc"]])
                 for key in ("ev_c", "ev_b"):
@@ -2541,6 +3245,10 @@ def _walk_geometry(
                      ([(max(start, n_raw), end, False)] if end > n_raw else [])
             for a, b, raw in pieces:
                 got, bad, work_f, n_dev = _run(a, b, raw)
+                if weighted:
+                    for key, store in zip((*group_keys, *reference_keys), (*weighted_rows, *reference_rows)):
+                        if key in got:
+                            store.append(got[key])
                 if drop_pool_changes:
                     pc_parts.append(got["pc"])
                 _illegal_crossings[0] += bad
@@ -2636,6 +3344,64 @@ def _walk_geometry(
             raw_comp = raw_rows["occ"].array() if has_lab else None
             raw_bound = raw_rows["bound"].array() if ev_bound_on else None
             raw_field = raw_rows["fs"].array() if _sampling else None
+        weighted_record = {}
+        if weighted:
+            def weighted_array(store, count, n_columns, components):
+                arr = store.array() if count else np.empty((0,), dtype=_acc.name)
+                return arr.reshape(count, n_win, K_c3_, n_columns, components).transpose(0, 1, 3, 4, 2)
+
+            keys = np.asarray(walker_keys_all, np.uint32)
+            weighted_groups = []
+            references = []
+            for g, (group, selected, store, ref_store) in enumerate(zip(groups, selected_rows, weighted_rows, reference_rows)):
+                selector = group["selector"]
+                if isinstance(selector, dict):
+                    selector = {SUBSET: [int(t) for t in selector[SUBSET]]}
+                indices = selected + int(first_walker)
+                selected_keys = keys[selected]
+                descriptor = dict(columns=group["columns"], selector=selector, dense=selector == "all")
+                coeffs = weighted_array(store, len(selected), len(group["columns"]), 2)
+                bound = bind_group_rows(descriptor, selected, indices, selected_keys, coeffs)
+                count = len(sample_rows[g])
+                reference = None
+                if _backend is None or (ref_store.array_ is not None and ref_store.filled == count):
+                    reference = weighted_array(ref_store, count, len(group["columns"]), 12)
+                if not legacy_weighted or (_backend is not None and reference is not None):
+                    bound["sample"] = coeffs[:count].copy()
+                    if reference is not None:
+                        bound["reference"] = reference
+                references.append(reference)
+                weighted_groups.append(bound)
+            weighted_record["weighted_groups"] = weighted_groups
+            if legacy_weighted:
+                group = weighted_groups[0]
+                coeffs = group["coeffs"]
+                reference = references[0]
+                if group["columns"] != list(range(n_channels)):
+                    order = np.argsort(group["columns"])
+                    coeffs = coeffs[:, :, order]
+                    if _backend is not None and reference is not None:
+                        reference = reference[:, :, order]
+                weighted_record.update(weighted_field_coeffs=coeffs, weighted_field_rows=group["rows"],
+                                       weighted_field_indices=(group["rows"] + int(first_walker) if group["dense"]
+                                                               else group["indices"]),
+                                       weighted_field_keys=group["keys"],
+                                       weighted_field_sample=coeffs[:len(sample_rows[0])].copy(),
+                                       weighted_field_reference=reference)
+            work["weighted_field"] = dict(sha256=matrix_digest,
+                                          shape=list(matrix.shape),
+                                          partition=None if partition is None else partition.tolist(), **sketch_meta)
+            if _backend is not None:
+                work["weighted_field_map"] = {"reference_available": all(ref is not None for ref in references)}
+            if legacy_weighted:
+                selector = group["selector"]
+                if isinstance(selector, dict):
+                    selector = dict(kind="voxel_thresholds", hash="sha256", thresholds=selector[SUBSET])
+                else:
+                    selector = dict(kind="mask" if selector == "field_mask" else "all")
+                work["weighted_field"]["selector"] = selector
+            if groups_digest is not None:
+                work["weighted_field"]["selections_digest"] = groups_digest
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
@@ -2656,12 +3422,16 @@ def _walk_geometry(
             pool_changed=(np.concatenate(pc_parts) if drop_pool_changes else None),
             trial_record=trial_record, geometry=geometry, work=work,
             permeability_factor=(None if _fac_all is None else np.asarray(_fac_all, np.float32)),
+            object_nodes=(None if _nodes is None else _nodes.echo),
+            object_node_index=(None if _nodes is None else
+                               np.int64(first_walker) + np.arange(int(n_walkers), dtype=np.int64)),
             segment_rows=(None if _seg is None else rows["seg"].array()),
+            start_voxel=start_voxel,
             segments=(None if _seg is None else dict(
                 edges=[[float(a) * float(dt_actual), float(b) * float(dt_actual)] for a, b in zip(*_seg)],
                 blocks=[[int(a), int(b)] for a, b in zip(*_seg)], h=float(dt_actual), step=float(dt_sim),
                 weight="(b - max(a, t))_+ at each step's midpoint", row="int_a^b (x(t) - x(0)) dt per axis (m s), x linear between the walk's steps",
-                precision=np.dtype(rows["seg"].array().dtype).name)))
+                precision=np.dtype(rows["seg"].array().dtype).name)), **weighted_record)
         object.__setattr__(cw, "run", run)
         return cw
 

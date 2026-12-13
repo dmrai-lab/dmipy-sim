@@ -108,7 +108,7 @@ def test_the_plan_is_the_columnar_planners_on_a_shared_case(pack):
         assert plan.band_variance.startswith("stored: header columnar.band_variance")
         col.band_groups = list(range(pack.K + 1))                         # every count a candidate
         K_c, err_c = col.bands_for(seq, tol=PLAN_TOL)
-        assert (plan.K, plan.band_error) == (K_c, err_c)
+        assert plan.K == K_c and np.isclose(plan.band_error, err_c, rtol=1e-12, atol=0.0)   # one rule, to summation order
         col.band_groups = [0, 8, 16, 24, 32, 40]                            # groups: the first group at or beyond the fewest
         K_g, err_g = col.bands_for(seq, tol=PLAN_TOL)
         assert K_g == next(g for g in col.band_groups if g >= plan.K) and err_g <= plan.limit

@@ -3,8 +3,9 @@
 A compiled walk's float32 bits depend on the JAX build (:data:`RECORDED_WITH`) and on the arithmetic XLA's CPU backend
 emits for the host, which differs between families of CPUs (an instruction-set cap does not remove the difference).
 The recorded values are therefore kept per family in :data:`FAMILIES`, keyed by the family's canary: the hash of a
-small fixed walk (:func:`canary`) through the same concentric wall kernel. The ``test_recorded_bits_*`` tests read the
-values of this host's family through the ``recorded_bits`` fixture (:func:`recorded_values`).
+small fixed walk (:func:`canary`) through the same concentric wall kernel. The ``recorded_bits`` fixture
+(:func:`recorded_values`) selects the reference walks. The independent default fixed-step baseline uses
+:data:`FIXED_STEP_DEFAULT` with the same canary.
 
 The canary only SELECTS the family. A matching canary is not evidence that the recorded bits match: a compile setting
 can leave the canary unchanged and still change the bits of a recorded walk. The recorded tests themselves are that
@@ -12,11 +13,13 @@ evidence.
 
 Where the recorded tests run: wherever jax / jaxlib are :data:`RECORDED_WITH` and the canary names a recorded family.
 In the pinned ``recorded-bits`` CI job (which sets :data:`RECORDED_BITS_ENV` to ``1``) another build is an error and a
-canary of no recorded family is a failure that prints the canary; anywhere else either is a skip with that reason.
-``tools/record_recorded_bits.py`` prints a host's canary and the values in the form of :data:`FAMILIES`.
+canary of no recorded :data:`FAMILIES` entry is a failure that prints the canary. For a missing fixed-step baseline
+the job supplies one computed by the pre-calibration revision on the same runner. Local runs skip affected tests
+when the build or reference is missing. ``tools/record_recorded_bits.py`` prints a host's entries for both mappings.
 """
 import hashlib
 import os
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -27,6 +30,8 @@ RECORDED_WITH = ("0.10.2", "0.10.2")
 #: The variable the pinned ``recorded-bits`` CI job sets to ``1``: there a build other than :data:`RECORDED_WITH` is an
 #: error and a canary of no recorded family a failure; elsewhere both are skips.
 RECORDED_BITS_ENV = "DMIPY_SIM_RECORDED_BITS"
+#: JSON reference generated on the runner by the pre-calibration simulator for an unrecorded fixed-step walk.
+FIXED_STEP_BASELINE_ENV = "DMIPY_SIM_FIXED_STEP_BASELINE"
 
 #: The recorded values per family, keyed by the family's canary (:func:`canary`): for each, the hashes of the
 #: all-myelinated reference walks of ``tests/geometry/test_mixed_myelinated_plain_cell.py`` (``recorded_hashes``):
@@ -34,67 +39,104 @@ RECORDED_BITS_ENV = "DMIPY_SIM_RECORDED_BITS"
 #: carry the field (``field_coeffs``, ``qv_field``, ``qv_field_increments``) are the walk's with the cell's exactly
 #: periodic field (:class:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField`).
 FAMILIES = {
-    "22ccc499baa1797363d54e57d2b5dce6e6ae3c09fcd5a101f88cb9d4815b9eeb": {
+    "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
         "field": {
-            "position_coeffs": "cf784afe6f1372399844bcab7cb93f574ba8a88c778f5d7fd0f2bcaaa1c43351",
-            "boundary_endpoint": "d3cc0706df8367d39925c199520600e49f0fc0fcb20553b454fd1f2ca2e34d76",
-            "boundary_bands": "5e8da891248e713afa01dfd0cb836a41b84b5337bf47eaa2f64714e8ebed68d9",
-            "compartment": "9d97d188917dec920eabca932dad8e76680a4634394776226c1896b470ca47ab",
-            "comp_events": "8e63dde602a3ea9378abbb8dd463aaebc6238cc6e953d967d2966ef2ae3ec8d6",
+            "position_coeffs": "3886a6f2918f49d9db8150cab5b0db35708e2004a6c523a077c02f522c99d22b",
+            "boundary_endpoint": "a6468cc76b61593a891a20cdbb8a4122f4b8a7fb72cb56dcab8d481c255515d9",
+            "boundary_bands": "483a79705963fd16b2e5bd44a523670193fc2c57c1de8b06e21d3c2beebf8635",
+            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
+            "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
-            "bound_events": "5fceeabde86a91a42fdcd3e4387e8ad12dc05e256ba127dcdead4e397e1b86ef",
-            "field_coeffs": "7e198220810f6fd9b2bf128a32656745e769c5099bc22f1f3fa6b4fdbd9a0457",
-            "qv_positions": "24b73a3becd1be85e234e41d7e3499964c0ac3281be51779a953841ff6065480",
-            "qv_boundary": "35896dec343b87e45003e85c66e66c4dfe8f236a58904f8b1b39a2059f978dd8",
-            "qv_field": "2d9b600a293a5c74a0e592a4daa93f1c3e4fc3d72288f15ff2bba037c0c692b9",
-            "qv_field_increments": "42fecf9fcbb90733b3deddb8b79bd8915920e662ebf8d9639c4f0a4372dbbcfa",
+            "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
+            "field_coeffs": "0885d62d5a6173f22669523cdd92fe3c501039ae9864283b589993db9bcd2316",
+            "qv_positions": "01dc9bd13aa70c2848fa2f52d99302059f79419abfbc41c943fe86c26f3b53f0",
+            "qv_boundary": "2a10f33414d66a537f794a962c6cd4eaa352d75ff9a7938c8bb0a7137e8333b9",
+            "qv_field": "4c685966cc3d7f4046fe27b4ed59cc46047fa35850ed95bb95a2f9439ea5c15f",
+            "qv_field_increments": "af21ef398b73a5b1748f3bdd6bc419cba9d538515b59e2475eaf44582d665ec0",
         },
         "no_field": {
-            "position_coeffs": "a0b73bfba5cf61b8a45af3b108f1dbdf14218e8f381f33259ad75ef8bd3f6735",
-            "boundary_endpoint": "4fb5140ff86c9562da177c02646822b49bdf944854ba7604d8634a9c934d8123",
-            "boundary_bands": "e5e86fd4ab9d6972470ba4e0c93adbc6d1b1567b257c76136c1f86b11c8e6882",
-            "compartment": "9d97d188917dec920eabca932dad8e76680a4634394776226c1896b470ca47ab",
-            "comp_events": "2f56bc4c3598c6f0629ca864e727aa46b27c10d550146be5795ae23bc25caea0",
-            "qv_positions": "85c42a002f7dffe5e7961621d7893c417ffb0636759eaf93e39594a867b59db3",
-            "qv_boundary": "63b3a85e00fba12436b9bda927206485a1adb4c454f996cf76813d3b6a897fc7",
+            "position_coeffs": "2e5fca48f9c1f003775cf741a47b3a37b89cb2382fdb834ea4c9d466bba2c3a9",
+            "boundary_endpoint": "44bef2ce5439f01e63b5716e10c4f9b2c89cc5c4b928c9e26f21975166d0dc8b",
+            "boundary_bands": "15d7ff33823cbea0ad3e5382e51c343b9573546695856daabad520f8e00054e6",
+            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
+            "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
+            "qv_positions": "081ed72cdf2fae25c262654a2c9b172e9f3d5d9bb8be4341ed6d2c1d2849836c",
+            "qv_boundary": "25802701c078b6cc96f6366a1101e6313d60c927bbff9af86ca01d2e3b002281",
         },
-        "forward": ["97145e59d848907a4f0c22bafa96a722fb6b91d609ef3dcfabaf79c75d613caf",
-                    "af197e46ba0cfc590830fd5cae9f874da496969454db10331188111b7a2c07a7",
-                    "b43b8c74066db5a8cfb4c87116414e3dab2f8e7ea1fae1a62645aae9d4a1b0ea",
-                    "7ac4047d43a83524622f202a99027af4df10ebcbf607c8079b8401c0a0405ac4",
-                    "e5f307e5bd533a68a1eabbe7c01d8f203f188f40e5d1b7fe51245d446cd12b2d"],
+        "forward": ["bd76a93f00d43a0d0427a92dd1462aeafa0cf503abace23519d05dd7842777a9",
+                    "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
+                    "45d80fd89aaa416b48aa75c31b5a677af425783f6a89df7ee9c24892ea3195f3",
+                    "8eb40ffebb5d9d2c85cef70c3df5b61a2e4e1f22d9661bb99419e958518bacc8",
+                    "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"],
     },
-    "71a3eff2d8554b5c1d9b4ba3f78575b636f50281a3de6c62a08a0bd5e459ae58": {
+    "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "field": {
-            "position_coeffs": "1e24584f8b69eb81d7a20577212d049b4a39d9fad81d06254f5bf844c4a23c89",
-            "boundary_endpoint": "07dcdc414151478a130cfdb7d5e6b4ad9e6bf7974842fa37136ce0a728f7b1f8",
-            "boundary_bands": "2011a5bb8054280b2ecda6eceb4bba907fe3f3007e186ebcdb2038131ccaef02",
-            "compartment": "9d97d188917dec920eabca932dad8e76680a4634394776226c1896b470ca47ab",
-            "comp_events": "8e63dde602a3ea9378abbb8dd463aaebc6238cc6e953d967d2966ef2ae3ec8d6",
+            "position_coeffs": "50414eae62de40d03fb55fa05f74c7afce290f7ffaec55234701f2376300f330",
+            "boundary_endpoint": "a22f9c158be02a6e4ec7063f7637c052cfccee718de77cd3e950a22de0a83d49",
+            "boundary_bands": "098c6c8e905a3a0b619897f98f923364273f9f823a7784116e10b99a5d71d523",
+            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
+            "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
-            "bound_events": "5fceeabde86a91a42fdcd3e4387e8ad12dc05e256ba127dcdead4e397e1b86ef",
-            "field_coeffs": "6d883f5790310f7796daf9f5598337cae94a04674564d29ab5c72424ffa0e2d9",
-            "qv_positions": "db0980f9294b73fa9b48a80e6595ca0ecbf14fd0d9d0eae07bb433a2204243c0",
-            "qv_boundary": "9702e0d46ac4d36a8561fe5f564aca4c8d3f755f11516f652172e0d91261d390",
-            "qv_field": "078a77dff2fb7669676cec35646485d4bc9cb2b2a478f500c566f081951e0525",
-            "qv_field_increments": "7eb99296c49eb8099fab89bc7763dcc20fa7d8b9ca00dcf9ffa20072abfe63ee",
+            "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
+            "field_coeffs": "f7c85c60296503b29d3fc80373a23b31b172b6e7ccf01b31f57d364b5fdf79ec",
+            "qv_positions": "de399f6e9c861c167f17dab32dbf632fecd8bc964cfc4c2286ff121cd3fa55df",
+            "qv_boundary": "0b5973718144555252a88ae97325eb9cbf3323b8455295366ef56147b023c434",
+            "qv_field": "99b50df513aa4b2cf6558fc3164fe3a94592b821d0962fcc75c8e0b694fc4251",
+            "qv_field_increments": "ec76d65574b0e5a9ae586234c7289b088d7034511271e8cb18bbc9595f38c359",
         },
         "no_field": {
-            "position_coeffs": "2c3ff1b7479fc28fda231daa411cd5d29cab703a10f3ad45e8d942d4f0b860f5",
-            "boundary_endpoint": "91209249d3cfee857d741f2e7cea0ff16e79dc037bd1d5fca8a2707eaa1452a9",
-            "boundary_bands": "bf537107fc57b7fadb571ef7c8704147bb60cef18ba19bba63f2b89ea21cc783",
-            "compartment": "9d97d188917dec920eabca932dad8e76680a4634394776226c1896b470ca47ab",
-            "comp_events": "2f56bc4c3598c6f0629ca864e727aa46b27c10d550146be5795ae23bc25caea0",
-            "qv_positions": "9817631e68112b312e074b230bd0bc01988cac30a9a555e1a10ff1ee84dd8e65",
-            "qv_boundary": "cfae902d2c581d091108097b10c89dc6a0ce796b24945457a8c0c3d5baef2a5b",
+            "position_coeffs": "95df9377574fccd72ab08f03a1aafdb982058727d31d8e84bd3bfb6f38afff18",
+            "boundary_endpoint": "e30075c774f5cdfc00c7026a1e1dde5e56d0621caf6e428b65c7b4de29266571",
+            "boundary_bands": "355bb44d16026b0a5a8f447b343af9ddf358926fdabf00f3e550fcf8319c6257",
+            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
+            "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
+            "qv_positions": "82f56ba77355742f2bb68b0a092f1ee1762fcc87f3b100327903053b20f08587",
+            "qv_boundary": "4caf516cb3c64fb27cc5de493cb757f2eb4d89c43ac7eaf6aa7de44d3bf74be6",
         },
-        "forward": ["c2d5c7d4fc9bf1d5bfef8a0e4c89c2fc6db589578aa245ecf9b69cce853abd4f",
-                    "af197e46ba0cfc590830fd5cae9f874da496969454db10331188111b7a2c07a7",
-                    "64c397c8733b4e81c7d7eac42f90cb73d8ce36f6cc6e7b24705c6c4767debf56",
-                    "d2868ae53f19de9c8fede8432c22ea0c3b5c9d87eb160c9164abfb14546ee3ab",
-                    "7b7a491a00920b19d6da47a73250e6a1bee97fc02d9c442dee9d00260f5bcbcb"],
+        "forward": ["4d4424174b850381ba58cfd4c2cc13430c3eb66d97b48d0dfea1aca5f1e6611f",
+                    "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
+                    "dbc2ededdf5901ec41ad255a99e309c84b034c7128ba778065ca43a302cdbb30",
+                    "2fc0fd100afb026caaaadfcf399535365c56914cc96bf882993c749005908a97",
+                    "7d943647b442068342534466ce4c5526b6ef1081908dc93df2908e3386503a1d"],
     },
 }
+
+
+#: Full block and saved-array hashes of the default fixed-step field walk, keyed by canary.
+#: Record these hashes from the pre-calibration simulator.
+FIXED_STEP_DEFAULT = {
+    # From the default walk at d2867a9 with time.time fixed at 1000 s.
+    "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
+        "boundary_bands": "c2b4e7f01cdad7545689f0327b9db2f20d0371a42e42b71f014ea13023f0bb5b",
+        "boundary_endpoint": "4d964515c4cafd4572b3707244d4766651c80a071c4838260a195bec4cdeaef7",
+        "field_coeffs": "c9595d30efbc1885c15f5e82fbbe33777a5f1428e7ff2f3cc993d9c84611df13",
+        "position_coeffs": "d21a361471fd25ff07a33fca8c9be65361f122835d642f7989c569398d1fdce1",
+        "qv_boundary": "aaabb75945ca9f3206caefd7225c05e1e901bb27b609b7b8f1e6744ecc24852b",
+        "qv_field": "f72fdd3a50cb92f6d46f608db6216303049808821eb25da37bf0b517023b45ed",
+        "qv_field_increments": "67ed3b30aa8bb3087e8381e73104f284ad2890bf45fcb248c84ec28f967035b7",
+        "qv_positions": "266cdebff7a95b7fe0adcc84ba9ff13c2d564614ba2c560015112d8aa7942b57",
+        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
+        "block": "ce1443b33ae6e40e0fce297b8b6187891ca6b19a8ebfc0cf3a8fa87a20cf69fa",
+    },
+}
+
+
+def fixed_step_default_hashes(path):
+    """Hash the default fixed-step field walk's full block and saved tensors with a pinned clock."""
+    from safetensors.numpy import load_file
+    from dmipy_sim import walk
+    from dmipy_sim.engine.calibration import canonical
+    from tests._envelope import walk_envelope
+    from tests.test_spec_field_closed_form import _cell
+
+    with patch("time.time", return_value=1000.0):
+        spec = _cell().spec
+        w = walk(spec, 24, T_max=5e-4, block_h=1.25e-4, envelope=walk_envelope(of=spec), seed=3,
+                 require_gpu=False, K=4, K_c3=4, field_read_interval=1.25e-4)
+    w.save(path)
+    hashes = {name: hashlib.sha256(array.tobytes()).hexdigest() for name, array in load_file(str(path)).items()}
+    hashes["block"] = hashlib.sha256(canonical(w.block).encode()).hexdigest()
+    return hashes
 
 
 def canary():
@@ -147,13 +189,17 @@ def family_of(canary_hash, *, in_job):
 _CANARY = []
 
 
-def recorded_values():
-    """This host's family's recorded values, after :func:`check_build` and :func:`family_of` (the canary is walked
-    once per process)."""
+def recorded_canary():
+    """This host's canary on the recorded build, evaluated once per process."""
     import jax
     import jaxlib
     in_job = in_recorded_bits_job()
     check_build((jax.__version__, jaxlib.__version__), in_job=in_job)
     if not _CANARY:
         _CANARY.append(canary())
-    return family_of(_CANARY[0], in_job=in_job)
+    return _CANARY[0]
+
+
+def recorded_values():
+    """This host's family's recorded values, after checking the build and selecting its canary."""
+    return family_of(recorded_canary(), in_job=in_recorded_bits_job())

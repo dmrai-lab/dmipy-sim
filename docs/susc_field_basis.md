@@ -74,16 +74,17 @@ wall reads as a gradient (its QV and its constants say so). When the floor would
 physics step, **the read is the step** (a read along the chord between two steps carries the same bridge
 deviation), and the pack's envelope states the `B0·χ` product under which the term stays below the floor
 (`field_read.read_limit_B0_chi_T`): the read's own limit, not the certified field scale. The certificate charges
-the term at the envelope's ONE certified `B0·χ`, its largest `B0_list` entry times its `chi_max` (the substrate's
+the term at the envelope's ONE certified `B0·χ`, its one maximum field strength (`B0_list`, one entry) times its `chi_max` (the substrate's
 magnetic pools' `|chi_iso| + |chi_aniso|` unless the envelope states it), which the pack records in
 `replay_envelope.acquisition.B0_list` and `replay_envelope.tissue.chi_max`. `CoefficientWalk.block["field_read"]` records the rule, the interval, the reads per block, every
 pool's measured `QV` and interval, and the constants; a bundle walked pool by pool reads each pool at its own
 interval and states the coarsest, and the certificate charges the term there on every pool's read series.
 
-A gridded basis (`FieldGrid`, from `fields.susceptibility_field.field_grid_of`) is read by
-`_walk_geometry(field_basis=)`; a strand basis (`StrandFieldBasis`) by the adaptive producer, at the
-end of every `n_read`-th round. `walk` builds and passes the basis whenever a pool of the spec is a field
-source: there is no switch and no deferral.
+A gridded basis (`FieldGrid`, from `fields.susceptibility_field.field_grid_of`) and the closed form of hollow
+cylinders (`HollowCylinderField`) are read by `_walk_geometry(field_basis=)`; a strand basis (`StrandFieldBasis`) by
+the adaptive producer, at the end of every `n_read`-th round. `walk` builds and passes the basis whenever a pool of
+the spec is a field source: the closed form for a `MyelinatedCylinder` and a `PackedMyelinatedCylinders` cell
+(`HollowCylinderField.of`), the spec's raster for every other gridded source; there is no switch and no deferral.
 
 ## The channel
 
@@ -107,8 +108,9 @@ There is no `n_t` and no `dt`: the modes are a function on the window `[0, T]`, 
 consumer names. The channels are **geometry only** — `B0` direction, `B0` magnitude, `χ_iso` and `χ_aniso` all
 remain replay knobs, applied by the same `Q(H)` contraction (`bank.susc_path_field`).
 
-`compression.channels.susceptibility_grid` records only the field's placement (origin, voxel size, shape,
-periodicity, `arrays_in_pack: false`, `replay_route: "path"`): the grid is not in the pack, and every
+`compression.channels.susceptibility_grid` records only the field's source: a raster's placement (origin, voxel
+size, shape, periodicity), or a closed form's record (`source`, `HollowCylinderField.meta`: the cylinders, the cell
+and its summation), with `arrays_in_pack: false` and `replay_route: "path"`: no grid is in the pack, and every
 consumer reads the path.
 
 **The integer container is sufficient** (certified, not assumed), and it is derived, not chosen from two depths.
@@ -301,8 +303,9 @@ Three things must hold for a prefix read to be *valid*:
 3. **The tier map must be declared**, not left to the reader to guess, derived from the pack's own floor, so
    `eps(N) = floor_measured * sqrt(N_full / N)`.
 
-The field basis is a function of the embedded spec (`spec.walk.field_grid_of_spec`, the strand basis from
-the spec's strands), so the pack carries no field grid: only the channel, whose modes were read from it.
+The field basis is a function of the embedded spec (the closed form of a myelinated cylinder or cell,
+`HollowCylinderField.of`; the raster `spec.walk.field_grid_of_spec`; the strand basis from the spec's strands), so
+the pack carries no field grid: only the channel, whose modes were read from it.
 
 ## Fidelity gate
 
@@ -327,7 +330,7 @@ the largest fraction of its own floor.
   new positions) need the field basis, which the embedded spec regenerates.
 - K is a **declared capability**, not a universal constant. A pack built for 16-echo trains is not valid
   for a 64-echo train; the envelope says so, and a larger band means a re-walk.
-- A pack's field strength is bounded by its envelope: a replay at a `B0` above the largest of `B0_list`, or at a
+- A pack's field strength is bounded by its envelope: a replay at a `B0` above the one entry of `B0_list`, or at a
   `B0·χ` above the certified one, is refused. Where the read is the step, `field_read.read_limit_B0_chi_T` is the
   largest `B0·χ` the field-read term stays below the read rule's floor under; above it, up to the certified scale,
   the term is charged in the certificate.
@@ -336,3 +339,48 @@ the largest fraction of its own floor.
   K-sweep before being trusted.
 - MT with emergent binding evolves a bound pool sequentially; it uses the same read `b(t)`, but its own
   mode requirement has not been measured separately.
+
+## Weighted outside-field channels
+
+For a fixed-step CPU walk of connected packed-cylinder water, pass
+`field_weights` as a signed floating-point matrix. Its rows follow the
+closed-form basis's sheath source order and its columns define the channel
+weights. Use `dmipy_sim.fields.weighted.indicator_weights` to build an indicator
+matrix from source labels. Set `field_source_read="exact"` when the cell would
+otherwise choose the near/far field read. The connected water consists of
+extra water and open plain lumens. The outer walls of the sheaths are closed.
+
+Pass either `field_mask` in the input walker order or
+`field_voxel_thresholds` for stratified starts. Each threshold is an integer
+from 0 through 2⁶⁴. The selector hashes the ASCII bytes `b"g-subset/1|"`
+followed by the two little-endian uint32 walker-key words, in order. It reads
+the first eight SHA-256 digest bytes as a big-endian uint64 and selects the
+row when the integer is strictly below its C-order start voxel's threshold.
+Explicit draws are concatenated by pool name. Each path is walked once.
+
+Pass `field_partition` as the column indices of an indicator or signed
+partition. Each source row must have exactly one unit-magnitude entry in
+those columns. An indicator partition is checked using the sum of its
+accumulated columns. A signed partition uses a transient unsigned
+accumulator. The float check allows 2⁻¹² of the largest magnitude in either
+compact result per walker and window. The absolute bound applies to each
+mode and accommodates cancellation in individual modes.
+
+The walk stores native weighted modes in shape
+`(selected, windows, columns, 2, modes)` with real and imaginary components.
+The two corresponding components of the ordinary field give an all-ones
+column bit for bit. The other host components follow from the linear
+outside-field map. Before encoding, the writer compares all 12 mapped
+components to an independent host-shape accumulation for up to the first
+four selected rows in each window, using the same 2⁻¹² relative-to-peak bound
+per walker, window and weight column.
+
+The pack records the SHA-256 of the two little-endian uint64 matrix dimensions
+followed by C-order little-endian float64 weights. Each window uses the ordinary
+field's integer mode ranges, with steps derived over the selected rows and
+subtractive dither keyed by the original walker index. The decoded rounding
+error is bounded by half a step and has variance step²/12 under the uniform
+dither model. The sparse row-index tensor locates the selected rows within the
+ordinary tensors. At write and decode, the producer's weighted codec can check
+a caller's re-derived matrix digest and verify signed analytic neighbour sums
+at caller-supplied sealed-lumen positions.

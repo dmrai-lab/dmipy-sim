@@ -5,6 +5,171 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Subtractive dither for the host positions and field, and linked field channels (opt-in).**
+  `build_replay_pack(host_dither=True)` stores the position bands and the field modes with subtractive dither at
+  the same containers and bits (`dmipy_sim.replay.host_dither`): a splitmix64 stream per value at
+  `((walker * n_ch + channel) * K + mode)`, its seed derived from the walk's seed with the labels `host_field` and
+  `host_pos`, the step `max|c| / (2^(bits-1) - 3/2)` so nothing clips; recorded in `compression.dither` and
+  `compression.channels.susc_field_basis.dither`. `link_field=True` stores `iso_P_{xx,yy,xy}` alone and declares
+  `aniso_G_{xx,yy,xy} = -1/6` of them (`susc_field_basis.linked`) where a float check on the walk's coefficients holds
+  to 0.05 of a step; a pair that does not hold is stored and recorded in `linked_refused`, and shards that differ
+  are refused at merge. Both are off by default, and a pack is then the bytes the builder wrote before.
+  A dithered or linked pack lists the features a reader must implement in its header's `requires`
+  (`host_dither/1`, `linked_channels/1`: `host_dither.FEATURE_HOST_DITHER`, `FEATURE_LINKED_CHANNELS`), so a reader
+  without them refuses it by name instead of reading it wrong; one window, the windows joined and the shards merged
+  all carry the list, and a pack with neither adds no `requires`. `consolidate_shard_set` refuses a dithered or linked
+  shard by name (it reorders rows, and the dither's runs are by walker).
+- **A pool confined to a wall's surface: the CPU reference walk.** A pool may declare `"on_surface": {"wall": <name>,
+  "instance": i}` and be seeded `uniform_by_area` (`dmipy_sim.spec.surface_pool.surface_pool_of`, reading a spec DICT:
+  the substrate spec's dataclasses do not carry either key yet, and a `SubstrateSpec` is refused by name). Only a
+  straight `cylinder` is accepted; any other kind is refused by name (`surface_pool_kind`), as are a missing wall or
+  instance, a `water_fraction` (the pool holds no volume), a wall bounding the pool, a pool seeded with others or by
+  another rule, an axis off the box axes and a reflecting axial boundary. `dmipy_sim.engine.surface_pool.walk_surface_pool`
+  walks it through the engine's own accumulation chain (`moment_scan` / `ring_scan`): exact Gaussian steps in the arc
+  length (unwrapped, periodic on `2 pi r`) and the axial coordinate, no wall and no step bias, the lab position's bridge
+  bands, and the pool's own path basis `{1, cos 2 phi, sin 2 phi}` about the instance's centre read in the walk and
+  accumulated onto cosine modes in the field channel's layout; a counter-based random stream per walker and step.
+  `bank.quantise_surface_path` stores the basis with SUBTRACTIVE dither (a splitmix64 stream of the recorded seed and
+  each value's walker / channel / mode index; error uniform on half a step either side, mean 0, variance `step^2 /
+  12`), not round to nearest; `replay.surface_pack` builds the pack in memory with the walk-free certificate computed
+  on the surface walk itself and reads it (`surface_signal`). Validated against the Bloch-Torrey equation on the circle
+  with the field `A + B cos 2 (phi - phi_H)` and against the closed forms of the motion (`tests/test_surface_pool.py`).
+  No `.rpk` is written and no GPU kernel exists for it yet.
+- **The surface pool's path basis is `{cos n phi, sin n phi, n = 1 .. N_b}`, `N_b` declared by the pool.** A surface
+  pool states `"path_basis": {"order": N_b}` (16 when it states none; anything but a positive integer refused by name,
+  `surface_pool_basis`); its walk reads `2 N_b` channels named `cos{n}phi`, `sin{n}phi` in that order
+  (`spec.surface_pool.basis_channels`) into the same `susc_path_dct` layout, dithered as before. The constant channel
+  `1` of the previous basis is gone: `int gate A dt` is the same for every walker and the reader forms it exactly.
+  `surface_signal` takes the field's Fourier coefficients on the circle (`A`, `a`, `b`, one set or one per instance;
+  `field_coefficients` builds them from `(n, B_n, phi_n)` terms, several terms of one order adding) and refuses an
+  order beyond `N_b` (`surface_basis_order`) or above the certified amplitude (`surface_basis_rate`); the certificate
+  states `rate_max` per order and folds the orders' quadratic variation as the square of their summed roots.
+- **A surface pool on every instance of its wall.** `"on_surface": {"wall": <name>, "instance": "all"}`
+  (`spec.surface_pool.surface_instances_of`) puts one pool on every instance (one walk of many lamellae), seeded
+  uniformly by area over their union (an instance in proportion to its radius). Each walker gathers its instance's
+  radius and centre once at its start; `walk.stepping["instance"]` and the pack's `surface_instance` tensor say which.
+  Along a periodic in-plane axis an instance may wrap (its centre must lie in the box). `tools/surface_pool_scale.py`
+  is the CPU scale test (41,609 lamellae at 7.5 nm in a 3,146-fibre packed cell).
+- **A walk draws a permeability node per (walker, object).** `_walk_geometry(object_nodes=ObjectNodes(factors,
+  fractions, seed, walkers))` (and `walk(object_nodes=)` on a spec of one geometry; `dmipy_sim.engine.physics.ObjectNodes`)
+  gives each walker under the mask `walkers` a node at every object, drawn near the probabilities `fractions` by a
+  keyed hash of the seed, the walker's stable index `first_walker + w` and the object's index (splitmix64's finaliser,
+  computed on uint32 pairs, exact with JAX's 64-bit mode off or on; the node an integer comparison against
+  thresholds formed on the host). The walker meets that object's permeable wall at `factors[node]`, by the cell's
+  factor rule: the walls of a `PackedCylinders` cell, the plain cylinders of a `PackedMyelinatedCylinders` cell (the
+  sheathed walls as stated). The node never depends on a position, a step, the walk's keys or the batch or piece a
+  walker is in; no draw is added and the trial record is unchanged; a walker outside the mask walks as without the
+  keyword. The walk returns `CoefficientWalk.object_nodes` and states `work["object_nodes"]`; backends declare
+  `backends.OBJECT_NODES`. Refused by name (`object_nodes_*`): a geometry that takes no permeability per walker, MT
+  binding, a backend without the capability, malformed arrays or seed, and a walker under the mask whose
+  `permeability_factor`, as given, is not exactly 1.0. The nodes are drawn with the realised masses (the thresholds'
+  differences times `2^-53`, `ObjectNodes.realised_fractions`, stated in the record), not the float64 fractions; each
+  walker's stable index is kept as `CoefficientWalk.object_node_index`, so the record recomputes every node after a
+  `take` or a join.
+- **A packed myelinated cell seeds its pools by area for any number of cylinders.** `PackedMyelinatedCylinders` rounded each pool's expected count to a whole number per placement block of 4,096 walkers and gave the remainder to the outside, so a pool below half a walker a block (every lumen of a cell of about 10^4 cylinders) held none and the outside took almost every start. The pool counts of a block are now one multinomial draw from the block's key and each start is uniform in its pool, so every walker's start is an independent draw of the area law over the seeded pools and each pool's expected count is its area share exactly; walker `i`'s start is still a function of the seed, `i` and the geometry alone. For a caller: the starts of every packed myelinated walk change, and so do the bits of its walks (the recorded-bits families are replaced by ones recorded with the new starts). No other geometry's seeding changes.
+- **`walk` reads the field of a myelinated cylinder and of a packed myelinated cell in closed form** (behaviour
+  change: a field-on `walk` of a `MyelinatedCylinder` or `PackedMyelinatedCylinders` spec gives different field
+  modes). The spec route hands the walk `HollowCylinderField.of(geometry)`, read at the walker's position and, in a
+  cell, over its lattice, where it handed a raster of the sheaths (`field_grid_of`) that smears each
+  wall over a voxel and whose cell mean is zero. The walk equals `_walk_geometry(field_basis=HollowCylinderField.of(g))`
+  to the bit; its pack's `susceptibility_grid` states the closed form (`source`) in place of a grid shape, and a
+  backend that declares `FIELD_IN_WALK` and `PACKED_MYELINATED` walks a cell's closed form; an isolated myelinated
+  cylinder is walked by the JAX kernels only. `continue_walk` reads the field pilot of a closed-form (or raster) pack at the
+  pack's stated maximum field strength. `field_res=` is refused for these geometries (the closed form has
+  no nodes), and `continue_walk` refuses a pack whose recorded field is a raster or another closed form; every other
+  gridded source keeps its raster.
+- **`pack_plan` takes a banded tier's ratio from the record's packs that have the planned pack's own chunk fill.** The
+  packaged `codec_ratios.json` holds nine public packs, three of them with full chunks and six with less than one. A
+  plan of at least one chunk reads the record's `full_chunks` packs, a plan of less than one chunk its
+  `sub_chunk_packs`; a record with no pack of that basis gives the lane bound alone (provenance `proxy`), and the other
+  basis is never read in its place. The ratio range is a spread measured on those packs (the field of three
+  full-chunk packs spans 0.27 to 0.74) and no bound for another pack; the lane bound is the only bound, the range's
+  upper end below one chunk. For a caller: a plan below one chunk against a record that has full-chunk packs reads
+  `sub_chunk_packs`, and a plan of at least one chunk against a record of sub-chunk packs only becomes a proxy.
+- **The `walk_cost` pilot times each shape as the minimum of three calls with the garbage collector held off.** A pilot
+  shape's seconds were one timed call, so one stall (a full garbage collection, a scheduler pause) of 0.2 s in a timed
+  2-block call turned a 1.18 s projection into 4.32 s. A shape is now one untimed call (it holds the compile), then
+  `PILOT_TIMED_CALLS = 3` timed calls with the collector disabled and restored to the state it was found in; its seconds
+  are their minimum, and the fit and the projection do not move under one stalled call. The collector is collected once
+  before a pilot. Cost: a pilot shape makes 4 calls of the walk against 2 (the number of shapes is unchanged), the timed
+  part triples (0.57 s to 1.71 s for a sphere of 1000 walkers and 8 blocks), the compile is unchanged, and one
+  collection per pilot adds 0.1 to 0.2 s on a large heap.
+- **A walk that records its membrane trials compiles in seconds on JAX 0.12 as on 0.10.** The record adds a step's log entries in a loop (`lax.scan`) where it unrolled one copy per entry of the bounce budget; on JAX 0.12 the CPU compiler took minutes on that unrolled program (about 150 s per walk program at a budget of 32, against about 2 s now). The record's values are unchanged to the bit.
+- **`walk_cost` counts the membrane-trial record and costs it in the dtype the walk holds it in.** With
+  `record_trials=` a stated capacity adds `trial_record.bytes_per_walker(slots, modes, itemsize)` to
+  `WalkCost.bytes_per_walker` (and to the memory-limited batch and the profile), reported in the new field
+  `trial_record_bytes_per_walker` (0 without a record, None where `slots=None` and a pilot sizes it). The item size is
+  the accumulation dtype on the JAX kernels and the dtype a backend states, decided by one function that the walk and
+  its cost both call; `walk_cost` now refuses a record the walk refuses (a non-spec `record_trials`, a backend without
+  the capability, one that states no sum dtype), with the walk's messages.
+- **Two tests no longer fail on a slowed or different hosted runner, and still fail on a wrong result.**
+  `test_measure_projects_the_walk` compares the cost projection with a timed walk over up to three attempts (each its own
+  pilot and its own two timed walks) and passes on the first ratio strictly within a factor 2; a projection wrong by its
+  formula is wrong on every attempt and fails. `test_a_windows_record_is_its_own_bands` keeps the record, the start and
+  the displacement bit-exact and holds the bands to `N eps32 scale_k sqrt(2 D T_window)`, derived from the walk, since
+  two separately compiled programs may round their float32 sums differently; a step in the wrong window is 126
+  times outside it for the walk tested (the test requires more than 50). Tests only.
+- **A pack states ONE maximum field strength, and the field tier is certified at it.** `compression.certificate_settings`
+  refuses an envelope whose `B0_list` holds more than one entry, naming the largest as the one to pass, and emits `B0_max`
+  (a float, None when the envelope states none) instead of `B0_list`; `certified_envelope` refuses settings that carry the
+  key `B0_list` and defaults `B0_max` to `FIELD_RULE_B0` only when the key is absent. `envelope_B0_list` is deleted,
+  `envelope_B0_max` refuses a None by name, `acquisition_envelope` takes `B0_max=` in place of `B0_list=`, and the field
+  band, the susceptibility-path fidelity and a prefix's re-projection error read the maximum alone. The header keeps its key
+  `replay_envelope.acquisition.B0_list`, now one entry; a published header with several entries is read at its largest, and
+  a re-encoding of it writes that one entry. A pack read from such a header is continued, appended to and re-certified at its largest entry (`compression.read_envelope`), and every pack derived from a parent's header (`compression.restate_one_maximum`: window, prefix, truncation, merge, append) states the one entry.
+- **`pack_plan` returns the pre-walk plan of a pack per tier, and `compare_plans` compares it with a built pack's
+  `plan_of_pack`.** `dmipy_sim/replay/plan.py` plans, before any walk, per tier that the stated rules switch on (positions,
+  contact, field, occupancy, mt, weights, voxel, then a caller's providers) the band count and the bytes at the raw,
+  bit-packed, coded and stored stages, schema `pack_plan/1`. Every figure is built by one function and carries one of
+  three labels with its source: `derived` (value == lo == hi), `measured`, or `proxy` (value None with a range), so a
+  later change replaces a proxy by changing the figure's constructor call and nothing else. The rules that exist are
+  called, not re-typed: the band count is `dmipy_replay.replay.storage.mode_count`, a bit-packed row is
+  `compression.packed_row_bytes`, and shared tensors are asked of `bank._is_shared_key`. Only a missing input is
+  refused, by name. `pack_plan_problems` lists the faults of a plan itself; `tests/test_pack_plan.py` checks the plan of
+  the two committed fixtures and of a built pack against their `plan_of_pack`, the refusals, the JSON round trip and
+  planted faults. With a codec, a banded tier's `coded` and `stored` stages are the range from the measured ratio
+  record `dmipy_sim/replay/codec_ratios.json` (the basis `full_chunks` or `sub_chunk_packs` of the requested
+  `chunk_walkers`, named in the figure's source) widened at its upper end by the lane bound derived from the codec's
+  own constants, or that bound alone as a proxy where the record holds no pack at that chunk size; `pack_plan` takes
+  the record through the new `ratios` keyword and `tests/test_pack_plan_codec.py` holds the range to the stored bytes
+  of every pack of the record.
+- **A walk backend that records the membrane trials states the dtype of the record's sums, and the walk sizes, caps,
+  states and checks the record with it.** A backend that declares `backends.TRIAL_RECORD` now also declares
+  `Backend.trial_sum_dtype` (`"float32"` or `"float64"`, None for one that returns no record), read through
+  `backends.trial_sum_dtype(backend, name)` before the walk starts: a declaring backend that states none, or another
+  value, is refused by name before the run starts and receives no request. The record's stated
+  `work["trial_slots"]["bytes_per_walker"]` and its cap (`trial_record.MAX_BYTES_PER_WALKER`, checked before any batch
+  is walked, and, for a capacity grown by the pilot, before any batch at the grown capacity) are now those of the record the backend returns -- its declared item size,
+  where before every backend was sized at the JAX accumulation's 4 bytes — and every batch's `S` is refused by name
+  when it is of another dtype than declared. The JAX path is unchanged: its record stays in the walk's accumulation
+  dtype in either mode.
+- **A placement's seed is a typed `int32` draw, so a walker's start does not depend on JAX's 64-bit mode.** `dmipy_sim.geometry.base.placement_seed(key)` returns `int(jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32))`, and the ten placement seed lines draw their NumPy generator with it instead of an untyped `randint`. With the 64-bit mode off the typed draw is the value the untyped draw has always given, so every walk made in that mode keeps its starts; with the mode on the starts change, which is the point of the change.
+- **A backend's refusal check receives the slots of a recorded walk, and the field pilot on a backend asks to drop pool changes only of a walk no walker of which changes pool.** The request `_backend_refusal` hands `Backend.refuses` for a walk with `record_trials=` now carries `trial_slots` (the spec's slots, or the pilot's starting `min(PILOT_SLOTS, pairs)`) beside the spec, the edge steps, the radii and the overshoot bounds it carried; before, it carried none, so a backend that sizes its record by the request refused every recorded walk through `_walk_geometry`, with slots given or not. `field_pilot_on_backend` takes the required keyword `impermeable`, which the producer sets to `not res.crossing`: the resolution's statement that no walker changes pool. Before, the pilot read `kappa_over_D`, which is 0 for a packed myelinated cell whose plain walls are permeable, and asked a backend to drop the pool changes of a walk whose walkers cross. The pilot's request changes for that family only; every other walk's requests are unchanged.
+- **`plan_of_pack` reads the exact bytes of a built pack per tier, and `packed_row_bytes` is the one definition of a
+  bit-packed row's byte count.** `dmipy_sim/replay/plan.py` returns, from a pack file's header only, per tier of the
+  writer's tier table its tensors and the raw, bit-packed and stored byte counts, each with its source: the stored
+  count is the sum of the file's tensor byte ranges, the bit-packed count the closed form of the header's containers
+  through `packed_row_bytes` (the function `pack_bits` itself writes with), the raw count the float container's
+  coefficient bytes; `plan_problems` reports what a plan cannot account for. `dmipy_sim/replay/codec_ratios.json`
+  records the measured stored-over-bit-packed ratio of the lossless codec per tier per pack; the record is written
+  and checked by `tools/codec_ratio_record.py`.
+- **The backend parity report pools only independent walks; parity reports are not comparable across this change
+  (every rate case's seeds change).** Every rate case of `parity_report` now walks at seeds of its own,
+  `case_seeds(seed, name, sweep + 1)` (the first four bytes of `sha256(f"{seed}/{name}/{i}")`, sign bit cleared):
+  stream 0 draws the starts and is walked by the reference and the backend, streams `1 .. sweep` are the sweep.
+  Before, every case walked `seed` and swept `seed + 1 ..`, so cases of one geometry family (the three `label_slab*`
+  cases, which share sub-steps and starts) were one walk until a first crossing, and their hit-count `t` values entered
+  the pooled Stouffer `Z` as if independent. A seed two `(case, stream)` pairs share is refused by name before any walk,
+  and `sweep < 2` is refused. The spread a backend's hit and crossing counts are judged against, and the rate its rare
+  counts are judged against, now read the sweep streams alone (`dof = sweep - 1`, `streams == sweep`), never the stream
+  the backend walks; the record's `jax` still reports stream 0's count. Each rate record carries `seeds = {"walk",
+  "sweep"}` and `starts_sha256`. `pooled_bias` takes `(case, t, dof, relative, walk_seed, engine_class)` entries,
+  refuses two entries of one walk seed naming both cases, and adds `per_class` (`Z` and the case count per engine
+  class, reported with no `ok`); the overall `Z` alone decides `ok`, so the false-failure rate is unchanged.
+  `tools/parity_calibration.py` measures the pooled `Z` over report seeds on the CPU, under this rule or the old one.
+  `parity_report(backend, cases={})` now returns an empty report: an empty mapping is a selection of no cases,
+  where it ran the default cases before; `cases=None` (the default) still runs `parity_cases()`.
+- **The default-permeability test requires each of its exemptions to remove a flag, and `kappa_membrane`'s `location` and `method` name Nedjati-Gilani et al. 2017.** `test_every_allowance_is_still_needed` now fails for an allowance whose removal adds no hit to the literal-number scan; the unused `biophysical_constants.py` allowance is deleted. The row's value, `value_from`, DOI and citation are unchanged.
 - **A walk backend declares that it walks a permeability per walker, and each of its batches is handed its own
   rows.** `backends.PERMEABILITY_FACTOR` (`"permeability_factor"`, among `JAX_CAPABILITIES`) is the capability;
   `WalkRequest.permeability_factor` is the batch's `(n,)` float32 factors in `r0`'s row order (None: the stated

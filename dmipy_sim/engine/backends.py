@@ -34,6 +34,7 @@ serialiser of a request.
 from __future__ import annotations
 
 import dmipy_replay.replay.compression as _r_compression
+import hashlib
 import math
 from typing import NamedTuple, Optional
 
@@ -62,7 +63,9 @@ MT_BINDING = "mt_binding"
 #: (:class:`~dmipy_sim.geometry.PackedMyelinatedCylinders`, a periodic cell of myelinated and plain cylinders), the cell
 #: read from the request's geometry through its public description
 #: (:meth:`~dmipy_sim.geometry.PackedMyelinatedCylinders.cell_arrays`, a
-#: :class:`~dmipy_sim.geometry.myelin.MyelinatedCell`). The isolated
+#: :class:`~dmipy_sim.geometry.myelin.MyelinatedCell`). A backend returns transport IDs (0 extra, 1 lumen,
+#: 2 sheath) for start, raw and event labels. The producer maps these to spec pools for supported split
+#: cells, where sheathed lumens are unseeded and both sheathed walls have zero permeability. The isolated
 #: :class:`~dmipy_sim.geometry.MyelinatedCylinder` is not this class and is walked by the JAX kernels alone.
 PACKED_MYELINATED = "packed_myelinated"
 
@@ -74,11 +77,18 @@ PACKED_MYELINATED = "packed_myelinated"
 #: and is handed a basis class it does not implement refuses by name (:meth:`Backend.refuses`).
 FIELD_IN_WALK = "field_in_walk"
 
+#: A capability a backend declares to accumulate weighted susceptibility modes in the exact field read.
+#: The backend declares :attr:`Backend.weighted_capacity` and implements :meth:`Backend.walk_weighted`.
+WEIGHTED_FIELD = "weighted_field"
+
 #: A capability a backend declares in :attr:`Backend.capabilities`: it records the walk's membrane trials at its plain
 #: walls (``record_trials=``, :mod:`dmipy_sim.trial_record`), handed the spec and what the producer resolved from it
 #: (:attr:`WalkRequest.trial_record`, ``trial_steps``, ``trial_radii``, ``trial_u_max``, ``trial_slots``, with ``count_walls`` on) and
 #: returning the batch's record per walker (:attr:`CoefficientBatch.trial_record`), which the producer joins into
-#: :attr:`~dmipy_sim.coefficient_walk.CoefficientWalk.trial_record` as it joins the JAX kernels' record.
+#: :attr:`~dmipy_sim.coefficient_walk.CoefficientWalk.trial_record` as it joins the JAX kernels' record. A backend that
+#: declares it also states :attr:`Backend.trial_sum_dtype`, the dtype of the sums ``S`` of the record it returns: the
+#: walk sizes, caps and states the record with it before the first batch (:func:`trial_sum_dtype`) and refuses a batch
+#: whose ``S`` is of another dtype.
 TRIAL_RECORD = "trial_record"
 
 #: A capability a backend declares in :attr:`Backend.capabilities`: it walks each walker at its own fraction of the
@@ -87,11 +97,21 @@ TRIAL_RECORD = "trial_record"
 #: :meth:`~dmipy_sim.geometry.base.Geometry.permeability_factor_rule`.
 PERMEABILITY_FACTOR = "permeability_factor"
 
+#: A capability a backend declares in :attr:`Backend.capabilities`: it walks a permeability node per (walker, object)
+#: (``object_nodes=``, :class:`~dmipy_sim.engine.physics.ObjectNodes`), handed the batch's own mask rows and stable
+#: walker indices as :attr:`WalkRequest.object_nodes` and :attr:`WalkRequest.object_node_index`, drawing each node by
+#: :data:`~dmipy_sim.engine.physics.OBJECT_NODE_HASH` and forming each trial's threshold by the geometry's
+#: :meth:`~dmipy_sim.geometry.base.Geometry.object_nodes_rule`.
+OBJECT_NODES = "object_nodes"
+
+#: A backend capability for accumulating fixed-step field pilot statistics in :meth:`Backend.field_pilot`.
+FIELD_PILOT = "field_pilot"
+
 #: What the JAX kernels declare: they walk a permeability table, several storage windows, MT binding, the packed
-#: myelinated class, a closed-form field read in the walk, the record of the membrane trials and a permeability per
-#: walker.
+#: myelinated class, a closed-form field read in the walk, the record of the membrane trials, a permeability per
+#: walker, a permeability node per (walker, object), and the fixed-step field pilot. Weighted field walks use CPU JAX.
 JAX_CAPABILITIES = frozenset({PERMEABILITY_TABLE, STORAGE_WINDOWS, MT_BINDING, PACKED_MYELINATED, FIELD_IN_WALK,
-                              TRIAL_RECORD, PERMEABILITY_FACTOR})
+                              TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES, FIELD_PILOT, WEIGHTED_FIELD})
 
 
 class FieldSampling(NamedTuple):
@@ -157,13 +177,24 @@ class WalkRequest(NamedTuple):
     trial_u_max: object = None    #: ``(n_objects,)`` float64 each object's bound on a trial's overshoot
                                   #: (:func:`~dmipy_sim.trial_record.u_max_of`); None without a record
     trial_slots: object = None    #: the slots each walker's record holds (:func:`~dmipy_sim.trial_record.device_record`):
-                                  #: the spec's, the pilot's while it walks, then the capacity the pilot states; None
-                                  #: without a record
+                                  #: the spec's, or the pilot's starting slots ``min(PILOT_SLOTS, pairs)`` (in the request the
+                                  #: backend's refusal check receives and in the pilot's batches), then the capacity the
+                                  #: pilot states; None without a record
     permeability_factor: object = None    #: ``(n,)`` float32 each walker's factor of the geometry's stated
                                           #: permeability for THIS batch, in ``r0``'s row order; None walks every
                                           #: walker at the stated permeability. A backend that declares
                                           #: :data:`PERMEABILITY_FACTOR` forms each trial's threshold by the
                                           #: geometry's :meth:`~dmipy_sim.geometry.base.Geometry.permeability_factor_rule`
+    object_nodes: object = None           #: the walk's :class:`~dmipy_sim.engine.physics.ObjectNodes` with ``walkers``
+                                          #: THIS batch's mask rows, in ``r0``'s row order; None walks no object
+                                          #: nodes. A backend that declares :data:`OBJECT_NODES` draws each node by
+                                          #: :data:`~dmipy_sim.engine.physics.OBJECT_NODE_HASH` and forms each trial's
+                                          #: threshold by the geometry's
+                                          #: :meth:`~dmipy_sim.geometry.base.Geometry.object_nodes_rule`
+    object_node_index: object = None      #: ``(n,)`` int64 each row's stable walker index ``first_walker + w``, the
+                                          #: walker index the node hash reads; None without object nodes
+    dwell0: object = None                 #: In field_pilot, ``(n,)`` float32 remaining bound dwell in physics steps
+                                          #: for these MT walkers (0 free); None for a pilot without binding.
 
     @property
     def T(self):
@@ -181,13 +212,18 @@ class WalkRequest(NamedTuple):
         return float(self.block_h) * self.blocks_per_window
 
 
-def capability_refusal(backend, name, request, *, permeability_table=False):
+def capability_refusal(backend, name, request, *, permeability_table=False, field_pilot=False):
     """Why ``backend`` (named ``name``) does not walk ``request`` for want of a capability it does not declare in its
     ``capabilities``, by the capability's name, or None: a permeability per object or over time
     (``permeability_table``) needs :data:`PERMEABILITY_TABLE`, a walk of several storage windows
     :data:`STORAGE_WINDOWS`, a walk that binds (``request.kappa_MT_over_D > 0``) :data:`MT_BINDING`, a request
-    carrying a permeability per walker (``request.permeability_factor``) :data:`PERMEABILITY_FACTOR`."""
+    carrying a permeability per walker (``request.permeability_factor``) :data:`PERMEABILITY_FACTOR`, a request
+    carrying object nodes (``request.object_nodes``) :data:`OBJECT_NODES`, and a fixed-step pilot run on the backend
+    (``field_pilot``) :data:`FIELD_PILOT`."""
     have = getattr(backend, "capabilities", ())
+    if request.object_nodes is not None and OBJECT_NODES not in have:
+        return (f"backend {name!r}: object_nodes_backend: this walk draws a permeability node per (walker, object) "
+                f"(object_nodes), which the backend does not declare it walks (capability {OBJECT_NODES!r})")
     if request.permeability_factor is not None and PERMEABILITY_FACTOR not in have:
         return (f"backend {name!r}: this walk walks each walker at its own permeability (permeability_factor), which the "
                 f"backend does not declare it walks (capability {PERMEABILITY_FACTOR!r})")
@@ -200,6 +236,10 @@ def capability_refusal(backend, name, request, *, permeability_table=False):
     if int(request.n_windows) > 1 and STORAGE_WINDOWS not in have:
         return (f"backend {name!r}: this walk accumulates {int(request.n_windows)} storage windows, which the backend does "
                 f"not declare it walks (capability {STORAGE_WINDOWS!r})")
+    if field_pilot and FIELD_PILOT not in have:
+        return (f"backend {name!r}: the fixed-step field pilot requires capability {FIELD_PILOT!r}: "
+                "implement field_pilot(request, r0, keys, checks) and declare the capability, "
+                "use field_pilot='jax', or state a field_calibration")
     return None
 
 
@@ -306,8 +346,9 @@ class CoefficientBatch(NamedTuple):
                                       #: ``(key, n, N, S, count, exceed)``, ``key`` ``(n_b, slots)`` each slot's pair
                                       #: ``object * n_bands + band`` in the order the walker first met it (-1 a free
                                       #: slot), ``n`` and ``N`` ``(n_b, slots)`` its trials and granted trials, ``S``
-                                      #: ``(n_b, slots, modes)`` its Chebyshev sums, floating point in the backend's
-                                      #: accumulation precision (the batch's ``precision``), ``count`` ``(n_b,)`` the
+                                      #: ``(n_b, slots, modes)`` its Chebyshev sums, floating point in the dtype the
+                                      #: backend declares as :attr:`Backend.trial_sum_dtype` (every batch's ``S`` is
+                                      #: checked against it), ``count`` ``(n_b,)`` the
                                       #: distinct pairs the walker met (counting on past the slots) and ``exceed``
                                       #: ``(n_b,)`` the trials whose overshoot exceeded the object's ``trial_u_max`` --
                                       #: each count an integer array with values in ``[0, 2^31)``, held as int32 --
@@ -316,12 +357,23 @@ class CoefficientBatch(NamedTuple):
 
 class Backend:
     """The protocol. A backend subclasses or duck-types this: ``name``, :meth:`refuses`, :meth:`walk_batch`, and
-    optionally :attr:`capabilities`."""
+    optionally :attr:`capabilities` and methods those capabilities require."""
     name = "?"
+    #: CoefficientBatch.precision, declared before measurement or reuse of fixed-step field calibrations.
+    precision = None
     #: What this backend states it walks beyond the common path (a frozenset of the module's capability names, e.g.
     #: :data:`PERMEABILITY_TABLE`). A walk that needs a capability the backend does not state is refused by name; a
     #: backend that defines no ``capabilities`` states none.
     capabilities = frozenset()
+    #: The dtype name of the sums ``S`` of the trial record this backend returns, for a backend that declares
+    #: :data:`TRIAL_RECORD`: ``"float32"`` or ``"float64"``; None for a backend that returns none. The walk reads it
+    #: through :func:`trial_sum_dtype` before the first batch, sizes, caps and states the record with it, and
+    #: refuses a batch whose ``S`` is of another dtype.
+    trial_sum_dtype = None
+
+    #: Maximum number of columns in the full weight matrix accepted by :meth:`walk_weighted`.
+    #: Required as a positive integer when :data:`WEIGHTED_FIELD` is declared.
+    weighted_capacity = None
 
     def refuses(self, request: WalkRequest) -> Optional[str]:
         """Why this backend cannot walk ``request`` (an engine class, a tier, a wall it does not implement), or
@@ -340,6 +392,100 @@ class Backend:
         :data:`MT_BINDING`) is handed ``dwell0``, ``(n,)`` float32 each walker's dwell left at the start in physics steps
         (0 free: the producer's equilibration), and returns ``bound_events``; every other walk is handed none."""
         raise NotImplementedError
+
+    def walk_weighted(self, request: WalkRequest, r0: np.ndarray, keys: np.ndarray, *,
+                      mask, selections, weights, digest, start_voxel, sketch, partition, near_far_tables=None):
+        """Return the ordinary :class:`CoefficientBatch` and the weighted result for the same steps.
+
+        ``request.field`` is the closed-form field, in the same source order as the canonical
+        float64 ``weights`` matrix (sources by columns). ``digest`` is its canonical SHA-256.
+        ``r0`` and ``keys`` follow :meth:`walk_batch`. Supply either the batch-local boolean
+        ``mask`` or the ordered ``selections``, with batch-local ``start_voxel`` labels for a
+        g-subset/1 selection. ``sketch`` is the validated rule, G, ordered columns and, for
+        salted-hash/2, edges. ``partition`` is the optional unsigned partition's column indices.
+        Backends declaring ``weighted_near_far`` receive ``near_far_tables`` with the fixed-column
+        coefficients in the field's grid and layout order for a near/far walk.
+
+        A backend with a native weighted request wraps ``request`` with these inputs and returns
+        its ``WeightedResult`` alongside the ordinary batch. The result exposes ``digest``, ``shape``
+        (the matrix shape), ``selections_digest`` (None for a mask) and ``metadata`` (including
+        the canonical sketch record when given). For a mask, return ``rows`` and ``coeffs``.
+        For selections, return ``weighted_groups`` in declaration order, bound with
+        :func:`~dmipy_sim.fields.selections.bind_group_rows` using batch-local rows and indices.
+        Coefficients have shape (selected, windows, columns, 2, K_c3) in each group's declared
+        column order, with real then imaginary modes.
+
+        Each group may include a float32 ``reference`` array of shape
+        ``(min(len(rows), MAP_SAMPLE_WALKERS), windows, columns, 12, K_c3)`` in that same column
+        order. For a mask, supply it as the optional ``reference`` attribute of the result.
+        It contains the independently accumulated host-shape field modes for the batch's first
+        selected rows from the same steps (``MAP_SAMPLE_WALKERS = 4``). Use the same weights and
+        sketch signs as for ``coeffs`` and accumulate the 12 components in
+        ``request.field.channel_names`` order and in the CPU producer's units.
+        Certified writing requires evidence for the walk's first selected rows in every group.
+        A backend may refuse any request it cannot implement by raising an error that names
+        the unsupported input.
+        """
+        raise NotImplementedError(f"backend {self.name!r} must implement walk_weighted to declare {WEIGHTED_FIELD!r}")
+
+    def field_pilot(self, request: WalkRequest, r0: np.ndarray, keys: np.ndarray, checks: tuple) -> dict[str, np.ndarray]:
+        """Accumulate the fixed-step field pilot for a backend declaring :data:`FIELD_PILOT`.
+
+        Walk the ``(n, 3)`` float32 starts (metres) from their ``(n, 2)`` uint32 keys using the production
+        blocks, storage windows and per-walker inputs. Read the mean-subtracted ``request.field`` at the walk's
+        read position at the start and after every physics step, independently of the production read interval.
+        Each entry in ``checks`` is a coarser read interval in physics steps, restarting at each block and
+        including the block end.
+
+        Return ``fs`` float32 ``(n, n_blocks + 1, n_ch)``, the start read followed by fine trapezoid block
+        means; ``qv_d`` float64 ``(n, n_windows, n_ch)``, the sum of squared fine read increments per window;
+        and ``chk`` float64 ``(n, n_windows, 2, len(checks), n_ch)``. Its two entries per check and channel
+        are the window sum of coarse minus fine trapezoid integrals (field times seconds, before squaring)
+        and the sum of squared coarse field increments weighted by the squared ratio of actual to nominal
+        interval length. A constant channel over a block contributes zero to both checks.
+        The backend chooses its batching. The accumulation follows
+        :func:`~dmipy_sim.engine.accumulate.moment_scan`.
+        """
+        raise NotImplementedError(f"backend {self.name!r} must implement field_pilot to declare {FIELD_PILOT!r}")
+
+
+def weighted_field_refusal(backend, name, n_columns, *, signed_partition, hybrid=False):
+    """Return a named refusal for a weighted layout beyond this backend's declared support."""
+    prefix = f"field_weights: backend {name!r}"
+    if hybrid and "weighted_near_far" not in getattr(backend, "capabilities", ()):
+        return f"{prefix} cannot walk the weighted near_far read; select backend='jax'"
+    if WEIGHTED_FIELD not in getattr(backend, "capabilities", ()):
+        return f"{prefix} does not declare {WEIGHTED_FIELD!r}"
+    capacity = getattr(backend, "weighted_capacity", None)
+    if (not isinstance(capacity, (int, np.integer)) or isinstance(capacity, (bool, np.bool_, np.timedelta64))
+            or capacity < 1):
+        return f"{prefix} must declare a positive integer weighted_capacity"
+    if n_columns > capacity:
+        return f"{prefix} cannot walk {n_columns} columns with weighted_capacity={capacity}"
+    if signed_partition:
+        return f"{prefix} cannot verify the unsigned sum of a signed field_partition"
+    if not callable(getattr(backend, "walk_weighted", None)):
+        return f"{prefix} must implement walk_weighted"
+    return None
+
+
+def trial_sum_dtype(backend, name) -> np.dtype:
+    """The dtype of the sums ``S`` of the trial record ``backend`` (named ``name``) returns: its declared
+    :attr:`Backend.trial_sum_dtype`, as an :class:`numpy.dtype`. Read before the walk, so the record's stated bytes
+    per walker and its cap are those of the record the backend returns. Refused by name when the backend states none
+    or another value than ``"float32"`` or ``"float64"``: the declaration is required, never defaulted."""
+    stated = getattr(backend, "trial_sum_dtype", None)
+    if stated is None:
+        raise ValueError(f"trial_record: the backend {name!r} declares {TRIAL_RECORD} and returns a record whose sums' "
+                         f"dtype it does not state: declare Backend.trial_sum_dtype as 'float32' or 'float64'")
+    try:
+        dtype = np.dtype(stated)
+    except TypeError:
+        dtype = None
+    if dtype is None or dtype.name not in ("float32", "float64"):
+        raise ValueError(f"trial_record: the backend {name!r} states trial_sum_dtype={stated!r}: the sums S of the record "
+                         f"it returns are 'float32' or 'float64'")
+    return dtype
 
 
 def installed() -> dict:
@@ -537,21 +683,62 @@ def _spread_p(b, sweep):
     return float(tv), float(2.0 * student.sf(abs(tv), m - 1)), sd
 
 
+def case_seeds(seed, name, streams):
+    """The walk seeds of one rate case of a report at ``seed``: ``streams`` integers in ``[0, 2^31)``, element ``i``
+    the first four bytes (little-endian) of ``sha256(f"{seed}/{name}/{i}")`` with the sign bit cleared. A function of
+    the report's seed, the case's name and the stream index alone, so two cases of one report walk different streams
+    (two names collide on a seed with probability about ``(C streams)^2 / 2^32``; :func:`parity_report` refuses such
+    a collision by name). Stream 0 is the case's walk -- the reference's starts, its stream-0 walk and the backend's
+    walk -- and streams ``1 .. streams - 1`` are the sweep."""
+    if int(streams) < 1:
+        raise ValueError(f"case_seeds needs at least one stream; got streams={streams!r}")
+    return tuple(int.from_bytes(hashlib.sha256(f"{int(seed)}/{name}/{i}".encode()).digest()[:4], "little") & 0x7FFFFFFF
+                 for i in range(int(streams)))
+
+
+def _normal_scores(t, dof):
+    """The normal scores ``norm.ppf(student.cdf(t, dof))`` of Student ``t`` values (elementwise, broadcasting): a
+    ``t`` on ``dof`` degrees of freedom maps to a standard normal ``z``."""
+    from scipy.stats import norm, t as student
+    return norm.ppf(student.cdf(np.asarray(t, np.float64), np.asarray(dof, np.float64)))
+
+
 def pooled_bias(hits, false_failure):
-    """The pooled bias of a report's hit counts over its cases, ``hits`` ``[(case, t, dof, relative)]``: each ``t``
-    (:func:`_spread_p`) turned into a normal score through its own Student CDF, ``Z = sum z / sqrt(C)`` (Stouffer),
-    ``ok`` when ``|Z|`` is within the two-sided normal threshold of ``false_failure`` (one test); the sign test of the
-    same differences and the mean relative bias ``(backend - mean) / mean`` with its standard error beside it."""
-    from scipy.stats import norm, t as student, binomtest
-    zs = np.array([norm.ppf(student.cdf(tv, dof)) for _, tv, dof, _ in hits])
+    """The pooled bias of a report's hit counts over its cases, ``hits`` ``[(case, t, dof, relative, walk_seed,
+    engine_class)]``: each ``t`` (:func:`_spread_p`) turned into a normal score through its own Student CDF
+    (:func:`_normal_scores`), ``Z = sum z / sqrt(C)`` (Stouffer), ``ok`` when ``|Z|`` is within the two-sided normal
+    threshold of ``false_failure`` (one test); the sign test of the same differences and the mean relative bias
+    ``(backend - mean) / mean`` with its standard error beside it.
+
+    **The null distribution.** Under a correct backend ``Z ~ N(0, 1)`` exactly when each pooled ``t`` is Student
+    ``t`` on its ``dof`` (``sweep - 1``: the backend's count and the sweep's are independent draws of one law) and
+    every ``t`` is a function of its own case's walks only, so the ``z`` are independent. The second premise is
+    checked here as far as the record can show it: two entries that name the same ``walk_seed`` are refused by name
+    (``ValueError`` naming both cases), never pooled.
+
+    ``per_class`` is ``{engine_class: {"Z": sum z / sqrt(C_k), "cases": C_k}}`` over the entries of each engine class
+    (the geometry's class name): reported, never judged -- only the overall ``Z`` decides ``ok``, so the report's
+    false-failure rate is one test's."""
+    from scipy.stats import norm, binomtest
+    seen = {}
+    for case, _, _, _, walk_seed, _ in hits:
+        if int(walk_seed) in seen:
+            raise ValueError(f"pooled_bias: cases {seen[int(walk_seed)]!r} and {case!r} name the same walk seed "
+                             f"{int(walk_seed)}; their hit-count t values are not independent and are not pooled")
+        seen[int(walk_seed)] = case
+    zs = _normal_scores([h[1] for h in hits], [h[2] for h in hits])
     Z = float(zs.sum() / np.sqrt(zs.size))
     z_crit = float(norm.isf(float(false_failure) / 2.0))
-    below = int(sum(1 for _, tv, _, _ in hits if tv < 0))
-    rel = np.array([r for _, _, _, r in hits])
+    below = int(sum(1 for h in hits if h[1] < 0))
+    rel = np.array([h[3] for h in hits], np.float64)
+    per_class = {}
+    for h, z in zip(hits, zs):
+        per_class.setdefault(h[5], []).append(float(z))
     return dict(Z=Z, z_crit=z_crit, cases=len(hits), ok=bool(abs(Z) <= z_crit),
                 sign_test=dict(below=below, of=len(hits), p=float(binomtest(below, len(hits), 0.5).pvalue)),
                 relative_bias_mean=float(rel.mean()), relative_bias_se=float(rel.std(ddof=1) / np.sqrt(rel.size)),
-                per_case={n: dict(t=float(tv), relative=float(r)) for n, tv, _, r in hits})
+                per_case={h[0]: dict(t=float(h[1]), relative=float(h[3])) for h in hits},
+                per_class={k: dict(Z=float(np.sum(v) / np.sqrt(len(v))), cases=len(v)) for k, v in per_class.items()})
 
 
 def parity_report(backend, cases=None, *, n_walkers=4000, T_max=2e-3, block_h=0.5e-3, seed=11, sweep=8, false_failure=1e-2):
@@ -559,13 +746,23 @@ def parity_report(backend, cases=None, *, n_walkers=4000, T_max=2e-3, block_h=0.
     the same starts, the same sub-step and blocks, counting on, every walker's block ends kept as the positional
     oracle (``raw_subset``).
 
-    **The reference's own spread, measured.** Per case the JAX kernels walk the backend's starts again with ``sweep``
-    further streams (seeds ``seed + 1 ..``): the counts' stream-to-stream spread is the case's own, never a typed
-    overdispersion (a walker near a wall hits it on consecutive steps, so the counts are clustered; measured 2.4x
-    Poisson on the sphere and 5.5x on the extra-axonal strands at 20k walkers). The hit and crossing counts are each
-    a new draw of the reference's (:func:`_spread_p`: Student t on ``sweep`` degrees of freedom, the prediction
-    interval of one more stream); the exhausted and the refused walker-steps are rare events, judged as a rate against
-    the reference's pooled count over the sweep (:func:`_rate_p`, binomial). The bands at the band level -- each
+    **Every rate case walks its own streams.** A rate case's seeds are :func:`case_seeds` ``(seed, name, sweep + 1)``:
+    stream 0 draws the starts and is walked by the JAX kernels and by the backend (from those starts); streams
+    ``1 .. sweep`` are the sweep. No two cases of one report share a seed: the seeds of every rate case are collected
+    before any walk and a collision of two ``(case, stream)`` pairs is refused by name (``ValueError``). Each rate
+    record carries ``seeds = {"walk": s0, "sweep": [s1, ..]}`` and ``starts_sha256`` (the sha256 of the starts'
+    float32 bytes). ``sweep`` must be at least 2.
+
+    **The reference's own spread, measured, from streams the backend does not walk.** Per case the JAX kernels walk
+    the backend's starts again with the ``sweep`` streams: the counts' stream-to-stream spread is the case's own, never
+    a typed overdispersion (a walker near a wall hits it on consecutive steps, so the counts are clustered; measured
+    2.4x Poisson on the sphere and 5.5x on the extra-axonal strands at 20k walkers). The hit and crossing counts are
+    each a new draw of the reference's (:func:`_spread_p` over the sweep alone: Student t on ``sweep - 1`` degrees of
+    freedom, the prediction interval of one more stream; the record's ``jax`` is stream 0's count, which the spread
+    does not read); the exhausted and the refused walker-steps are rare events, judged as a rate against the
+    reference's pooled count over the sweep (:func:`_rate_p`, binomial). Stream 0 is excluded from both, so the
+    backend's count is independent of every stream it is compared with, whatever the backend does with the keys it is
+    handed. The bands at the band level -- each
     channel's quadratic variation (``qv_positions`` per axis, ``qv_boundary``) and each band's mean square per axis --
     and the perpendicular PGSE signal replayed from each side's bands (:func:`coefficient_signal`, what a pack of the
     walk stores) against the two walks' combined standard errors of many walkers (normal); every walker on its side
@@ -579,7 +776,11 @@ def parity_report(backend, cases=None, *, n_walkers=4000, T_max=2e-3, block_h=0.
     shares, so with two or more rate cases the report ends with a ``pooled`` record: each case's hit-count ``t``
     turned into a normal score (its ``t`` CDF), summed over the cases as ``Z = sum z / sqrt(C)`` (Stouffer), failed
     when ``|Z|`` is beyond the normal threshold of ``false_failure`` (one test), with the sign test of the same
-    differences and the mean relative bias ``(backend - mean) / mean`` beside it.
+    differences and the mean relative bias ``(backend - mean) / mean`` beside it (:func:`pooled_bias`). Its null
+    distribution is ``Z ~ N(0, 1)``: each pooled ``t`` is a function of its own case's walks only (disjoint seeds
+    across cases) and is Student ``t`` on ``sweep - 1`` degrees of freedom (a sweep that excludes the stream the
+    backend walks). ``pooled.per_class`` states ``Z`` and the case count per engine class (the geometry's class name),
+    reported and not judged: only the overall ``Z`` decides ``ok``.
 
     A case is a rate comparison unless it declares its own starts (:attr:`ParityCase.starts`, e.g.
     ``strands_void``): there the backend under test walks those starts at the case's own scale (its
@@ -592,12 +793,27 @@ def parity_report(backend, cases=None, *, n_walkers=4000, T_max=2e-3, block_h=0.
     from dmipy_replay.sequences import pgse
     from scipy.stats import norm
     out, pending, hits = [], [], []          # pending: (record, check name, p) judged once M is known
+    if int(sweep) < 2:
+        raise ValueError(f"parity_report needs sweep >= 2 (the spread of the sweep's counts has sweep - 1 degrees of "
+                         f"freedom); got sweep={sweep!r}")
+    cases = parity_cases() if cases is None else cases
+    # every rate case's seeds, before any walk: no (case, stream) pair may share a seed with another
+    seeds_of, owner = {}, {}
+    for name, case in cases.items():
+        if case.starts is not None:
+            continue
+        seeds_of[name] = case_seeds(seed, name, int(sweep) + 1)
+        for i, sv in enumerate(seeds_of[name]):
+            if sv in owner:
+                raise ValueError(f"parity_report: ({owner[sv][0]!r}, stream {owner[sv][1]}) and ({name!r}, stream {i}) "
+                                 f"share the walk seed {sv}; two cases of one report must not share a walk")
+            owner[sv] = (name, i)
 
     def judge(rec, key, p, **fields):
         rec["checks"][key] = dict(fields, p=float(p))
         pending.append((rec, key))
 
-    for name, case in (cases or parity_cases()).items():
+    for name, case in cases.items():
         g = case(); g.count_walls = True
         if case.starts is not None:
             nw = n_walkers if case.n_walkers is None else case.n_walkers
@@ -622,40 +838,46 @@ def parity_report(backend, cases=None, *, n_walkers=4000, T_max=2e-3, block_h=0.
                   walker_steps=il["walker_steps"], reference=dict(n_illegal=k_a, walker_steps=n_a, seeds=int(sweep) + 1))
             out.append(rec)
             continue
-        ref = _walk_geometry(n_walkers, 2e-9, g, T_max, block_h, seed=seed, tiers="all", walker_batch_size=n_walkers,
+        s0, sweep_seeds = seeds_of[name][0], seeds_of[name][1:]
+        ref = _walk_geometry(n_walkers, 2e-9, g, T_max, block_h, seed=s0, tiers="all", walker_batch_size=n_walkers,
                                     raw_subset=n_walkers)
         g2 = case(); g2.count_walls = True
         x0 = np.asarray(ref.position_coeffs[:, 0, 0, :], np.float32)                       # the exact starts
         try:
-            w = _walk_geometry(n_walkers, 2e-9, g2, T_max, block_h, seed=seed, tiers="all", walker_batch_size=n_walkers,
+            w = _walk_geometry(n_walkers, 2e-9, g2, T_max, block_h, seed=s0, tiers="all", walker_batch_size=n_walkers,
                                       r0=x0, backend=backend, raw_subset=n_walkers)
         except ValueError as e:
             if "refuses" in str(e) or "does not" in str(e):
                 out.append(dict(case=name, ok=None, refused=str(e))); continue
             raise
-        rec = dict(case=name, ok=True, checks={})
+        rec = dict(case=name, ok=True, checks={}, seeds=dict(walk=int(s0), sweep=[int(v) for v in sweep_seeds]),
+                   starts_sha256=hashlib.sha256(np.ascontiguousarray(x0, np.float32).tobytes()).hexdigest())
         if (w.K, w.m, w.sub_steps, w.n_blocks) != (ref.K, ref.m, ref.sub_steps, ref.n_blocks):
             raise ValueError(f"the two walks of {name!r} are not one resolution: jax (K, m, sub_steps, n_blocks) = "
                              f"{(ref.K, ref.m, ref.sub_steps, ref.n_blocks)}, backend {(w.K, w.m, w.sub_steps, w.n_blocks)}")
-        # the work record against the reference's own spread at the same starts: sweep further streams
+        # the work record against the reference's own spread at the same starts: the sweep's streams alone, never
+        # stream 0, which the backend walks
         def counts_of(walk):
             c = {key: int(walk.work[key]) for key in ("n_hits", "n_crossings", "exhausted_steps")}
             c["illegal"] = int(np.asarray(walk.illegal_crossings).sum())
             return c
         gs = case(); gs.count_walls = True
-        runs = [counts_of(ref)] + [counts_of(_walk_geometry(n_walkers, 2e-9, gs, T_max, block_h, seed=s, tiers="all",
-                                                            walker_batch_size=n_walkers, r0=x0))
-                                   for s in range(seed + 1, seed + 1 + int(sweep))]
+        stream0 = counts_of(ref)
+        runs = [counts_of(_walk_geometry(n_walkers, 2e-9, gs, T_max, block_h, seed=s, tiers="all",
+                                         walker_batch_size=n_walkers, r0=x0))
+                for s in sweep_seeds]
         mine, steps = counts_of(w), int(w.work["walker_steps"])
         for key in SPREAD_COUNTS:
-            tv, p, sdv = _spread_p(mine[key], [r[key] for r in runs])
-            judge(rec, key, p, jax=runs[0][key], backend=mine[key], t=tv, dof=len(runs) - 1,
-                  sweep=dict(mean=float(np.mean([r[key] for r in runs])), sd=sdv, streams=len(runs)))
+            xs = [r[key] for r in runs]
+            tv, p, sdv = _spread_p(mine[key], xs)
+            judge(rec, key, p, jax=stream0[key], backend=mine[key], t=tv, dof=len(runs) - 1,
+                  sweep=dict(mean=float(np.mean(xs)), sd=sdv, streams=len(runs)))
             if key == "n_hits" and sdv > 0:
-                hits.append((name, tv, len(runs) - 1, (mine[key] - float(np.mean([r[key] for r in runs]))) / max(np.mean([r[key] for r in runs]), 1.0)))
+                hits.append((name, tv, len(runs) - 1, (mine[key] - float(np.mean(xs))) / max(float(np.mean(xs)), 1.0),
+                             int(s0), type(g).__name__))
         for key in RARE_COUNTS:
             k_a = sum(r[key] for r in runs)
-            judge(rec, key, _rate_p(mine[key], steps, k_a, steps * len(runs)), jax=runs[0][key], backend=mine[key],
+            judge(rec, key, _rate_p(mine[key], steps, k_a, steps * len(runs)), jax=stream0[key], backend=mine[key],
                   reference=dict(count=k_a, streams=len(runs)))
         # the bands: each channel's quadratic variation and each band's mean square, walker means against their errors
         qa, ea = _mean_se(np.asarray(ref.qv_positions, np.float64).sum(axis=1))

@@ -9,12 +9,14 @@ with per-instance arrays; the walk's diffusivity is the driver's (``PoolSpec.D``
 carries per-pool diffusivities.
 """
 import hashlib
+from dataclasses import replace
 
 import numpy as np
 
 from ..compartments import POOL_IDS
 
 from ..geometry.packing import periodic_min_gap
+from .validation import validate
 from dmipy_replay.spec.substrate import (
     SubstrateSpec,
     Domain,
@@ -117,15 +119,17 @@ def _pools_from_compartments(g, names, D_by_name, wf_by_name=None):
     return out
 
 
-def spec_of(geometry, *, id=None, provenance=None, surface_dir=None):
+def spec_of(geometry, *, id=None, provenance=None, surface_dir=None, split_lumens=False):
     """The spec of an analytic geometry, its ``frame`` the geometry's own axis in the frame it is walked in
     (RPK.md 4.2): ``z`` for the cylinder kinds, which are walked in their own frame (their ``orientation`` is the
     pose :func:`~dmipy_sim.simulate` applies to the acquisition, not a property of the substrate, and is recorded
     in the provenance), the chord of a curved one; an object with no axis keeps the default ``z``. A frame
     :func:`_axis_of` derived is marked ``frame.source = "structural"`` (dmipy-sim#538): the bank checks it
     against the geometry it came from, not a walk's own principal displacement axis, which in a curved tube
-    depends on the walk duration and need not agree with the structural axis at all."""
-    spec = _spec_without_frame(geometry, id=id, provenance=provenance, surface_dir=surface_dir)
+    depends on the walk duration and need not agree with the structural axis at all.
+    For a packed myelinated cell, ``split_lumens=True`` gives each cylinder kind present its own lumen pool."""
+    spec = _spec_without_frame(geometry, id=id, provenance=provenance, surface_dir=surface_dir,
+                               split_lumens=split_lumens)
     axis = _axis_of(geometry)
     if axis is None:
         return spec
@@ -154,7 +158,7 @@ def _axis_of(g):
     return None
 
 
-def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None):
+def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None, split_lumens=False):
     """The :class:`SubstrateSpec` of a geometry. A mesh built in memory needs ``surface_dir`` to write its
     surface file into (a spec references surfaces as files); one loaded with ``Mesh.from_ply`` references
     the file it came from."""
@@ -303,25 +307,45 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None)
         pools = _pools_from_compartments(g, ["extra", "intra", "myelin"],
                                          {"extra": scalar(g._D_extra_jax, "D_extra"), "intra": scalar(g._D_intra_jax, "D_intra"),
                                           "myelin": scalar(g._D_myelin_jax, "D_myelin")})
+        seeded_names = set(g.seeded_pools)
+        lumen_names = [name for name, present in (("intra_sealed", sh.any()), ("intra_exchanging", pl.any()))
+                       if present]
+        if split_lumens:
+            # The substrate format requires dense IDs, with extra and myelin retaining their existing IDs.
+            for name, pid in zip(lumen_names, (1, len(pools))):
+                lumen = replace(pools[1], id=pid, name=name)
+                if pid == 1:
+                    pools[1] = lumen
+                else:
+                    pools.append(lumen)
+            if "intra" in seeded_names:
+                seeded_names.update(lumen_names)
+        elif seeded_names.intersection(lumen_names):
+            if not set(lumen_names).issubset(seeded_names):
+                raise SpecError("selective lumen seeding requires spec_of(..., split_lumens=True)")
+            seeded_names.add("intra")
         if not sh.any():                            # no sheath: the (empty) myelin pool is no field source
             import dataclasses
             pools = [dataclasses.replace(p, susceptibility=None) if p.name == "myelin" else p for p in pools]
         L = float(g._L_float)
+        pool_ids = {p.name: p.id for p in pools}
         walls = []
         if sh.any():
             (ki, ti), (ko, to) = per_axon(g._kappa_inner_jax, sh), per_axon(g._kappa_outer_jax, sh)
             ri, ro = scalar(g._rho_inner_jax, "rho_inner", sh), scalar(g._rho_outer_jax, "rho_outer", sh)
             walls += [Wall("axolemma", Surface("cylinder", axis=ax, instances=instances(sh, inner)),
-                           1, 2, ki, Sided(ri, ri), permeability_table=ti),
+                           pool_ids["intra_sealed" if split_lumens else "intra"], 2, ki, Sided(ri, ri),
+                           permeability_table=ti),
                       Wall("sheath", Surface("cylinder", axis=ax, instances=instances(sh, outer)),
                            2, 0, ko, Sided(ro, ro), permeability_table=to)]
         if pl.any():
             kp, tp = per_axon(g._kappa_outer_jax, pl)
             rp = scalar(g._rho_outer_jax, "rho_outer", pl)
             walls.append(Wall("membrane", Surface("cylinder", axis=ax, instances=instances(pl, outer)),
-                              1, 0, kp, Sided(rp, rp), permeability_table=tp))
+                              pool_ids["intra_exchanging" if split_lumens else "intra"], 0, kp, Sided(rp, rp),
+                              permeability_table=tp))
         thick = (outer - inner)[sh]
-        seeded = [p.id for p in pools if p.name in g.seeded_pools]          # every pool the cell seeds, literally
+        seeded = [p.id for p in pools if p.name in seeded_names]
         dom = Domain([-L / 2, -L / 2, -L / 2], [L / 2, L / 2, L / 2], ["periodic", "periodic", "open"])
         what = (f"periodic cell of {N} myelinated cylinders" if not pl.any() else
                 f"periodic cell of {int(sh.sum())} myelinated and {int(pl.sum())} plain cylinders")
@@ -652,7 +676,7 @@ def as_geometry(substrate):
     if getattr(substrate, "_spec_source", None) is None:
         try:
             spec = substrate.spec
-            spec.validate()
+            validate(spec)
         except (AttributeError, SpecError, TypeError, ValueError) as e:
             raise SpecError(f"{type(substrate).__name__} has no spec spelling ({e}); a driver walks only a substrate a "
                             f"SubstrateSpec can describe -- give a spec, or a geometry spec_of knows") from e
@@ -731,7 +755,7 @@ def _geometry_from_spec(spec):
                             PackedCurvedCylinders, SphereUnion, LabelVolume)
     from ..geometry.analytic import PermeableSlab1D, PermeableShell
     from ..compartments import Compartments, Pool as CPool
-    spec.validate()
+    validate(spec)
     walls = list(spec.walls)
     dom = spec.domain
     rho2_dom = dom.surface_relaxivity or None
@@ -811,13 +835,30 @@ def _geometry_from_spec(spec):
         else:
             intra_id, extra_id = membrane.inside_pool, membrane.outside_pool
             (myelin_id,) = [p.id for p in spec.pools if p.id not in (intra_id, extra_id)]
-        if membrane is not None and (membrane.inside_pool, membrane.outside_pool) != (intra_id, extra_id):
+        if membrane is not None and membrane.outside_pool != extra_id:
             raise SpecError(f"wall {membrane.name!r} separates pools {membrane.inside_pool} | {membrane.outside_pool}; a plain "
                             f"cylinder's wall separates the lumens ({intra_id}) from the extra pool ({extra_id})")
         by_id = {p.id: p for p in spec.pools}
+        lumen_roles = [(w, name) for w, name in ((axolemma, "intra_sealed"), (membrane, "intra_exchanging"))
+                       if w is not None]
+        lumen_ids = {w.inside_pool for w, _ in lumen_roles}
+        split_names = {p.name for p in spec.pools}.intersection(("intra_sealed", "intra_exchanging"))
+        split_lumens = len(lumen_ids) > 1 or bool(split_names)
+        role_of = {intra_id: "intra", myelin_id: "myelin", extra_id: "extra"}
+        if split_lumens:
+            for w, expected in lumen_roles:
+                actual = by_id[w.inside_pool].name
+                if actual != expected:
+                    raise SpecError(f"wall {w.name!r}: inside pool {actual!r} must be {expected!r} in a split lumen cell")
+                role_of[w.inside_pool] = expected
+            if (extra_id != 0 or len({extra_id, myelin_id} | lumen_ids) != len(lumen_ids) + 2
+                    or split_names != {name for _, name in lumen_roles} or len(role_of) != len(spec.pools)):
+                raise SpecError(f"split lumen pools {sorted(split_names)!r} must each serve their corresponding wall")
+            for attr in ("D", "water_fraction"):
+                if len({getattr(by_id[i], attr) for i in lumen_ids}) > 1:
+                    raise SpecError(f"pools 'intra_sealed' and 'intra_exchanging' must have equal {attr}")
         comps = Compartments(**{role: CPool(D=by_id[i].D, water_fraction=by_id[i].water_fraction)
                                 for role, i in (("extra", extra_id), ("intra", intra_id), ("myelin", myelin_id))})
-        role_of = {intra_id: "intra", myelin_id: "myelin", extra_id: "extra"}
         # the pools the spec seeds, read literally, by role (the class keeps the pools that hold water as None)
         seed_pools = tuple(role_of[i] for i in spec.seeding.pools)
         surfaces = [w.surface for w in (axolemma, sheath, membrane) if w is not None]
@@ -845,7 +886,7 @@ def _geometry_from_spec(spec):
                                          orientation=tuple(surfaces[0].axis or (0, 0, 1)),
                                          kappa_inner=uniform(k_in), kappa_outer=uniform(k_out),
                                          rho_inner=uniform(r_in), rho_outer=uniform(r_out),
-                                         compartments=comps, seed_pools=seed_pools)
+                                         compartments=comps, seed_pools=seed_pools, split_lumens=split_lumens)
 
     for w in walls:
         if w.mt_reactivity.inside > 0 or w.mt_reactivity.outside > 0:
@@ -1030,11 +1071,12 @@ def _geometry_from_spec(spec):
                                           kappa_inner=kappa(inner, "MyelinatedCylinder axolemma"),
                                           kappa_outer=kappa(outer, "MyelinatedCylinder sheath"),
                                           compartments=comps)
-    if len(walls) == 3 and len(spec.pools) == 3 and kinds == ["cylinder"] * 3 and all(w.surface.instances for w in walls):
+    if len(walls) == 3 and len(spec.pools) in (3, 4) and kinds == ["cylinder"] * 3 and all(w.surface.instances for w in walls):
         for x in walls:
             for y in walls:
                 rest = [w for w in walls if w is not x and w is not y]
                 if (x is not y and x.outside_pool is not None and x.outside_pool == y.inside_pool
-                        and y.outside_pool is not None and len(rest) == 1):
+                        and y.outside_pool is not None and len(rest) == 1
+                        and (len(spec.pools) == 3 or x.inside_pool != rest[0].inside_pool)):
                     return packed_cell(x, y, rest[0])
     raise SpecError(f"no geometry matches walls {kinds}")

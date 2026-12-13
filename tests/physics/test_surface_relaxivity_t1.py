@@ -27,7 +27,7 @@ import dmipy_sim as d
 import dmipy_replay as dr
 from dmipy_sim.engine.core import _walk_geometry
 from dmipy_replay import sequences as seq
-from dmipy_sim.replay.bank import build_replay_pack
+from dmipy_sim.replay.bank import build_replay_pack, plan_contact_container
 from dmipy_replay.spec.tissue import Tissue
 
 D0 = 2e-9          # m^2/s
@@ -201,12 +201,15 @@ def test_the_columnar_device_route_applies_rho1(tmp_path):
     spec = disco_spec(tck, dia, side_m=20e-6, field=False)
     grid = Grid(shape=(2, 2, 2), voxel_size_m=(10e-6,) * 3, origin_m=(5e-6,) * 3)
     os.makedirs(str(tmp_path / "shards"))
-    packs = []
+    packs, walks = [], []
     for b in (0, 1):
         want = np.zeros(grid.shape, np.int64); want[b] = 12
-        w = walk(spec, T_max=8e-4, block_h=2e-4, seed=23 + b, require_gpu=False, K=3,
-                      seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": want, "intra": want}), envelope=walk_envelope(of=spec))
-        packs.append(build_replay_pack(w, id=f"t/{b}", license="x", citation="x", K=3, voxel_grid=grid,
+        walks.append(walk(spec, T_max=8e-4, block_h=2e-4, seed=23 + b, require_gpu=False, K=3,
+                          seeding=StratifiedByVoxel(grid=grid, walkers_per_voxel={"extra": want, "intra": want}), envelope=walk_envelope(of=spec)))
+    # the two blocks are shards of one walk: one contact layout, fixed on the first for the whole walk
+    layout = plan_contact_container(walks[0], n_walkers=sum(w_.n_walkers for w_ in walks), K=3, **stated(of=walks[0]))
+    for b, w in enumerate(walks):
+        packs.append(build_replay_pack(w, id=f"t/{b}", license="x", citation="x", K=3, voxel_grid=grid, blt_container=layout,
                                        out_path=str(tmp_path / "shards" / f"block-000{b}.p1.rpk"), **stated(of=w)))
     consolidate(str(tmp_path / "shards"), str(tmp_path / "layout"), blocks=[0, 1], id="t/columns")
     merged = merge_packs(packs, id="t/merged")

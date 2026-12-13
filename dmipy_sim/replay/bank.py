@@ -26,7 +26,9 @@ import re
 import types
 import logging
 from typing import NamedTuple
-from dmipy_replay.replay.field import _refuse_trace_component, frame_from_axis, susc_path_coeffs, susc_path_decode, susc_path_field
+from dmipy_replay.replay.field import (
+    _refuse_trace_component, frame_from_axis, iso_weights, q_of_H, susc_path_coeffs, susc_path_field,
+)
 from dmipy_replay.replay.storage import mode_count
 
 log = logging.getLogger(__name__)
@@ -34,6 +36,9 @@ log = logging.getLogger(__name__)
 import numpy as np
 
 from ..run import Run, _code
+from ..math.portable import (
+    abs2, complex_abs, complex_mul, ordered_matmul, ordered_sum, portable_exp, portable_expm1, portable_geomspace,
+)
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
 
@@ -73,6 +78,37 @@ def frame_of_spec(spec):
     return frame_from_axis(fr.axis, in_plane=getattr(fr, "in_plane", None))
 
 
+def _frame_eigenpairs(covariance):
+    """Ascending eigenvalues and corresponding column eigenvectors of a symmetric, unit-trace 3×3 covariance."""
+    # The lower triangle is authoritative, as it is for eigh. Cyclic Jacobi rotations avoid LAPACK dispatch
+    # when the eigenvalue ratio is used to decide whether to reject the frame.
+    A = np.tril(covariance) + np.tril(covariance, -1).T
+    V = np.eye(3)
+    for _ in range(8):
+        for i, j, k in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+            off = A[i, j]
+            if off == 0.0:
+                continue
+            gap = (A[j, j] - A[i, i]) / 2.0
+            scale = max(abs(gap), abs(off))
+            u, v = gap / scale, off / scale
+            t = np.copysign(1.0, u) * v / (abs(u) + np.sqrt(u * u + v * v))
+            c = 1.0 / np.sqrt(1.0 + t * t)
+            s = t * c
+            A[i, i] -= t * off
+            A[j, j] += t * off
+            A[i, j] = A[j, i] = 0.0
+            aki, akj = A[k, i], A[k, j]
+            A[k, i] = A[i, k] = c * aki - s * akj
+            A[k, j] = A[j, k] = s * aki + c * akj
+            vi, vj = V[:, i].copy(), V[:, j].copy()
+            V[:, i] = c * vi - s * vj
+            V[:, j] = s * vi + c * vj
+    values = A.diagonal()
+    order = np.argsort(values, kind="stable")
+    return values[order], V[:, order]
+
+
 def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, anisotropy=1.1):
     """Refuse a HAND-DECLARED substrate frame the walk contradicts (RPK.md 4.2, dmipy-sim#194): the principal axis
     of the walkers' end-to-end displacements must lie within ``tol_deg`` of the span of the declared bundle
@@ -95,12 +131,13 @@ def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, 
     if d.shape[0] < 4:
         return 0.0
     d = d - (w[:, None] * d).sum(0) / w.sum()
-    C = (d * w[:, None]).T @ d / w.sum()
+    weighted = d * w[:, None]
+    C = (weighted[:, :, None] * d[:, None, :]).sum(axis=0) / w.sum()
     tr = float(np.trace(C))
     if tr <= 0:
         return 0.0                                                # nobody moved
-    lam, V = np.linalg.eigh(C / tr)                               # ascending; unit trace keeps LAPACK away from
-    lam, V = lam[::-1], V[:, ::-1]                                # its tolerance floor at 1e-12 m^2
+    lam, V = _frame_eigenpairs(C / tr)
+    lam, V = lam[::-1], V[:, ::-1]
     n_eff = float(w.sum() ** 2 / (w ** 2).sum())
     dominant = max(float(anisotropy), 1.0 + 10.0 / np.sqrt(max(n_eff, 1.0)))
     if lam[1] <= 0 or lam[0] / lam[1] < dominant:
@@ -117,7 +154,7 @@ def check_frame_against_walk(traj, F, *, w=None, bundle_axes=None, tol_deg=5.0, 
     worst = 0.0
     for k in range(probe.shape[1]):
         v = probe[:, k]
-        r = v - Q @ (Q.T @ v)
+        r = v - ordered_matmul(Q, ordered_matmul(Q.T, v))
         worst = max(worst, float(np.degrees(np.arcsin(min(1.0, np.linalg.norm(r))))))
     # the principal axis of n_eff samples is itself uncertain by ~ sqrt(l1 l2) / (l1 - l2) / sqrt(n_eff) radians
     # (Anderson): a small walk is refused only beyond four of those, never for its own sampling noise
@@ -161,15 +198,15 @@ def check_frame_against_geometry(sub, F, *, tol_deg=5.0):
         if not ok.any():
             continue
         u = t[ok] / length[ok, None]
-        D += (u * length[ok, None]).T @ u                             # sum_i length_i * outer(u_i, u_i)
+        D += ((u * length[ok, None])[:, :, None] * u[:, None, :]).sum(axis=0)
     tr = float(np.trace(D))
     if tr <= 0:
         return 0.0                                                    # no swept_polyline wall: nothing to check
-    lam, V = np.linalg.eigh(D / tr)
+    _, V = _frame_eigenpairs(D / tr)
     axis = V[:, -1]
     z = np.asarray(F, np.float64).reshape(3, 3)[:, 2]
     z = z / np.linalg.norm(z)
-    angle = float(np.degrees(np.arccos(np.clip(abs(float(axis @ z)), 0.0, 1.0))))
+    angle = float(np.degrees(np.arccos(np.clip(abs(float(ordered_matmul(axis, z))), 0.0, 1.0))))
     if angle > float(tol_deg):
         raise ValueError(f"the substrate's own length-weighted tangent axis {np.round(axis, 3).tolist()} is "
                          f"{angle:.1f} deg from the declared structural frame (axis {np.round(z, 3).tolist()}): "
@@ -216,13 +253,11 @@ def _envelope_summary(envelope, env, T, stored_band_hz):
 
 
 def _envelope_tissue(env, D, *, contact, field):
-    """``replay_envelope.tissue`` of a pack certified under ``env``: the largest ``rho2 / D`` its contact tier serves
-    (``rho2_over_D_max``, over the walk's ``D``) when it stores the contact, and the susceptibility scale
-    ``chi_max`` its field tier is certified at when it stores the field (RPK.md 6.8, 8.7). A replay beyond either is
-    refused."""
-    out = {}
-    if contact:
-        out["rho2_over_D_max"] = _cx.envelope_rho2_max(env) / float(D)
+    """The served surface bound ``rho2_over_D_max`` (m⁻¹) and, when stored, the field scale ``chi_max``.
+
+    A pack without contact storage serves zero surface relaxivity.
+    """
+    out = {"rho2_over_D_max": _cx.envelope_rho2_max(env) / float(D) if contact else 0.0}  # lab: fallback-ok no contact tier
     if field:
         out["chi_max"] = _cx.envelope_chi_max(env)
     return out
@@ -246,7 +281,8 @@ def surface_envelope(ell, w, *, rho2_over_D_hi, reference=None, tol=2.0, n_grid=
     ever lowers the weight, so a rise is band ripple, and it is what a gate over that stretch would turn into a
     weight above one. The edge is the largest grid point below which every point is finite, has its error within
     ``tol`` floors and its gain within one floor; ``err`` and ``floor`` are the largest of each up to it. 0 when
-    even the first point fails."""
+    even the first point fails. The grid is :func:`~dmipy_sim.math.portable.portable_geomspace`, so the edge it
+    returns is the same number on every CPU."""
     ell = np.asarray(ell, np.float64)
     w = np.asarray(w, np.float64)
     n_w = ell.shape[0]
@@ -259,12 +295,14 @@ def surface_envelope(ell, w, *, rho2_over_D_hi, reference=None, tol=2.0, n_grid=
     n_eff = 1.0 / float(np.sum(p ** 2))
     edge = err = floor = 0.0
     with np.errstate(over="ignore", invalid="ignore"):
-        for rd in np.geomspace(1.0, float(rho2_over_D_hi), int(n_grid)):
-            a_ref = np.exp(rd * s_ref)
-            m_ref = float(p @ a_ref)
-            fl = 2.0 * float(np.sqrt(p @ (a_ref - m_ref) ** 2)) / np.sqrt(n_eff)
-            gain = float(p @ np.expm1(rd * rise))
-            e = max(abs(m_ref - float(p @ np.exp(rd * s))), gain)
+        for rd in portable_geomspace(1.0, float(rho2_over_D_hi), int(n_grid)):
+            # the readings and their means in CPU-independent bits (portable exp, NumPy's fixed pairwise sum in place of
+            # a BLAS dot), so the edge this decides is every machine's
+            a_ref = portable_exp(rd * s_ref)
+            m_ref = float(np.sum(p * a_ref))
+            fl = 2.0 * float(np.sqrt(np.sum(p * (a_ref - m_ref) ** 2))) / np.sqrt(n_eff)
+            gain = float(np.sum(p * portable_expm1(rd * rise)))
+            e = max(abs(m_ref - float(np.sum(p * portable_exp(rd * s)))), gain)
             if not (np.isfinite(fl) and np.isfinite(e)) or e > tol * fl or gain > fl:
                 break
             edge, err, floor = float(rd), max(err, e), max(floor, fl)
@@ -337,7 +375,9 @@ def _union_floor(pks, w, env, *, device="auto"):
     :func:`compression.floor_sums` of each walker range at a time from the shards' own tensors (the union is never
     decoded whole), added, and read by :func:`compression.floor_from_sums` -- the pack-level floor
     (:func:`compression.measure_floor_coded`) of the union, exactly, over the battery of ``env``."""
-    pieces = [pk.arrays for pk in pks]
+    from .weighted_field import ordinary_tensors
+    pieces = [ordinary_tensors(pk.arrays) for pk in pks]
+    dithers = [position_dither_of(pk) for pk in pks]
     bounds = np.cumsum([0] + [_r_compression.position_shape(p)[0] for p in pieces]); n_w = int(bounds[-1])
     dt, n_t = float(pks[0].dt), int(pks[0].n_t)
     G, meta = _cx.acquisition_battery(n_t, dt, env)
@@ -347,10 +387,26 @@ def _union_floor(pks, w, env, *, device="auto"):
     sums = None
     for i in range(0, n_w, chunk):
         j = min(i + chunk, n_w)
-        phi = _cx.coded_phases(_walker_coeffs(pieces, bounds, i, j), dt, G, n_t, device=device, projection=W2)
+        phi = _cx.coded_phases(_walker_coeffs(pieces, bounds, i, j, dithers), dt, G, n_t, device=device, projection=W2)
         part = _cx.floor_sums(phi, w[i:j])
         sums = part if sums is None else _cx.add_floor_sums(sums, part)
     return _cx.floor_from_sums(sums, meta)
+
+
+def position_dither_of(pk):
+    """Return ``(record, window)`` for host-dithered position bands, or ``None`` for undithered bands.
+
+    A window view supplies its zero-based index. A whole dithered pack must declare exactly one window.
+    """
+    d = (pk.meta.get("compression") or {}).get("dither")
+    if d is None:
+        return None
+    window = getattr(pk, "window", None)
+    if window is not None and not callable(window):
+        return d, int(window)
+    if int(pk.meta["walk_params"]["windows"]["n"]) != 1:
+        raise ValueError("position_dither_of: read a multi-window pack's position dither per window view")
+    return d, 0
 
 
 def _census_rows(ijk_all, inside):
@@ -366,33 +422,57 @@ def _census_rows(ijk_all, inside):
     return ijk, row
 
 
-def _walker_coeffs(pieces, bounds, start, stop):
+def _walker_coeffs(pieces, bounds, start, stop, dithers=None):
     """``(stop - start, K + 2, n_axes)`` float64: the coefficients of walkers ``start:stop`` of a walk held as
     consecutive ``pieces`` (position tensors; ``bounds`` their cumulative walker counts), decoded from each piece it
-    spans."""
+    spans; ``dithers`` per piece ``None`` or ``(record, window)`` of a piece whose bands carry the host dither, which
+    is subtracted by :func:`dmipy_replay.replay.host_dither.decode_position_coeffs`."""
+    from .host_dither import read_positions
+
     out = []
-    for p, lo, hi in zip(pieces, bounds[:-1], bounds[1:]):
+    for i, (p, lo, hi) in enumerate(zip(pieces, bounds[:-1], bounds[1:])):
         if lo < stop and hi > start:
-            out.append(_r_compression.read_position_coeffs(_r_compression.walker_rows(p, max(start, lo) - lo, min(stop, hi) - lo), dtype=np.float64))
+            a, b = max(start, lo) - lo, min(stop, hi) - lo
+            dither = None if dithers is None else dithers[i]
+            if dither is None:
+                C = _r_compression.read_position_coeffs(_r_compression.walker_rows(p, a, b), dtype=np.float64)
+            else:
+                record, window = dither
+                C = read_positions(p, record, window=window, rows=(a, b))
+            out.append(C)
     return out[0] if len(out) == 1 else np.concatenate(out)
 
 
-def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="auto", chunk=None):
+def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="auto", chunk=None, start_positions=None,
+                      dithers=None, cell_wide=False):
     """The per-(voxel, pool) Monte-Carlo floor of a walk meant to be partitioned, from its bridge coefficients over the
     window of ``n_t`` block ends ``dt`` apart (:func:`voxel_fidelity` without the dense oracle: the same binning by start position -- the exact first
     endpoint -- and pool (``comp`` a track, its first sample, or one label per walker), the phases by
     :func:`compression.coded_phases`, computed once). Each cell's floor is the battery maximum of the standard error of the cell's weighted mean signal
     (:func:`compression.measure_floor_coded`'s estimator over the cell's walkers; ``nan`` for a cell of fewer than two
     walkers). ``positions`` are the walk's position tensors (a pack's arrays), or a
-    list of them for a walk held in consecutive pieces (a merge's shards, in walker order); ``chunk`` walkers are
-    decoded at a time (default :func:`~dmipy_sim.replay.compression.slice_walkers`). Returns ``(ijk, pools, n, floor,
+    list of them for a walk held in consecutive pieces (a merge's shards, in walker order). If given,
+    ``start_positions`` (m, shape ``(n_walkers, 3)``) supplies the walk's first endpoints for binning later windows.
+    ``chunk`` walkers are decoded at a time (default :func:`~dmipy_sim.replay.compression.slice_walkers`).
+    ``dithers`` per piece (``None`` or ``(record, window)``) subtracts the host dither of a piece's bands.
+    With ``cell_wide=True``, one domain voxel counts every walker, including starts outside an open face.
+    Returns ``(ijk, pools, n, floor,
     err)`` with ``err`` all ``nan``: the codec error is the certifying pack's, or the walk-free certificate's."""
-    pieces = list(positions) if isinstance(positions, (list, tuple)) else [positions]
+    from .weighted_field import ordinary_tensors
+    shards = positions if isinstance(positions, (list, tuple)) else [positions]
+    pieces = [ordinary_tensors(p) for p in shards]
     bounds = np.cumsum([0] + [_r_compression.position_shape(p)[0] for p in pieces]); n_w = int(bounds[-1])
     chunk = _cx.slice_walkers(pieces[0]) if chunk is None else int(chunk)
     G, _ = _cx.acquisition_battery(int(n_t), float(dt), env); n_m = G.shape[0]
     W2 = _cx.coded_projection(dt, G, n_t, _r_compression.position_shape(pieces[0])[1] - 2)
-    ijk_all, inside = grid.bin(np.concatenate([_r_compression.position_starts(p) for p in pieces]))
+    if cell_wide:
+        ijk_all, inside = np.zeros((n_w, 3), np.int64), np.ones(n_w, bool)
+    elif start_positions is None:
+        start_positions = np.concatenate([_r_compression.position_starts(p) for p in pieces])
+    elif np.shape(start_positions) != (n_w, 3):
+        raise ValueError(f"start_positions must have shape ({n_w}, 3), one xyz position per walker")
+    if not cell_wide:
+        ijk_all, inside = grid.bin(start_positions)
     pid = None if comp is None else (np.asarray(comp) if np.ndim(comp) == 1 else np.asarray(comp)[:, 0]).astype(np.int64)
     pools = sorted(set(np.unique(pid).tolist())) if pid is not None else [0]
     pid = pid if pid is not None else np.zeros(n_w, np.int64)
@@ -406,14 +486,14 @@ def voxel_floor_coded(positions, dt, n_t, grid, comp, env, *, w=None, device="au
         idx = np.arange(i, min(i + chunk, n_w)); idx = idx[row[idx] >= 0]
         if not len(idx):
             continue
-        C = _walker_coeffs(pieces, bounds, i, min(i + chunk, n_w))
+        C = _walker_coeffs(pieces, bounds, i, min(i + chunk, n_w), dithers)
         e = np.exp(1j * _cx.coded_phases(C if len(idx) == len(C) else C[idx - i], dt, G, n_t, device=device, projection=W2))
         r, c, wi = row[idx], col[idx], ww[idx]
         np.add.at(A, (r, c), e * wi[:, None]); np.add.at(B, (r, c), e * (wi ** 2)[:, None])
         np.add.at(W, (r, c), wi); np.add.at(Q, (r, c), wi ** 2); np.add.at(N, (r, c), 1)
     with np.errstate(invalid="ignore", divide="ignore"):
         S = A / W[..., None]                                       # sum_w w^2 |s - S|^2, |s| = 1
-        var = Q[..., None] * (1.0 + np.abs(S) ** 2) - 2.0 * np.real(np.conj(S) * B)
+        var = Q[..., None] * (1.0 + abs2(S)) - 2.0 * complex_mul(np.conj(S), B).real
         floor = (np.sqrt(np.clip(var, 0.0, None)) / W[..., None]).max(-1)
     floor[N < 2] = np.nan
     return ijk, pools, N, floor, np.full_like(floor, np.nan)
@@ -438,7 +518,8 @@ def _start_pool(arrays, meta):
 def per_voxel_summary(grid_meta, pools, cert, **extra):
     """``fidelity.per_voxel`` for the certificate rows ``cert`` ``(n_voxels, n_pools, 3)`` (walkers, floor, error per
     voxel and pool) on the grid ``grid_meta``: the counts and the floors' and errors' extremes, with ``extra`` keys
-    (``shards``, ``recertified``) beside them."""
+    (``shards``, ``recertified``) beside them. ``thin_voxels`` counts occupied (voxel, pool) pairs with fewer
+    than two walkers, the minimum needed to estimate a floor."""
     c = np.asarray(cert, np.float64)
     n, floor, err = c[:, :, 0], c[:, :, 1], c[:, :, 2]; ok = np.isfinite(floor)
     return dict(grid=grid_meta, pools=[int(p) for p in pools], n_voxels=int(c.shape[0]),
@@ -449,6 +530,111 @@ def per_voxel_summary(grid_meta, pools, cert, **extra):
                 within_2x_floor_fraction=(float(np.mean(err[ok & np.isfinite(err)] <= 2.0 * floor[ok & np.isfinite(err)]))
                                           if (ok & np.isfinite(err)).any() else None),
                 thin_voxels=int(((n > 0) & (n < 2)).sum()), **extra)
+
+
+def spatial_voxel_summary(meta):
+    """The measured grid's summary, or None for a pack with only a whole-cell declaration."""
+    summary = (meta.get("fidelity") or {}).get("per_voxel")
+    return None if summary is None or summary.get("scope") == "whole_cell" else summary
+
+
+def cell_grid(domain):
+    """The substrate-attached grid of one voxel spanning the domain's box in metres."""
+    from dmipy_replay.phantom.grid import Grid
+
+    lo, hi = domain["box_min"], domain["box_max"]
+    return Grid(shape=(1, 1, 1), voxel_size_m=tuple(b - a for a, b in zip(lo, hi, strict=True)),
+                origin_m=tuple((a + b) / 2 for a, b in zip(lo, hi, strict=True)), attach="substrate")
+
+
+def is_cell_grid(grid_meta, domain):
+    """Whether a grid record spans the entire substrate as one cell."""
+    reference = cell_grid(domain).to_meta()
+    return grid_meta == reference or grid_meta == _round_floats(reference, 6)
+
+
+def measure_voxel_rows(packs, grid, comp, envelope, *, weights, device, start_positions=None, cell_wide=False):
+    """Measure rows from one window's coefficient packs in walker order, using the supplied starting census."""
+    first = packs[0]
+    ijk, pools, counts, floors, errors = voxel_floor_coded(
+        [pk.arrays for pk in packs], float(first.dt), int(first.n_t), grid, comp, envelope,
+        w=weights, device=device, start_positions=start_positions, cell_wide=cell_wide,
+        dithers=[position_dither_of(pk) for pk in packs])
+    return ijk, pools, np.stack([counts, floors, errors], axis=-1)
+
+
+def store_voxel_rows(arrays, fidelity, grid, rows, *, cell_wide=False, **extra):
+    """Store one tensor of measured rows and its summary, with an optional cell-wide floor bound."""
+    ijk, pools, cert = rows
+    arrays["voxel_ijk"] = ijk.astype(np.int32)
+    arrays["voxel_certificate"] = cert.astype(np.float32)
+    summary = per_voxel_summary(grid.to_meta(), pools, cert, **extra)
+    if cell_wide:
+        bound_cell_floor(summary, fidelity["floor_max"])
+    fidelity["per_voxel"] = summary
+
+
+def bound_cell_floor(summary, pooled_floor):
+    """Keep the one-cell summary at least as conservative as the pack-wide floor.
+
+    Keep the largest measured pool floor separately when the pack-wide floor is higher or every pool is thin.
+    The tensor and its median continue to describe the actual pool measurements.
+    """
+    measured = summary.get("floor_max_measured", summary["floor_max"])
+    if measured is None or measured < pooled_floor:
+        summary.update(floor_max=pooled_floor, floor_max_measured=measured)
+    else:
+        summary["floor_max"] = measured
+        summary.pop("floor_max_measured", None)
+
+
+def recertify_voxel_windows(pack, previous_summary, *, device="auto"):
+    """Measure retained windows on the walk's original starting census and store their combined table.
+
+    Use the previous measured grid when available. With no per-walker labels or measured table, retain the
+    pack-wide pooled declaration. The pack's arrays and metadata are updated in place.
+    """
+    from dmipy_replay.phantom.grid import Grid
+
+    domain = pack.meta["substrate"]["domain"]
+    comp = _start_pool(pack.arrays, pack.meta)
+    if comp is None and previous_summary is None:
+        declare_whole_cell_fidelity(pack.meta)
+        return
+    cell_wide = previous_summary is None or is_cell_grid(previous_summary["grid"], domain)
+    grid = cell_grid(domain) if cell_wide else Grid.from_meta(previous_summary["grid"])
+    starts = _r_compression.position_starts(pack.arrays)
+    weights = np.asarray(pack.spin_weights, np.float64)
+    fidelity = pack.meta["fidelity"]
+    fids = fidelity.get("windows") or [fidelity]
+    views = [_window_view(pack, i, pack.n_windows) for i in range(pack.n_windows)]
+    envelope = stated_envelope(pack)
+    rows = []
+    for view, fid in zip(views, fids, strict=True):
+        settings = dict(envelope, **(fid.get("battery") or {}))
+        table = measure_voxel_rows([view], grid, comp, settings, weights=weights, device=device,
+                                   start_positions=starts, cell_wide=cell_wide)
+        rows.append(table)
+        store_voxel_rows({}, fid, grid, table, cell_wide=cell_wide)
+    store_voxel_rows(pack.arrays, fidelity, grid, _combine_window_certificates(rows), cell_wide=cell_wide,
+                     **({"windows_combined": "worst over windows"} if len(rows) > 1 else {}))
+
+
+def declare_whole_cell_fidelity(meta):
+    """State the pack-wide certificate when no comparable per-pool table is available.
+
+    In a ``scope="whole_cell"`` row, label 0 represents all pools pooled. The row carries the census,
+    floor and error of the pack or window, with no voxel-table tensors. A measured certificate takes precedence.
+    """
+    if spatial_voxel_summary(meta) is not None:
+        return
+    grid = cell_grid(meta["substrate"]["domain"])
+    fidelity = meta["fidelity"]
+    n = meta["walk_params"]["n_walkers"]
+    for fid in (fidelity, *fidelity.get("windows", ())):
+        if spatial_voxel_summary({"fidelity": fid}) is None:
+            cert = [[[n, fid["floor_max"], fid["err_max"]]]]
+            fid["per_voxel"] = per_voxel_summary(grid.to_meta(), [0], cert, scope="whole_cell")
 
 
 def voxel_certificate(pack, grid, *, envelope=None, device="auto"):
@@ -462,9 +648,20 @@ def voxel_certificate(pack, grid, *, envelope=None, device="auto"):
     carries."""
     arrays, meta = pack.arrays, pack.meta
     w = None if "spin_weights" not in arrays else np.asarray(arrays["spin_weights"], np.float64)
-    ijk, pools, n, floor, err = voxel_floor_coded(arrays, float(pack.dt), int(pack.n_t), grid, _start_pool(arrays, meta),
-                                                  envelope or stated_envelope(pack), w=w, device=device)
-    cert = np.stack([n.astype(np.float64), floor, err], axis=-1)
+    comp = _start_pool(arrays, meta)
+    settings = envelope or stated_envelope(pack)
+    if meta["compression"].get("dither") is None:
+        ijk, pools, n, floor, err = voxel_floor_coded(arrays, float(pack.dt), int(pack.n_t), grid, comp,
+                                                      settings, w=w, device=device)
+        cert = np.stack([n.astype(np.float64), floor, err], axis=-1)
+    else:
+        starts = _r_compression.position_starts(arrays)
+        rows = []
+        for i in range(pack.n_windows):
+            view = _window_view(pack, i, pack.n_windows)
+            rows.append(measure_voxel_rows([view], grid, comp, settings, weights=w, device=device,
+                                           start_positions=starts))
+        ijk, pools, cert = _combine_window_certificates(rows)
     return (dict(voxel_ijk=ijk.astype(np.int32), voxel_certificate=cert.astype(np.float32)),
             per_voxel_summary(grid.to_meta(), pools, cert, shards=1, recertified=False))
 
@@ -506,7 +703,7 @@ def voxel_floor(pack, grid, waveform, *, shells=None, **replay_knobs):
         np.add.at(S_a, flat[ma], ew[ma, None] * E[ma]); np.add.at(W_a, flat[ma], w[ma])
         np.add.at(S_b, flat[mb], ew[mb, None] * E[mb]); np.add.at(W_b, flat[mb], w[mb])
         with np.errstate(invalid="ignore", divide="ignore"):
-            diff = 0.5 * np.abs(S_a / W_a[:, None] - S_b / W_b[:, None])
+            diff = 0.5 * complex_abs(S_a / W_a[:, None] - S_b / W_b[:, None])
         diff[(W_a == 0) | (W_b == 0)] = np.nan
         for sh, idx in shells.items():
             floors[name][sh] = (np.nan_to_num(np.sqrt(np.nanmean(diff[:, np.asarray(idx)] ** 2, axis=1)), nan=0.0).reshape(grid.shape)
@@ -514,25 +711,42 @@ def voxel_floor(pack, grid, waveform, *, shells=None, **replay_knobs):
     return floors, counts
 
 
-def voxel_fidelity_volumes(pack):
-    """The per-voxel certificate of a pack built with ``voxel_grid=`` as dense volumes on that grid:
-    ``(grid, {pool name: floor volume}, {pool name: walker-count volume})``, the pools named by the pack's
-    embedded spec -- the input of :func:`dmipy_sim.spec.seeding.plan_seeding`."""
+def voxel_fidelity_volumes(pack, *, grid=None):
+    """Return the measured per-pool certificate as ``(grid, floors, counts)`` of dense volumes.
+
+    With ``grid``, require a certificate on that seeding grid for :func:`dmipy_sim.spec.seeding.plan_seeding`.
+    When omitted, return volumes on the certified grid. Floor and walker-count volumes are keyed by pool
+    name from the embedded spec. A pooled whole-cell declaration has no per-pool volumes.
+    """
     from dmipy_replay.phantom.grid import Grid
     pv = (pack.meta.get("fidelity") or {}).get("per_voxel")
+    if pv is not None and pv.get("scope") == "whole_cell":
+        raise ValueError("whole_cell: the pooled certificate cannot supply per-pool seeding volumes; build with voxel_grid=")
     if pv is None or "voxel_certificate" not in pack.arrays:
         raise ValueError("this pack carries no per-voxel certificate; build it with voxel_grid=")
+    certified = Grid.from_meta(pv["grid"])
+    if grid is not None:
+        requested = grid.to_meta()
+        stored = certified.to_meta()
+        if not (_agree(stored, requested) or _agree(stored, _round_certificate(requested))):
+            finer = grid.n_voxels > certified.n_voxels or any(
+                want < have and not _agree(want, have)
+                for want, have in zip(grid.voxel_size_m, certified.voxel_size_m, strict=True)
+            )
+            reason = "voxel_finer_than_certified" if finer else "voxel_grid_mismatch"
+            raise ValueError(f"{reason}: seeding grid {requested!r} differs from certified grid {stored!r}; "
+                             "build with voxel_grid= on the seeding grid")
     if pack.substrate is None:
         raise ValueError("this pack embeds no spec, so its pools have no names")
     names = {p.id: p.name for p in pack.substrate.pools}
-    grid = Grid.from_meta(pv["grid"]); ijk = np.asarray(pack.arrays["voxel_ijk"], np.int64)
+    ijk = np.asarray(pack.arrays["voxel_ijk"], np.int64)
     cert = np.asarray(pack.arrays["voxel_certificate"], np.float64)              # (n_v, n_pools, 3): n, floor, err
     floors, counts = {}, {}
     for j, pid in enumerate(pv["pools"]):
-        fl = np.zeros(grid.shape); n = np.zeros(grid.shape)
+        fl = np.zeros(certified.shape); n = np.zeros(certified.shape)
         fl[tuple(ijk.T)] = np.nan_to_num(cert[:, j, 1], nan=0.0); n[tuple(ijk.T)] = cert[:, j, 0]
         floors[names[int(pid)]] = fl; counts[names[int(pid)]] = n
-    return grid, floors, counts
+    return certified, floors, counts
 
 
 _ISO_P_NAMES = ("xx", "yy", "zz", "xy", "xz", "yz")
@@ -603,8 +817,10 @@ def _echo_errors(f_raw, f_dec, dt, gre, se, w):
         return np.concatenate([F[:, gre - 1], 2.0 * F[:, se // 2 - 1] - F[:, se - 1]], axis=1)
 
     z_raw, z_dec = np.exp(1j * phases(f_raw)), np.exp(1j * phases(f_dec))
-    S_raw, S_dec = W @ z_raw, W @ z_dec
-    return np.abs(S_raw - S_dec), np.sqrt((W ** 2) @ (np.abs(z_raw - S_raw[None, :]) ** 2))
+    S_raw = np.sum(W[:, None] * z_raw, axis=0)
+    S_dec = np.sum(W[:, None] * z_dec, axis=0)
+    err = complex_abs(S_raw - S_dec)
+    return err, np.sqrt(ordered_matmul(W * W, abs2(z_raw - S_raw[None, :])))
 
 
 def _echo_name(i, gre, se, dt_s):
@@ -621,21 +837,25 @@ def _field_signal_bound(raw, decoded, weights, scale, target_floor, absolute_flo
     if not np.all(np.isfinite(raw)) or not np.all(np.isfinite(decoded)):
         raise ValueError("field confidence signals must be finite")
     W = weights / weights.sum()
-    mean = W @ raw
-    residual = np.abs(raw - mean) ** 2
-    Q = W ** 2 / np.sum(W ** 2)
-    variance = Q @ residual
+    centered = raw - (W[:, None] * raw).sum(axis=0)
+    residual = abs2(centered)
+    W2 = W * W
+    sum_W2 = W2.sum()
+    Q = W2 / sum_W2
+    variance = ordered_matmul(Q, residual)
     influence = Q[:, None] * (residual - variance)
-    influence -= 2 * np.real(np.conj(Q @ (raw - mean)) * W[:, None] * (raw - mean))
+    weighted_center = (Q[:, None] * centered).sum(axis=0)
+    influence -= 2 * complex_mul(np.conj(weighted_center) * W[:, None], centered).real
     variance_se = np.sqrt(np.sum(influence ** 2, axis=0))
     relative_se = np.divide(variance_se, variance, out=np.zeros_like(variance), where=variance > 0)
     lower_variance = variance * np.exp(-z * relative_se)
     delta = raw - decoded
-    error = np.abs(W @ delta)
-    error_se = np.sqrt((W ** 2) @ np.abs(delta - W @ delta) ** 2)
+    mean_delta = (W[:, None] * delta).sum(axis=0)
+    error = complex_abs(mean_delta)
+    error_se = np.sqrt(ordered_matmul(W2, abs2(delta - mean_delta)))
     if target_floor is None:
-        threshold = 2 * scale * np.sqrt((W ** 2) @ residual)
-        lower = 2 * scale * np.sqrt(lower_variance * np.sum(W ** 2))
+        threshold = 2 * scale * np.sqrt(ordered_matmul(W2, residual))
+        lower = 2 * scale * np.sqrt(lower_variance * sum_W2)
         terms = np.where(threshold > absolute_floor, "mc", "absolute")
         threshold = np.maximum(threshold, absolute_floor)
         lower = np.maximum(lower, absolute_floor)
@@ -706,8 +926,8 @@ def derive_field_band(series, names, h, env=None, *, K_max, B0=None, chi=None, w
         raise ValueError("field confidence weights require at least two positive finite entries")
     chi_i = float(chi) if chi is not None else _cx.envelope_chi_max(env)
     ca = 0.1 * chi_i if has_aniso else 0.0
-    B0s = [float(B0)] if B0 is not None else _cx.envelope_B0_list(env)
-    settings = [(b0, th) for b0 in B0s for th in (env.get("theta_deg") or [0, 90])]
+    B0 = float(B0) if B0 is not None else _cx.envelope_B0_max(env)
+    settings = [(B0, th) for th in (env.get("theta_deg") or [0, 90])]
     raw = {}
     from dmipy_replay.replay.field import contract
     for b0, th in settings:
@@ -784,7 +1004,7 @@ def derive_field_band(series, names, h, env=None, *, K_max, B0=None, chi=None, w
         fl = f_max if target_floor is None else target_floor
         fl_e = np.maximum(2.0 * se_e * scale, absolute_floor) if target_floor is None else np.full(len(se_e), target_floor)
         ends = [len(gre) - 1, len(gre) + len(se_t) - 1]                                    # the window's own echoes
-        ranges = DerivedFieldContainer(floor=min([fl] + [float(fl_e[i]) for i in ends]), B0=max(B0s), chi_iso=chi_i,
+        ranges = DerivedFieldContainer(floor=min([fl] + [float(fl_e[i]) for i in ends]), B0=B0, chi_iso=chi_i,
                                        chi_aniso=ca).ranges(np.abs(c_k).max(axis=0), stored, float(h) * n_t)
         a_k, m_k = _quantise_susc_path(c_k, meta_k, ranges)
         e_max, _, ee, _ = read(a_k, m_k, k, gates)
@@ -842,7 +1062,7 @@ def derive_field_band(series, names, h, env=None, *, K_max, B0=None, chi=None, w
                   container=[dict(r) for r in cont[K]],
                   floor_is=("the explicit numerical field error budget" if target_floor is not None else
                             "max(twice the per-walker standard error scaled to the production count (x floor_scale), float32 resolution)"),
-                  floor_scale=float(floor_scale), target_floor=(None if target_floor is None else float(target_floor)), B0_list=[float(b) for b in B0s], chi_iso=chi_i, chi_aniso=float(ca), n_blocks=int(n_t))
+                  floor_scale=float(floor_scale), target_floor=(None if target_floor is None else float(target_floor)), B0_list=[B0], chi_iso=chi_i, chi_aniso=float(ca), n_blocks=int(n_t))
     return int(K), record
 
 
@@ -919,17 +1139,37 @@ FIELD_DIRECTIONS = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, -1,
 
 def field_channel_weights(stored, *, B0, chi_iso, chi_aniso=0.0, directions=FIELD_DIRECTIONS):
     """The weight of each STORED channel in the field ``dB`` (T) a replay contracts, per direction: ``(n_dir,
-    n_stored)`` (:func:`~dmipy_sim.fields.hollow_cylinder.contract` on unit channels of the canonical order, twelve
+    n_stored)`` (the contraction weights in canonical order, twelve
     with an ``aniso_G`` channel stored, else six; ``iso_P_zz`` is formed from the trace inside the contraction, so its
     weight is already carried by ``iso_local``, ``iso_P_xx`` and ``iso_P_yy``). A component the pack leaves out has
     no weight to carry."""
-    from dmipy_replay.replay.field import contract
     stored = list(stored)
     full = list(_PATH_CHANNELS if any(n.startswith("aniso_G") for n in stored) else _ISO_PATH_CHANNELS)
-    n = len(full)
-    ca = float(chi_aniso) if n >= 12 else 0.0
-    W = np.stack([contract(np.eye(n), d, B0=B0, chi_iso=chi_iso, chi_aniso=ca, axis=-1) for d in np.asarray(directions, np.float64)])
+    directions = np.asarray(directions, np.float64)
+    W = np.stack([iso_weights(d) for d in directions]) * float(chi_iso)
+    if full == list(_PATH_CHANNELS):
+        aniso = np.stack([q_of_H(d) for d in directions]) * float(chi_aniso)
+        W = np.concatenate([W, aniso], axis=1)
+    W *= float(B0)
     return W[:, [full.index(c) for c in stored]]
+
+
+def stored_field_weights(stored, *, B0, chi_iso, chi_aniso=0.0, linked=None, directions=FIELD_DIRECTIONS):
+    """The weights ``(n_dir, n_stored)`` of the STORED channels of a field layout, ``linked`` its pairs (a
+    descriptor's ``linked`` entries, or ``(channel, source)`` tuples): with none, :func:`field_channel_weights`;
+    with some, the weights over the stored and linked channels, each source taking ``W_src + f W_link``
+    (:func:`host_dither.effective_weights`), since a linked channel's value IS ``f`` times its source's."""
+    from . import host_dither as _hd
+    if not linked:
+        return field_channel_weights(stored, B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso, directions=directions)
+    pairs = (_hd.declared_pairs(dict(linked=linked)) if isinstance(linked[0], dict)
+             else [(c, s_, float(_hd.LINK_FACTOR)) for c, s_ in linked])
+    from dmipy_replay.replay.field import CHANNEL_NAMES
+    names = _hd.canonical_order(list(stored) + [c for c, _, _ in pairs], CHANNEL_NAMES)
+    W = field_channel_weights(names, B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso, directions=directions)
+    Weff = _hd.effective_weights(W, names, pairs)
+    kept = [n for n in names if n not in {c for c, _, _ in pairs}]
+    return Weff[:, [kept.index(n) for n in stored]]
 
 
 def _contracted_modes(X, W):
@@ -958,12 +1198,13 @@ class DerivedFieldContainer:
         d = dict(floor=self.floor, B0=self.B0, chi_iso=self.chi_iso, chi_aniso=self.chi_aniso, budget=self.budget); d.update(kw)
         return DerivedFieldContainer(**d)
 
-    def ranges(self, amax, stored, T):
-        """``[{"modes": [k0, k1], "bits": b}, ...]`` for the stored channels' per-mode maxima ``amax`` ``(n_ch, K)``."""
+    def ranges(self, amax, stored, T, linked=None):
+        """``[{"modes": [k0, k1], "bits": b}, ...]`` for the stored channels' per-mode maxima ``amax`` ``(n_ch, K)``;
+        with ``linked`` pairs, against the stored channels' effective weights (:func:`stored_field_weights`)."""
         if self.floor is None or self.B0 is None or self.chi_iso is None:
             raise ValueError("a derived field container needs the pack's floor and the field's B0 and chi; the builder supplies them")
         from dmipy_analytic.constants import GAMMA
-        W = field_channel_weights(stored, B0=self.B0, chi_iso=self.chi_iso, chi_aniso=self.chi_aniso)
+        W = stored_field_weights(stored, B0=self.B0, chi_iso=self.chi_iso, chi_aniso=self.chi_aniso, linked=linked)
         a = _contracted_modes(amax, W).max(axis=0)
         r = _cx.derive_container(a, a.shape[0], max(float(self.floor), 1e-300), phase=GAMMA ** 2 * float(T), budget=self.budget)
         return [{"modes": [int(x["bands"][0]), int(x["bands"][1])], "bits": int(x["bits"])} for x in r]
@@ -978,15 +1219,19 @@ class FieldCodec:
     tensors; built from a pack's descriptor ``compression.channels.susc_field_basis``
     (``build_replay_pack(field_container=descriptor)``)."""
 
-    def __init__(self, container, channels):
+    def __init__(self, container, channels, linked=None, linked_refused=None):
         self.container, self.channels = container, list(channels)
+        self.linked = None if linked is None else [(e["channel"], e["source"]) for e in linked]
+        self.linked_refused = [(r["channel"], r["source"]) for r in (linked_refused or [])]
 
     @classmethod
     def of(cls, pm):
-        return cls(path_codec_of(pm), pm["channels"])
+        from .host_dither import declared_pairs
+        declared_pairs(pm)                                     # a declaration this revision does not read is refused
+        return cls(path_codec_of(pm), pm["channels"], pm.get("linked"), pm.get("linked_refused"))
 
     def __repr__(self):
-        return f"FieldCodec({self.container!r}, channels={self.channels})"
+        return f"FieldCodec({self.container!r}, channels={self.channels}, linked={self.linked})"
 
 
 def _field_container(spec):
@@ -1025,7 +1270,7 @@ def field_quantisation(arrays, pm, env, *, T, h, B0, chi_iso, chi_aniso=0.0):
     K = int(pm["K"])
     table = np.asarray(arrays["susc_path_scale"], np.float64)
     table = table[None] if table.ndim == 2 else table
-    W = field_channel_weights(pm["channels"], B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso)
+    W = stored_field_weights(pm["channels"], B0=B0, chi_iso=chi_iso, chi_aniso=chi_aniso, linked=pm.get("linked"))
     n_t = int(round(float(T) / float(h))) + 1
     gates = np.stack(_battery_gates(n_t, max(1, int(pm.get("max_refocus_pulses") or K // 2))))
     g = _r_compression.cosine_projection(gates[:, :, None], float(h), float(T), K)[:, :, 0]               # (n_g, K)
@@ -1054,7 +1299,7 @@ def _merged_field_term(fids, pks, env):
 _ZERO_STEP = float(np.finfo(np.float32).tiny)
 
 
-def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
+def _quantise_susc_path(coeffs, meta, container, *, device="numpy", dither=None):
     """The integer container of the path-field coefficients: a per-(channel, mode) scale (the quantisation step; a
     mode that is zero in every walker has the smallest float32 for a step, which decodes it to zero) -- for a
     container of ranges (:func:`path_codec`), each range of modes at its own depth, bit-packed along the modes
@@ -1062,8 +1307,37 @@ def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
     with the ranges in ``meta["container"]``; or, for the single-depth form, one native depth over every mode. In the single-depth form the
     reduction (the scale's max-abs over every walker) and the round/clip run on the JAX device when ``device``
     resolves to one (float32: the container is already lossy, so this loses nothing the quantisation does not),
-    host numpy (float64, the reference) otherwise."""
+    host numpy (float64, the reference) otherwise.
+
+    ``dither`` ``(n_w, n_ch, K)`` (uniform on ``[-1/2, 1/2)``) stores the modes with SUBTRACTIVE dither at the same
+    container: ``q = rint(c / step + u)``, the step :func:`host_dither.dither_step` (``max |c| / (lim - 1/2)``
+    rounded up to float32), on the host in float64, so nothing clips."""
     bits = path_codec(container)
+    if dither is not None:
+        from .host_dither import dither_step, quantise
+        if np.shape(dither) != np.shape(coeffs):
+            raise ValueError(f"the field dither's shape {np.shape(dither)} is not the modes' {np.shape(coeffs)}")
+        coeffs = np.asarray(coeffs, np.float64)
+        K = coeffs.shape[2]
+        single = isinstance(bits, (int, np.integer))
+        ranges = [(0, K, int(bits))] if single else _r_compression._band_ranges(bits, K)
+        amax = np.abs(coeffs).max(axis=0)                            # (n_ch, K)
+        scale = np.ones(amax.shape, np.float64); arrays, cont = {}, []
+        for i, (k0, k1, b) in enumerate(ranges):
+            sc = dither_step(amax[:, k0:k1], b)
+            scale[:, k0:k1] = sc
+            q = quantise(coeffs[:, :, k0:k1], sc[None], np.asarray(dither)[:, :, k0:k1], b, "susc_path_dct")
+            if single:
+                arrays["susc_path_dct"] = q.astype(np.int8 if b == 8 else np.int16)
+                meta["bits"] = int(b); meta["dtype"] = np.dtype(np.int8 if b == 8 else np.int16).name
+                break
+            t = _cx._store_range(np.swapaxes(q, 1, 2), b)
+            arrays[_r_compression.range_name("susc_path_dct", i, b)] = np.ascontiguousarray(np.swapaxes(t, 1, 2))
+            cont.append({"modes": [int(k0), int(k1)], "bits": int(b)})
+        if not single:
+            meta["bits"] = None; meta["dtype"] = "bands"; meta["container"] = cont
+        arrays["susc_path_scale"] = np.asarray(scale, np.float32)
+        return arrays, meta
     if not isinstance(bits, (int, np.integer)):
         K = coeffs.shape[2]
         ranges = _r_compression._band_ranges(bits, K)
@@ -1071,7 +1345,7 @@ def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
         scale = np.ones(amax.shape, np.float64); arrays, cont = {}, []
         for i, (k0, k1, b) in enumerate(ranges):
             lim = 2 ** (b - 1) - 1
-            sc = amax[:, k0:k1] / lim; sc[sc == 0] = _ZERO_STEP
+            sc = _cx.field_step(amax[:, k0:k1], b)
             scale[:, k0:k1] = sc
             q = np.clip(np.rint(coeffs[:, :, k0:k1] / sc[None]), -lim, lim)           # (n_w, n_ch, m)
             t = _cx._store_range(np.swapaxes(q, 1, 2), b)                              # (n_w, m | bytes, n_ch)
@@ -1083,17 +1357,96 @@ def _quantise_susc_path(coeffs, meta, container, *, device="numpy"):
     itype = np.int8 if bits == 8 else np.int16
     lim = 2 ** (bits - 1) - 1
     if _cx.resolve_device(device) == "numpy":
-        scale = np.abs(coeffs).max(axis=0) / lim                     # (n_ch, K), per channel AND band
-        scale[scale == 0] = _ZERO_STEP
+        scale = _cx.field_step(np.abs(coeffs).max(axis=0), bits)     # (n_ch, K), per channel AND band
         q = np.clip(np.rint(coeffs / scale), -lim, lim).astype(itype)
     else:
         import jax.numpy as jnp
         c = jnp.asarray(coeffs, jnp.float32)
-        scale = np.asarray(jnp.max(jnp.abs(c), axis=0)) / lim
-        scale[scale == 0] = _ZERO_STEP
+        scale = _cx.field_step(jnp.max(jnp.abs(c), axis=0), bits)
         q = np.asarray(jnp.clip(jnp.round(c / jnp.asarray(scale, jnp.float32)[None]), -lim, lim)).astype(itype)
     meta["bits"] = int(bits); meta["dtype"] = np.dtype(itype).name
     return {"susc_path_dct": q, "susc_path_scale": np.asarray(scale, np.float32)}, meta
+
+
+# ------------------------------------------------------------------- a surface pool's path basis, dithered
+#: The dither a surface pool's path basis is stored with (:func:`quantise_surface_path`).
+SURFACE_DITHER = "subtractive_uniform_splitmix64"
+_SM_GAMMA = np.uint64(0x9E3779B97F4A7C15)
+
+
+def _splitmix64(x):
+    """SplitMix64's finaliser of ``x`` (uint64 array), elementwise: a counter-based stream any reader recomputes."""
+    with np.errstate(over="ignore"):
+        z = x + _SM_GAMMA
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        return z ^ (z >> np.uint64(31))
+
+
+def surface_path_dither(seed, first_walker, n_w, n_ch, K):
+    """The dither ``u`` ``(n_w, n_ch, K)`` float64, uniform on ``[-1/2, 1/2)``, of walkers ``first_walker ..
+    first_walker + n_w - 1``: per stored value at the index ``i = ((walker * n_ch + channel) * K + mode)`` (the
+    walker's index in its seed), ``u = (splitmix64(splitmix64(seed) ^ i) >> 11) 2^-53 - 1/2``. A function of the seed
+    and the index alone, so any walker range (a shard, a slice) is re-derived without the others."""
+    w = np.arange(int(first_walker), int(first_walker) + int(n_w), dtype=np.uint64)[:, None, None]
+    c = np.arange(int(n_ch), dtype=np.uint64)[None, :, None]
+    k = np.arange(int(K), dtype=np.uint64)[None, None, :]
+    with np.errstate(over="ignore"):
+        i = (w * np.uint64(n_ch) + c) * np.uint64(K) + k
+    key = _splitmix64(np.asarray([int(seed) & 0xFFFFFFFFFFFFFFFF], np.uint64))[0]
+    return (_splitmix64(i ^ key) >> np.uint64(11)).astype(np.float64) * 2.0 ** -53 - 0.5
+
+
+def quantise_surface_path(coeffs, names, *, T, bits, dither_seed, first_walker=0):
+    """The integer container of a surface pool's path basis, DITHERED, in the field channel's layout: ``coeffs``
+    ``(n_w, K, n_ch)`` the modes the walk accumulated (``CoefficientWalk.field_coeffs`` of one window), ``names`` the
+    basis' channels. Returns ``(arrays, meta)`` with ``susc_path_dct`` ``(n_w, n_ch, K)`` int8 / int16 (``bits`` 8 /
+    16) and ``susc_path_scale`` ``(n_ch, K)`` float32, the step per channel and mode, and the descriptor.
+
+    Unlike :func:`_quantise_susc_path` (round to nearest), every value is quantised with SUBTRACTIVE dither: ``q =
+    rint(c / step + u)``, decoded ``(q - u) step``, with ``u`` the counter-based stream of
+    :func:`surface_path_dither` at ``dither_seed`` (recorded in ``meta["dither"]`` with the walker index of the first
+    row). Its error is uniform on ``[-step/2, step/2]``, independent of the value (Schuchman's condition holds for a
+    uniform dither of one step): mean 0 and variance ``step^2 / 12`` per value whatever the walkers' spread, so a
+    pool whose walkers sit within a step of one another (a narrowed lamella) carries no coherent offset. A reader that
+    does not subtract the dither still decodes with mean 0, at variance at most ``step^2 / 4``. The step is
+    ``max |c| / (lim - 1/2)`` per channel and mode (``lim = 2^(bits - 1) - 1``), so ``|c / step + u| < lim`` and no
+    value clips; a mode that is zero in every walker has the smallest float32 step."""
+    bits = int(bits)
+    if bits not in (8, 16):
+        raise ValueError(f"the surface path basis is stored at a native depth, 8 or 16 bits; got {bits}")
+    c = np.transpose(np.asarray(coeffs, np.float64), (0, 2, 1))                            # (n_w, n_ch, K)
+    n_w, n_ch, K = c.shape
+    if len(names) != n_ch:
+        raise ValueError(f"{len(names)} channel names for {n_ch} channels")
+    lim = 2 ** (bits - 1) - 1
+    step = np.abs(c).max(axis=0) / (lim - 0.5)
+    step[step == 0] = _ZERO_STEP
+    step = step.astype(np.float32).astype(np.float64)                                     # the stored step is the one used
+    u = surface_path_dither(dither_seed, first_walker, n_w, n_ch, K)
+    q = np.rint(c / step[None] + u).astype(np.int8 if bits == 8 else np.int16)
+    meta = dict(channel="susc_field_basis", basis="surface_pool", K=int(K), T=float(T), n_ch=int(n_ch),
+                channels=list(names), bits=bits, dtype=np.dtype(q.dtype).name, sampling="accumulated_in_walk",
+                dither=dict(kind=SURFACE_DITHER, seed=int(dither_seed), first_walker=int(first_walker),
+                            index="((walker * n_ch + channel) * K + mode)",
+                            stream="(splitmix64(splitmix64(seed) ^ index) >> 11) * 2^-53 - 1/2",
+                            error="uniform on [-step/2, step/2] per value, independent of it: mean 0, variance "
+                                  "step^2 / 12 (step = susc_path_scale[channel, mode]); decoded without the dither "
+                                  "subtracted: mean 0, variance <= step^2 / 4"))
+    return {"susc_path_dct": q, "susc_path_scale": np.asarray(step, np.float32)}, meta
+
+
+def dequantise_surface_path(arrays, meta, *, subtract_dither=True):
+    """The modes ``(n_w, n_ch, K)`` float64 of a surface pool's dithered path container (:func:`quantise_surface_path`):
+    ``(q - u) step`` with the recorded dither re-derived (``q step`` with ``subtract_dither=False``)."""
+    q = np.asarray(arrays["susc_path_dct"], np.float64)
+    step = np.asarray(arrays["susc_path_scale"], np.float64)
+    d = meta.get("dither") or {}
+    if d.get("kind") != SURFACE_DITHER:
+        raise ValueError(f"the container states no {SURFACE_DITHER} dither (dither {d!r})")
+    if subtract_dither:
+        q = q - surface_path_dither(d["seed"], d["first_walker"], *q.shape)
+    return q * step[None]
 
 
 def _depth(K, declared):
@@ -1161,15 +1514,56 @@ _MEASURED_CHANNEL_KEYS = ("trace_residual", "band")
 #: the field channel's read, which each pool of a bundle makes at its own interval: a record of the walk, not a codec
 #: parameter (:func:`charge_field_read` states the bundle's)
 _FIELD_READ_CHANNEL_KEYS = ("read", "read_interval")
+#: the field channel's host coding that each shard measures or numbers on its own walkers (the dither's runs, the link
+#: check's deviations); the shards agree in the rest (:func:`_host_coding`), and a merge states the union
+_HOST_MEASURED_KEYS = ("dither", "linked_check", "linked_refused")
+
+
+def _host_coding(meta):
+    """What the shards (or windows) of one pack must agree on in their host coding: whether the positions and the
+    field are dithered, which field channels are stored and which are linked or refused (the pairs, not the measured
+    deviations)."""
+    comp = meta.get("compression") or {}
+    pm = (comp.get("channels") or {}).get("susc_field_basis") or {}
+    return dict(positions_dithered=comp.get("dither") is not None, field_dithered=pm.get("dither") is not None,
+                channels=pm.get("channels"), linked=pm.get("linked"),
+                linked_refused=None if pm.get("linked_refused") is None else [(r["channel"], r["source"]) for r in pm["linked_refused"]])
+
+
+def _same_host_coding(metas, *, where):
+    """Refuse, by name, pieces of one pack that differ in their host coding (:func:`_host_coding`): a pair linked in one
+    shard and stored in another (the float check refused it there), or a dithered piece beside a plain one."""
+    a = _host_coding(metas[0])
+    for m in metas[1:]:
+        b = _host_coding(m)
+        if a != b:
+            diff = sorted(k for k in a if a[k] != b[k])
+            raise ValueError(f"{where} differ in their host coding ({', '.join(diff)}: {[a[k] for k in diff]} vs {[b[k] for k in diff]}): "
+                             "a pack's pieces link the same field channels (susc_field_basis.linked) and dither the same "
+                             "channels. Rebuild the pieces with one layout, or without linking (link_field=False)")
 
 
 def _codec_signature(comp):
     """The codec parameters of a pack's ``compression`` meta, without what is measured per pack (the precision tiers,
-    a channel's trace residual): what two shards of one fill must agree on."""
+    a channel's trace residual, the host dither's runs, the link check's deviations): what two shards of one fill must
+    agree on."""
     sig = {k: v for k, v in comp.items() if k != "precision_tiers"}
+    if isinstance(sig.get("dither"), dict):
+        sig["dither"] = {k: v for k, v in sig["dither"].items() if k != "runs"}
     if "channels" in sig:
-        sig["channels"] = {c: ({k: v for k, v in m.items() if k not in _MEASURED_CHANNEL_KEYS + _FIELD_READ_CHANNEL_KEYS} if isinstance(m, dict) else m)
+        sig["channels"] = {c: ({k: v for k, v in m.items() if k not in _MEASURED_CHANNEL_KEYS + _FIELD_READ_CHANNEL_KEYS + _HOST_MEASURED_KEYS} if isinstance(m, dict) else m)
                            for c, m in sig["channels"].items()}
+        pm = sig["channels"].get("susc_field_basis")
+        if isinstance(pm, dict) and isinstance(comp["channels"]["susc_field_basis"].get("dither"), dict):
+            pm["dither"] = {k: v for k, v in comp["channels"]["susc_field_basis"]["dither"].items() if k != "runs"}
+        from .weighted_field import CHANNEL
+        if CHANNEL in sig["channels"]:
+            windows = sig["channels"][CHANNEL]["windows"]
+            sig["channels"][CHANNEL] = dict(windows=[
+                ({**win, "groups": [{k: v for k, v in group.items() if k != "map_check"}
+                                    for group in win["groups"]]} if "groups" in win else
+                 {k: v for k, v in win.items() if k not in ("weights", "map_check")})
+                for win in windows])
     return sig
 
 
@@ -1192,6 +1586,26 @@ def union_weights(w, shard, voxel, pool):
     fraction = np.bincount(cell_of_own, weights=fraction_own, minlength=len(n_union)) / shards_in_cell
     w[held] = fraction[cell] / n_union[cell]
     return w
+
+
+def _merge_host_field(pm, pms, n):
+    """The merged field descriptor ``pm`` (changed in place) of shards with descriptors ``pms`` and walker counts ``n``:
+    the dither's runs every shard's (:func:`host_dither.join_records`), the link check's deviation the largest
+    shard's, each refused pair at its largest deviation."""
+    from .host_dither import combine_link_checks, join_records
+    if any(p.get("dither") is not None for p in pms):
+        pm["dither"] = join_records([p.get("dither") for p in pms], n)
+    if pm.get("linked_check") is not None:
+        checks = [p["linked_check"] for p in pms]
+        pm["linked_check"] = combine_link_checks(checks)
+        if "pairs" in pm["linked_check"]:
+            pm["linked_check"]["shards"] = [shard for c in checks for shard in c.get("shards", [c])]
+    if pm.get("linked_refused") is not None:
+        out = []
+        for i, r in enumerate(pm["linked_refused"]):
+            devs = [p["linked_refused"][i].get("max_abs_dev_over_step") for p in pms]
+            out.append(dict(r, max_abs_dev_over_step=None if any(d is None for d in devs) else float(max(devs))))
+        pm["linked_refused"] = out
 
 
 def _walk_identity(wp):
@@ -1341,20 +1755,31 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     pack; the contact tier's walk-free ``floor_surface`` is read from the union's stored reading (:func:`_union_surface_floor`);
     the floors a build reads off a raw subset (a measured ``floor_surface``, ``floor_susc_path``, ``floor_susc_bloch``) are
     not functions of the shards' coefficients and keep the largest shard's. ``floor_max`` is the maximum of these with the
-    union's coefficient floor. The floor is read on the battery the shards state (``fidelity.battery``); a shard that states none is
+    union's coefficient floor. The contact container's quantisation is the union's OWN: each shard's per-(voxel, pool)
+    block sums (``surface_quantisation_sums``) scaled by the merge's factor for the block's walkers and added
+    (:func:`certify_contact_assembly`, exact since a merge weights a block's walkers alike; a block weighted unalike is
+    refused, ``contact_sums_inexact``), ``err_surface_quantisation`` / ``err_surface`` restated on it and held to
+    ``budget x min(F_measured, F_planned)`` (``contact_budget``); ``err_max`` stays the largest shard's, which already
+    holds each shard's own quantisation term and so bounds the union's (conservative: the shards' noise in that term is
+    not averaged down). The floor is read on the battery the shards state (``fidelity.battery``); a shard that states none is
     refused by name, unless the caller states the settings (``envelope``). The stated floors are rounded as a built pack's are (:func:`_round_certificate`). The
     ``within_2x_floor`` and the target statements are restated from the merged values; the precision tiers are recomputed and
     declared unshuffled (the walkers are ordered by shard). Provenance lists the shards and the field read interval
     of each. The shards of a pool bundle read the field at the intervals of their own rounds, so the interval is not
     an identity key: the merged pack states the coarsest and the term charged at it (:func:`charge_field_read`).
-    Shards that carry no per-voxel certificate (a walker's shards) keep their walkers' ``voxel_ijk`` ``(n, 3)``, by
+    Domain-wide shards with matching starting pool sets are measured on one cell, including across windows.
+    Shards with differing cell-wide pool sets or with no comparable starting pool census declare only
+    the pooled ``scope="whole_cell"`` row. Shards that carry no per-voxel certificate (a walker's shards) keep their walkers' ``voxel_ijk`` ``(n, 3)``, by
     which a recertifying merge renormalises their weights to the union. ``packs`` are :class:`ReplayPack` objects
     or paths. The merged walk is never decoded whole: the floors are read a walker range at a time from the shards'
     own tensors. With ``out_path`` the merged tensors are streamed from the shards' to the file
-    (:func:`write_rpk`) and the pack returned is mapped from it (:func:`read_rpk`); without, they are concatenated in
-    memory."""
+    (:func:`write_rpk`) and the producer returns the mapped tensors with the merged header. Without
+    ``out_path``, the tensors are concatenated in memory."""
     with Run("merge_packs", params=dict(id=id, n_packs=len(packs), overlap=overlap, out_path=out_path)) as run:
         from dmipy_replay.phantom.grid import Grid
+        from dmipy_replay.replay.container import read_safetensors
+        from .weighted_field import (CHANNEL, check_identity, descriptor, identity, is_weighted_rows,
+                                     is_weighted_tensor, join_counter_runs, weighted_tensors)
         if overlap not in ("refuse", "recertify"):
             raise ValueError("overlap is 'refuse' (disjoint voxel blocks) or 'recertify' (shards may share voxels; the floors are re-read)")
         pks = [pk if isinstance(pk, ReplayPack) else read_rpk(pk) for pk in packs]
@@ -1362,6 +1787,9 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             pk.susceptibility_field                                      # every shard holds the equivalence
         if not pks:
             raise ValueError("merge_packs takes at least one shard")
+        weighted = identity(pks[0].meta)
+        for i, pk in enumerate(pks[1:], 1):
+            check_identity(weighted, identity(pk.meta), where=f"shard {i}")
         def same(key, get):
             """The shards' value of ``key``, which must agree; floats agree to rounding (two shards of one spec
             computed the substrate frame on different machines and differ by an ulp), everything else exactly."""
@@ -1370,15 +1798,37 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                 if not _agree(v, vals[0]):
                     raise ValueError(f"the shards differ in {key}: {vals[0]!r} vs {v!r}")
             return vals[0]
+        _same_host_coding([pk.meta for pk in pks], where="the shards")
         comp = same("compression", lambda pk: _codec_signature(pk.meta["compression"]))
         wp = same("walk_params", lambda pk: _walk_identity(pk.meta["walk_params"]))
         same("substrate", lambda pk: _spec_identity(pk.meta.get("substrate")))
         same("replay_envelope", lambda pk: _envelope_identity(pk.meta.get("replay_envelope")))
-        pv0 = same("per-voxel grid", lambda pk: ((pk.meta.get("fidelity") or {}).get("per_voxel") or {}).get("grid"))
-        same("array names", lambda pk: sorted(pk.arrays))
+        domain = pks[0].meta["substrate"]["domain"]
+        summaries = [spatial_voxel_summary(pk.meta) for pk in pks]
+        cell_wide = all(pv is None or is_cell_grid(pv["grid"], domain) for pv in summaries)
+        pv0 = None if cell_wide else same("per-voxel grid", lambda pk: (spatial_voxel_summary(pk.meta) or {}).get("grid"))
+
+        def walker_keys(pk):
+            """Stored arrays other than the shared voxel rows and certificate table."""
+            keys = set(pk.arrays)
+            if "voxel_certificate" in keys or spatial_voxel_summary(pk.meta) is not None:
+                keys.difference_update(("voxel_ijk", "voxel_certificate"))
+            return sorted(keys)
+
+        names = same("array names", walker_keys)
         n = [int(pk.meta["walk_params"]["n_walkers"]) for pk in pks]
         reads = [field_read_record(pk.meta) for pk in pks]
         arrays = {}
+        weighted_parts = [weighted_tensors(pk.arrays, pk.meta, m) for pk, m in zip(pks, n)]
+        if weighted is not None:
+            offsets = np.cumsum([0, *n[:-1]])
+            for name in weighted_parts[0]:
+                parts = [piece[name] for piece in weighted_parts]
+                shapes = {(np.shape(p)[1:], p.dtype) for p in parts}
+                if len(shapes) != 1:
+                    raise ValueError(f"the shards differ in weighted tensor {name!r} shape or dtype")
+                arrays[name] = ([np.asarray(p, np.int64) + off for p, off in zip(parts, offsets)]
+                                if is_weighted_rows(name) else parts)
         scale_keys = [k for k in pks[0].arrays if k.endswith("_band_scale") or k.split("/")[-1] == "susc_path_scale"]   # every window's
         # a scale table with a block axis: the band scales carry one from the start ((n_blocks, ...)); the path channel's
         # (n_ch, K) gains one here
@@ -1392,9 +1842,9 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             arrays["band_block"] = np.concatenate(blocks).astype(np.uint16 if off < 65536 else np.int32)
             for k in scale_keys:
                 arrays[k] = np.concatenate([table(pk, k) for pk in pks])
-        for k in pks[0].arrays:
-            if k in ("voxel_certificate", "band_block") or (k == "voxel_ijk" and pv0 is not None) or k in scale_keys:
-                continue                                                      # (without a certificate ``voxel_ijk`` is the walkers' own)
+        for k in names:
+            if k == "band_block" or k in scale_keys or is_weighted_tensor(k):
+                continue
             if k.startswith("susc_grid_"):                                    # the substrate's field grid: one table, every shard's
                 for pk in pks[1:]:
                     if not np.array_equal(np.asarray(pk.arrays[k]), np.asarray(pks[0].arrays[k])):
@@ -1416,6 +1866,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                 raise ValueError(f"array {k!r} is not walker-leading in every shard; it cannot be concatenated")
             arrays[k] = parts
         fid = dict(pks[0].meta.get("fidelity") or {})
+        if pv0 is None:
+            fid.pop("per_voxel", None)                                  # the whole-cell declaration uses the union's figures
         if not (pv0 is not None and overlap == "refuse"):                  # disjoint voxel blocks may share a seed's walker indices
             _refuse_shared_walkers(pks)
         fids = [pk.meta.get("fidelity") or {} for pk in pks]
@@ -1452,7 +1904,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                     _w = union_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n), _key, _pid)
                     arrays["spin_weights"] = _w.astype(np.float32)
                 _ijk, _pools_r, _n, _floor, _err = voxel_floor_coded([pk.arrays for pk in pks], float(pks[0].dt), int(pks[0].n_t),
-                                                                     grid, comp, envelope or stated_envelope(pks[0]), w=_w, device=device)
+                                                                     grid, comp, envelope or stated_envelope(pks[0]), w=_w, device=device,
+                                                                     dithers=[position_dither_of(pk) for pk in pks])
                 if [int(p_) for p_ in _pools_r] != [int(p_) for p_ in pools]:
                     raise ValueError(f"the merged walkers' pools {list(_pools_r)} differ from the shards' certificate pools {pools}")
                 ijk, cert = _ijk, np.stack([_n.astype(np.float64), _floor, _err], axis=-1)
@@ -1467,6 +1920,12 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             arrays["voxel_ijk"] = ijk[rows].astype(np.int32); c = cert[rows]
             arrays["voxel_certificate"] = c.astype(np.float32)
             fid["per_voxel"] = per_voxel_summary(pv0, pools, c, shards=len(pks), recertified=bool(overlap == "recertify"))
+        elif overlap == "recertify" and "spin_weights" in arrays and any(pv is not None for pv in summaries):
+            comp_start = _merged_start_pool(pks)
+            keys = np.zeros(sum(n), np.int64)
+            pools_start = keys if comp_start is None else comp_start[:, 0]
+            arrays["spin_weights"] = union_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64),
+                                                   np.repeat(np.arange(len(pks)), n), keys, pools_start).astype(np.float32)
         elif overlap == "recertify" and "spin_weights" in arrays and "voxel_ijk" in arrays:
             # shards without a certificate (a writer that measures no floor) carry their walkers' own voxels: the union's
             # weights need no grid, a voxel is a row of ``voxel_ijk``
@@ -1481,12 +1940,33 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         env_ = stated_envelope(pks[0]) if envelope is None else envelope
         n_win = int(pks[0].meta["walk_params"]["windows"]["n"])          # every replay pack states its window table
         ids_ = [pk.meta.get("id") for pk in pks]
-        if n_win > 1:                                                       # a windowed walk: each window certifies itself, the whole is their bound
-            views = [[_window_view(pk, i, n_win) for pk in pks] for i in range(n_win)]
-            fid.update(_round_certificate(combine_window_fidelity([
-                _union_window_fidelity([(pk.meta["fidelity"])["windows"][i] for pk in pks], views[i], w_final, n, env_, device, ids=ids_, stated=envelope is not None) for i in range(n_win)])))
-        else:
-            fid.update({k: v for k, v in _union_window_fidelity(fids, pks, w_final, n, env_, device, ids=ids_, stated=envelope is not None).items() if k != "per_voxel"})   # (the merged pack's own, above)
+        views = [[_window_view(pk, i, n_win) for pk in pks] for i in range(n_win)] if n_win > 1 else [pks]
+        window_fids = [[pk.meta["fidelity"]["windows"][i] for pk in pks] for i in range(n_win)] if n_win > 1 else [fids]
+        # each shard's walkers' contact blocks, from its window 0 (the walk's starts and start pools): every window's
+        contact_index = ([_contact_block_index(pk, f_["surface_quantisation_sums"]) for pk, f_ in zip(pks, window_fids[0])]
+                         if all(f_.get("surface_quantisation_sums") is not None for f_ in window_fids[0]) else None)
+        unions = [_union_window_fidelity(f_i, v_i, w_final, n, env_, device, ids=ids_, stated=envelope is not None,
+                                         contact_index=contact_index)
+                  for f_i, v_i in zip(window_fids, views)]
+        cell_rows = []
+        if cell_wide and "voxel_ijk" not in names:
+            labels = [_start_pool(pk.arrays, pk.meta) for pk in pks]
+            pool_sets = [tuple(np.unique(c)) if c is not None else (tuple(pv["pools"]) if pv is not None else None)
+                         for c, pv in zip(labels, summaries)]
+            if pool_sets[0] is not None and all(p == pool_sets[0] for p in pool_sets):
+                comp_start = None if all(c is None for c in labels) else np.concatenate(labels)
+                grid = cell_grid(domain)
+                for f_i, v_i, union in zip(window_fids, views, unions):
+                    settings = _floor_envelope(f_i, env_, ids_, stated=envelope is not None)
+                    rows = measure_voxel_rows(v_i, grid, comp_start, settings, weights=w_final, device=device, cell_wide=True)
+                    cell_rows.append(rows)
+                    store_voxel_rows({}, union, grid, rows, cell_wide=True, shards=len(pks), recertified=True)
+        fid.update(_round_certificate(combine_window_fidelity(unions)) if n_win > 1 else unions[0])
+        if cell_rows:
+            rows = _combine_window_certificates(cell_rows)
+            store_voxel_rows(arrays, fid, grid, rows, cell_wide=True, shards=len(pks), recertified=True)
+            for union in fid.get("windows", ()):
+                union["per_voxel"]["grid"] = grid.to_meta()
         if "planned_floor" in fid:
             fid["meets_planned_floor"] = bool(fid["floor_max"] <= float(fid["planned_floor"]))
             if "target_floor" in fid:
@@ -1503,7 +1983,14 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                         vals = [((pk.meta["compression"].get("channels") or {}).get(c) or {}).get(k) for pk in pks]
                         if all(v is not None for v in vals):
                             m[k] = float(max(vals)) if not isinstance(vals[0], dict) else vals[0]
+            if weighted is not None and "ordinary_counter_runs" in chans[CHANNEL]:
+                chans[CHANNEL]["ordinary_counter_runs"] = join_counter_runs(descriptor(pk.meta) for pk in pks)
+            if isinstance(chans.get("susc_field_basis"), dict):
+                _merge_host_field(chans["susc_field_basis"], [pk.meta["compression"]["channels"]["susc_field_basis"] for pk in pks], n)
             comp_meta["channels"] = chans
+        if comp_meta.get("dither") is not None:
+            from .host_dither import join_records
+            comp_meta["dither"] = join_records([pk.meta["compression"].get("dither") for pk in pks], n)
         if comp_meta.get("walker_preserving"):
             comp_meta["precision_tiers"] = _precision_tiers(arrays, n_all, fid.get("floor_max"), False)
         meta = dict(pks[0].meta)
@@ -1517,13 +2004,18 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                     provenance=dict(pks[0].meta.get("provenance") or {}, shards=[
                         dict(id=pk.meta.get("id"), n_walkers=int(m), **({} if r is None else dict(field_read_interval=r["interval"])))
                         for pk, m, r in zip(pks, n, reads)]))
+        _cx.restate_one_maximum(meta)
+        from .host_dither import state_requires
+        state_requires(meta, [pk.meta.get("requires") for pk in pks[1:]])  # every shard's features, shard 0's first
         charge_field_read(meta, reads)                                   # each shard read the field at its own interval; the pack states the coarsest
+        declare_whole_cell_fidelity(meta)
         ReplayPack(arrays, meta).susceptibility_field                    # the merged pack holds the equivalence
         if out_path is None:
             return ReplayPack({k: np.concatenate(v) if isinstance(v, list) else v for k, v in arrays.items()}, meta)
         write_rpk(out_path, arrays, meta)
         run.artifact(out_path)
-        return read_rpk(out_path)
+        mapped, _ = read_safetensors(out_path)
+        return ReplayPack(mapped, meta, source=str(out_path))
 
 
 WINDOW_T = 0.1          #: the storage rule's window (s): a pack stores its walk in windows of this duration (RPK.md 4.3)
@@ -1534,7 +2026,8 @@ _SHARED_KEYS = ("spin_weights", "comp_static", "band_block", "voxel_ijk", "voxel
 
 def _is_shared_key(k):
     """Whether a tensor is the walk's rather than a window's: per-walker constants and substrate tables."""
-    return k in _SHARED_KEYS or k.startswith("susc_grid_")
+    from .weighted_field import is_weighted_shared
+    return k in _SHARED_KEYS or is_weighted_shared(k) or k.startswith("susc_grid_")
 
 
 def _same_keys(records, keys, where):
@@ -1552,7 +2045,9 @@ def combine_window_fidelity(fids):
     the windows (a replay across them sums their contributions, which may add coherently), every floor the largest,
     ``combined = "bound_over_windows"``, and ``certified = "measured"`` (every window certifies itself: walk-free terms,
     or the battery on its raw subset; RPK.md 9.4 rule 4). What a pack of several windows, a prefix of whole windows or
-    an appended continuation carries."""
+    an appended continuation carries. With per-voxel summaries for every window, their census agrees, the floors
+    take the maximum, the error adds and the fraction within twice the floor takes the minimum. The voxel table a
+    pack of several windows stores is bounded by the same rule, row by row (:func:`_combine_window_certificates`)."""
     fids = [dict(f) for f in fids]
     out = dict(metric=fids[0].get("metric"), combined="bound_over_windows", windows=fids, certified="measured")
     keys = sorted({k for f in fids for k in f if k.startswith(("err_", "floor_")) and k != "floor_estimator"})
@@ -1561,6 +2056,9 @@ def combine_window_fidelity(fids):
         if any(v is None for v in vals):
             continue
         out[k] = float(sum(vals)) if k.startswith("err_") else float(max(vals))
+    summaries = [spatial_voxel_summary({"fidelity": f}) for f in fids]
+    if all(s is not None for s in summaries):
+        out["per_voxel"] = summaries[0] if len(summaries) == 1 else _combine_window_voxels(summaries)
     fams = sorted({fam for f in fids for fam in (f.get("per_family") or {})})
     if fams:
         out["per_family"] = {fam: dict(err_max=float(sum(f["per_family"][fam]["err_max"] for f in fids if fam in (f.get("per_family") or {}))),
@@ -1587,6 +2085,50 @@ def combine_window_fidelity(fids):
     return _cover_terms(out)
 
 
+def _combine_window_voxels(summaries):
+    """The per-voxel bound over multiple windows of a walk with one starting census."""
+    out = {}
+    for key in ("walkers_min", "n_voxels", "grid", "pools", "thin_voxels"):
+        for i, summary in enumerate(summaries):
+            if key not in summary:
+                raise ValueError(f"window {i} is missing fidelity.per_voxel.{key}")
+            if summary[key] != summaries[0][key]:
+                raise ValueError(f"window {i} disagrees with window 0 in fidelity.per_voxel.{key}")
+        out[key] = summaries[0][key]
+    for key, aggregate in (("floor_max", max), ("floor_median", max), ("err_max", sum), ("within_2x_floor_fraction", min)):
+        vals = [s[key] for s in summaries]
+        out[key] = None if any(v is None for v in vals) else float(aggregate(vals))
+    if all("meets_target" in s for s in summaries):
+        out["meets_target"] = all(s["meets_target"] for s in summaries)
+    out["windows_combined"] = "worst over windows"
+    return out
+
+
+def _combine_window_certificates(rows):
+    """The ONE per-voxel certificate table a multi-window pack stores, bounded over its windows by the summary's
+    own rule (:func:`_combine_window_voxels`): ``rows`` the windows' ``(ijk, pools, cert)`` with ``cert``
+    ``(n_voxels, n_pools, 3)`` (walkers, floor, error), each in window 0's voxel and pool order. The census agrees
+    or the combination is refused by name: the voxel rows and pools are window 0's, and the walkers of every row
+    one across the windows. Per (voxel, pool): the walkers are window 0's, the floor the largest over the windows
+    (``nan`` only where every window's is, the way :func:`per_voxel_summary` reads the column), the error the sum
+    over the windows (``nan`` where any window's is: the combined summary takes ``err_max`` as ``None`` when any
+    window's is, so an unmeasured error is unknown, never zero). Returns ``(ijk, pools, cert)``."""
+    ijk0, pools0, cert0 = rows[0]
+    ijk0, cert0 = np.asarray(ijk0), np.asarray(cert0, np.float64)
+    for i, (ijk, pools, cert) in enumerate(rows[1:], start=1):
+        if not np.array_equal(np.asarray(ijk), ijk0):
+            raise ValueError(f"window {i} hands its voxel rows in another order than window 0's voxel_ijk")
+        if list(pools) != list(pools0):
+            raise ValueError(f"window {i} disagrees with window 0 in the per-voxel pools: {list(pools)} != {list(pools0)}")
+        if not np.array_equal(np.asarray(cert, np.float64)[..., 0], cert0[..., 0]):
+            raise ValueError(f"window {i} disagrees with window 0 in the per-voxel walker census (voxel_certificate[..., 0])")
+    cert = np.stack([np.asarray(r[2], np.float64) for r in rows])
+    walkers = cert[0, :, :, 0]
+    floor = np.fmax.reduce(cert[:, :, :, 1])                # nan only where every window's floor is
+    err = cert[:, :, :, 2].sum(axis=0)                      # nan where any window's error is
+    return ijk0, pools0, np.stack([walkers, floor, err], axis=-1)
+
+
 def _round_sig(x, sig):
     """``x`` rounded to ``sig`` significant decimal digits; 0, nan and inf pass through unchanged."""
     if x == 0 or not np.isfinite(x):
@@ -1594,15 +2136,23 @@ def _round_sig(x, sig):
     return float(f"{x:.{sig - 1}e}")
 
 
+#: Records of SUMS that an assembly adds and divides (the contact certificate's per-block sums): rounded to
+#: :data:`SUM_SIG` significant digits, not the statistics' ``sig``, so the union's mean and its standard error -- a
+#: difference of sums -- keep their digits while a float64 reduction's last digit still rounds away.
+_SUM_RECORDS = ("surface_quantisation_sums",)
+SUM_SIG = 15
+
+
 def _round_floats(x, sig):
     """``x`` with every float leaf rounded to ``sig`` significant digits, recursing through dicts, lists and
-    tuples; bools and ints (and everything else) pass through unchanged."""
+    tuples; bools and ints (and everything else) pass through unchanged. A record named in :data:`_SUM_RECORDS` is
+    rounded to :data:`SUM_SIG` digits."""
     if isinstance(x, bool):
         return x
     if isinstance(x, float):
         return _round_sig(x, sig)
     if isinstance(x, dict):
-        return {k: _round_floats(v, sig) for k, v in x.items()}
+        return {k: _round_floats(v, max(sig, SUM_SIG) if k in _SUM_RECORDS else sig) for k, v in x.items()}
     if isinstance(x, (list, tuple)):
         return type(x)(_round_floats(v, sig) for v in x)
     return x
@@ -1691,7 +2241,7 @@ def _container(spec):
     ``[{"bands", "bits"}, ...]`` of :func:`compression.band_curve`."""
     if spec is None:
         return None
-    if isinstance(spec, (_cx.BandCurve, _cx.DerivedContainer)):
+    if isinstance(spec, (_cx.BandCurve, _cx.DerivedContainer, ContactLayout)):
         return spec
     if isinstance(spec, str):
         if spec != "derived":
@@ -1894,9 +2444,30 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
     once, refused when two windows disagree in one; the channel numbers a codec measures the worst over the windows;
     the window table ``{n, T, walks}`` and the block record over the whole walk; ``fidelity`` the whole's certificate
     and the precision tiers read from it. The metadata is window 0's otherwise."""
+    from .weighted_field import CHANNEL, check_identity, descriptor, descriptors, identity
     arrays = dict(packs[0].arrays)
+    voxel_keys = ("voxel_ijk", "voxel_certificate")
+    separate_tables = all("voxel_certificate" in pk.arrays for pk in packs)
+    if separate_tables:
+        from dmipy_replay.phantom.grid import Grid
+
+        summaries = [pk.meta["fidelity"]["per_voxel"] for pk in packs]
+        grid = Grid.from_meta(summaries[0]["grid"])
+        rows = _combine_window_certificates([
+            (pk.arrays["voxel_ijk"], pv["pools"], pk.arrays["voxel_certificate"])
+            for pk, pv in zip(packs, summaries)
+        ])
+        cell_wide = is_cell_grid(grid.to_meta(), packs[0].meta["substrate"]["domain"])
+        store_voxel_rows(arrays, fidelity, grid, rows, cell_wide=cell_wide, windows_combined="worst over windows")
+    weighted = identity(packs[0].meta)
     for i, pk in enumerate(packs[1:], start=1):
+        check_identity(weighted, identity(pk.meta), where=f"window {i}")
+        _same_host_coding([packs[0].meta, pk.meta], where=f"window {i} and window 0")
+        if weighted is not None and descriptor(pk.meta).get("ordinary_counter_runs") != descriptor(packs[0].meta).get("ordinary_counter_runs"):
+            raise ValueError(f"window {i} disagrees with window 0 in weighted_field.ordinary_counter_runs")
         for k, v in pk.arrays.items():
+            if separate_tables and k in voxel_keys:
+                continue
             if _is_shared_key(k):
                 if not np.array_equal(np.asarray(v), np.asarray(arrays[k])):
                     raise ValueError(f"window {i} disagrees with window 0 in the shared tensor {k!r}")
@@ -1907,6 +2478,8 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
     T_win = float(packs[0].meta["walk_params"]["windows"]["T"])
     cm = meta["compression"]
     chans = cm.get("channels") or {}
+    if weighted is not None:
+        chans[CHANNEL]["windows"] = [descriptors(pk.meta)[0] for pk in packs]
     for c, mm in chans.items():                                   # the measured numbers: the worst over the windows
         if isinstance(mm, dict):
             for k in _MEASURED_CHANNEL_KEYS:
@@ -1929,12 +2502,14 @@ def join_windows(packs, *, fidelity, walks, walkers_shuffled):
         meta["walk_params"]["qv"] = {k: (float(sum(q[k] for q in qvs)) if not isinstance(qvs[0][k], list)
                                          else [float(sum(x)) for x in zip(*[q[k] for q in qvs])]) for k in qvs[0]}
     meta["fidelity"] = fidelity
+    from .host_dither import state_requires
+    state_requires(meta, [pk.meta.get("requires") for pk in packs[1:]])     # every window's features, window 0's first
     return arrays, meta
 
 
 # ------------------------------------------------------------------------------------------ the field channel (C3)
 def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace_residual=None, max_refocus_pulses=None,
-                           read_interval=None, device="numpy", dtype=np.float32):
+                           read_interval=None, device="numpy", dtype=np.float32, link=False, dither=None, misread_time_s=None):
     """The field channel's tensors and descriptor from the modes a walk ACCUMULATED (``coeffs`` ``(n_w, K, n_ch)``, the
     window's orthonormal cosine modes ``c_k = int e_k b dt``, ``k = 0..K-1``, in the canonical channel order with
     ``names``: the twelve of :data:`~dmipy_sim.fields.hollow_cylinder.CHANNEL_NAMES`, or the six isotropic ones).
@@ -1948,7 +2523,18 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
     the channels as well (the certifying pack's, which a shard of a fill takes), and a walk that carries a component
     the layout leaves out is refused by name. The descriptor carries ``K``, ``T`` (the window), the channels, the
     read interval, the refocusing depth the band serves and ``trace_residual`` (a diagnostic: the identity's residual
-    the field source measured, :attr:`~dmipy_sim.fields.susceptibility_field.FieldGrid.trace_residual`)."""
+    the field source measured, :attr:`~dmipy_sim.fields.susceptibility_field.FieldGrid.trace_residual`).
+
+    ``link`` links the pairs of :data:`host_dither.LINKED_PAIRS` whose linked channel is stored, each only where the
+    float check holds (:func:`host_dither.check_links` on the walkers whose ``misread_time_s`` is zero, or all walkers
+    when that input is None, against the step the linked channel
+    would have had in the container derived without linking); a linked channel is not stored, the descriptor
+    declares it (``linked``, ``linked_check``; a refused pair in ``linked_refused``) and a derived container is
+    re-derived on the stored channels' effective weights. Under a :class:`FieldCodec` the pairs are the codec's.
+    ``dither`` (``dict(seed=, first_walker=, window=)``: the walk's seed, the walker index of the first row and the
+    storage window) stores the modes with subtractive dither (:mod:`~dmipy_sim.replay.host_dither`, the
+    ``host_field`` stream), recorded in the descriptor's ``dither``."""
+    from . import host_dither as _hd
     coeffs = np.transpose(np.asarray(coeffs, np.float64), (0, 2, 1))                   # (n_w, n_ch, K)
     names = list(names)
     n_w, n_ch, K = coeffs.shape
@@ -1958,11 +2544,19 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
     codec = container if isinstance(container, FieldCodec) else None
     if codec is not None:
         container = codec.container
+        if bool(link) != (codec.linked is not None):
+            raise ValueError("the stated field layout " + ("declares linked channels (susc_field_basis.linked) and this "
+                             "build does not link: build with link_field=True" if codec.linked is not None else
+                             "declares no linked channels and this build links: build with link_field=False"))
+    if (link or dither is not None) and container is None:
+        raise ValueError("linked field channels and the host dither are codings of an integer field container; the float "
+                         "container (field_container=None) has neither")
     amax = np.abs(coeffs).max(axis=(0, 2))
     zero = [n for i, n in enumerate(names) if amax[i] <= atol_zero * float(amax.max())]
     if codec is not None:
-        stored = list(codec.channels)
-        missing = [n for n in stored if n not in names]
+        want = list(codec.channels) + [c for c, _ in (codec.linked or [])]
+        stored = _hd.canonical_order(want, names)
+        missing = [n for n in want if n not in names]
         if missing:
             raise ValueError(f"the stated field layout stores {missing}, which the walk's channels do not carry")
         lost = [n for n in names if n not in stored and n not in zero]
@@ -1986,9 +2580,41 @@ def susc_path_encode_modes(coeffs, names, *, T, container, atol_zero=1e-4, trace
     if container is None:
         meta["bits"] = None; meta["dtype"] = np.dtype(dtype).name
         return {"susc_path_dct": np.asarray(coeffs, dtype)}, meta
+    linked = None
+    if link:
+        stored = list(meta["channels"])
+        candidates = (list(codec.linked) if codec is not None else [p for p in _hd.LINKED_PAIRS if p[0] in stored])
+        kept_by_layout = [] if codec is None else [p for p in codec.linked_refused if p[0] in stored]
+        pre = (container.ranges(np.abs(coeffs).max(axis=0), stored, T) if isinstance(container, DerivedFieldContainer)
+               else container)                                 # the container the channels would have had unlinked
+        bits = path_codec(pre)
+        rr = [(0, K, int(bits))] if isinstance(bits, (int, np.integer)) else _r_compression._band_ranges(bits, K)
+        steps = {}
+        for c, _ in candidates + kept_by_layout:
+            a_c = np.abs(coeffs[:, stored.index(c)]).max(axis=0)                     # (K,)
+            st = np.empty(K)
+            for k0, k1, b in rr:
+                st[k0:k1] = (_hd.dither_step(a_c[k0:k1], b) if dither is not None else _cx.field_step(a_c[k0:k1], b))
+            steps[c] = st
+        linked, refused, check = _hd.check_links(coeffs, stored, candidates, steps, misread_time_s=misread_time_s,
+                                                kept_by_layout=kept_by_layout)
+        gone = {c for c, _ in linked}
+        kept = [i for i, n in enumerate(stored) if n not in gone]
+        coeffs = np.ascontiguousarray(coeffs[:, kept, :])
+        meta["channels"] = [stored[i] for i in kept]; meta["n_ch"] = len(kept)
+        meta["linked"] = _hd.linked_declaration(linked)
+        meta["linked_check"] = check
+        if refused:
+            meta["linked_refused"] = refused
     if isinstance(container, DerivedFieldContainer):
-        container = container.ranges(np.abs(coeffs).max(axis=0), meta["channels"], T)
-    return _quantise_susc_path(coeffs, meta, container, device=device)
+        container = container.ranges(np.abs(coeffs).max(axis=0), meta["channels"], T, linked=linked)
+    u = None
+    if dither is not None:
+        n_s = coeffs.shape[1]
+        seed_w = _hd.stream_seed(dither["seed"], _hd.FIELD_LABEL, dither["window"])
+        u = _hd.stream(seed_w, np.arange(int(dither["first_walker"]), int(dither["first_walker"]) + n_w), n_s, K)
+        meta["dither"] = _hd.record(_hd.FIELD_LABEL, dither["seed"], dither["first_walker"], n_w)
+    return _quantise_susc_path(coeffs, meta, container, device=device, dither=u)
 
 
 def _field_scale(env, spec=None):
@@ -2032,7 +2658,43 @@ def read_block_means(reads, edges, reads_per_block, h):
     return np.concatenate([b[:, :1], blocks], axis=1)
 
 
-def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edges=None, w=None, chi=None):
+def _certificate_field_samples(arrays, pm, n_t, n_w, edges=None):
+    """Canonical (walker, sample, channel) field readings and their names, at the origin and over each interval."""
+    modes, names = susc_path_coeffs(arrays, pm)
+    _require_certificate_field_channels(names, modes.shape[1])
+    T, K = float(pm["T"]), modes.shape[-1]
+    edges = np.arange(n_t) * (T / (n_t - 1)) if edges is None else np.asarray(edges, np.float64)
+    scale = _r_compression.cosine_mode_scale(K - 1, T)
+    omega = (np.pi * np.arange(1, K) / T)[:, None]
+    samples = np.empty((K, n_t))
+    samples[0] = scale[0]
+    samples[:, 0] = scale
+    integrals = np.diff(np.sin(omega * edges), axis=1)
+    samples[1:, 1:] = scale[1:, None] * integrals / omega / np.diff(edges)
+    return np.swapaxes(ordered_matmul(modes[:n_w], samples), 1, 2), names
+
+
+def _require_certificate_field_channels(names, n_channels):
+    """Require the reader's six or twelve canonical names in the order of the field tensor's channel axis."""
+    if len(names) != n_channels or tuple(names) not in (_ISO_PATH_CHANNELS, _PATH_CHANNELS):
+        raise ValueError(f"susc_field_basis.channels: expected the canonical field channel order "
+                         f"{_ISO_PATH_CHANNELS!r} or {_PATH_CHANNELS!r} for {n_channels} channels, got {tuple(names)!r}")
+
+
+def _certificate_field(channels, direction, B0, chi_iso, chi_aniso, *, names):
+    """Field in tesla on the certificate intervals, from canonical susceptibility channels along the last axis."""
+    _require_certificate_field_channels(names, channels.shape[-1])
+    field = np.zeros(channels.shape[:-1])
+    if chi_iso:
+        field += float(chi_iso) * ordered_matmul(channels[..., :6], iso_weights(direction))
+    if chi_aniso:
+        if channels.shape[-1] < 12:
+            raise ValueError("the certificate's field channels carry no anisotropic basis")
+        field += float(chi_aniso) * ordered_matmul(channels[..., 6:12], q_of_H(direction))
+    return field * float(B0)
+
+
+def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, raw_names, K_band, h=None, edges=None, w=None, chi=None):
     """Certify the field channel AT ITS DECLARED CAPABILITY on a raw subset's reads: the stored (truncated, quantised)
     modes decoded on the walk's read intervals (``edges`` the read instants, ``series_raw`` the chord's mean over each
     interval, :func:`read_interval_means`; or ``h`` a uniform interval) against the walk's own reads, each interval
@@ -2045,7 +2707,7 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     series_raw = np.asarray(series_raw, np.float64)                                    # (n_w, n_t, n_ch), sample 0 the start's
     n_w, n_t = series_raw.shape[0], series_raw.shape[1]
     w = np.ones(n_w) if w is None else np.asarray(w, np.float64)
-    b_dec, _ = susc_path_decode(arrays, pm, n_t=n_t, n_w=n_w, edges=edges)
+    b_dec, decoded_names = _certificate_field_samples(arrays, pm, n_t, n_w, edges)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2060,22 +2722,21 @@ def _susc_path_fidelity(series_raw, arrays, pm, gm, env, *, K_band, h=None, edge
     perm = np.random.RandomState(0).permutation(n_w); A, B = perm[:n_w // 2], perm[n_w // 2:]
     err = floor = 0.0
     worst = None
-    from dmipy_replay.replay.field import contract
-    for B0 in _cx.envelope_B0_list(env):
-        for th in (env.get("theta_deg") or [0, 90]):
-            t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-            f_raw = contract(series_raw, d, B0=B0, chi_iso=chi_i, chi_aniso=ca)
-            f_dec = susc_path_field(b_dec, d, B0=B0, chi_iso=chi_i, chi_aniso=ca, has_aniso=bool(gm.get("has_aniso")))
-            e, f = _gate_battery(f_raw, f_dec, gates, w, A, B, dt)
-            ee, se = _echo_errors(f_raw[:, 1:], f_dec[:, 1:], dt[1:], gre, se_t, w)
-            fl_e = 2.0 * se
-            ratio = ee / np.maximum(fl_e, 1e-300)
-            i = int(np.argmax(ratio))
-            if worst is None or ratio[i] > worst["ratio"]:
-                kind, te = _echo_name(i, gre, se_t, 1.0)
-                worst = dict(acquisition=kind, TE=float(np.cumsum(dt[1:])[int(te) - 1]), err=float(ee[i]), floor=float(fl_e[i]),
-                             ratio=float(ratio[i]), B0=float(B0), theta_deg=float(th))
-            err, floor = max(err, e, float(ee.max())), max(floor, f, float(fl_e.max()))
+    B0 = _cx.envelope_B0_max(env)
+    for th in (env.get("theta_deg") or [0, 90]):
+        t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca, names=raw_names)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0, names=decoded_names)
+        e, f = _gate_battery(f_raw, f_dec, gates, w, A, B, dt)
+        ee, se = _echo_errors(f_raw[:, 1:], f_dec[:, 1:], dt[1:], gre, se_t, w)
+        fl_e = 2.0 * se
+        ratio = ee / np.maximum(fl_e, 1e-300)
+        i = int(np.argmax(ratio))
+        if worst is None or ratio[i] > worst["ratio"]:
+            kind, te = _echo_name(i, gre, se_t, 1.0)
+            worst = dict(acquisition=kind, TE=float(np.cumsum(dt[1:])[int(te) - 1]), err=float(ee[i]), floor=float(fl_e[i]),
+                         ratio=float(ratio[i]), B0=float(B0), theta_deg=float(th))
+        err, floor = max(err, e, float(ee.max())), max(floor, f, float(fl_e.max()))
     return dict(err=float(err), floor=float(floor), worst=worst, n_pulses_certified=n_p, n_walkers=int(n_w))
 
 
@@ -2086,7 +2747,7 @@ def _battery_pulses(pm):
     return 1 if depth is None else max(1, int(depth))
 
 
-def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi=None, n_sub=8000):
+def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, raw_names, h, w=None, chi=None, n_sub=8000):
     """Certify the field channel ON THE VECTOR-BLOCH PATH -- the primary consumer -- on a raw subset: the scalar gate in
     :func:`_susc_path_fidelity` integrates the right quantity but does not exercise the Bloch operator, where the RF
     rotations do NOT commute with the field's z-precession and relaxation interleaves between pulses. This drives
@@ -2102,7 +2763,7 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
     pos = np.broadcast_to(np.zeros((1, 1, 3)), (k, n_t, 3))  # no gradient: the positions are never read
     dt = float(h); TE = (n_t - 1) * dt
     w = np.ones(k) if w is None else np.asarray(w, np.float64)[:k]
-    b_dec, _ = susc_path_decode(arrays, pm, n_t=n_t, n_w=k)
+    b_dec, decoded_names = _certificate_field_samples(arrays, pm, n_t, k)
     chi_i, ca = chi if chi is not None else _field_scale(env)
     if not gm.get("has_aniso"):
         ca = 0.0
@@ -2122,22 +2783,20 @@ def _susc_path_bloch_fidelity(series_raw, arrays, pm, gm, env, *, h, w=None, chi
         ww = w if idx is None else w[idx]
         out = replay_bloch(p, dt, G0, dt, rf, T2=None, T1=None, extra_phase_per_step=GAMMA * dt * f, weights=ww)
         a = np.asarray(out[0] if isinstance(out, tuple) else out)
-        return float(np.abs(np.atleast_1d(a.ravel())[-1]))
+        return float(complex_abs(a.ravel()[-1]))
 
     perm = np.random.RandomState(0).permutation(k); A, B = perm[:k // 2], perm[k // 2:]
     err = floor = 0.0
-    from dmipy_replay.replay.field import contract
-    B0s = [_cx.envelope_B0_max(env)]          # one field strength, the certified largest: the tier scales linearly in B0
-    for B0 in B0s:
-        for th in (env.get("theta_deg") or [90]):
-            t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
-            f_raw = contract(series_raw, d, B0=B0, chi_iso=chi_i, chi_aniso=ca)
-            f_dec = susc_path_field(b_dec, d, B0=B0, chi_iso=chi_i, chi_aniso=ca, has_aniso=bool(gm.get("has_aniso")))
-            for npul in (1, n_p):
-                rf = rf_train(npul)
-                sr = sig(f_raw, rf)
-                err = max(err, abs(sig(f_dec, rf) - sr))
-                floor = max(floor, abs(sig(f_raw, rf, A) - sig(f_raw, rf, B)))
+    B0 = _cx.envelope_B0_max(env)           # one field strength, the certified largest: the tier scales linearly in B0
+    for th in (env.get("theta_deg") or [90]):
+        t = np.deg2rad(float(th)); d = [np.sin(t), 0.0, np.cos(t)]
+        f_raw = _certificate_field(series_raw, d, B0, chi_i, ca, names=raw_names)
+        f_dec = _certificate_field(b_dec, d, B0, chi_i, ca if b_dec.shape[-1] >= 12 else 0.0, names=decoded_names)
+        for npul in (1, n_p):
+            rf = rf_train(npul)
+            sr = sig(f_raw, rf)
+            err = max(err, abs(sig(f_dec, rf) - sr))
+            floor = max(floor, abs(sig(f_raw, rf, A) - sig(f_raw, rf, B)))
     return dict(err=float(err), floor=float(floor), n_pulses=n_p, n_walkers=k)
 
 
@@ -2155,7 +2814,29 @@ def _split_half_spread(s, w, A, B):
     return abs(wmean(A) - wmean(B))
 
 
-def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=None, quadrature=0.0, gates=None):
+def _surface_reading(arrays, meta, rho2_over_D, gate=None, dt_gate=None):
+    """The gated surface log-weight of every walker, :func:`~dmipy_sim.replay.compression.surface_logweight_bridge`'s
+    formula (the reader's, ``(rho2 / D) ((e - a) <chi>_T + sum_k beta_k W_k)``) with the band sum taken in a fixed order
+    (:func:`~dmipy_sim.math.portable.ordered_matmul`) in place of a BLAS product, whose bits move with the CPU's kernel.
+    The certificate's per-walker sums and the contact layout read it, so their bits are every machine's; it is the
+    reader's reading to the last few bits."""
+    a = np.asarray(arrays["blt_start"], np.float64); e = np.asarray(arrays["blt_endpoint"], np.float64)
+    if gate is None:
+        return float(rho2_over_D) * (e - a)
+    T = float(meta["T"])
+    chi = np.asarray(gate, np.float64).reshape(-1)
+    if chi.size < 2:
+        raise ValueError(f"a gate needs at least two samples (the last is the readout, held over nothing); got {chi.size}")
+    Gc, lo, hi, _ = _r_compression._window_pieces(chi[None, :-1, None], dt_gate, T, 0.0)
+    g = Gc[0, :, 0]
+    C = _r_compression.bridge_bands(arrays, meta); K = C.shape[1]
+    om = np.pi * np.arange(1, K + 1) / T
+    mid, half = 0.5 * (lo + hi), 0.5 * (hi - lo)
+    Wc = np.sqrt(2.0 / T) * (g[:, None] * 2.0 * np.cos(np.outer(mid, om)) * np.sin(np.outer(half, om))).sum(axis=0)
+    return float(rho2_over_D) * ((e - a) * float((g * (hi - lo)).sum()) / T + ordered_matmul(C, Wc))
+
+
+def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=None, quadrature=0.0, gates=None, blocks=None):
     """The contact tier's WALK-FREE certificate (RPK.md 9.4 rule 4, 9.5.5): the surface-weighted signal ``<exp((rho2 /
     D) int chi dB)>`` at every ``rho2`` of the envelope's ``rho2_list`` under the transverse on-time gates ``gates``
     (``(n_s,)`` arrays on the block grid; default :func:`_surface_gates`, the battery's), read from the STORED bridge
@@ -2165,7 +2846,9 @@ def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=N
     does not store (those against all of ``bands``; zero when it stores them all), plus the local time's quadrature
     term ``quadrature`` (``err_quadrature_surface`` of :func:`_derived_certificate`); the floor the coded split-half
     spread of the stored reading. ``(err, floor, quantisation, truncation, quadrature, rho2_list)``, the largest over
-    the rows; no raw path is read."""
+    the rows; no raw path is read. ``sums`` is the contact record (:func:`contact_quantisation_sums`) per (voxel, pool)
+    block of ``blocks`` = ``(keys, index, grid_meta)`` (:func:`contact_blocks`; one block when ``None``), ``signal_se``
+    its ``F_measured`` (:func:`contact_signal_se`) and ``reading_se`` the same of the float reading."""
     n = int(np.asarray(endpoint).shape[0])
     w = np.ones(n) if w is None else np.asarray(w, np.float64)
     rhos = _cx.envelope_rho2_list(env)
@@ -2180,19 +2863,164 @@ def _surface_terms_walk_free(endpoint, bands, arrays, meta, env, *, T, h, D, w=N
     full = float_of(bands) if K_s < bands.shape[1] else None
     A, B = _split_halves(n)
     wmean = lambda x, idx: float(np.sum(w[idx] * x[idx]) / np.sum(w[idx]))
-    quant = trunc = floor = 0.0
+    trunc = floor = 0.0
+    residuals, readings, stored, rows = [], [], [], []
+    gate_list = [None] + (_surface_gates(n_s) if gates is None else list(gates))
     for rho in rhos:
         r = rho / float(D)
-        for gate in [None] + (_surface_gates(n_s) if gates is None else list(gates)):
-            s_dec = np.exp(np.asarray(_r_compression.surface_logweight_bridge(arrays, meta, r, gate, h), np.float64))
-            s_x = np.exp(np.asarray(_r_compression.surface_logweight_bridge(exact, meta_x, r, gate, h), np.float64))
-            quant = max(quant, abs(wmean(s_dec, slice(None)) - wmean(s_x, slice(None))))
+        for g_i, gate in enumerate(gate_list):
+            s_dec = portable_exp(np.asarray(_surface_reading(arrays, meta, r, gate, h), np.float64))
+            s_x = portable_exp(np.asarray(_surface_reading(exact, meta_x, r, gate, h), np.float64))
+            residuals.append(s_dec - s_x)                     # the container's change of each walker's surface reading
+            readings.append(s_x)                              # the walk's float reading
+            stored.append(s_dec)                              # the pack's stored reading, what its floor is of
+            rows.append(dict(rho2=float(rho), gate=g_i))
             if full is not None:
-                s_f = np.exp(np.asarray(_r_compression.surface_logweight_bridge(full[0], full[1], r, gate, h), np.float64))
+                s_f = portable_exp(np.asarray(_surface_reading(full[0], full[1], r, gate, h), np.float64))
                 trunc = max(trunc, abs(wmean(s_x, slice(None)) - wmean(s_f, slice(None))))
             floor = max(floor, _split_half_spread(s_dec, w, A, B))
+    stack = lambda xs: np.stack(xs, axis=1) if xs else np.zeros((n, 0))
+    keys, index, grid_meta = (None, None, None) if blocks is None else blocks
+    sums = contact_quantisation_sums(stack(residuals), stack(stored), w, rows, keys=keys, index=index, grid=grid_meta)
+    quant = contact_quantisation_error([sums])
     return dict(err=float(quant + trunc + float(quadrature)), floor=float(floor), quantisation=float(quant),
-                truncation=float(trunc), quadrature=float(quadrature), n_walkers=n, rho2_list=rhos)
+                truncation=float(trunc), quadrature=float(quadrature), n_walkers=n, rho2_list=rhos, sums=sums,
+                signal_se=contact_signal_se(sums),
+                reading_se=contact_signal_se(contact_quantisation_sums(stack(residuals), stack(readings), w, rows)))
+
+
+#: The per-walker sums a contact record keeps per (voxel, pool) block and battery row, of the change ``x`` of the surface
+#: reading (``change``) and of the stored reading ``s`` itself (``signal``): ``sum w v``, ``sum w^2 v``, ``sum w^2 v^2``.
+_CONTACT_SUM_KEYS = ("weighted_sum", "weighted_sq_sum", "weighted_sq_sq_sum")
+
+
+def contact_blocks(starts, pools, grid, *, cell_wide, n):
+    """The (voxel, pool) blocks a contact record keeps its sums in: ``(keys, index)``, ``keys`` ``(n_blocks, 4)`` the
+    sorted distinct ``(i, j, k, pool)`` of the walkers and ``index`` ``(n_walkers,)`` each walker's row of ``keys``.
+    The voxel is the walker's start (``starts``, m, the walk's first endpoints) binned on ``grid`` -- ``(0, 0, 0)`` for
+    every walker of a cell-wide grid, ``(-1, -1, -1)`` for a start outside it -- and the pool its pool at the walk's
+    start (``pools``; 0 for every walker when ``None``). These are the cells a merge renormalises its walkers' weights
+    in (:func:`union_weights`), so a block's walkers are scaled alike and its sums scale exactly. ``n`` is the walker
+    count (``starts`` may be ``None`` cell-wide)."""
+    pools = None if pools is None else np.asarray(pools)
+    n = int(n)
+    if cell_wide:
+        ijk = np.zeros((n, 3), np.int64)
+    else:
+        ijk, inside = grid.bin(np.asarray(starts, np.float64))
+        ijk = np.where(np.asarray(inside)[:, None], np.asarray(ijk, np.int64), -1)
+    pid = np.zeros(n, np.int64) if pools is None else (pools if pools.ndim == 1 else pools[:, 0]).astype(np.int64)
+    keys, index = np.unique(np.column_stack([ijk, pid]), axis=0, return_inverse=True)
+    return keys.astype(np.int64), np.asarray(index).reshape(-1)
+
+
+def contact_quantisation_sums(residual, signal, w, rows, *, keys=None, index=None, grid=None):
+    """The sums a shard records for its contact certificate, per (voxel, pool) BLOCK (:func:`contact_blocks`: ``keys``
+    and each walker's ``index``; one block of every walker when not given) and battery row (one ``rho2`` (m/s) and gate
+    of :func:`_surface_terms_walk_free` each, ``rows``), over the block's walkers with their weights ``w``: ``weight`` =
+    ``sum w``, ``weight_sq`` = ``sum w^2``, and of each walker's change ``x`` of the surface reading (``residual``: the
+    stored bridge's ``exp`` against the walk's float bands', ``exact * expm1(shift)``) and of its stored reading ``s``
+    (``signal``, of ``v = s - 1``: the standard error does not move with the offset and its sums cancel less) the sums
+    ``sum w v``, ``sum w^2 v`` and ``sum w^2 v^2`` (``change`` and ``signal``). Sums add, and a
+    block's walkers are weighted alike by any merge (:func:`union_weights`), so the union's sums are the blocks' scaled
+    by the merge's factor and added (:func:`merge_contact_sums`): the union's mean change and its signal's plug-in
+    standard error are exact (:func:`contact_quantisation_stats`, :func:`contact_signal_se`). ``residual`` and
+    ``signal`` are ``(n_walkers, n_rows)``, dimensionless; ``grid`` the meta of the grid the blocks are binned on
+    (``None`` cell-wide)."""
+    x = np.asarray(residual, np.float64)
+    d = np.asarray(signal, np.float64) - 1.0                # the reading's deficit: the se is shift-free, and its sums cancel less
+    w = np.asarray(w, np.float64)
+    n = x.shape[0]
+    if keys is None:
+        keys, index = np.zeros((1, 4), np.int64), np.zeros(n, np.int64)
+    B = len(keys)
+    add = lambda v: _block_sum(v, index, B)
+    lists = lambda a: np.asarray(a, np.float64).tolist()
+    return dict(rows=[dict(r) for r in rows], blocks=dict(keys=np.asarray(keys, np.int64).tolist(), grid=grid),
+                weight=lists(add(w)), weight_sq=lists(add(w * w)),
+                change={k: lists(add(v)) for k, v in zip(_CONTACT_SUM_KEYS, (w[:, None] * x, (w * w)[:, None] * x, (w * w)[:, None] * x * x))},
+                signal={k: lists(add(v)) for k, v in zip(_CONTACT_SUM_KEYS, (w[:, None] * d, (w * w)[:, None] * d, (w * w)[:, None] * d * d))})
+
+
+def _block_sum(v, index, B):
+    """``v`` (per walker, first axis) summed into the ``B`` blocks of ``index``, in float64 one walker at a time in walker
+    order (``np.add.at`` is an unbuffered sequential loop): the order is fixed and no SIMD width changes it. The terms are
+    the contact readings of :func:`portable_exp`, whose bits are the CPU's own nowhere, so the record is the same bytes on
+    every machine."""
+    v = np.asarray(v, np.float64)
+    out = np.zeros((B,) + v.shape[1:])
+    np.add.at(out, index, v)
+    return out
+
+
+def _sum_arrays(sums, factors=None):
+    """The record's arrays: ``weight`` / ``weight_sq`` ``(B,)`` and each of ``change`` / ``signal``'s sums ``(B, R)``, block
+    ``b``'s weights scaled by ``factors[b]`` (its ``sum w`` terms by the factor, its ``sum w^2`` terms by its square)."""
+    B = len(sums["weight"])
+    f = np.ones(B) if factors is None else np.asarray(factors, np.float64).reshape(B)
+    R = len(sums["rows"])
+    arr = lambda v: np.asarray(v, np.float64).reshape(B, R)
+    out = dict(weight=np.asarray(sums["weight"], np.float64) * f, weight_sq=np.asarray(sums["weight_sq"], np.float64) * f * f)
+    for part in ("change", "signal"):
+        out[part] = {k: arr(sums[part][k]) * (f if k == "weighted_sum" else f * f)[:, None] for k in _CONTACT_SUM_KEYS}
+    return out
+
+
+def merge_contact_sums(records, factors=None):
+    """The union of contact records (:func:`contact_quantisation_sums`, one per shard, on the same battery rows and the
+    same block grid): record ``i``'s block ``b`` scaled by ``factors[i][b]`` (the merge's weight of the block's walkers
+    over the record's own; 1 by default), and the blocks of one ``(i, j, k, pool)`` added. The result is again a record
+    per block, so a merged pack merges again."""
+    rows, grid = records[0]["rows"], records[0]["blocks"]["grid"]
+    for r in records[1:]:
+        if r["rows"] != rows:
+            raise ValueError(f"the shards' contact sums are on different battery rows: {rows!r} vs {r['rows']!r}")
+        if json.dumps(r["blocks"]["grid"], sort_keys=True) != json.dumps(grid, sort_keys=True):
+            raise ValueError("the shards' contact sums are binned on different voxel grids")
+    parts = [_sum_arrays(r, None if factors is None else factors[i]) for i, r in enumerate(records)]
+    keys_all = np.concatenate([np.asarray(r["blocks"]["keys"], np.int64).reshape(-1, 4) for r in records])
+    keys, index = np.unique(keys_all, axis=0, return_inverse=True)
+    index = np.asarray(index).reshape(-1)
+    B = len(keys)
+    cat = lambda get: _block_sum(np.concatenate([get(p) for p in parts]), index, B)
+    lists = lambda a: np.asarray(a, np.float64).tolist()
+    return dict(rows=[dict(r) for r in rows], blocks=dict(keys=keys.tolist(), grid=grid),
+                weight=lists(cat(lambda p: p["weight"])), weight_sq=lists(cat(lambda p: p["weight_sq"])),
+                **{part: {k: lists(cat(lambda p, part=part, k=k: p[part][k])) for k in _CONTACT_SUM_KEYS} for part in ("change", "signal")})
+
+
+def _row_stats(sums, part):
+    """``(mean, se)`` per battery row of ``part`` (``"change"`` or ``"signal"``) of a contact record, over all its
+    blocks: the weighted mean and its plug-in standard error ``sqrt(sum w^2 (v - mean)^2) / sum w``."""
+    a = _sum_arrays(sums)
+    W = float(ordered_sum(a["weight"]))
+    if not W > 0.0:
+        raise ValueError("contact sums of zero weight carry no mean")
+    t = {k: ordered_sum(v) for k, v in a[part].items()}
+    m = t["weighted_sum"] / W
+    var = t["weighted_sq_sq_sum"] - 2.0 * m * t["weighted_sq_sum"] + m * m * float(ordered_sum(a["weight_sq"]))
+    return m, np.sqrt(np.maximum(var, 0.0)) / W
+
+
+def contact_quantisation_stats(sums):
+    """``(mean, se)`` per row of :func:`contact_quantisation_sums`: the weighted mean change of the surface reading and its
+    standard error, ``sqrt(sum w^2 (x - mean)^2) / sum w``, over every block of the record."""
+    return _row_stats(sums, "change")
+
+
+def contact_signal_se(sums):
+    """``F_measured`` of a contact record: the largest over the battery's rows of the plug-in standard error of the
+    weighted mean of the stored surface reading, ``sqrt(sum w^2 (s - s_bar)^2) / sum w`` -- exact from the summed sums,
+    so a merge's is its union's own, and stable where one split-half draw of the floor is not."""
+    _, se = _row_stats(sums, "signal")
+    return float(np.max(se)) if se.size else 0.0
+
+
+def contact_quantisation_error(records, factors=None):
+    """The contact container's certified quantisation of a union of records: the largest over the battery's rows of
+    ``|the union's mean change of the surface reading|`` (:func:`merge_contact_sums`, :func:`contact_quantisation_stats`)."""
+    m, _ = contact_quantisation_stats(merge_contact_sums(records, factors) if len(records) > 1 or factors is not None else records[0])
+    return float(np.max(np.abs(m))) if m.size else 0.0
 
 
 def _floor_envelope(fids, env, ids, *, stated):
@@ -2217,10 +3045,11 @@ def _window_view(pk, i, n_windows):
     ``i``'s under ``s{i}/``, the walk's shared tensors once), its block grid and its metadata."""
     base = {k: v for k, v in pk.arrays.items() if not re.match(r"s\d+/", k)}
     own = {k.split("/", 1)[1]: v for k, v in pk.arrays.items() if k.startswith(f"s{i}/")}
-    return types.SimpleNamespace(arrays=dict(base, **own), meta=pk.meta, substrate=pk.substrate, dt=pk.dt, n_t=(int(pk.n_t) - 1) // int(n_windows) + 1)
+    return types.SimpleNamespace(arrays=dict(base, **own), meta=pk.meta, substrate=pk.substrate, dt=pk.dt, n_t=(int(pk.n_t) - 1) // int(n_windows) + 1,
+                                 window=int(i))
 
 
-def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated):
+def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated, contact_index=None):
     """The certificate of the union of shards ``pks`` (one window of each, or whole packs; in walker order; ``fids`` their
     fidelity records, ``n`` their walker counts) as one pack, under the weights ``w``: the errors the largest over
     the shards (bias bounds); the floor the union's own (:func:`_union_floor`), with the contact tier's walk-free
@@ -2229,8 +3058,9 @@ def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated):
     ``floor_max`` the maximum of them, ``per_family`` (floor exact, error the largest shard's), ``noise_floor`` and
     ``floor_quantisation`` (the codec's ``eps`` at the union's ``n_eff``), the floors rounded as a built pack's are
     (:func:`_round_certificate`). ``ids`` are the shards' pack ids and ``stated`` whether the caller stated the settings
-    (:func:`_floor_envelope`)."""
-    fid = dict(fids[0])
+    (:func:`_floor_envelope`). ``contact_index`` is each shard's walkers' row of its contact record's blocks
+    (:func:`_contact_block_index`), by which the contact certificate is merged exactly (:func:`_contact_block_factors`)."""
+    fid = {k: v for k, v in fids[0].items() if k != "per_voxel"}     # the union's voxel census is certified separately
     for key in ("err_max", "err_surface", "floor_surface", "floor_susc_path", "floor_susc_bloch"):
         vals = [f.get(key) for f in fids]
         if all(v is not None for v in vals):
@@ -2240,6 +3070,16 @@ def _union_window_fidelity(fids, pks, w, n, env, device, *, ids, stated):
     fx = _union_floor(pks, w, fenv, device=device)
     if all(f.get("surface_certified") == "walk_free" for f in fids) and all(f.get("surface_rho2_list") for f in fids):
         fid["floor_surface"] = _union_surface_floor(pks, w, fids[0]["surface_rho2_list"], fids[0]["bounds_diffusivity"])
+    if all(f.get("surface_quantisation_sums") is not None for f in fids):
+        # each shard's block sums at the merge's weights: a merge weights a (voxel, pool) block's walkers alike, so the
+        # block's factor scales its sums exactly and the union's certificate is the merged pack's own
+        if contact_index is None:
+            raise ValueError("the merge of contact sums needs each shard's walkers' blocks (contact_index)")
+        own = [np.asarray(pk.arrays["spin_weights"], np.float64) if "spin_weights" in pk.arrays else np.ones(m)
+               for pk, m in zip(pks, n)]
+        factors = _contact_block_factors([f["surface_quantisation_sums"] for f in fids], contact_index, w, n, own, ids=ids)
+        certify_contact_assembly(fid, fids, factors=factors, where=f"the merge of {len(fids)} shards")
+        fid["surface_quantisation_weights"] = "exact"
     fid["floor_max"] = float(max([fx["floor_max"]] + [fid[k] for k in ("floor_surface", "floor_susc_path", "floor_susc_bloch") if fid.get(k) is not None]))
     fid["noise_floor"] = fx["noise_floor"]
     if all(f.get("per_family") for f in fids):
@@ -2278,6 +3118,53 @@ def _restate_field_container(fid, fids, term, w, n):
     fid["err_quantisation_field"] = qf
 
 
+def _contact_block_index(pk, sums):
+    """Each walker's row of the blocks of the contact record ``sums`` of pack ``pk`` (a shard, or a merged pack), binned
+    as the record's writer binned them (:func:`contact_blocks`: the walk's starts and start pools -- the pack's window
+    0 -- on the record's grid, cell-wide when it states none). Refused by name when a walker falls in a block the record
+    does not hold."""
+    if "blocks" not in sums:
+        raise ValueError(f"pack {pk.meta.get('id')!r}: its surface_quantisation_sums predate the per-block sums; rebuild it with "
+                         "the current build_replay_pack")
+    grid_meta = sums["blocks"]["grid"]
+    n = int(pk.meta["walk_params"]["n_walkers"])
+    if grid_meta is None:
+        keys, index = contact_blocks(None, _start_pool(pk.arrays, pk.meta), None, cell_wide=True, n=n)
+    else:
+        from dmipy_replay.phantom.grid import Grid
+        keys, index = contact_blocks(_r_compression.position_starts(pk.arrays), _start_pool(pk.arrays, pk.meta),
+                                     Grid.from_meta(grid_meta), cell_wide=False, n=n)
+    rec = {tuple(int(v) for v in k): i for i, k in enumerate(sums["blocks"]["keys"])}
+    missing = [tuple(int(v) for v in k) for k in keys if tuple(int(v) for v in k) not in rec]
+    if missing:
+        raise ValueError(f"contact_sums_inexact: pack {pk.meta.get('id')!r} has walkers in the block (i, j, k, pool) = "
+                         f"{missing[0]} that its contact record (fidelity.surface_quantisation_sums) does not hold")
+    return np.array([rec[tuple(int(v) for v in k)] for k in keys], np.int64)[index]
+
+
+def _contact_block_factors(records, index, w, n, own, *, ids):
+    """Per shard the factor of each block of its contact record: the merge's weight of the block's walkers over the
+    record's (``sum w_merged / sum w_own``; 0 for a block of zero weight). Exact only when the merge scales the block's
+    walkers alike (``w_merged = factor x w_own`` per walker, to the float32 storage of the weights), which every merge
+    does since a block is a (voxel, pool) cell of :func:`union_weights`; a block it does not scale alike is refused by
+    name (``contact_sums_inexact``), never approximated."""
+    parts = np.split(np.asarray(w, np.float64), np.cumsum(n)[:-1])
+    out = []
+    for rec, idx, p_, o_, id_ in zip(records, index, parts, own, ids):
+        B = len(rec["weight"])
+        W = np.asarray(rec["weight"], np.float64)
+        Wm = _block_sum(p_, idx, B)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            f = np.where(W > 0.0, Wm / W, 0.0)
+        if not np.allclose(p_, o_ * f[idx], rtol=1e-5, atol=0.0):
+            b = int(np.argmax(np.abs(p_ - o_ * f[idx])))
+            raise ValueError(f"contact_sums_inexact: the merge weights the walkers of shard {id_!r}'s block "
+                             f"{rec['blocks']['keys'][int(idx[b])]} unalike ({p_[b]:.6g} against {o_[b] * f[idx[b]]:.6g}); its "
+                             "contact sums cannot be scaled to the merge exactly")
+        out.append(f)
+    return out
+
+
 def _union_surface_floor(pks, w, rhos, D):
     """The coded split-half floor of the contact tier (``floor_surface`` of :func:`_surface_terms_walk_free`) of the
     walkers of shards ``pks`` (in walker order) as one population with the weights ``w``: each shard's stored reading
@@ -2290,28 +3177,317 @@ def _union_surface_floor(pks, w, rhos, D):
     for rho in rhos:
         r = float(rho) / float(D)
         for gate in [None] + _surface_gates(n_s):
-            s_ = np.concatenate([np.exp(np.asarray(_r_compression.surface_logweight_bridge(
+            s_ = np.concatenate([portable_exp(np.asarray(_surface_reading(
                 pk.arrays, pk.meta["compression"]["channels"]["boundary_local_time"], r, gate, h), np.float64)) for pk in pks])
             floor = max(floor, _split_half_spread(s_, w, A, B))
     return float(floor)
 
 
-def _contact_floor(endpoint, bands, env, *, T, h, D, w=None):
-    """The floor the contact channel's container is derived against: the coded split-half floor of the surface reading
-    of the walk's float bands (:func:`_surface_terms_walk_free`), which the container barely moves."""
-    n = int(np.asarray(endpoint).shape[0])
-    a, m = _cx.encode_boundary_bands(np.zeros(n, np.float32), np.asarray(endpoint, np.float32), np.asarray(bands, np.float64),
-                                     T=float(T), dtype=np.float64, container=None)
-    return float(_surface_terms_walk_free(endpoint, bands, a, m, env, T=T, h=h, D=D, w=w)["floor"])
+def _encode_contact(endpoint, bands, container, *, T, h, D, env, w, floor, dtype, trace=None):
+    """Encode the contact bridge (endpoint in m, window and block interval in s). A :class:`ContactLayout` (the walk's,
+    fixed by :func:`plan_contact_container`) is encoded as it is, never re-selected; an explicit container likewise. A
+    derived layout (a standalone pack) meets its signal budget against the contact tier's OWN floor -- the float and
+    the coded surface split-half floors, and ``floor`` (the numerical cap ``sigma_star``) when one is given; never the
+    position channel's floor, which a contact reading does not share (it is exactly 0 under a b = 0 envelope). The
+    surface battery reads the retained bands at each relaxivity in ``env`` (m/s), with optional walker weights ``w``.
+    Every number the derived decision compares is computed in CPU-independent arithmetic (:mod:`dmipy_sim.math.portable`),
+    so the layout it chooses is the same on every machine. ``trace``, a list when given, receives one record per layout
+    tried (``ranges``, ``error``, ``limit``: the comparison as made) and changes nothing else."""
+    endpoint = np.asarray(endpoint, np.float32)
+    start = np.zeros_like(endpoint)
+    if isinstance(container, ContactLayout):
+        if container.K != np.shape(bands)[1]:
+            raise ValueError(f"the walk's contact layout covers {container.K} bands and this pack stores {np.shape(bands)[1]}: "
+                             "plan the layout (plan_contact_container) at the band the shards store")
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=_container(container.ranges))
+    if not isinstance(container, _cx.DerivedContainer):
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=container)
+
+    rhos = np.asarray(_cx.envelope_rho2_list(env), np.float64) / D
+    bands = np.asarray(bands, np.float64)
+    n, K = bands.shape
+    if not np.any(rhos) or K == 0:
+        return _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=((None, _cx.MIN_BITS),))
+
+    # Integrate the held gate against dB: the gate's jumps read the bands, its mean on-time the linear part.
+    gates, projection = _contact_projection(T, h, K)
+    dt = np.diff(np.minimum(h * np.arange(gates.shape[1] + 1), T))
+    # every product of the layout decision in a fixed order (dmipy_sim.math.portable): its bits, and so the bits it
+    # chooses, are the same on every CPU and BLAS
+    endpoints = endpoint[:, None] * (ordered_matmul(gates, dt) / T)
+    contact = endpoints + ordered_matmul(bands, projection.T)
+    # the contact readings in CPU-independent bits (dmipy_sim.math.portable), so the chosen layout is too
+    exact = portable_exp(contact[:, :, None] * rhos)
+    ungated = portable_exp(endpoint.astype(np.float64)[:, None] * rhos)
+
+    w = np.ones(n) if w is None else np.asarray(w, np.float64)
+    A, B = _split_halves(n)
+    if np.sum(w[A]) == 0 or np.sum(w[B]) == 0:
+        raise ValueError("the derived contact container needs nonzero weight in both halves of the surface floor")
+
+    def spread(signal):
+        return float(np.max(np.abs(np.average(signal[A], axis=0, weights=w[A]) -
+                                   np.average(signal[B], axis=0, weights=w[B]))))
+
+    endpoint_floor = spread(ungated)
+    own_floor = max(endpoint_floor, spread(exact))
+    target_floor = own_floor if floor is None else min(float(floor), own_floor)
+    sensitivity = np.abs(bands).max(axis=0) * np.abs(projection).max(axis=0) * rhos.max()
+    for ranges in _cx.contact_band_containers(sensitivity):
+        arrays, meta = _cx.encode_boundary_bands(start, endpoint, bands, T=T, dtype=dtype, container=ranges)
+        decoded = _r_compression.bridge_bands(arrays, meta)
+        shift = ordered_matmul(decoded - bands, projection.T)[:, :, None] * rhos
+        # Rounding contributes at first order to the mean of exp(log-weight). The signed residuals
+        # can reinforce or cancel, so test each layout's actual mean change before spending more bits.
+        change = portable_expm1(shift)
+        error = float(np.max(np.abs(np.average(exact * change, axis=0, weights=w))))
+        coded_floor = max(endpoint_floor, spread(exact * (1.0 + change)))
+        limit = container.budget * min(target_floor, coded_floor)
+        if trace is not None:
+            trace.append(dict(ranges=[dict(r) for r in ranges], error=error, limit=float(limit)))
+        if error <= limit:
+            return arrays, meta
+    raise ValueError(f"the derived contact container cannot meet its surface quantisation budget at 16 bits "
+                     f"(error {error:g}, budget {limit:g})")
 
 
-def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
+class ContactLayout:
+    """The contact channel's container fixed for a WALK (:func:`plan_contact_container`): the band ranges and their
+    depths (``ranges``, ``[{"bands": [k0, k1], "bits": b}, ...]`` over the ``K`` stored contact bands), the PLANNED pack
+    ``floor_surface`` (``floor``, dimensionless) it was chosen against and the ``budget`` the quantisation is held to,
+    as a fraction of the floor: ``F_planned``, the plug-in standard error of the pack's weighted mean surface reading. Passed as ``build_replay_pack(blt_container=)`` to every shard of the walk, which encodes
+    with it and never re-selects, so the shards share one container and merge; ``"derived"`` is the standalone pack's
+    own selection. ``record`` is the pilot's measurement, kept for the plan's provenance."""
+
+    def __init__(self, ranges, *, floor, K, budget=_cx.BUDGET, record=None):
+        self.ranges = [dict(bands=[int(r["bands"][0]), int(r["bands"][1])], bits=int(r["bits"])) for r in ranges]
+        if not self.ranges or self.ranges[0]["bands"][0] != 0 or self.ranges[-1]["bands"][1] != int(K) or any(
+                a["bands"][1] != b["bands"][0] for a, b in zip(self.ranges, self.ranges[1:])):
+            raise ValueError(f"a contact layout's ranges cover the bands 0..{int(K)} without a gap: {self.ranges!r}")
+        floor = float(floor)
+        if not (np.isfinite(floor) and floor > 0.0):
+            raise ValueError(f"a contact layout is held to a positive planned floor_surface; got {floor!r}")
+        self.floor, self.K, self.budget = floor, int(K), float(budget)
+        self.record = dict(record or {})
+
+    def to_meta(self):
+        """The record a shard's certificate carries (``fidelity.contact_layout``)."""
+        return dict(rule="walk", ranges=[dict(r) for r in self.ranges], K=self.K, budget=self.budget,
+                    planned_floor_surface=self.floor, **({"pilot": dict(self.record)} if self.record else {}))
+
+    @classmethod
+    def from_meta(cls, meta):
+        """The layout a shard's ``fidelity.contact_layout`` states (``rule = "walk"``)."""
+        if meta.get("rule") != "walk":
+            raise ValueError(f"fidelity.contact_layout of rule {meta.get('rule')!r} is a standalone pack's own; a walk's layout has rule 'walk'")
+        return cls(meta["ranges"], floor=meta["planned_floor_surface"], K=meta["K"], budget=meta["budget"], record=meta.get("pilot"))
+
+    def __eq__(self, other):
+        return isinstance(other, ContactLayout) and self.to_meta() == other.to_meta()
+
+    def __repr__(self):
+        return f"ContactLayout(ranges={self.ranges}, floor={self.floor:g}, budget={self.budget:g})"
+
+
+#: The pilot's margin on the mean change of a contact layout, in its standard errors (:func:`plan_contact_container`).
+PILOT_SE_MARGIN = 3.0
+#: A shard's margin on its mean change before it is refused as a gross misfit, in its own standard errors.
+SHARD_SE_MARGIN = 4.0
+
+
+def _contact_projection(T, h, K):
+    """``(gates, projection)``: the surface gates (:func:`_surface_gates`) held on the ``T / h`` block grid and the
+    projection ``(n_gates, K)`` of the contact's sine bands onto each gate's integral of ``dB``. The sine bridge is
+    pinned at the ends, so only a gate's jumps read its bands."""
+    gates = np.asarray(_surface_gates(int(round(T / h)) + 1))[:, :-1]
+    jumps = np.diff(gates, axis=1)
+    edges = np.flatnonzero(np.any(jumps, axis=0))
+    omega = np.pi * np.arange(1, K + 1) / T
+    return gates, -np.sqrt(2.0 / T) * ordered_matmul(jumps[:, edges], np.sin(np.outer((edges + 1) * h, omega)))
+
+
+def plan_contact_container(pilot, *, floor=None, n_walkers=None, envelope=None, battery=None, weights=None,
+                           K=None, blt_temporal_K=None, diffusivity=None, budget=_cx.BUDGET):
+    """The contact container of a WALK, chosen ONCE on a pilot walk of it (a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`
+    that kept its contact) and passed to every shard as ``build_replay_pack(blt_container=)``: the coarsest layout of
+    :func:`compression.contact_band_containers` whose mean change of the surface reading, over the WHOLE battery (every
+    ``rho2`` of the envelope's list and every gate of :func:`_surface_terms_walk_free`) and every storage window of the
+    pilot, satisfies ``|mean| + PILOT_SE_MARGIN se <= budget x F_planned``. ``F_planned`` is the planned pack's surface
+    floor in the form the assembly measures it (:func:`contact_signal_se`): the plug-in standard error of the weighted
+    mean surface reading, the largest over the battery's rows -- ``floor`` as given, or the pilot's float reading's,
+    scaled to ``n_walkers`` walkers by ``sqrt(n_pilot / n_walkers)``. Exactly one of ``floor`` and ``n_walkers``.
+    ``envelope`` / ``battery`` / ``weights`` / ``K`` / ``blt_temporal_K`` / ``diffusivity`` are the build's (the pilot's
+    envelope and diffusivity by default). Returns a :class:`ContactLayout`; a pilot no layout up to 16 bits satisfies
+    is refused by name. A shard encodes with the layout and refuses only a gross misfit
+    (:func:`_refuse_gross_contact_misfit`); the assembly certifies the union against ``budget x min(F_measured,
+    F_planned)`` (:func:`certify_contact_assembly`)."""
+    if (floor is None) == (n_walkers is None):
+        raise ValueError("plan_contact_container takes the planned pack floor_surface (floor=) or the planned walker "
+                         "count it is scaled to (n_walkers=), exactly one")
+    if pilot.boundary_bands is None:
+        raise ValueError("the pilot walk kept no contact (boundary_bands): walk it with the contact tier")
+    envelope = pilot.envelope if envelope is None else envelope
+    if envelope is None:
+        raise ValueError("state the envelope the walk's packs are certified for (envelope=); the pilot carries none")
+    env = _cx.certified_envelope(_cx.certificate_settings(envelope, battery), pilot.spec)
+    D = float(pilot.diffusivity if diffusivity is None else diffusivity)
+    weights = _coefficient_weights(pilot, weights)
+    w = np.ones(pilot.n_walkers) if weights is None else np.asarray(weights, np.float64)
+    windows = [pilot.window(i) for i in range(int(pilot.n_windows))] if int(pilot.n_windows) > 1 else [pilot]
+    T, h = float(windows[0].T), float(windows[0].h)
+    if K is None:
+        K = min(mode_count(T, envelope.band_hz), pilot.K)
+    Kb = int(K if blt_temporal_K is None else blt_temporal_K)
+    if Kb > pilot.K:
+        raise ValueError(f"the pilot accumulated {pilot.K} contact bands; the layout asks for {Kb}")
+    rhos = np.asarray(_cx.envelope_rho2_list(env), np.float64) / D
+    data = [(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands, np.float64)[:, 0, :Kb]) for cw in windows]
+    n = pilot.n_walkers
+    if floor is None:
+        # the planned pack's F at n_walkers: the plug-in standard error of the pilot's float surface reading (the largest
+        # over the rows and windows), which falls as 1 / sqrt(n)
+        float_reading = [_surface_terms_walk_free(e, b, *_cx.encode_boundary_bands(np.zeros(n, np.float32), np.asarray(e, np.float32), b, T=T,
+                                                                                   dtype=np.float64, container=None), env, T=T, h=h, D=D, w=w)
+                         for e, b in data]
+        F = float(max(r["reading_se"] for r in float_reading) * np.sqrt(n / float(n_walkers)))
+    else:
+        F = float(floor)
+    if not np.any(rhos) or Kb == 0:                    # no relaxivity reads the contact: any depth serves
+        return ContactLayout(_cx._group_bits(np.full(Kb, _cx.MIN_BITS)), floor=F, K=Kb, budget=budget,
+                             record=dict(pilot_walkers=int(n), criterion=0.0, rule="no_relaxivity"))
+    _, projection = _contact_projection(T, h, Kb)
+    sensitivity = np.max([np.abs(b).max(axis=0) for _, b in data], axis=0) * np.abs(projection).max(axis=0) * rhos.max()
+    limit = float(budget) * F
+    for ranges in _cx.contact_band_containers(sensitivity):
+        worst = None
+        for i, (e, b) in enumerate(data):
+            arrays, meta = _cx.encode_boundary_bands(np.zeros(n, np.float32), np.asarray(e, np.float32), b, T=T, dtype=np.float32,
+                                                     container=_container(ranges))
+            sums = _surface_terms_walk_free(e, b, arrays, meta, env, T=T, h=h, D=D, w=w)["sums"]
+            m, se = contact_quantisation_stats(sums)
+            crit = np.abs(m) + PILOT_SE_MARGIN * se
+            j = int(np.argmax(crit))
+            if worst is None or crit[j] > worst["criterion"]:
+                worst = dict(criterion=float(crit[j]), mean=float(m[j]), se=float(se[j]), row=dict(sums["rows"][j]), window=i)
+        if worst["criterion"] <= limit:
+            return ContactLayout(ranges, floor=F, K=Kb, budget=budget,
+                                 record=dict(pilot_walkers=int(n), planned_walkers=(None if n_walkers is None else int(n_walkers)), **worst))
+    raise ValueError(f"contact_quantisation_over_budget: no contact layout up to 16 bits holds the pilot's mean change of the "
+                     f"surface reading within budget x planned floor_surface = {budget:g} x {F:.4g} = {limit:.4g} "
+                     f"(at 16 bits |mean| + {PILOT_SE_MARGIN:g} se = {worst['criterion']:.4g} on row {worst['row']}, window "
+                     f"{worst['window']}): plan for a larger floor or walk a larger pilot")
+
+
+def _refuse_gross_contact_misfit(sums, layout, id):
+    """A shard encoded with the walk's ``layout`` refuses only a GROSS misfit: a battery row whose mean change of the
+    surface reading exceeds ``budget x planned floor + SHARD_SE_MARGIN se_shard``, the shard's own standard error. A
+    shard's mean alone may be over the budget by noise; the union is certified at assembly
+    (:func:`certify_contact_assembly`)."""
+    m, se = contact_quantisation_stats(sums)
+    limit = layout.budget * layout.floor + SHARD_SE_MARGIN * se
+    excess = np.abs(m) - limit
+    if excess.size and np.max(excess) > 0.0:
+        j = int(np.argmax(excess))
+        raise ValueError(f"contact_quantisation_gross_misfit: shard {id!r} changes the surface reading by {m[j]:.4g} on row "
+                         f"{sums['rows'][j]} under the walk's contact layout {layout.ranges}, beyond budget x planned "
+                         f"floor_surface + {SHARD_SE_MARGIN:g} se = {layout.budget:g} x {layout.floor:.4g} + {SHARD_SE_MARGIN:g} x "
+                         f"{se[j]:.4g} = {limit[j]:.4g}: the layout does not fit this walk; plan it again on a pilot of it")
+
+
+def _window_records(fid):
+    """The certificate records of a pack's storage windows: ``fidelity.windows`` when it has several, else itself."""
+    return list(fid["windows"]) if fid.get("windows") else [fid]
+
+
+def certify_contact_assembly(fid, fids, *, factors=None, where="the assembly"):
+    """Certify the contact container's quantisation of a union of shards (a merge, a consolidation) from the per-block
+    records the shards state (``surface_quantisation_sums``, :func:`contact_quantisation_sums`; shard ``i``'s block ``b``
+    scaled by ``factors[i][b]``, the merge's weight of the block's walkers over the shard's own -- exact, since a merge
+    weights a block's walkers alike). Writes into ``fid`` (the union's certificate, one window's) the union's record
+    (:func:`merge_contact_sums`), ``err_surface_quantisation`` = the largest over the battery's rows of the union's
+    ``|mean change of the surface reading|``, ``err_surface`` restated on it (the shards' largest truncation and
+    quadrature beside it), and ``contact_budget = {budget, F_measured, F_planned, bound, limit}``: ``F_measured`` the
+    plug-in standard error of the union's weighted mean surface reading (:func:`contact_signal_se`, the largest over the
+    rows, exact from the summed sums), ``F_planned`` the floor the walk's layout was planned for (``None`` for a derived
+    layout), ``bound`` which of the two is the smaller and ``limit = budget x min(F_measured, F_planned)``. When the
+    shards state the walk's layout (or each its derived budget), a union whose quantisation exceeds ``limit`` is refused
+    by name (``contact_quantisation_over_budget``): re-walk the walk at the next layout. Shards that record no sums (an
+    earlier writer's) are left as the caller had them."""
+    sums = [f.get("surface_quantisation_sums") for f in fids]
+    if not fids or any(s is None for s in sums):
+        return fid
+    if any("signal" not in s_ for s_ in sums):
+        raise ValueError(f"{where}: a shard's surface_quantisation_sums predate the per-block signal sums; rebuild it with the "
+                         "current build_replay_pack")
+    summed = merge_contact_sums(sums, factors)
+    q = contact_quantisation_error([summed])
+    fid["surface_quantisation_sums"] = summed
+    fid["err_surface_quantisation"] = q
+    if all(f.get(k) is not None for f in fids for k in ("err_surface_truncation", "err_surface_quadrature")):
+        fid["err_surface"] = float(q + max(float(f["err_surface_truncation"]) for f in fids)
+                                   + max(float(f["err_surface_quadrature"]) for f in fids))
+    layouts = [f.get("contact_layout") for f in fids]
+    if any(lay is None for lay in layouts):
+        return fid
+    if len({json.dumps(lay.get("ranges"), sort_keys=True) for lay in layouts if lay["rule"] == "walk"}) > 1 or \
+            len({lay["rule"] for lay in layouts}) > 1:
+        raise ValueError(f"{where}: the shards state different contact layouts (fidelity.contact_layout); the shards of one "
+                         "walk share the layout plan_contact_container chose for it")
+    budgets = {float(lay["budget"]) for lay in layouts}
+    if len(budgets) > 1:
+        raise ValueError(f"{where}: the shards hold the contact quantisation to different budgets {sorted(budgets)}")
+    budget = budgets.pop()
+    fid["contact_layout"] = dict(layouts[0])
+    F_measured = contact_signal_se(summed)
+    planned = {float(lay["planned_floor_surface"]) for lay in layouts if lay["rule"] == "walk"}
+    if len(planned) > 1:
+        raise ValueError(f"{where}: the shards state different planned floors {sorted(planned)} for one layout")
+    F_planned = planned.pop() if planned else None
+    bound = "planned" if F_planned is not None and F_planned < F_measured else "measured"
+    limit = float(budget * (F_planned if bound == "planned" else F_measured))
+    fid["contact_budget"] = dict(budget=float(budget), F_measured=float(F_measured), F_planned=F_planned, bound=bound, limit=limit)
+    if q > limit:
+        m, _ = contact_quantisation_stats(summed)
+        j = int(np.argmax(np.abs(m)))
+        raise ValueError(f"contact_quantisation_over_budget: {where} changes the surface reading by {m[j]:.4g} on row "
+                         f"{summed['rows'][j]}, over budget x min(F_measured, F_planned) = {budget:g} x {limit / budget:.4g} = "
+                         f"{limit:.4g} (F_measured {F_measured:.4g}, F_planned "
+                         f"{'none' if F_planned is None else format(F_planned, '.4g')}) under the contact layout "
+                         f"{layouts[0].get('ranges')}: re-walk the walk at the next layout (plan_contact_container with a "
+                         f"larger pilot or a smaller planned floor)")
+    return fid
+
+
+def refuse_uncertified_contact(pack, envelope, where):
+    """Refuse by name (``contact_budget_uncertified``) a re-encoding of ``pack``'s contact channel (``where``: a
+    continuation's appended windows, a rewindowed pack) under an ``envelope`` (an :class:`Envelope` or certificate
+    settings with ``rho2_list``) whose relaxivity is positive: such a re-encoding carries neither the walk's contact
+    layout nor the per-block sums an assembly certifies its quantisation from (:func:`certify_contact_assembly`), so no
+    budget can be stated for it. A pack without a contact channel, or an envelope without relaxivity, passes."""
+    if ((pack.meta.get("compression") or {}).get("channels") or {}).get("boundary_local_time") is None:
+        return
+    if isinstance(envelope, dict):
+        rhos = [float(r) for r in (envelope.get("rho2_list") or ())]   # lab: fallback-ok an envelope that states no list reads no relaxivity
+    else:
+        rhos = [] if envelope.rho2_max is None else [float(envelope.rho2_max)]
+    if any(r > 0.0 for r in rhos):
+        raise ValueError(f"contact_budget_uncertified: {where} re-encodes the contact channel of pack {pack.meta.get('id')!r} "
+                         f"under an envelope with rho2 up to {max(rhos):g} m/s, without the walk's contact layout or the "
+                         "per-block sums its quantisation is certified from; build the walk's packs with "
+                         "build_replay_pack(blt_container=plan_contact_container(...)), or re-encode under an envelope with no "
+                         "relaxivity")
+
+
+def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None, trace=None):
     """The contact tier's measured certificate (RPK.md 9.4 rule 4) on the raw subset: the surface-weighted signal
     ``<exp((rho2 / D) int chi dB)>`` at every ``rho2`` of the envelope's ``rho2_list`` under the battery's transverse
     on-time gates (:func:`_surface_gates`: the whole window, and a stimulated echo's two transverse quarters; the
     ungated total is the bridge's exact endpoint), from the stored bridge
     (:func:`~dmipy_sim.replay.compression.surface_logweight_bridge`) against the raw block contacts, and the
-    split-half floor of the raw reading: ``(err, floor)`` the largest over the rows."""
+    split-half floor of the raw reading: ``(err, floor)`` the largest over the rows. Every reading is in
+    CPU-independent arithmetic (:mod:`dmipy_sim.math.portable`). ``trace``, a list when given, receives each row's
+    ``rho2``, gate index, ``err``, ``floor`` and the raw subset's per-walker log-weight ``raw_reading`` (a mean over the
+    walkers absorbs a last bit of one of them) and changes nothing else."""
     raw = np.asarray(raw_boundary, np.float64)                                   # (n_raw, n_blocks + 1): block j's contact at sample j
     n_raw, n_s = raw.shape
     w = np.ones(n_raw) if w is None else np.asarray(w, np.float64)
@@ -2321,12 +3497,16 @@ def _surface_fidelity(raw_boundary, arrays, meta, env, *, h, D, w=None):
     err = floor = 0.0
     for rho in rhos:
         r = rho / float(D)
-        for gate in [None] + _surface_gates(n_s):
-            lw_dec = np.asarray(_r_compression.surface_logweight_bridge(arrays, meta, r, gate, h), np.float64)[:n_raw]
-            lw_raw = r * (raw[:, 1:].sum(1) if gate is None else raw[:, 1:] @ np.asarray(gate, np.float64)[:-1])
-            s_dec, s_raw = np.exp(lw_dec), np.exp(lw_raw)
-            err = max(err, abs(wmean(s_dec, slice(None)) - wmean(s_raw, slice(None))))
-            floor = max(floor, abs(wmean(s_raw, A) - wmean(s_raw, B)))
+        for g_i, gate in enumerate([None] + _surface_gates(n_s)):
+            lw_dec = np.asarray(_surface_reading(arrays, meta, r, gate, h), np.float64)[:n_raw]
+            # the gated raw contact summed in a fixed order (a BLAS gemv's bits move with the CPU's kernel)
+            lw_raw = r * (raw[:, 1:].sum(1) if gate is None else ordered_matmul(raw[:, 1:], np.asarray(gate, np.float64)[:-1]))
+            s_dec, s_raw = portable_exp(lw_dec), portable_exp(lw_raw)
+            e_row = abs(wmean(s_dec, slice(None)) - wmean(s_raw, slice(None)))
+            f_row = abs(wmean(s_raw, A) - wmean(s_raw, B))
+            if trace is not None:
+                trace.append(dict(rho2=float(rho), gate=g_i, err=float(e_row), floor=float(f_row), raw_reading=lw_raw))
+            err, floor = max(err, e_row), max(floor, f_row)
     return dict(err=float(err), floor=float(floor), n_walkers=int(n_raw), rho2_list=rhos)
 
 
@@ -2360,12 +3540,31 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                       sigma_star=None, planned_floor=None, provenance=None, blt_temporal_K=None, blt_dtype=np.float32,
                       susc_path_K=None, field_container="derived", voxel_grid=None, position_container="derived", blt_container="derived",
                       diffusivity=None, substrate_frame=None, out_path=None, verbose=False, fidelity=None, device="auto",
-                      window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None):
+                      window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None,
+                      expected_field_weights=None, sealed_lumen_field=None, weighted_field_plan=None, host_dither=False,
+                      link_field=False, field_misread_times_s=None):
     """Assemble a self-certifying replay pack from a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`: the bands
     stored as the walk accumulated them, at its ``K`` or a stated smaller band, window by window (RPK.md 4.3), in
     the builder's containers; the contact (C2) in the same form; the occupancy (C1) as the static label or the
     events of a walk whose walkers change pool (RPK.md 9.5.7), the MT bound column likewise; the field (C3) as the
     modes the walk read along the path (``susc_path_K`` a smaller band of the walk's ``K_c3``). There is no other input: a pack is never built from samples.
+
+    A native weighted field requires ``weighted_field_plan``, derived from a pilot with
+    :func:`~dmipy_sim.replay.weighted_field.plan_weighted_field` and shared by every shard and window.
+    Pass the host container used by that plan as ``field_container``.
+    ``expected_field_weights`` can verify the caller's re-derived matrix against the walk's digest.
+
+    ``host_dither=True`` stores the position bands and the field modes with SUBTRACTIVE dither at the same
+    containers and bits (:mod:`~dmipy_sim.replay.host_dither`: the ``host_pos`` and ``host_field`` streams of the
+    walk's seed, recorded in ``compression.dither`` and ``compression.channels.susc_field_basis.dither``).
+    ``link_field=True`` links the field's ``aniso_G_{xx,yy,xy}`` to ``iso_P_{xx,yy,xy}`` at ``-1/6`` where the float
+    check holds (``susc_field_basis.linked``; :func:`susc_path_encode_modes`). Both are off by default, and the pack
+    is then the one this builder wrote before they existed, byte for byte. For a structurally empty magnetic
+    sheath, the link check uses the walk's integrated ``iso_local`` before channel selection. If those modes were
+    already zeroed, pass ``field_misread_times_s`` (seconds, one value per walker and storage window) from
+    :func:`host_dither.misread_times` on the original walk.
+    ``sealed_lumen_field`` checks supplied analytic neighbour fields against that matrix. It takes
+    positions (m), owning source indices and compact field values, and requires the expected matrix.
 
     ``license`` is the SOURCE substrate's licence, which a pack never relicenses (RPK.md 10); ``pack_license`` is
     the terms the pack file itself is distributed under, as an SPDX expression, with ``pack_license_url`` where
@@ -2377,15 +3576,31 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     window (:meth:`~dmipy_replay.replay.envelope.Envelope.mode_count`), never more than the walk's own ``K``; ``K`` or
     ``temporal_bandwidth_hz`` state fewer bands, and the pack's header then states the band it stores. Nothing is
     searched on the walk: the certificate measures whether the band holds, it does not choose it. The header states the
-    envelope (``replay_envelope.acquisition``: ``bound = "envelope"``, ``name``, ``band_hz``, ``G_max``, ``B0_list``;
+    envelope (``replay_envelope.acquisition``: ``bound = "envelope"``, ``name``, ``band_hz``, ``G_max``, ``B0_list``, one entry;
     ``replay_envelope.tissue``: ``rho2_over_D_max``, ``chi_max``). A contact channel under an envelope with no
-    ``rho2_max`` is certified at no surface relaxivity (its ``rho2_over_D_max`` is 0); a field channel under one with no
+    ``rho2_max`` is stored but serves no surface relaxivity. The flag ``surface_relaxivity`` is true exactly when
+    ``rho2_over_D_max`` is positive. Stored contact arrays are declared separately as
+    ``compression.channels.boundary_local_time.declared = "present"``. A field channel under an envelope with no
     ``chi_max`` or ``B0_list`` is refused by name.
 
     ``position_container``, ``blt_container`` and ``field_container`` are the band containers of the position,
     contact and field channels: ``"derived"`` (the default) is :data:`compression.BAND_CONTAINER` for the first two and
-    :class:`DerivedFieldContainer` for the field, each derived per pack against the pack's floor; ``None`` the float
-    container; an explicit ``((upto, bits), ...)`` or :func:`compression.band_curve` list is taken as given.
+    :class:`DerivedFieldContainer` for the field, each derived per pack against the pack's floor. ``None`` selects the
+    float container; an explicit ``((upto, bits), ...)`` or :func:`compression.band_curve` list is taken as given.
+
+    The contact channel has two modes, told apart by ``blt_container``. A SHARD of a walk takes the walk's
+    :class:`ContactLayout` (:func:`plan_contact_container`, chosen once on a pilot and passed to every shard): it is
+    encoded as it is and never re-selected, the certificate records ``fidelity.contact_layout`` (``rule = "walk"``) and
+    per battery row the sums of the walkers' change of the surface reading (``fidelity.surface_quantisation_sums``), and
+    the shard refuses only a gross misfit (``contact_quantisation_gross_misfit``); the merge or the consolidation of the
+    shards certifies the union and refuses one over ``budget x min(F_measured, F_planned)``
+    (``contact_quantisation_over_budget``, :func:`certify_contact_assembly`): ``F_measured`` the plug-in standard error
+    of the union's weighted mean surface reading, exact from the summed signal sums, and ``F_planned`` the floor the
+    layout was planned for; ``fidelity.contact_budget`` records both and which bound. The sums are kept per
+    (voxel, pool) block of the walk's starts (:func:`contact_blocks`), so a merge that renormalises the weights per
+    block scales them exactly; ``err_max`` of a merged pack stays the largest shard's. A STANDALONE pack takes ``"derived"``: the
+    coarsest layout whose mean change of the gated surface reading meets ``budget`` x the contact tier's own split-half
+    floor (and ``sigma_star`` when given), recorded as ``fidelity.contact_layout = {"rule": "derived", "budget": ...}``.
 
     ``battery`` is where the certificate's floors and truncation are read (:func:`compression.default_battery` when
     None): waveform shapes and b values, and ``theta_deg``, the field directions. The contact tier is read at
@@ -2406,7 +3621,17 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     battery on the walk's raw subset against its own coefficients -- the positions, and the field channel on the
     scalar gates and on the vector-Bloch path (:func:`_susc_path_bloch_fidelity`) -- and is refused by name on a walk
     that kept none. ``voxel_grid`` (a :class:`~dmipy_replay.phantom.Grid`, substrate-attached) adds the per-voxel
-    certificate a partition needs (:func:`voxel_floor_coded`). ``codec`` is how the band ranges of the integer containers
+    certificate a partition needs (:func:`voxel_floor_coded`). Each window is certified on the walk's starting
+    voxels and pools, and the pack stores ONE voxel table bounded over all the windows
+    (:func:`_combine_window_certificates`): per (voxel, pool) the walkers of the one census, the largest floor over
+    the windows and the summed error, with ``fidelity.per_voxel`` the summary of that stored table. If
+    ``voxel_grid`` is omitted, the same measurement uses one substrate-attached voxel spanning the domain.
+    It stores the real starting pool labels and a ``voxel_certificate`` tensor, without ``scope``. An occupied
+    row with fewer than two walkers is counted in ``thin_voxels`` and has no measured floor. The coded measurement
+    leaves the per-pool codec-error column unknown. The cell summary uses the pack-wide floor when it exceeds the measured maximum, which is then stated in
+    ``floor_max_measured``. The separate ``scope="whole_cell"`` declaration is for pack operations without a
+    comparable per-pool table. Its label 0 represents all pools pooled.
+    ``codec`` is how the band ranges of the integer containers
     are stored: ``None`` (the default), the fixed-width container, or ``"bitshuffle-zlib"``, every range as zigzag integers
     bit-transposed in blocks and deflated per chunk of ``chunk_walkers`` walkers (a power of two, REQUIRED with a codec and
     refused without one; 4096 is the registry's recommendation), the codec and the chunk size recorded in each range's
@@ -2440,6 +3665,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                         f"simulate_trajectories_adaptive, simulate_mt_trajectories); got {type(walk).__name__}. A pack is "
                         "the bands a walk accumulated; it is never built from samples on a grid")
     cw = walk
+    has_weighted = bool(cw.weighted_groups) or cw.weighted_field_coeffs is not None
+    if has_weighted != (weighted_field_plan is not None):
+        raise ValueError("weighted_field_plan is required exactly when the walk carries native weighted channels")
     envelope = cw.envelope if envelope is None else envelope
     if envelope is None:
         raise ValueError("state the envelope this pack is certified for: build_replay_pack(..., envelope=...) with "
@@ -2458,6 +3686,13 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                          "walk it with _walk_geometry(raw_subset=n), or build with fidelity='derived'")
     if cw.spec is None:
         raise ValueError("a pack embeds the substrate spec its walk was driven by, and this walk carries none")
+    from dmipy_replay.phantom.grid import Grid
+
+    whole_grid = cell_grid(cw.spec.to_dict()["domain"])
+    voxel_grid = whole_grid if voxel_grid is None else voxel_grid
+    if not isinstance(voxel_grid, Grid) or voxel_grid.attach != "substrate":
+        raise TypeError("voxel_grid must be a dmipy_replay.phantom.Grid attached to the substrate")
+    cell_wide = voxel_grid == whole_grid
     T_win = float(cw.T_window)
     if window_T is not None and abs(T_win - float(window_T)) > 1e-9 * T_win and T_win > float(window_T):
         raise ValueError(f"this walk was accumulated in windows of {T_win * 1e3:.4g} ms and a pack stores windows of "
@@ -2467,23 +3702,45 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     kw = dict(license=license, citation=citation, weights=weights, envelope=envelope, battery=battery,
               sigma_star=sigma_star, planned_floor=planned_floor, provenance=provenance, blt_dtype=blt_dtype, position_container=position_container,
               blt_container=blt_container, diffusivity=diffusivity, substrate_frame=substrate_frame, verbose=verbose,
-              fidelity=fidelity, device=device, pack_license=pack_license, pack_license_url=pack_license_url)
+              fidelity=fidelity, device=device, pack_license=pack_license, pack_license_url=pack_license_url,
+              host_dither=bool(host_dither), link_field=bool(link_field))
     n = int(cw.n_windows)
+    misread_times = None
+    if link_field and cw.field_coeffs is not None:
+        from .host_dither import combine_link_checks, misread_times as measure_misreads
+        misread_times = measure_misreads(cw)
+        if field_misread_times_s is not None:
+            supplied = np.asarray(field_misread_times_s, np.float64)
+            if (misread_times is None or supplied.shape != (cw.n_walkers, n)
+                    or not np.all(np.isfinite(supplied)) or np.any(supplied < misread_times)):
+                raise ValueError("field_misread_times_s needs a structurally empty magnetic sheath and finite times "
+                                 "for each walker and window, at least the times in the walk's field modes")
+            misread_times = supplied
+    elif field_misread_times_s is not None:
+        raise ValueError("field_misread_times_s requires a field walk built with link_field=True")
     with Run("build_replay_pack", params=dict(id=id, K=K, fidelity=fidelity, device=device, out_path=out_path,
                                               n_windows=n)) as run:
         if n == 1:
-            pack = _build_coefficient_window(cw, id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
-                                             blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
-                                             field_container=field_container, voxel_grid=voxel_grid, run=run, **kw)
+            pack, _ = _build_coefficient_window(cw, id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
+                                               blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
+                                               field_container=field_container, voxel_grid=voxel_grid, cell_wide=cell_wide, run=run,
+                                               misread_time_s=None if misread_times is None else misread_times[:, 0], **kw)
         else:
             packs = []
+            voxel_reference = None
+            voxel_rows = []
             for i in range(n):
                 run.phase(f"window {i + 1} of {n}")
-                pk = _build_coefficient_window(cw.window(i), id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
-                                               blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
-                                               field_container=field_container, voxel_grid=(voxel_grid if i == 0 else None),
-                                               run=run, **kw)
+                pk, rows = _build_coefficient_window(cw.window(i), id=id, K=K, temporal_bandwidth_hz=temporal_bandwidth_hz,
+                                                    blt_temporal_K=blt_temporal_K, susc_path_K=susc_path_K,
+                                                    field_container=field_container, voxel_grid=voxel_grid, cell_wide=cell_wide,
+                                                    voxel_reference=voxel_reference, run=run,
+                                                    misread_time_s=None if misread_times is None else misread_times[:, i],
+                                                    **kw)
+                voxel_rows.append(rows)
                 if i == 0:                                    # window 0's band, containers and channel bands are every window's
+                    starts = None if cell_wide else _r_compression.position_starts(pk.arrays)
+                    voxel_reference = starts, cw.compartment
                     cm0 = pk.meta["compression"]
                     K, temporal_bandwidth_hz = int(pk.K), None
                     if cm0.get("container"):
@@ -2491,19 +3748,56 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                     ch0 = cm0.get("channels") or {}
                     if ch0.get("boundary_local_time") is not None:
                         blt_temporal_K = int(ch0["boundary_local_time"]["K"])
-                        if ch0["boundary_local_time"].get("container"):
+                        if ch0["boundary_local_time"].get("container") and not isinstance(kw["blt_container"], ContactLayout):
                             kw["blt_container"] = ch0["boundary_local_time"]["container"]
                     if ch0.get("susc_field_basis") is not None:
                         susc_path_K = int(ch0["susc_field_basis"]["K"])
                         field_container = FieldCodec.of(ch0["susc_field_basis"])
                 packs.append(pk)
-            fid = _round_certificate(combine_window_fidelity([pk.meta["fidelity"] for pk in packs]))
+            fid = combine_window_fidelity([pk.meta["fidelity"] for pk in packs])
+            voxel_table = _combine_window_certificates(voxel_rows)
+            pv = per_voxel_summary(voxel_grid.to_meta(), voxel_table[1], voxel_table[2],
+                                   windows_combined="worst over windows")
+            if cell_wide:
+                bound_cell_floor(pv, fid["floor_max"])
+            if all("meets_target" in w["per_voxel"] for w in fid["windows"]):
+                pv["meets_target"] = pv["floor_max"] <= float(planned_floor)
+            fid["per_voxel"] = pv                              # the summary of the one table the pack stores
+            fid = _round_certificate(fid)
+            if cell_wide:
+                for record in (fid, *fid["windows"]):
+                    record["per_voxel"]["grid"] = voxel_grid.to_meta()
             if sigma_star is not None:
                 fid.update(_target_statements(fid, sigma_star, planned_floor))
             seed = seed_value(cw.seed)
             arrays, meta = join_windows(packs, fidelity=fid, walks=[dict(first=0, last=n - 1, seed=seed)],
                                         walkers_shuffled=True)
+            arrays["voxel_ijk"] = voxel_table[0].astype(np.int32)
+            arrays["voxel_certificate"] = voxel_table[2].astype(np.float32)
+            if link_field and cw.field_coeffs is not None:
+                pm = meta["compression"]["channels"]["susc_field_basis"]
+                checks = [pk.meta["compression"]["channels"]["susc_field_basis"]["linked_check"] for pk in packs]
+                check = combine_link_checks(checks)
+                check["windows"] = checks
+                if misread_times is not None:
+                    count = int(np.count_nonzero(np.any(misread_times > 0.0, axis=1)))
+                    for pair in check["pairs"]:
+                        pair["misread_walkers"] = count
+                pm["linked_check"] = check
             pack = ReplayPack(arrays, meta, source=out_path)
+        if has_weighted:
+            from .weighted_field import CHANNEL, encode_walk_groups
+
+            arrays, meta = dict(pack.arrays), dict(pack.meta)
+            channels = dict(meta["compression"]["channels"])
+            tensors, channels[CHANNEL] = encode_walk_groups(
+                cw, channels["susc_field_basis"], weighted_field_plan, expected_weights=expected_field_weights,
+                sealed_lumens=sealed_lumen_field)
+            arrays.update(tensors)
+            meta["compression"] = dict(meta["compression"], channels=channels)
+            pack = ReplayPack(arrays, meta, source=out_path)
+        elif expected_field_weights is not None or sealed_lumen_field is not None:
+            raise ValueError("weighted field evidence requires a walk with native weighted channels")
         dropped = (_work or {}).get("dropped_pool_change")
         if dropped is not None:                       # the walkers the walk excluded, stated in the certificate
             pack.meta["fidelity"]["dropped_pool_change"] = dropped
@@ -2535,11 +3829,15 @@ def _target_statements(fid, sigma_star, planned_floor):
 
 
 def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, battery, K, temporal_bandwidth_hz,
-                              sigma_star, planned_floor, provenance, blt_temporal_K, blt_dtype, susc_path_K, field_container, voxel_grid,
+                              sigma_star, planned_floor, provenance, blt_temporal_K, blt_dtype, susc_path_K, field_container, voxel_grid, cell_wide,
                               position_container, blt_container, diffusivity, substrate_frame, verbose, fidelity, device,
-                              pack_license, pack_license_url, run):
+                              pack_license, pack_license_url, run, voxel_reference=None, host_dither=False, link_field=False,
+                              misread_time_s=None):
     """One window of :func:`build_replay_pack` as a pack of its own (``cw`` a one-window walk; its block record names
-    the window's start on the walk's clock when it is a later window)."""
+    the window's start on the walk's clock when it is a later window). With ``voxel_reference``, use its positions
+    and pool labels at the walk's start for the window's summary and hand its certificate rows back for the joined
+    pack's bounded table (:func:`_combine_window_certificates`) instead of storing them as this window's arrays.
+    Returns ``(pack, rows)`` with ``rows`` the window's ``(ijk, pools, cert)`` on ``voxel_grid``."""
     T, h = float(cw.T), float(cw.h)
     t0 = _window_t0(cw.block)
     n_t = int(cw.n_blocks) + 1                                 # the battery's grid: the window's block ends
@@ -2567,11 +3865,11 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
     K = int(K)
     if K > cw.K:
         raise ValueError(f"the walk accumulated {cw.K} bands per window; a pack of {K} needs a walk with K >= {K}")
-    if cw.field_coeffs is not None and (envelope.chi_max is None or not envelope.B0_list):
+    if cw.field_coeffs is not None and (envelope.chi_max is None or envelope.B0_max is None):
         raise ValueError("the walk stores a field channel and the envelope states no "
                          + ("chi_max" if envelope.chi_max is None else "B0_list")
-                         + ": state the susceptibility scale and the field strengths the field tier is certified at "
-                           "(Envelope(chi_max=..., B0_list=...), envelope_of(..., chi_max=..., B0_list=...))")
+                         + ": state the susceptibility scale and the one maximum field strength the field tier is certified at "
+                           "(Envelope(chi_max=..., B0_list=(B0_max,)), envelope_of(..., chi_max=..., B0_list=(B0_max,)))")
     env = _cx.certified_envelope(_cx.certificate_settings(envelope, battery), spec)
     C = np.asarray(cw.position_coeffs, np.float64)[:, 0, :K + 2, :]
     run.phase("floor")
@@ -2581,13 +3879,32 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
     if isinstance(pc, _cx.DerivedContainer):
         pc = pc.bound(floor=floor_t, dt=h, env=env)
     pos_meta = dict(method=_r_compression.POSITION_METHOD, K=K, T=T)
+    window = int((cw.block.get("window") or {}).get("index", 0))          # lab: fallback-ok a one-window walk is window 0
+    dither_of = None
+    if host_dither:
+        from . import host_dither as _hd
+        if pc is None:
+            raise ValueError("host_dither stores the position bands with subtractive dither at their integer container; "
+                             "position_container=None is the float container, which has no quantisation to dither")
+        dither_of = dict(seed=cw.seed, first_walker=int(cw.first_walker), window=window)
+        _hd.stream_seed(cw.seed, _hd.POSITION_LABEL)                        # a walk of no single seed is refused here
     if pc is None:
         pos_arrays = _cx.pack_position_arrays(C, np.float32)
     else:
         pc = _cx.resolve_container(pc, C[:, 2:, :], n_t)
-        pos_arrays = _cx.pack_position_arrays(C, np.float32, container=pc)
+        u_pos = None
+        if dither_of is not None:
+            u_pos = np.transpose(_hd.stream(_hd.stream_seed(cw.seed, _hd.POSITION_LABEL, window),
+                                            np.arange(int(cw.first_walker), int(cw.first_walker) + C.shape[0]), C.shape[2], K),
+                                 (0, 2, 1))                                     # (n_w, K, n_axes)
+            pos_meta["dither"] = _hd.record(_hd.POSITION_LABEL, cw.seed, int(cw.first_walker), C.shape[0])
+        pos_arrays = _cx.pack_position_arrays(C, np.float32, container=pc, dither=u_pos)
         pos_meta["container"] = [{"bands": [k0, k1], "bits": b} for k0, k1, b in _r_compression._band_ranges(pc, K)]
-    Cq = _r_compression.read_position_coeffs(pos_arrays, dtype=np.float64)
+    pos_dither = None if pos_meta.get("dither") is None else (pos_meta["dither"], window)
+    if pos_dither is None:
+        Cq = _r_compression.read_position_coeffs(pos_arrays, dtype=np.float64)
+    else:
+        Cq = _hd.read_positions(pos_arrays, pos_meta["dither"], window=window)
     run.phase("certificate")
     scales = None if pc is None else _r_compression.band_scales(pos_arrays, "pos_band_scale", Cq.shape[0])
     qv_b = None if cw.qv_boundary is None else float(np.mean(cw.qv_boundary))
@@ -2611,7 +3928,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         _a, _pm = susc_path_encode_modes(np.asarray(cw.field_coeffs, np.float64)[:, 0, :K_f, :], names, T=T, container=fc,
                                          trace_residual=getattr(cw.field_basis, "trace_residual", None),
                                          max_refocus_pulses=env.get("max_refocus_pulses"), read_interval=cw.field_read_interval,
-                                         device=device)
+                                         device=device, link=link_field, dither=dither_of, misread_time_s=misread_time_s)
         _pm["band"] = dict(band) if band else dict(rule="given", K=K_f)
         _pm["read"] = {k: v for k, v in (cw.block.get("field_read") or {}).items()}
         if fr.get("floor") is None:
@@ -2638,7 +3955,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         phi_raw = _cx._phases_by_chunk(raw, h, G)
         phi_dec = _cx.coded_phases(Cq[:n_raw], h, G, n_t, device=device)
         wr = None if weights is None else np.asarray(weights, np.float64)[:n_raw]
-        err = np.abs(_cx._mean_signal(phi_dec, w=wr) - _cx._mean_signal(phi_raw, w=wr))
+        err = complex_abs(_cx._mean_signal(phi_dec, w=wr) - _cx._mean_signal(phi_raw, w=wr))
         per = {f: dict(err_max=float(err[[i for i, x in enumerate(gmeta) if x["fam"] == f]].max()),
                        floor_max=fid["per_family"][f]["floor_max"]) for f in fid["per_family"]}
         fid.update(certified="measured", measured_by="raw_subset", measured_on=int(n_raw), err_derived=fid["err_max"], err_max=float(err.max()),
@@ -2676,10 +3993,15 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             run.phase("certificate path")
             series, edges = read_interval_means(cw.raw_field), cw.field_read_instants   # the walk's own reads, interval by interval
             wr = None if weights is None else np.asarray(weights, np.float64)[:series.shape[0]]
-            _pf = _susc_path_fidelity(series, arrays, _pm, chan_meta["susceptibility_grid"], env, K_band=K, edges=edges, w=wr, chi=chi_scale)
+            f_arrays, f_pm = arrays, _pm
+            if _pm.get("dither") is not None or _pm.get("linked"):              # the reference decode, in the float form
+                from .host_dither import float_field_view
+                f_arrays, f_pm = float_field_view(_a, _pm, window=window)
+            _pf = _susc_path_fidelity(series, f_arrays, f_pm, chan_meta["susceptibility_grid"], env,
+                                      raw_names=names, K_band=K, edges=edges, w=wr, chi=chi_scale)
             # the Bloch route on the block grid: the chord's exact block means (a block ends on a read)
-            _bf = _susc_path_bloch_fidelity(read_block_means(cw.raw_field, edges, cw.reads_per_block, h), arrays, _pm,
-                                            chan_meta["susceptibility_grid"], env, h=h, w=wr, chi=chi_scale)
+            _bf = _susc_path_bloch_fidelity(read_block_means(cw.raw_field, edges, cw.reads_per_block, h), f_arrays, f_pm,
+                                            chan_meta["susceptibility_grid"], env, raw_names=names, h=h, w=wr, chi=chi_scale)
             fid.update(err_susc_path=_pf["err"], floor_susc_path=_pf["floor"], susc_path_worst=_pf["worst"],
                        susc_path_pulses_certified=_pf["n_pulses_certified"],
                        susc_path_measured_on="raw_subset", susc_path_walkers=int(_pf["n_walkers"]),
@@ -2706,25 +4028,36 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         if Kb > cw.K:
             raise ValueError(f"the walk accumulated {cw.K} contact bands; blt_temporal_K={Kb} asks for more")
         bc = _container(blt_container)
-        if isinstance(bc, _cx.DerivedContainer):
-            # held to the contact's own floor (the surface reading's split-half spread) where it is the tighter
-            bc = bc.bound(floor=min(floor_t, _contact_floor(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0, :Kb],
-                                                            env, T=T, h=h, D=D, w=weights)),
-                          dt=h, env=env, weight=_cx.envelope_rho2_max(env) / D)
-        a_, cm_ = _cx.encode_boundary_bands(np.zeros(cw.n_walkers, np.float32), np.asarray(cw.boundary_endpoint)[:, 0],
-                                            np.asarray(cw.boundary_bands)[:, 0, :Kb], T=T, dtype=blt_dtype, container=bc)
-        arrays.update(a_); chan_meta["boundary_local_time"] = cm_; channels["rho2"] = True
+        a_, cm_ = _encode_contact(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0, :Kb],
+                                  bc, T=T, h=h, D=D, env=env, w=weights, floor=sigma_star, dtype=blt_dtype)
+        arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the contact tier's own certificate (``err_surface`` / ``floor_surface``, what a family's contact tier reads):
         # walk-free from the stored bridge against every band the walk accumulated -- the container's quantisation of
         # the surface rows and the truncation of the bands beyond the stored Kb beside the local time's quadrature
         # term, and the coded split-half floor of the surface rows; a measured certificate replaces it with the raw
         # subset's reading
         run.phase("certificate contact")
+        # the record's (voxel, pool) blocks: the walk's starts and start pools (window 0's for every window), binned as a
+        # merge bins them (:func:`_contact_block_index`); the weights as the pack stores them, so a merge's sums are exact
+        if voxel_reference is None:
+            b_starts, b_pools = _r_compression.position_starts(pos_arrays), comp
+        else:
+            b_starts, b_pools = voxel_reference
+        b_pools = b_pools if "compartment" in chan_meta else None
+        keys, index = contact_blocks(b_starts, b_pools, voxel_grid, cell_wide=cell_wide, n=cw.n_walkers)
+        w_stored = None if weights is None else np.asarray(np.asarray(weights, np.float32), np.float64)
         _sf = _surface_terms_walk_free(np.asarray(cw.boundary_endpoint)[:, 0], np.asarray(cw.boundary_bands)[:, 0], arrays, cm_,
-                                       env, T=T, h=h, D=D, w=weights, quadrature=float(fid["err_quadrature_surface"]))
+                                       env, T=T, h=h, D=D, w=w_stored, quadrature=float(fid["err_quadrature_surface"]),
+                                       blocks=(keys, index, None if cell_wide else voxel_grid.to_meta()))
         fid.update(err_surface=_sf["err"], floor_surface=_sf["floor"], surface_certified="walk_free", surface_rho2_list=_sf["rho2_list"],
                    err_surface_quantisation=_sf["quantisation"], err_surface_truncation=_sf["truncation"],
-                   err_surface_quadrature=_sf["quadrature"])
+                   err_surface_quadrature=_sf["quadrature"], surface_quantisation_sums=_sf["sums"])
+        if isinstance(bc, ContactLayout):                 # a shard of a walk: the walk's layout, held at assembly
+            fid["contact_layout"] = bc.to_meta()
+            _refuse_gross_contact_misfit(_sf["sums"], bc, id)
+        elif isinstance(bc, _cx.DerivedContainer) and any(float(r) > 0.0 for r in _sf["rho2_list"]):
+            # a standalone pack: its own layout, met against its own floor (no relaxivity reads it: no budget to state)
+            fid["contact_layout"] = dict(rule="derived", budget=float(bc.budget))
         if fidelity == "measured" and cw.raw_boundary is not None:
             wr = None if weights is None else np.asarray(weights, np.float64)[:cw.raw_boundary.shape[0]]
             _sf = _surface_fidelity(cw.raw_boundary, arrays, cm_, env, h=h, D=D, w=wr)
@@ -2732,23 +4065,33 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                        surface_measured_on=int(_sf["n_walkers"]), surface_rho2_list=_sf["rho2_list"])
         fid["err_max"] = max(float(fid["err_max"]), float(_sf["err"])); fid["floor_max"] = max(float(fid["floor_max"]), float(_sf["floor"]))
         fid["within_2x_floor"] = bool(fid["err_max"] <= 2.0 * float(fid["floor_max"]))
-    if voxel_grid is not None:
-        from dmipy_replay.phantom.grid import Grid
-        if not isinstance(voxel_grid, Grid) or voxel_grid.attach != "substrate":
-            raise TypeError("voxel_grid must be a dmipy_replay.phantom.Grid attached to the substrate")
-        _w = None if weights is None else np.asarray(weights, np.float64)
-        _ijk, _pools, _n, _floor, _err = voxel_floor_coded(pos_arrays, h, n_t, voxel_grid, comp, env, w=_w, device=device)
-        arrays["voxel_ijk"] = _ijk.astype(np.int32)
-        arrays["voxel_certificate"] = np.stack([_n.astype(np.float32), _floor.astype(np.float32), _err.astype(np.float32)], axis=-1)
-        fid = dict(fid, per_voxel=per_voxel_summary(voxel_grid.to_meta(), _pools, np.stack([_n, _floor, _err], axis=-1)))
-        if sigma_star is not None and np.isfinite(_floor).any():
-            fid["per_voxel"]["meets_target"] = bool(np.nanmax(_floor) <= float(planned_floor))
+    _w = None if weights is None else np.asarray(weights, np.float64)
+    starts, pools_at_start = (None, comp) if voxel_reference is None else voxel_reference
+    ijk, pools, counts, floors, errors = voxel_floor_coded(pos_arrays, h, n_t, voxel_grid, pools_at_start, env,
+                                                         w=_w, device=device, start_positions=starts,
+                                                         dithers=None if pos_dither is None else [pos_dither],
+                                                         cell_wide=cell_wide)
+    cert = np.stack([counts, floors, errors], axis=-1)
+    if voxel_reference is None:
+        arrays["voxel_ijk"] = ijk.astype(np.int32)
+        arrays["voxel_certificate"] = cert.astype(np.float32)
+    fid = dict(fid, per_voxel=per_voxel_summary(voxel_grid.to_meta(), pools, cert))
+    pv = fid["per_voxel"]
+    if cell_wide:
+        bound_cell_floor(pv, fid["floor_max"])
+    if sigma_star is not None and pv["floor_max"] is not None:
+        pv["meets_target"] = pv["floor_max"] <= float(planned_floor)
+    voxel_rows = ijk, pools, cert
     if sigma_star is not None:
         fid.update(_target_statements(fid, sigma_star, planned_floor))
     comp_meta = dict(method=_r_compression.POSITION_METHOD, K=K, walker_preserving=True, container=pos_meta.get("container"),
                      temporal_bandwidth_hz=float(K) / (2.0 * T))
+    if pos_meta.get("dither") is not None:
+        comp_meta["dither"] = pos_meta["dither"]
     fid["battery"] = {k: np.asarray(env[k]).tolist() for k in _cx.default_battery()}      # the battery the floor was read on
     fid = _round_certificate(fid)                                       # the tiers read the floor the pack states
+    if cell_wide:
+        fid["per_voxel"]["grid"] = voxel_grid.to_meta()
     comp_meta["precision_tiers"] = _precision_tiers(arrays, cw.n_walkers, fid.get("floor_max"), True)
     if chan_meta:
         comp_meta["channels"] = chan_meta
@@ -2774,12 +4117,10 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         fr = cw.block.get("field_read") or {}
         env_acq["field_modes"] = int(chan_meta["susc_field_basis"]["K"])
         env_acq["max_refocusing_pulses"] = int(chan_meta["susc_field_basis"]["max_refocus_pulses"])
-    replay_env = dict(gradient=True, bulk_relaxation=channels["T1T2"], surface_relaxivity=channels["rho2"],
+    tissue = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
+    replay_env = dict(gradient=True, bulk_relaxation=channels["T1T2"], surface_relaxivity=tissue["rho2_over_D_max"] > 0,
                       field=channels["susceptibility"], magnetization_transfer=channels["mt"], diffusivity_fixed=True,
-                      acquisition=env_acq)
-    replay_env["tissue"] = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
-    if not replay_env["tissue"]:
-        del replay_env["tissue"]
+                      acquisition=env_acq, tissue=tissue)
     if channels["susceptibility"]:
         fr = cw.block.get("field_read") or {}
         # RPK.md 9.4 rule 5: a read at the step narrows the pack's reach, stated in the envelope, never hidden in fidelity
@@ -2807,7 +4148,9 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         if pack_license_url:
             meta["pack_license_url"] = str(pack_license_url)
     susceptibility_field_of(sub, name=id, stores_field=bool(channels["susceptibility"]))
-    return ReplayPack(arrays, meta, source=None)
+    from .host_dither import state_requires
+    state_requires(meta)                          # a dithered or linked window names what a reader must implement
+    return ReplayPack(arrays, meta, source=None), voxel_rows
 
 
 def build_to_floor(make_model, *, id, envelope=None, sigma_star=1e-3, pilot_n=8000, safety=1.4, max_n=400000, verbose=True, **bp):
@@ -2913,7 +4256,11 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     truncation measured on the battery -- the parent's exact replay of the window (its bands with the waveform at
     ``t0``) against the child's, per channel -- recorded as ``err_reprojection`` and in ``err_max``. ``envelope`` is
     what it is certified under, the parent's (:meth:`~dmipy_replay.replay.replay.ReplayPack.stated_envelope`) by
-    default."""
+    default. The child declares stored contact separately and serves surface relaxivity exactly when its
+    ``rho2_over_D_max`` is positive. Its voxel floors are measured on the parent's starting census if available.
+    Without that census or a measured table it declares the pooled ``scope="whole_cell"`` row."""
+    from .host_dither import refuse_host_coding
+    refuse_host_coding(pack.meta, "window_of_pack (a prefix or a re-windowing)")
     from dmipy_analytic.constants import GAMMA
     from dmipy_replay.replay.compression import (
         read_position_coeffs,
@@ -2921,6 +4268,7 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         band_projection,
         surface_logweight_bridge,
     )
+    from .weighted_field import CHANNEL, reproject
     if pack.n_windows != 1:
         raise ValueError("window_of_pack reads a one-window pack (pack.window(i) for a window of a table)")
     T, h = float(pack.T_window), float(pack.dt)
@@ -2949,7 +4297,7 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     phi_par = GAMMA * np.einsum("wkc,mkc->wm", C, W_par)
     phi_chi = GAMMA * np.einsum("wkc,mkc->wm", Cn, W_chi)
     w = np.asarray(pack.spin_weights, np.float64)
-    err_pos = float(np.abs(_cx._mean_signal(phi_chi, w=w) - _cx._mean_signal(phi_par, w=w)).max())
+    err_pos = float(complex_abs(_cx._mean_signal(phi_chi, w=w) - _cx._mean_signal(phi_par, w=w)).max())
     floor = _cx.measure_floor_coded(Cn, h_new, n_t_new, env, w=w, device=device)
     floor_t = float(floor["floor_max"])
     pc = _container(position_container if position_container is not None else _container_of_meta(pack.meta["compression"].get("container")))
@@ -2985,12 +4333,9 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         vn = vec @ Mb.T
         a_new, e_new = vn[:, 0], vn[:, 0] + vn[:, 1]
         bc = _container(blt_container if blt_container is not None else _container_of_meta(bm.get("container")))
-        if isinstance(bc, _cx.DerivedContainer):
-            bc = bc.bound(floor=min(floor_t, _contact_floor((e_new - a_new).astype(np.float32), vn[:, 2:], env, T=T_new, h=h_new, D=D, w=w)),
-                          dt=h_new, env=env, weight=rho)
-        a_, cm_ = _cx.encode_boundary_bands(np.zeros_like(a_new, dtype=np.float32), (e_new - a_new).astype(np.float32),
-                                            vn[:, 2:], T=T_new, dtype=blt_dtype, container=bc)
-        arrays.update(a_); chan_meta["boundary_local_time"] = cm_; channels["rho2"] = True
+        a_, cm_ = _encode_contact(e_new - a_new, vn[:, 2:], bc, T=T_new, h=h_new, D=D, env=env, w=w,
+                                  floor=None, dtype=blt_dtype)
+        arrays.update(a_); chan_meta["boundary_local_time"] = dict(cm_, declared="present"); channels["rho2"] = True
         # the re-projection's error on the contact: the gated contact of the battery's gates, parent at t0 vs child
         gates = np.stack(_battery_gates(n_t_new, 1))
         lw_par = np.stack([surface_logweight_bridge(pack.arrays, bm, rho, gt, h_new, t0=-t0) for gt in gates])
@@ -3002,7 +4347,12 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     pm = ch.get("susc_field_basis")
     if pm is not None:
         Cf, names = susc_path_coeffs(pack.arrays, pm)                                     # (n_w, n_ch_full, K_f)
-        Kf_new = int(path_K) if path_K is not None else max(2, int(np.ceil(int(pm["K"]) * T_new / T)))
+        if CHANNEL in ch:
+            Kf_new = int(pm["K"])
+            if path_K is not None and int(path_K) != Kf_new:
+                raise ValueError("weighted_field_plan: changing the field band requires a new plan")
+        else:
+            Kf_new = int(path_K) if path_K is not None else max(2, int(np.ceil(int(pm["K"]) * T_new / T)))
         Kf_new = min(Kf_new, int(pm["K"]))
         Mf = mode_window_matrix(T, int(pm["K"]), t0, T_new, Kf_new)
         Cfn = np.einsum("jk,wck->wcj", Mf, Cf)
@@ -3017,6 +4367,9 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         pm_new["band"] = dict(rule="reprojected", parent_K=int(pm["K"]), K=Kf_new)
         pm_new["read"] = pm.get("read")
         arrays.update(a_); chan_meta["susc_field_basis"] = pm_new
+        if CHANNEL in ch:
+            weighted, chan_meta[CHANNEL] = reproject(pack, pm_new, Mf, window=int(round(t0 / T_new)))
+            arrays.update(weighted)
         chan_meta["susceptibility_grid"] = dict(ch.get("susceptibility_grid") or {})
         channels["susceptibility"] = True
         gm = chan_meta["susceptibility_grid"]
@@ -3025,14 +4378,14 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
         g_chi = cosine_projection(gates[:, :-1, None], h_new, T_new, Kf_new)[:, :, 0]
         Cq_new, _ = susc_path_coeffs(a_, pm_new)
         e_rep = 0.0
-        for B0 in _cx.envelope_B0_list(env):
-            for th in (env.get("theta_deg") or [0, 90]):
-                tt = np.deg2rad(float(th)); d = [np.sin(tt), 0.0, np.cos(tt)]
-                f_par = susc_path_field(np.einsum("gk,wck->wcg", g_par, Cf), d, B0=B0, chi_iso=chi_i, chi_aniso=(ca if gm.get("has_aniso") else 0.0), has_aniso=bool(gm.get("has_aniso")))
-                f_chi = susc_path_field(np.einsum("gk,wck->wcg", g_chi, Cq_new), d, B0=B0, chi_iso=chi_i, chi_aniso=(ca if gm.get("has_aniso") else 0.0), has_aniso=bool(gm.get("has_aniso")))
-                S_par = (w[:, None] * np.exp(1j * GAMMA * f_par)).sum(0) / w.sum()
-                S_chi = (w[:, None] * np.exp(1j * GAMMA * f_chi)).sum(0) / w.sum()
-                e_rep = max(e_rep, float(np.abs(S_chi - S_par).max()))
+        B0 = _cx.envelope_B0_max(env)
+        for th in (env.get("theta_deg") or [0, 90]):
+            tt = np.deg2rad(float(th)); d = [np.sin(tt), 0.0, np.cos(tt)]
+            f_par = susc_path_field(np.einsum("gk,wck->wcg", g_par, Cf), d, B0=B0, chi_iso=chi_i, chi_aniso=(ca if gm.get("has_aniso") else 0.0), has_aniso=bool(gm.get("has_aniso")))
+            f_chi = susc_path_field(np.einsum("gk,wck->wcg", g_chi, Cq_new), d, B0=B0, chi_iso=chi_i, chi_aniso=(ca if gm.get("has_aniso") else 0.0), has_aniso=bool(gm.get("has_aniso")))
+            S_par = (w[:, None] * np.exp(1j * GAMMA * f_par)).sum(0) / w.sum()
+            S_chi = (w[:, None] * np.exp(1j * GAMMA * f_chi)).sum(0) / w.sum()
+            e_rep = max(e_rep, float(complex_abs(S_chi - S_par).max()))
         err_rep["field"] = e_rep
         qv_f = None if qv.get("field") is None else np.asarray(qv["field"], np.float64) * (T_new / T)
         if qv.get("field_increments") is None:
@@ -3082,15 +4435,14 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
                                                     bool(pack.meta["compression"].get("precision_tiers", {}).get("walkers_shuffled", True)))
     comp_meta["channels"] = chan_meta
     env_out = dict(pack.meta.get("replay_envelope") or {})
-    env_out.update(bulk_relaxation=channels["T1T2"], surface_relaxivity=channels["rho2"], field=channels["susceptibility"],
+    tissue = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
+    env_out.update(bulk_relaxation=channels["T1T2"], surface_relaxivity=tissue["rho2_over_D_max"] > 0,
+                   field=channels["susceptibility"], tissue=tissue,
                    magnetization_transfer=channels["mt"], acquisition=dict(env_out.get("acquisition")
-                                                                      or _envelope_summary(pack.envelope, env, T_new, float(K_new) / (2.0 * T_new))))
+                                                                      or _envelope_summary(_cx.read_envelope(pack), env, T_new, float(K_new) / (2.0 * T_new))))
     if pm is not None:
         env_out["acquisition"]["field_modes"] = int(chan_meta["susc_field_basis"]["K"])
         env_out["acquisition"]["max_refocusing_pulses"] = int(chan_meta["susc_field_basis"]["max_refocus_pulses"])
-    env_out["tissue"] = _envelope_tissue(env, D, contact=channels["rho2"], field=channels["susceptibility"])
-    if not env_out["tissue"]:
-        del env_out["tissue"]
     wp_new = dict(wp, T_max=T_new, windows=dict(n=1, T=T_new, walks=[dict(first=0, last=0, seed=wp.get("seed"))]),
                   block=dict(blk, n_blocks=n_new), qv={k: v for k, v in dict(positions=(None if qv_pos is None else [float(x) for x in qv_pos]),
                                                                               local_time=qv_b, field=(None if pm is None or qv.get("field") is None else [float(x) for x in np.asarray(qv["field"]) * (T_new / T)]),
@@ -3108,6 +4460,22 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
     for key in ("pack_license", "pack_license_url"):
         if pack.meta.get(key):
             meta[key] = pack.meta[key]
+    meta["fidelity"]["battery"] = {k: np.asarray(env[k]).tolist() for k in _cx.default_battery()}
+    _cx.restate_one_maximum(meta)
+    comp_start = _start_pool(pack.arrays, pack.meta)
+    parent_summary = spatial_voxel_summary(pack.meta)
+    if comp_start is not None or parent_summary is not None:
+        from dmipy_replay.phantom.grid import Grid
+
+        domain = meta["substrate"]["domain"]
+        cell_wide = parent_summary is None or is_cell_grid(parent_summary["grid"], domain)
+        grid = cell_grid(domain) if cell_wide else Grid.from_meta(parent_summary["grid"])
+        view = ReplayPack(arrays, meta, source=None)
+        rows = measure_voxel_rows([view], grid, comp_start, env, weights=w, device=device,
+                                  start_positions=C[:, 0, :], cell_wide=cell_wide)
+        store_voxel_rows(arrays, meta["fidelity"], grid, rows, cell_wide=cell_wide, shards=1, recertified=True)
+    else:
+        declare_whole_cell_fidelity(meta)
     return ReplayPack(arrays, meta, source=None)
 
 

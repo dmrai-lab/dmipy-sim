@@ -56,7 +56,7 @@ def _slab_walk(n_w=N_W, seed=0, *, T=T_WALK, block_h=DT, K=None, magnetic=False,
 
 def _lean_env():
     return dict(bvals=[0.0, 1e9, 3e9], dirs=[[1, 0, 0], [0, 0, 1]], ogse_periods=[2],
-                shortd_b=1e9, shortd_deltas_frac=[0.05], B0_list=[], theta_deg=[0],
+                shortd_b=1e9, shortd_deltas_frac=[0.05], theta_deg=[0],
                 delta_frac=0.2, Delta_frac=0.5, rho2_list=[1e-5, 1e-4])
 
 
@@ -163,7 +163,7 @@ def _susc_walk(n_w=N_W, seed=0, **kw):
 
 
 def _env7(**kw):
-    env = dict(_lean_env(), B0_list=[7.0], theta_deg=[0]); env.update(kw)
+    env = dict(_lean_env(), B0_max=7.0, theta_deg=[0]); env.update(kw)
     return env
 
 
@@ -330,6 +330,32 @@ def test_susc_path_bit_depth_is_the_cheap_axis_not_K():
 
 
 # ------------------------------------------------------------------ the builder takes a CoefficientWalk
+@pytest.mark.parametrize(
+    ("stores_contact", "rho2_max", "served"),
+    [(True, None, False), (True, 1e-5, True), (False, None, False)],
+    ids=["stored-unserved", "stored-served", "no-contact"],
+)
+@pytest.mark.parametrize("rewindow", [False, True], ids=["build", "rewindow"])
+def test_surface_flag_states_what_is_served(stores_contact, rho2_max, served, rewindow):
+    walk = _slab_walk(n_w=32, K=8, raw=False, tiers="all" if stores_contact else ())
+    settings = _lean_env()
+    settings["rho2_list"] = [] if rho2_max is None else [rho2_max]
+    kwargs = stated(settings, G_max=1.0, of=walk)
+    pack = build_replay_pack(walk, id="test/surface", K=8, license="CC-BY-4.0", citation="test", **kwargs)
+    if rewindow:
+        pack = bank.window_of_pack(pack, 0.0, T_WALK / 2)
+    expected_bound = rho2_max / D0 if served else 0.0  # lab: fallback-ok no surface promise
+    env = pack.replay_envelope
+    assert env["surface_relaxivity"] is served
+    assert env["tissue"]["rho2_over_D_max"] == pytest.approx(expected_bound)
+    assert pack.has_surface is stores_contact
+    channels = pack.meta["compression"].get("channels", {})
+    if stores_contact:
+        assert channels["boundary_local_time"]["declared"] == "present"
+    else:
+        assert "boundary_local_time" not in channels
+
+
 def test_builder_takes_a_coefficient_walk_and_assembles_the_tiers_it_carries():
     import dmipy_sim as d
     from dmipy_sim.engine.core import _walk_geometry

@@ -137,21 +137,59 @@ def test_the_cost_is_in_the_runs_events(tmp_path):
         assert c[0][k] == getattr(p, k)
 
 
+def _first_ratio_within(attempt, factor=2.0, attempts=3):
+    """The first ratio ``attempt()`` returns that lies strictly between ``1 / factor`` and ``factor``, from at most
+    ``attempts`` calls; raises ``AssertionError`` listing every ratio when none does. A shared runner can stall one
+    timing, so one measurement can be off by a large factor; a projection that is wrong by its formula is wrong on
+    every attempt."""
+    ratios = []
+    for _ in range(attempts):
+        ratios.append(attempt())
+        if 1.0 / factor < ratios[-1] < factor:
+            return ratios[-1]
+    raise AssertionError(f"no attempt's projected / real wall time was within a factor {factor}: ratios {ratios}")
+
+
+def test_first_ratio_within_takes_the_first_good_attempt_and_fails_when_none_is():
+    calls = []
+
+    def scripted(values):
+        it = iter(values)
+
+        def attempt():
+            calls.append(1)
+            return next(it)
+        return attempt
+
+    assert _first_ratio_within(scripted([2.75, 1.0])) == 1.0 and len(calls) == 2
+    for bad in ([4.0, 4.0, 4.0], [0.4, 0.4, 0.4]):
+        with pytest.raises(AssertionError) as e:
+            _first_ratio_within(scripted(bad))
+        assert str(bad) in str(e.value)
+
+
 def test_measure_projects_the_walk():
     g = d.Sphere(radius=2e-6)
     n, t = 2000, 8e-3
-    p = cost(g, t, 1e-3, n, walker_batch_size=1000, measure=True)
-    m = p.measured
-    assert m.seconds_per_walker_step > 0 and m.projected_s > 0
-    assert m.batch == 1000 and m.pilot_blocks[0] == 1 and 1 < m.pilot_blocks[1] <= p.n_blocks
-    assert m.projected_s == pytest.approx(p.walker_batches * (m.fixed_seconds_per_call + m.seconds_per_block * p.n_blocks))
     assert cost(g, t, 1e-3, n).measured is None and cost(g, t, 1e-3, n).profile is None
-    # within 2x of a measured walk of the same shape (compile excluded)
-    _walk_geometry(n, D, g, t, 1e-3, walker_batch_size=1000)
-    t0 = time.perf_counter()
-    _walk_geometry(n, D, g, t, 1e-3, walker_batch_size=1000)
-    real = time.perf_counter() - t0
-    assert real / 2 < m.projected_s < real * 2
+    _walk_geometry(n, D, g, t, 1e-3, walker_batch_size=1000)                       # the compile, untimed
+
+    def attempt():
+        """A fresh measured cost, and the ratio of its projection to the faster of two timed walks (compile excluded)."""
+        p = cost(g, t, 1e-3, n, walker_batch_size=1000, measure=True)
+        m = p.measured
+        assert m.seconds_per_walker_step > 0 and m.projected_s > 0
+        assert m.batch == 1000 and m.pilot_blocks[0] == 1 and 1 < m.pilot_blocks[1] <= p.n_blocks
+        assert m.projected_s == pytest.approx(p.walker_batches * (m.fixed_seconds_per_call + m.seconds_per_block * p.n_blocks))
+        reals = []
+        for _ in range(2):
+            t0 = time.perf_counter()
+            _walk_geometry(n, D, g, t, 1e-3, walker_batch_size=1000)
+            reals.append(time.perf_counter() - t0)
+        return m.projected_s / min(reals)
+
+    # within 2x of a measured walk of the same shape; each attempt is its own pilot and its own timed walks
+    _first_ratio_within(attempt)
 
 
 def test_profile_times_the_pilot_at_several_batches(monkeypatch):
@@ -281,3 +319,70 @@ def test_the_fixed_part_of_a_call_is_not_multiplied_by_the_blocks():
     assert sorted(per) == [4096, 8192, 16384, 32768] and core._recommended(per) == 16384 and why == "rate fell"
     # a walk of one block has no fixed part to separate
     assert core._fit_blocks(seconds, 4096, 1) == (seconds(4096, 1), 0.0, (1, 1))
+
+
+@pytest.mark.parametrize("stalled", [None] + list(range(12)))
+def test_one_stalled_pilot_call_does_not_move_the_fit(monkeypatch, stalled):
+    """One stalled call of the walk, untimed or timed, leaves the fit and the projection at the undisturbed values;
+    each shape is one untimed call and three timed calls with the collector held off, one collection before the pilot."""
+    import functools
+    import gc
+    from dmipy_sim.engine import core
+
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    clock, events = Clock(), []
+    real = core._pilot_seconds
+
+    @functools.wraps(core._walk_geometry)
+    def fake(n, diffusivity, geometry, T_max, block_h, *args, **kw):
+        blocks = round(T_max / block_h)
+        index = sum(1 for e in events if e[0] == "walk")
+        clock.now += 0.03 + 0.07 * blocks + (0.2 if index == stalled else 0.0)
+        events.append(("walk", n, blocks, gc.isenabled()))
+
+    monkeypatch.setattr(core, "_walk_geometry", fake)
+    monkeypatch.setattr(core, "_pilot_seconds", lambda call: real(call, clock=clock))
+    monkeypatch.setattr(core.gc, "collect", lambda *a: events.append(("collect",)))
+    c = d.walk_cost(2000, D, d.Sphere(radius=2e-6), 8e-3, 1e-3, walker_batch_size=1000, measure=True)
+    m = c.measured
+    assert events[0] == ("collect",) and sum(e == ("collect",) for e in events) == 1
+    walks = [e for e in events if e[0] == "walk"]
+    assert [(e[1], e[2]) for e in walks] == [(1000, b) for b in (1, 2, 4) for _ in range(4)]
+    assert [e[3] for e in walks] == [True, False, False, False] * 3
+    assert m.pilot_blocks == (1, 4)
+    assert m.seconds_per_block == pytest.approx(0.07, rel=1e-9)
+    assert m.fixed_seconds_per_call == pytest.approx(0.03, rel=1e-9)
+    assert m.projected_s == pytest.approx(2 * (0.03 + 8 * 0.07), rel=1e-9)
+    assert gc.isenabled()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_pilot_leaves_the_collector_as_it_found_it(enabled):
+    """The collector is disabled around the timed calls and is in the state it was found in afterwards, also when a
+    timed call raises."""
+    import gc
+    from dmipy_sim.engine import core
+
+    saved = gc.isenabled()
+    try:
+        (gc.enable if enabled else gc.disable)()
+        record = []
+        core._pilot_seconds(lambda: record.append(gc.isenabled()))
+        assert record == [enabled, False, False, False] and gc.isenabled() is enabled
+        count = []
+
+        def raising():
+            count.append(1)
+            if len(count) == 3:
+                raise RuntimeError("stall")
+
+        with pytest.raises(RuntimeError):
+            core._pilot_seconds(raising)
+        assert gc.isenabled() is enabled
+    finally:
+        (gc.enable if saved else gc.disable)()

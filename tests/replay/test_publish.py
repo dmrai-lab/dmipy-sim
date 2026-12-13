@@ -20,7 +20,7 @@ from dmipy_sim.replay import publish as pub
 from dmipy_sim.replay.container import save_pack
 
 ENV = dict(bvals=[0.0, 1e9], dirs=[[1, 0, 0]], ogse_periods=[2], shortd_b=1e9, shortd_deltas_frac=[0.05],
-           B0_list=[], theta_deg=[0], delta_frac=0.2, Delta_frac=0.5, rho2_list=[1e-5])
+           theta_deg=[0], delta_frac=0.2, Delta_frac=0.5, rho2_list=[1e-5])
 REPO = "owner/packs"
 
 
@@ -253,7 +253,7 @@ def test_a_phantom_substrate_cites_a_published_pack_by_its_uri(monkeypatch):
     seen = {}
     fake = ReplayPack({"pos_x": np.zeros((2, 4), np.float32)}, {"id": "o/p", "walk_params": {"block": {"h": 5e-4, "m": 0, "n_blocks": 2}, "windows": {"n": 1, "T": 1e-3, "walks": []}}})
     monkeypatch.setattr("dmipy_replay.replay.replay.ReplayPack.load",            # the class PackSubstrate loads
-                        classmethod(lambda cls, uri: seen.setdefault("uri", uri) and fake))
+                        classmethod(lambda cls, uri, **kwargs: seen.setdefault("uri", uri) and fake))
     sub = PackSubstrate("hf://SubstrateCommons/gm-spheres/packs/100ms_K48.rpk", m0=1.0)
     assert sub.uri.startswith("hf://") and sub.name == "100ms_K48"
     assert sub.pack is fake and seen["uri"] == "hf://SubstrateCommons/gm-spheres/packs/100ms_K48.rpk"

@@ -11,7 +11,7 @@ import pytest
 from dmipy_sim.io.mrtrix import read_mif
 from dmipy_analytic.harmonics import real_sh
 from dmipy_replay.replay.so3 import rotate_sh
-from dmipy_replay.phantom import Pose
+from dmipy_replay.phantom import Grid, Pose
 
 ROOT = Path(__file__).resolve().parents[1]
 CROP = ROOT / "tests" / "data" / "batman_crop"
@@ -34,7 +34,8 @@ def wm_pack(tmp_path_factory):
     g = d.PackedCylinders([1e-6], [[0.0, 0.0]], 2.5e-6)
     walk = _walk_geometry(300, 2e-9, g, 30e-3, 5e-4, seed=0, require_gpu=False)
     out = tmp_path_factory.mktemp("pk") / "wm.rpk"
-    build_replay_pack(walk, id="test/wm", license="x", citation="x", K=8, out_path=str(out), **stated(of=walk))
+    grid = Grid(shape=(2, 2, 2), voxel_size_m=(1.25e-6,) * 3, origin_m=(-1.25e-6,) * 3)
+    build_replay_pack(walk, id="test/wm", license="x", citation="x", K=8, out_path=str(out), voxel_grid=grid, **stated(of=walk))
     return str(out)
 
 

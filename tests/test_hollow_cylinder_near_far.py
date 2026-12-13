@@ -32,18 +32,30 @@ The 10^5-point checks and the 10 000-cylinder cell (an exact read of 7 000 sourc
    ``device_arrays`` refused for a near / far field. A walk reads the near / far field and records it.
 """
 import functools
+import logging
+import os
+import pickle
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+from threading import Barrier
+from time import perf_counter
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import dmipy_sim.fields.hollow_cylinder as hollow_cylinder
 from dmipy_sim.fields.hollow_cylinder import (HollowCylinderField, NEAR_FAR_MIN_CYLINDERS, NEAR_FAR_TOLERANCE,
-                                              NEAR_FAR_WIDTH)
+                                              NEAR_FAR_WIDTH, clear_near_far_cache)
 from dmipy_sim.geometry.densify import densify_packing
+from tests.test_seed_keys import _with_x64
 
 R_MEAN = 1e-6
 CHUNK = 128
+logger = logging.getLogger("dmipy_sim.fields.hollow_cylinder")
 
 
 @functools.lru_cache(maxsize=None)
@@ -279,21 +291,33 @@ def test_the_record_round_trips_and_refuses_the_other_read():
         HollowCylinderField.from_meta(dict(m, summation="lattice_window"))
 
 
+def _walk_geometry_150(*, exchanging=False):
+    from dmipy_sim.compartments import Compartments, Pool
+    from dmipy_sim.geometry import PackedMyelinatedCylinders
+    outer, g, centres, L = _packing(150)
+    D = 2e-9
+    compartments = Compartments(intra=Pool(D=D), myelin=Pool(D=0.0), extra=Pool(D=D))
+    transport = (dict(kappa_outer=np.where(g == 1, 4e-5, 0), split_lumens=True,
+                      seed_pools=("extra", "intra_exchanging")) if exchanging else {})
+    return PackedMyelinatedCylinders(outer * g, g, centres, L, N_max=150,
+                                     compartments=compartments, **transport), D
+
+
+def _short_field_walk(geo, D):
+    from dmipy_sim.engine.core import _walk_geometry
+    f = HollowCylinderField.of(geo, read="near_far")
+    assert f.read == "near_far"
+    return _walk_geometry(16, D, geo, 0.001, seed=0, K=4, window_T=0.001, field_basis=f, K_c3=2,
+                          field_read_interval=5e-4, raw_subset=16, require_gpu=False)
+
+
 def test_a_walk_reads_the_near_far_field_and_records_it(x64):
     """A short walk of the 150-cylinder cell with the near / far field forced: the walk runs, its field record states
     the read, and its float32 reads of the walk's own positions agree with the exact read within the bound plus the
     float32 deviation the exact read itself has there."""
-    from dmipy_sim.compartments import Compartments, Pool
-    from dmipy_sim.engine.core import _walk_geometry
-    from dmipy_sim.geometry import PackedMyelinatedCylinders
-    outer, g, centres, L = _packing(150)
-    D = 2e-9
-    geo = PackedMyelinatedCylinders(outer * g, g, centres, L, N_max=150,
-                                    compartments=Compartments(intra=Pool(D=D), myelin=Pool(D=0.0), extra=Pool(D=D)))
-    f = HollowCylinderField.of(geo, read="near_far")
-    assert f.read == "near_far"
-    w = _walk_geometry(16, D, geo, 0.001, seed=0, K=4, window_T=0.001, field_basis=f, K_c3=2,
-                       field_read_interval=5e-4, raw_subset=16, require_gpu=False)
+    geo, D = _walk_geometry_150()
+    w = _short_field_walk(geo, D)
+    f = w.field_basis
     assert w.field_basis.meta["summation"] == "lattice_near_far"
     P = np.asarray(w.raw_positions, np.float64).reshape(-1, 3)
     e = HollowCylinderField.of(geo, read="exact")
@@ -301,3 +325,360 @@ def test_a_walk_reads_the_near_far_field_and_records_it(x64):
     d_new = np.abs(_read(f, P, jnp.float32) - ex)
     d_old = np.abs(_read(e, P, jnp.float32) - ex)
     assert np.all(d_new <= f.remainder_bound(P) + 2.0 * d_old.max())
+
+
+@pytest.mark.parametrize("n", [150, 1000])
+def test_hybrid_fixed_columns_meet_the_cell_bounds(n, x64):
+    from dmipy_sim.fields.salted import g_channel_layout
+    from dmipy_sim.fields.weighted import hybrid_device_read, weighted_device_read
+
+    f, exact = _field(n, "near_far"), _field(n, "exact")
+    nf = f.near_far()
+    b = f.outer_radii
+    weights, _, sketch = g_channel_layout(b, [2**63], groups="quartile")
+    tables = f.weighted_near_far(weights, sketch=sketch["columns"])
+    columns = tables["columns"]
+    assert columns == tuple(c for c in range(weights.shape[1]) if c not in sketch["columns"])
+    assert len(columns) == 5 and columns[0] == 0
+    x = 2 * (b - b.min()) / (b.max() - b.min()) - 1
+    np.testing.assert_array_equal(weights[:, 0], x)
+    maximum = np.abs(weights[:, columns]).max(axis=0)
+    assert np.all(maximum <= 1)
+
+    corners = _corners(f)
+    cs, rho, order = nf["cell_size"], nf["half_diagonal"], nf["order"]
+    centers = corners[:, :2] + cs / 2
+    delta = (centers[:, None, :] - f.centers + f.L / 2) % f.L - f.L / 2
+    d = np.linalg.norm(delta, axis=-1)
+    rows, slots = np.nonzero(nf["near"] >= 0)
+    d[rows, nf["near"][rows, slots]] = np.inf
+    image = hollow_cylinder.image_tail_bound(rho, f.L, order)
+    source_bounds = (hollow_cylinder.series_tail(rho / d, order) / d**2 + image) * (b**2 - f.inner_radii**2)
+    wanted = source_bounds @ np.abs(weights[:, columns])
+    stated = tables["bound"]
+    # The independent expression adds the image term source by source, with an alternate distance formula.
+    rtol = 64 * (order + 3) * np.finfo(np.float64).eps
+    np.testing.assert_allclose(stated, wanted, rtol=rtol, atol=0)
+    assert np.all(stated <= nf["bound"][:, None] * maximum)
+    assert np.all(stated <= nf["bound"][:, None])
+    coefficients = tables["coefficients"]
+    assert coefficients.shape == (len(corners), len(columns), order + 1)
+    assert coefficients.dtype == np.complex128 and coefficients.flags.c_contiguous
+    assert stated.shape == (len(corners), len(columns)) and stated.dtype == np.float64
+
+    # Approach the lower corner from within each cell so one point exercises each cell's own series.
+    eps = np.finfo(np.float64).eps
+    corners[:, :2] += 8 * eps * f.L
+    np.testing.assert_allclose(_zeta(f, corners), rho, rtol=32 * eps * nf["cells_per_side"], atol=0)
+    outer, g, centers, _ = _packing(n)
+    gap = 0.03 * R_MEAN  # the packing's gap floor
+    step = gap / 4       # probe step, shorter than the gap so the wall probes are extra-axonal
+    plain = centers[g == 1] + np.stack((outer[g == 1] / 2, np.zeros(np.count_nonzero(g == 1))), axis=1)
+    walls = centers[g < 1] + np.stack((outer[g < 1] + step / 2, np.zeros(np.count_nonzero(g < 1))), axis=1)
+    groups = {
+        "uniform": _uniform(f.L, 2048), "cell corners": corners,
+        "plain lumens": np.column_stack((plain, np.zeros(len(plain)))),
+        "outside sheaths": np.column_stack((walls, np.zeros(len(walls)))),
+    }
+
+    hybrid_arrays, hybrid, _ = hybrid_device_read(f, weights, tables, columns, False, dtype=np.float64)
+    exact_arrays, exact_read, _ = weighted_device_read(exact, weights[:, columns], None, dtype=np.float64)
+    evaluate = jax.jit(jax.vmap(lambda r: (
+        hybrid(hybrid_arrays, r, True, None), exact_read(exact_arrays, r, True, None))))
+    bounds = np.column_stack((nf["bound"], stated))
+    for label, points in groups.items():
+        parts = [evaluate(points[i:i + CHUNK]) for i in range(0, len(points), CHUNK)]
+        ordinary = np.concatenate([np.asarray(h[0]) for h, _ in parts])
+        weighted = np.concatenate([np.asarray(h[1]) for h, _ in parts])[:, 2 * weights.shape[1]:]
+        weighted = weighted.reshape(-1, weights.shape[1], 12)[:, columns, :]
+        expected = np.concatenate([np.asarray(e) for _, e in parts])[:, 2 * len(columns):].reshape(-1, len(columns), 12)
+        expected = np.concatenate((_read(exact, points, jnp.float64)[:, None], expected), axis=1)
+        observed = np.concatenate((ordinary[:, None], weighted), axis=1)
+        np.testing.assert_array_equal(ordinary, _read(f, points, jnp.float64))
+        ij = np.floor(((points[:, :2] + f.L / 2) % f.L) / cs).astype(int)
+        bound = bounds[ij[:, 0] * nf["cells_per_side"] + ij[:, 1]]
+        error = np.abs(observed - expected)
+        isotropic, anisotropic = [1, 2, 3], [6, 7, 9]
+        iso_ratio = (error[..., isotropic].max(axis=-1) / (bound / 2)).max(axis=0)
+        aniso_ratio = (error[..., anisotropic].max(axis=-1) / (bound / 12)).max(axis=0)
+        logger.info("%d cylinders, %s (%d points), max error/bound in ordinary, P1..P5 order: iso %s aniso %s",
+                    n, label, len(points), iso_ratio, aniso_ratio)
+        assert np.all(iso_ratio <= 1) and np.all(aniso_ratio <= 1)
+        local = [0, 4, 5, 8, 10, 11]
+        np.testing.assert_allclose(observed[..., local], expected[..., local], atol=64 * np.finfo(float).eps, rtol=0)
+
+
+def test_hybrid_sketch_is_bitwise_exact_in_walk():
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.fields.salted import g_channel_layout
+    from dmipy_sim.replay.compression import certificate_settings
+    from tests._envelope import walk_envelope
+    from tests.replay.test_weighted_field import assert_same_bits
+
+    geometry, D = _walk_geometry_150(exchanging=True)
+    near = HollowCylinderField.of(geometry, read="near_far")
+    exact = HollowCylinderField.of(geometry, read="exact")
+    weights, selections, sketch = g_channel_layout(near.outer_radii, [2**63], groups="quartile")
+    n = 16
+    block = 1e-6
+    envelope = walk_envelope(of=geometry.spec)
+    settings = dict(K=3, K_c3=4, field_read_interval=block, window_T=4 * block, seed=3,
+                    events_capacity=24, raw_subset=n, require_gpu=False, envelope=certificate_settings(envelope))
+    weighted = dict(field_weights=weights, field_selections=selections, field_sketch=sketch,
+                    start_voxel=np.zeros(n, np.int32))
+
+    def run(field, **options):
+        return _walk_geometry(n, D, geometry, 8 * block, block, field_basis=field, **settings, **options)
+
+    hybrid_walk = run(near, **weighted)
+    exact_walk = run(exact, **weighted)
+    ordinary_walk = run(near)
+    hs, es = hybrid_walk.weighted_groups[1], exact_walk.weighted_groups[1]
+    assert 0 < len(hs["rows"]) < n
+    for name in ("rows", "indices", "keys"):
+        assert_same_bits(hs[name], es[name], name)
+    slots = [hs["columns"].index(c) for c in sketch["columns"]]
+    assert_same_bits(hs["coeffs"][:, :, slots], es["coeffs"][:, :, slots], "salted sketch")
+    assert_same_bits(hs["reference"][:, :, slots], es["reference"][:, :, slots], "salted sketch reference")
+    assert_same_bits(hybrid_walk.field_coeffs, ordinary_walk.field_coeffs, "ordinary near/far")
+    assert_same_bits(hybrid_walk.raw_positions, exact_walk.raw_positions, "walker paths")
+
+
+# ---------------------------------------------------------------------------------------------------------- Cache
+
+@pytest.fixture
+def empty_near_far_cache():
+    clear_near_far_cache()
+    yield
+    clear_near_far_cache()
+
+
+@pytest.fixture
+def build_counts(empty_near_far_cache, monkeypatch):
+    counts = dict(build=0, rms=0)
+
+    def count(name, function):
+        @functools.wraps(function)
+        def counted(*args, **kwargs):
+            counts[name] += 1
+            return function(*args, **kwargs)
+
+        return counted
+
+    monkeypatch.setattr(hollow_cylinder, "_build_near_far", count("build", hollow_cylinder._build_near_far))
+    monkeypatch.setattr(hollow_cylinder, "_exact_rms", count("rms", hollow_cylinder._exact_rms))
+    return counts
+
+
+def _new_near_far_field(n=150, **options):
+    c, a, b, L = _sources(n)
+    return HollowCylinderField(c, a, b, **(dict(L=L, read="near_far") | options))
+
+
+def _assert_same_bits(reference_tables, *comparisons):
+    hashes = []
+    for tables in (reference_tables, *comparisons):
+        assert tables.keys() == reference_tables.keys()
+        digest = sha256()
+        for name, value in sorted(tables.items()):
+            reference = reference_tables[name]
+            if isinstance(reference, np.ndarray):
+                assert isinstance(value, np.ndarray), name
+                assert (value.dtype, value.shape) == (reference.dtype, reference.shape), name
+                payload = value.tobytes()
+                assert payload == reference.tobytes(), name
+                digest.update(repr((name, value.dtype.str, value.shape, len(payload))).encode("ascii"))
+                digest.update(payload)
+            else:
+                assert type(value) is type(reference) and value == reference, name
+                digest.update(repr((name, value)).encode("ascii"))
+        hashes.append(digest.hexdigest())
+    assert all(digest == hashes[0] for digest in hashes)
+    logger.info("Matching SHA-256: %s", hashes[0])
+
+
+def _write_independent_tables(path):
+    path = Path(path)
+    centers, inner, outer, L = pickle.loads(path.read_bytes())
+    with jax.default_device(jax.devices("cpu")[1]):
+        field = HollowCylinderField(centers, inner, outer, L=L, read="near_far")
+        tables = field._near_far_uncached()
+    path.write_bytes(pickle.dumps(tables))
+
+
+def _assert_cached_table_bits(cold, warm, bypassed):
+    for name, value in bypassed.items():
+        if isinstance(value, np.ndarray):
+            assert np.shares_memory(cold[name], warm[name]), name
+            assert not np.shares_memory(cold[name], value), name
+    _assert_same_bits(cold, warm, bypassed)
+
+
+def test_cached_tables_match_across_precision_and_default_device(empty_near_far_cache, tmp_path, monkeypatch):
+    assert not jax.config.x64_enabled  # The suite's regular mode.
+    cold = _new_near_far_field(1000).near_far()
+    warm = _new_near_far_field(1000).near_far()
+    exchange = tmp_path / "geometry-and-tables.pkl"
+    exchange.write_bytes(pickle.dumps(_sources(1000)))
+    flags = os.environ.get("XLA_FLAGS", "")
+    monkeypatch.setenv("XLA_FLAGS", f"{flags} --xla_force_host_platform_device_count=2")
+    _with_x64(
+        "import tests.conftest; "
+        "from tests.test_hollow_cylinder_near_far import _write_independent_tables; "
+        f"_write_independent_tables({str(exchange)!r})"
+    )
+    _assert_cached_table_bits(cold, warm, pickle.loads(exchange.read_bytes()))
+
+
+def test_cached_tables_preserve_walk_bits(x64, build_counts, monkeypatch):
+    geo, D = _walk_geometry_150()
+    HollowCylinderField.of(geo, read="near_far").near_far()
+    warm = _short_field_walk(geo, D)
+    assert build_counts == dict(build=1, rms=1)
+    monkeypatch.setattr(HollowCylinderField, "near_far", HollowCylinderField._near_far_uncached)
+    bypassed = _short_field_walk(geo, D)
+    assert build_counts == dict(build=2, rms=2)
+    names = ("field_coeffs", "position_coeffs", "qv_field", "qv_field_increments", "raw_field", "raw_positions")
+    rows = []
+    for walk in (warm, bypassed):
+        record = {}
+        for name in names:
+            value = getattr(walk, name)
+            assert value is not None, name
+            record[name] = np.asarray(value)
+        rows.append(record)
+    _assert_same_bits(*rows)
+
+
+def test_matching_keys_reuse_tables_and_a_changed_key_rebuilds(build_counts):
+    cold = _new_near_far_field().near_far()
+    assert build_counts == dict(build=1, rms=1)
+    new = _new_near_far_field()
+    warm = new.near_far()
+    start = perf_counter()
+    arrays, _, _ = new.device_read()
+    jax.block_until_ready(arrays)
+    seconds = perf_counter() - start
+    logger.info("Warm device_read: %.6f s, cumulative counts %s", seconds, build_counts)
+    assert build_counts == dict(build=1, rms=1)
+    assert seconds < 0.5
+    changed_tolerance = float(np.nextafter(NEAR_FAR_TOLERANCE, np.inf))
+    _new_near_far_field(tolerance=changed_tolerance).near_far()
+    assert build_counts == dict(build=2, rms=2)
+    _new_near_far_field(tolerance=changed_tolerance).near_far()
+    assert build_counts == dict(build=2, rms=2)
+    bypassed = _new_near_far_field()._near_far_uncached()
+    assert build_counts == dict(build=3, rms=3)
+    _assert_cached_table_bits(cold, warm, bypassed)
+
+
+def test_fingerprint_includes_normalized_array_dtypes(monkeypatch):
+    inputs = (np.zeros((1, 2), np.float32), np.array([1e-6], np.float32), np.array([2e-6], np.float32))
+    field = HollowCylinderField(*inputs, L=10e-6)
+    reference = HollowCylinderField(*(a.astype(np.float64) for a in inputs), L=10e-6)
+    key = hollow_cylinder._near_far_key(reference)
+    assert hollow_cylinder._near_far_key(field) == key
+
+    for name in ("centers", "inner_radii", "outer_radii"):
+        array = getattr(field, name)
+        assert array.dtype == np.float64
+        retyped = array.view(np.uint64)
+        assert retyped.shape == array.shape and retyped.tobytes() == array.tobytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(field, name, retyped)
+            assert hollow_cylinder._near_far_key(field) != key, name
+
+
+@pytest.mark.parametrize("component", [
+    "centers", "inner_radii", "outer_radii", "L", "tolerance", "order", "near_cells",
+    "NEAR_FAR_MAX_ORDER", "NEAR_FAR_WIDTH", "NEAR_FAR_MAX_WIDTH", "NEAR_FAR_EXPLICIT_RADIUS",
+    "NEAR_FAR_SAMPLE_RADIUS", "NEAR_FAR_SAMPLES", "NEAR_FAR_BOUND_RINGS", "NEAR_FAR_RMS_POINTS",
+    "LATTICE_ROWS", "SERIES", "SERIES_SWITCH",
+])
+def test_each_table_input_changes_the_key(component, monkeypatch):
+    original = _new_near_far_field()
+    changed = _new_near_far_field()
+    key = hollow_cylinder._near_far_key(original)
+    assert hollow_cylinder._near_far_key(changed) == key
+    if component in ("centers", "inner_radii", "outer_radii"):
+        value = getattr(changed, component).reshape(-1)
+        value[0] = np.nextafter(value[0], np.inf)
+    elif component in ("L", "tolerance"):
+        value = float(np.nextafter(getattr(changed, component), np.inf))
+        changed = _new_near_far_field(**{component: value})
+    elif component in ("order", "near_cells"):
+        changed = _new_near_far_field(**{component: 10 if component == "order" else 2})
+    else:
+        value = getattr(hollow_cylinder, component)
+        # Constants bound as function defaults still belong to the lookup fingerprint.
+        if component == "SERIES":
+            value = (value[0] * 1.001, *value[1:])
+        elif component == "SERIES_SWITCH":
+            monkeypatch.setitem(value, "float64", value["float64"] * 0.999)
+        elif component == "NEAR_FAR_WIDTH":
+            value -= 1
+        elif isinstance(value, float):
+            value = float(np.nextafter(value, -np.inf))
+        else:
+            value += 1
+        monkeypatch.setattr(hollow_cylinder, component, value)
+    assert hollow_cylinder._near_far_key(changed) != key
+
+
+def test_returned_tables_protect_the_cached_entry(empty_near_far_cache):
+    field = _new_near_far_field()
+    tables = field.near_far()
+    widths = deepcopy(tables["widths"])
+    keys = set(tables)
+    coefficient_shape = tables["coefficients"].shape
+    for value in tables.values():
+        if isinstance(value, np.ndarray):
+            with pytest.raises(ValueError, match="read-only"):
+                value.flat[0] = 0
+            with pytest.raises(ValueError, match="WRITEABLE"):
+                value.setflags(write=True)
+    tables["coefficients"].shape = (-1,)
+    tables["widths"][0]["bound_max"][0] = -1
+    tables["widths"].clear()
+    tables.clear()
+    warm = field.near_far()
+    assert warm["widths"] == widths
+    assert warm.keys() == keys
+    assert warm["coefficients"].shape == coefficient_shape
+
+
+def test_the_fifth_key_evicts_the_least_recently_used(empty_near_far_cache, monkeypatch):
+    builds = []
+
+    def build(field):
+        builds.append(field.tolerance)
+        return {"tolerance": field.tolerance}
+
+    monkeypatch.setattr(hollow_cylinder, "_build_near_far", build)
+    fields = [_new_near_far_field(tolerance=NEAR_FAR_TOLERANCE * (1 + i / 10)) for i in range(5)]
+    for field in fields[:4]:
+        assert field.near_far()["tolerance"] == field.tolerance
+    assert builds == [field.tolerance for field in fields[:4]]
+    fields[0].near_far()
+    fields[4].near_far()
+    for i in (0, 2, 3, 4):
+        fields[i].near_far()
+    assert builds == [field.tolerance for field in fields]
+    fields[1].near_far()
+    assert builds == [field.tolerance for field in fields] + [fields[1].tolerance]
+
+
+def test_concurrent_fields_share_one_cold_build(build_counts):
+    ready = Barrier(8)
+
+    def lookup(_):
+        field = _new_near_far_field()
+        ready.wait()
+        return field.near_far()
+
+    _packing(150)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tables = list(pool.map(lookup, range(8)))
+    assert build_counts == dict(build=1, rms=1)
+    assert all(np.shares_memory(table["coefficients"], tables[0]["coefficients"]) for table in tables)
+    logger.info("Eight concurrent lookups: cumulative counts %s", build_counts)

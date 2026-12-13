@@ -3,10 +3,12 @@
 Holds the ABC every geometry implements, the two geometries with no curved wall
 (free diffusion, a 1-D box), and the frame helpers shared across the package.
 """
+import threading
 from abc import ABC, abstractmethod
 from typing import NamedTuple, Optional
 
 from ._boundary import WallHit, no_hit
+from .._random import seed_key
 from ..compartments import Compartments
 import jax
 import jax.numpy as jnp
@@ -172,6 +174,42 @@ seed and its index alone, whatever range of walkers a walk covers. The constant 
 change of it is a change of every walk."""
 
 
+def seed_rows(n):
+    """The rows a seeding pads a batch of ``n`` points to before it runs a JAX correction over them (the side pins of
+    :func:`~dmipy_sim.geometry.myelin._pin_seeds` and :func:`~dmipy_sim.geometry.packed._seed_keep_side`): ``n``
+    rounded up to a power of two, and never fewer than :data:`PLACEMENT_BLOCK`. A placement's batches are therefore
+    all one shape.
+
+    Why: the corrections run eagerly, one primitive at a time, and JAX compiles each primitive once per shape. A
+    seeding's batch sizes are drawn (the pools' counts are one multinomial draw), so unpadded every call met new shapes
+    and compiled every primitive again: 11 of 12 profile samples of a mixed-cylinder placement were in the compiler,
+    about 22 s a placement of 10,240 walkers. Why not a ``jax.jit`` of the correction: XLA fuses a jitted
+    function and, on the CPU, contracts ``a * b + c`` into one fused multiply-add, so its float32 results are not the
+    eager primitives' (measured on an AMD Ryzen 7 PRO 8700GE: 23 % of ``a * b + c`` and of the minimum image
+    ``q - L round(q / L)`` differ), while the eager primitives round every operation, as NumPy does. A walker's start
+    is a fixed byte of every walk, so the arithmetic stays the eager one; padding changes no row (every operation is
+    per row) and the padded rows are dropped."""
+    n = int(n)
+    return max(PLACEMENT_BLOCK, 1 << max(0, n - 1).bit_length())
+
+
+def pad_rows(a, rows, fill):
+    """``a`` (its first axis ``n <= rows``) followed by ``rows - n`` rows of ``fill``, in ``a``'s dtype."""
+    a = np.asarray(a)
+    pad = np.full((int(rows) - len(a),) + a.shape[1:], fill, dtype=a.dtype)
+    return np.concatenate([a, pad], axis=0)
+
+
+def placement_seed(key) -> int:
+    """The NumPy seed of a placement drawn from the JAX key ``key``: an ``int32`` draw
+    ``jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32)``, returned as a Python ``int``.
+
+    The draw is typed ``int32``, so it is the same number with JAX's 64-bit mode off and on. A walker's start is a
+    function of the placement's seed, its index and the geometry alone, whatever the process's 64-bit mode.
+    """
+    return int(jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32))
+
+
 def initial_positions(geometry, n_walkers, key, r0=None, *, first_walker=0):
     """Seed positions for a walk: ``r0`` when the caller supplied one, else the geometry's own placement of the
     walkers ``first_walker .. first_walker + n_walkers - 1`` (:func:`placement`).
@@ -197,6 +235,21 @@ def initial_positions(geometry, n_walkers, key, r0=None, *, first_walker=0):
     return out
 
 
+PLACEMENT_CACHE_SIZE = 4
+"""Placements a geometry keeps: the walk in flight and the one placed ahead, with room for both their successors."""
+
+
+class _PendingPlacement:
+    """A placement being computed: the requests for its key wait on ``done`` and read ``result`` or ``error``."""
+
+    __slots__ = ("done", "result", "error")
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.result = None
+        self.error = None
+
+
 def placement(geometry, n_walkers, key, first_walker=0):
     """``(r0, labels)``: the starts of the walkers ``first_walker .. first_walker + n_walkers - 1`` of the placement
     key ``key``, and their seeding labels (``None`` for a geometry whose seeding leaves none).
@@ -206,46 +259,78 @@ def placement(geometry, n_walkers, key, first_walker=0):
     sample of its blocks' seedings, a stratified seeding's proportions included, and a block walked whole holds the
     geometry's seeding of it exactly. The result is cached on the geometry by ``(key, first_walker, n_walkers)``, so a
     producer that places the next walk's walkers in a thread while the device walks (:func:`dmipy_sim.spec.walk`'s
-    ``context``) hands the walk the very arrays it would place itself."""
+    ``context``) hands the walk the very arrays it would place itself.
+
+    Concurrency: the cache's lock guards the dictionary alone, so a request whose placement is cached never waits for
+    another key's computation. A missing key is registered as in flight and computed outside that lock; a request for
+    the same key meanwhile waits for that one computation and gets its arrays (or its exception; a failed key is not
+    cached, so the next request computes it again). The computations themselves are serialised on a second lock: a
+    seeding reports its labels through the geometry's ``_init_compartments`` attribute and may build tables of its own
+    on first use, so two seedings never run at once on one geometry. At most :data:`PLACEMENT_CACHE_SIZE` finished
+    placements are kept, oldest evicted first; an in-flight one is never evicted."""
     n, first = int(n_walkers), int(first_walker)
     if n < 0 or first < 0:
         raise ValueError(f"a walk places n_walkers >= 0 walkers from first_walker >= 0; got {n} from {first}")
     tag = (tuple(np.asarray(jax.random.key_data(key) if jnp.issubdtype(key.dtype, jax.dtypes.prng_key) else key,
                             np.uint32).ravel().tolist()), first, n)
-    import threading
     lock = geometry.__dict__.setdefault("_placement_lock", threading.Lock())
     with lock:
         cache = geometry.__dict__.setdefault("_placement_cache", {})
-        if tag in cache:
-            return cache[tag]
-        if n == 0:
-            got = (jnp.zeros((0, 3), jnp.float32), None)
-        else:
-            P = PLACEMENT_BLOCK
-            b0, b1 = first // P, (first + n - 1) // P
-            rows, labels = [], []
-            for b in range(b0, b1 + 1):
-                kb = jax.random.fold_in(key, b)
-                geometry.__dict__.pop("_init_compartments", None)        # the labels of THIS block's seeding, if any
-                pos = np.asarray(geometry.init_positions(P, kb), np.float32)
-                if pos.shape != (P, 3):
-                    raise ValueError(f"{type(geometry).__name__}.init_positions returned {pos.shape} for {P} walkers")
-                order = np.asarray(jax.random.permutation(jax.random.fold_in(kb, 1), P))
-                rows.append(pos[order])
-                lab = geometry.__dict__.pop("_init_compartments", None)
-                labels.append(None if lab is None else np.asarray(lab)[order])
-            lo = first - b0 * P
-            r0 = jnp.asarray(np.concatenate(rows)[lo:lo + n], jnp.float32)
-            if all(lab is None for lab in labels):
-                got = (r0, None)
-            elif any(lab is None for lab in labels):
-                raise ValueError(f"{type(geometry).__name__}'s seeding labelled some placement blocks and not others")
-            else:
-                got = (r0, jnp.asarray(np.concatenate(labels)[lo:lo + n], jnp.int32))
-        if len(cache) >= 4:                                              # the walk in flight and the one placed ahead
-            cache.pop(next(iter(cache)))
+        entry = cache.get(tag)
+        if entry is not None and not isinstance(entry, _PendingPlacement):
+            return entry                                                 # cached: never waits
+        owner = entry is None
+        if owner:
+            entry = cache[tag] = _PendingPlacement()
+    if not owner:                                                        # the same key, being computed: wait for it
+        entry.done.wait()
+        if entry.error is not None:
+            raise entry.error
+        return entry.result
+    try:
+        with geometry.__dict__.setdefault("_placement_compute_lock", threading.Lock()):
+            got = _place(geometry, n, key, first)
+    except BaseException as error:
+        entry.error = error
+        with lock:
+            if cache.get(tag) is entry:
+                del cache[tag]
+        entry.done.set()
+        raise
+    entry.result = got
+    with lock:
         cache[tag] = got
-        return got
+        finished = [t for t, v in cache.items() if not isinstance(v, _PendingPlacement)]
+        for t in finished[:max(0, len(finished) - PLACEMENT_CACHE_SIZE)]:
+            del cache[t]
+    entry.done.set()
+    return got
+
+
+def _place(geometry, n, key, first):
+    """The placement :func:`placement` caches, computed; the caller holds the geometry's placement compute lock."""
+    if n == 0:
+        return jnp.zeros((0, 3), jnp.float32), None
+    P = PLACEMENT_BLOCK
+    b0, b1 = first // P, (first + n - 1) // P
+    rows, labels = [], []
+    for b in range(b0, b1 + 1):
+        kb = jax.random.fold_in(key, b)
+        geometry.__dict__.pop("_init_compartments", None)        # the labels of THIS block's seeding, if any
+        pos = np.asarray(geometry.init_positions(P, kb), np.float32)
+        if pos.shape != (P, 3):
+            raise ValueError(f"{type(geometry).__name__}.init_positions returned {pos.shape} for {P} walkers")
+        order = np.asarray(jax.random.permutation(jax.random.fold_in(kb, 1), P))
+        rows.append(pos[order])
+        lab = geometry.__dict__.pop("_init_compartments", None)
+        labels.append(None if lab is None else np.asarray(lab)[order])
+    lo = first - b0 * P
+    r0 = jnp.asarray(np.concatenate(rows)[lo:lo + n], jnp.float32)
+    if all(lab is None for lab in labels):
+        return r0, None
+    if any(lab is None for lab in labels):
+        raise ValueError(f"{type(geometry).__name__}'s seeding labelled some placement blocks and not others")
+    return r0, jnp.asarray(np.concatenate(labels)[lo:lo + n], jnp.int32)
 
 
 class Geometry(ABC):
@@ -365,6 +450,17 @@ class Geometry(ABC):
         (``work["permeability_factor"]["rule"]``); ``None`` for a geometry that does not take one."""
         return None
 
+    def object_nodes_rule(self):
+        """The rule by which a walker's node factor at an object enters that object's trials on this geometry, as the
+        walk states it (``work["object_nodes"]["rule"]``); ``None`` for a geometry that does not take object nodes
+        (the geometries of :meth:`permeability_factor_gap`)."""
+        return None
+
+    #: The node table (:class:`~dmipy_sim.engine.physics.ObjectNodeTable`) the wall kernel closes over, set for the
+    #: duration of one walk by ``_walk_geometry(object_nodes=)``; None, the wall interaction is the same program as
+    #: before. A walker's node key (``interact(..., node_key=)``) is read against it.
+    object_node_table = None
+
     # ---- wall / bulk properties (instance attributes; None = not set) ----
 
     #: Membrane permeability kappa (m/s): the largest over the geometry's objects and the walk's time, or None for
@@ -442,6 +538,14 @@ class Geometry(ABC):
         c = jnp.asarray(compartment, jnp.int32)
         return jnp.where(c > 0, jnp.int32(1), jnp.int32(0)) if self.classify_returns_object_id else c
 
+    def transport_pool_of(self, compartment):
+        """Transport pool id of a compartment label, normally its spec pool ID."""
+        return self.pool_of(compartment)
+
+    def check_connected_field_starts(self, encoded):
+        """Require starts in the connected water of a geometry supporting weighted outside fields."""
+        raise ValueError("field_weights requires a geometry with connected outside-field water")
+
     def classify_positions_exact(self, pts, chunk=100_000):
         """Exact labels for a batch of host-side points; the default vmaps `classify_position` in chunks of
         ``chunk`` points (a classifier gathers per point, and a 512k-walker start classified at once was 2.8 GB
@@ -453,7 +557,7 @@ class Geometry(ABC):
         return jnp.concatenate([f(jnp.asarray(pts[i:i + chunk])) for i in range(0, pts.shape[0], chunk)])
 
     def interact(self, r, step, *, kappa_over_D=0.0, rho_over_D=0.0,
-                 key=None, side=None):
+                 key=None, side=None, node_key=None, node_on=None):
         """One wall interaction, for every geometry: reflect, or cross if granted.
 
         The single entry point the engine uses. `reflect`, `reflect_with_log_weight` and
@@ -467,6 +571,11 @@ class Geometry(ABC):
 
         Returns a :class:`WallHit`, so a caller reads ``.r`` instead of unpacking a tuple
         whose length depended on which arguments were passed.
+
+        ``node_key`` (four uint32, :func:`~dmipy_sim.engine.physics.object_node_keys`) is the walker's key of its
+        object nodes, read against :attr:`object_node_table`, and ``node_on`` (a bool, or None for True) whether the
+        walker draws them; a geometry that takes object nodes (:meth:`object_nodes_rule`) reads both, and the call
+        without ``node_key`` is the same program as before.
         """
         kappa_is_zero = isinstance(kappa_over_D, (int, float)) and kappa_over_D == 0.0
         if not kappa_is_zero and not self.supports_permeability:
@@ -474,14 +583,22 @@ class Geometry(ABC):
                 f"{type(self).__name__} has no membrane: it cannot be given "
                 f"kappa_over_D != 0. Build it with a permeable geometry, or pass "
                 f"kappa_over_D=0 for a purely reflecting wall.")
-        k = key if key is not None else jax.random.PRNGKey(0)
+        k = key if key is not None else seed_key(0)
+        nodes = {} if node_key is None else self._node_operands(node_key, node_on)
         if side is not None:
             if not self.carries_side:
                 raise NotImplementedError(
                     f"{type(self).__name__} carries no side: a position exactly on its wall "
                     f"cannot be resolved from a label alone. Omit `side`.")
-            return self._wall(r, step, kappa_over_D, rho_over_D, k, side)
-        return self._wall(r, step, kappa_over_D, rho_over_D, k)
+            return self._wall(r, step, kappa_over_D, rho_over_D, k, side, **nodes)
+        return self._wall(r, step, kappa_over_D, rho_over_D, k, **nodes)
+
+    def _node_operands(self, node_key, node_on):
+        """The keyword operands of ``_wall`` for a walker's object nodes; refused on a geometry that takes none."""
+        if self.object_nodes_rule() is None or self.object_node_table is None:
+            raise NotImplementedError(f"{type(self).__name__} takes no object nodes here: a node key is read against "
+                                      f"the walk's node table (_walk_geometry(object_nodes=))")
+        return dict(node_key=node_key, node_on=node_on)
 
     def _wall(self, r, step, kappa_over_D, rho_over_D, key):
         """The one wall interaction of this geometry: ``(r, step)`` resolved against its walls at membrane
@@ -498,19 +615,21 @@ class Geometry(ABC):
 
     def reflect(self, r, step):
         """Impermeable wall interaction: `_wall` at kappa = 0 and rho = 0. Returns the new position."""
-        return self._wall(r, step, jnp.float32(0.0), jnp.float32(0.0), jax.random.PRNGKey(0)).r
+        return self._wall(r, step, jnp.float32(0.0), jnp.float32(0.0), seed_key(0)).r
 
     def reflect_with_log_weight(self, r, step, rho_over_D):
         """Impermeable wall interaction that also accrues surface relaxation: `_wall` at kappa = 0. Returns
         ``(r_new, dlog_w)``."""
-        h = self._wall(r, step, jnp.float32(0.0), rho_over_D, jax.random.PRNGKey(0))
+        h = self._wall(r, step, jnp.float32(0.0), rho_over_D, seed_key(0))
         return h.r, h.dlog_w
 
-    def permeate(self, r, step, kappa_over_D, rho_over_D, key, side=None):
-        """Wall interaction with the membrane's permeability: `_wall` itself. Returns the :class:`WallHit`."""
+    def permeate(self, r, step, kappa_over_D, rho_over_D, key, side=None, node_key=None, node_on=None):
+        """Wall interaction with the membrane's permeability: `_wall` itself (``node_key`` / ``node_on`` as for
+        :meth:`interact`). Returns the :class:`WallHit`."""
+        nodes = {} if node_key is None else self._node_operands(node_key, node_on)
         if side is not None:
-            return self._wall(r, step, kappa_over_D, rho_over_D, key, side)
-        return self._wall(r, step, kappa_over_D, rho_over_D, key)
+            return self._wall(r, step, kappa_over_D, rho_over_D, key, side, **nodes)
+        return self._wall(r, step, kappa_over_D, rho_over_D, key, **nodes)
 
 
 class FreeDiffusion(Geometry):

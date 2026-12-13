@@ -43,6 +43,7 @@ SECONDS = {
     "physics/test_surface_relaxivity_t1.py": 98,
     "replay/test_consolidate_grid.py": 92,
     "replay/test_consolidate.py": 90,
+    "replay/test_weighted_field.py": 90,
     "test_walk_spool.py": 90,
     "geometry/test_sphere_union.py": 85,
     "test_rph_constructor.py": 84,
@@ -59,6 +60,7 @@ SECONDS = {
     "geometry/test_mesh_tie_band.py": 55,
     "test_coil_oracle.py": 54,
     "test_strand_field.py": 53,
+    "test_surface_pool.py": 96,          # measured on a 2-thread CPU, this file's tests over 5 s
     "test_compile_cache.py": 52,
     "replay/test_envelope_stated.py": 51,
     "test_pose_closed_form.py": 50,
@@ -106,6 +108,7 @@ SECONDS = {
     "test_replay_guide.py": 19,
     "geometry/test_mesh_acceleration_invariance.py": 19,
     "geometry/test_myelinated_cylinder_walk.py": 18,
+    "backends/test_parity_pooling.py": 18,
     "spectrum/test_packs.py": 17,
     "test_brain_from_csd.py": 17,
     "test_readers_against_the_walk.py": 17,

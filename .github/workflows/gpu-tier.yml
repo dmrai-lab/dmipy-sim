@@ -62,7 +62,7 @@ jobs:
           fi
       - name: Modal client
         if: steps.creds.outputs.run == 'yes'
-        run: pip install modal
+        run: pip install --require-hashes -r ci/locks/modal.lock
       - name: Monthly budget (the recorded GPU-tier spend and the workspace's Modal bill so far; the bill is information only)
         id: budget
         if: steps.creds.outputs.run == 'yes'

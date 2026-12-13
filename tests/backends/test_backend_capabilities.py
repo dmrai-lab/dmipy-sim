@@ -48,31 +48,40 @@ def _walk(g, n=64, **kw):
     return _walk_geometry(n, D, g, 2e-3, 0.5e-3, seed=11, tiers="all", require_gpu=False, **kw)
 
 
-class _Reads(_Still):
-    """A still backend that reads a field basis at given positions (its field pilot's read)."""
-
-    def sample_raster(self, basis, points):
-        return basis.channels(points)
-
-
-class _Cell(_Reads):
+class _Cell(_Still):
     name = "cell"
     capabilities = frozenset({backends.PACKED_MYELINATED})
 
 
-class _Field(_Reads):
+class _Field(_Still):
     name = "field"
     capabilities = frozenset({backends.FIELD_IN_WALK})
 
 
-class _CellField(_Reads):
+class _CellField(_Still):
+    """A backend with still production walkers and a field pilot run by the JAX kernels."""
     name = "cellfield"
-    capabilities = frozenset({backends.PACKED_MYELINATED, backends.FIELD_IN_WALK})
+    capabilities = frozenset({backends.PACKED_MYELINATED, backends.FIELD_IN_WALK, backends.FIELD_PILOT})
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.pilot_requests = []
+
+    def field_pilot(self, request, r0, keys, checks):
+        self.pilot_requests.append(request)
+        return core._jax_field_pilot_for_request(request, checks, r0, keys)
 
 
 class _Record(_Still):
     name = "record"
     capabilities = frozenset({backends.TRIAL_RECORD})
+    trial_sum_dtype = "float32"
+
+
+class _Record64(_Record):
+    """The float64 neighbour: the record's sums in the dtype it declares."""
+    name = "record64"
+    trial_sum_dtype = "float64"
 
 
 def _random_bands(seed):
@@ -87,7 +96,9 @@ def _random_bands(seed):
 
 # ── the names ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_three_capabilities_are_names_the_jax_kernels_declare():
+def test_the_backend_capabilities_are_names_the_jax_kernels_declare():
+    """A misspelled or undeclared capability would prevent routing to the matching kernel."""
+    assert backends.FIELD_PILOT == "field_pilot" and backends.FIELD_PILOT in backends.JAX_CAPABILITIES
     assert (backends.PACKED_MYELINATED, backends.FIELD_IN_WALK, backends.TRIAL_RECORD) == (
         "packed_myelinated", "field_in_walk", "trial_record")
     assert {backends.PACKED_MYELINATED, backends.FIELD_IN_WALK, backends.TRIAL_RECORD} <= backends.JAX_CAPABILITIES
@@ -122,7 +133,7 @@ def test_the_cell_arrays_are_every_input_of_the_cell_kernel(monkeypatch):
     fields = dict(centers="centers", inner="inner_radii", outer="outer_radii", D_intra="D_intra", D_myelin="D_myelin",
                   D_extra="D_extra", kappa_inner="kappa_inner", kappa_outer="kappa_outer")
     scalars = dict(eps="eps", nudge="nudge", min_gap="min_gap")
-    of_the_walk = ("L", "step_max", "rho_weights", "count", "budget", "trials", "search")
+    of_the_walk = ("L", "step_max", "rho_weights", "count", "budget", "trials", "search", "nodes")
     assert set(inspect.signature(real).parameters) == set(fields) | set(scalars) | set(of_the_walk)
     for arg, name in fields.items():
         a, k = getattr(c, name), np.asarray(seen[arg])
@@ -200,11 +211,11 @@ def test_declaring_the_packed_class_does_not_lift_the_isolated_myelinated_cylind
 # ── FIELD_IN_WALK ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_the_cell_with_a_closed_form_field_is_refused_for_what_the_backend_does_not_declare():
-    """The strings of the walk that needs both capabilities: the items left, in the list's order."""
+    """Missing geometry or field support must name the missing capabilities even when a pilot is needed."""
     g = _cell()
     kw = dict(FIELD, field_basis=HollowCylinderField.of(g))
     expected = {
-        _Reads: "the myelinated substrates, in-walk field sampling of a HollowCylinderField",
+        _Still: "the myelinated substrates, in-walk field sampling of a HollowCylinderField",
         _Cell: "in-walk field sampling of a HollowCylinderField",
         _Field: "the myelinated substrates",
     }
@@ -218,6 +229,7 @@ def test_the_cell_with_a_closed_form_field_is_refused_for_what_the_backend_does_
 
 
 def test_a_backend_that_declares_the_field_is_handed_the_basis_and_its_modes_are_the_walks():
+    """A pilot with a stated band and interval must still leave the backend's production field modes intact."""
     g = _cell()
     f = HollowCylinderField.of(g)
     rng = np.random.default_rng(9)
@@ -242,6 +254,7 @@ def test_a_backend_that_declares_the_field_is_handed_the_basis_and_its_modes_are
 
 
 def test_a_backend_that_declares_the_field_and_returns_modes_of_another_shape_is_refused():
+    """A valid pilot must leave production checks able to reject missing or malformed field modes."""
     g = _cell()
     kw = dict(FIELD, field_basis=HollowCylinderField.of(g))
     with pytest.raises(ValueError, match="returned field modes of shape None for a walk that reads the 12 channels of its "
@@ -285,6 +298,10 @@ class _Recording(_Record):
 
     def walk_batch(self, request, r0, keys, *, out=None):
         return super().walk_batch(request, r0, keys, out=out)._replace(trial_record=self.record(request, r0))
+
+
+class _Recording64(_Recording, _Record64):
+    """A recording stand-in whose sums are float64, as it declares."""
 
 
 def test_a_backend_that_does_not_declare_the_trial_record_is_refused_by_name_before_the_run(monkeypatch):
@@ -380,7 +397,7 @@ def test_a_trial_record_of_non_integer_or_out_of_range_counts_is_refused_and_int
         _walk(_packing(), backend=_Recording(record(np.int64, 2 ** 32)), record_trials=SPEC)
     with pytest.raises(ValueError, match=r"returned the trial record's S as int32: the sums are floating point"):
         _walk(_packing(), backend=_Recording(record(np.int64, 3, S_dtype=np.int32)), record_trials=SPEC)
-    w = _walk(_packing(), backend=_Recording(record(np.int64, 3, S_dtype=np.float64)), record_trials=SPEC)   # the neighbour
+    w = _walk(_packing(), backend=_Recording64(record(np.int64, 3, S_dtype=np.float64)), record_trials=SPEC)   # the neighbour
     assert w.trial_record.n.dtype == np.int32 and np.all(w.trial_record.n == 3)
     assert w.trial_record.S.dtype == np.float64                                # the backend's precision, as returned
 
@@ -401,3 +418,164 @@ def test_a_trial_record_of_keys_outside_the_pairs_or_a_count_beyond_the_slots_is
     with pytest.raises(ValueError, match=r"^trial_record: a walker met at least 9 \(object, band\) pairs where the record "
                                          r"holds 8 slots"):
         _walk(_packing(), backend=_Recording(record(count_value=9)), record_trials=SPEC)
+
+
+def _record_in(seed, dtype, n_pairs=8, modes=3):
+    """``_record``'s batch record with the sums ``S`` in ``dtype``."""
+    base, made = _record(seed, n_pairs=n_pairs, modes=modes)
+
+    def record(request, r0):
+        tr = base(request, r0)
+        return tr[:3] + (np.asarray(tr[3], dtype),) + tr[4:]
+    return record, made
+
+
+def test_a_backend_that_declares_float64_states_the_record_in_its_own_bytes():
+    """The stated bytes per walker are those of the record returned: the float64 stand-in states 296 for SPEC's 8
+    slots of 3 modes, where the float32 neighbour states 200 -- also with slots=None, where the pilot sets them."""
+    from dmipy_sim.trial_record import bytes_per_walker
+    w = _walk(_packing(), backend=_Recording64(_record_in(4, np.float64)[0]), record_trials=SPEC)
+    rec = w.work["trial_slots"]
+    assert w.trial_record.S.dtype == np.float64
+    assert rec["bytes_per_walker"] == bytes_per_walker(rec["capacity"], 3, w.trial_record.S.dtype.itemsize) == 296
+    w32 = _walk(_packing(), backend=_Recording(_record(4)[0]), record_trials=SPEC)
+    assert w32.work["trial_slots"]["bytes_per_walker"] == bytes_per_walker(8, 3, 4) == 200
+    wp = _walk(_packing(), backend=_Recording64(_record_in(5, np.float64)[0]),
+               record_trials=TrialRecordSpec(modes=3, band_edges=SPEC.band_edges))
+    recp = wp.work["trial_slots"]
+    assert recp["rule"] == "pilot" and recp["capacity"] == 8
+    assert recp["bytes_per_walker"] == bytes_per_walker(recp["capacity"], 3, wp.trial_record.S.dtype.itemsize) == 296
+
+
+_COST_SPEC = TrialRecordSpec(modes=5, band_edges=(0.0, 1e-3, 2e-3), slots=12)
+
+
+def _cost(backend, **kw):
+    kw.setdefault("walker_batch_size", 32)
+    return core.walk_cost(64, D, _packing(), 2e-3, 0.5e-3, tiers="all", backend=backend, **kw)
+
+
+def test_the_cost_counts_the_trial_record_in_the_dtype_the_walk_holds_it():
+    """The record's bytes are ``bytes_per_walker`` of the stated slots, modes and item size: 4 bytes on the JAX
+    kernels and on a float32 backend, 8 on a float64 backend; no record costs and states nothing."""
+    from dmipy_sim.trial_record import bytes_per_walker
+    for be in (None, _Record(), _Record64()):
+        base = _cost(be)
+        assert base.trial_record_bytes_per_walker == 0 and base.bytes_per_walker == 1364
+    for be, item, total in ((None, 4, 1756), (_Record(), 4, 1756), (_Record64(), 8, 1996)):
+        c = _cost(be, record_trials=_COST_SPEC)
+        assert c.trial_record_bytes_per_walker == bytes_per_walker(12, 5, item)
+        assert c.bytes_per_walker - 1364 == bytes_per_walker(12, 5, item)
+        assert c.bytes_per_walker == total
+        assert c.accumulator_bytes_per_walker == _cost(be).accumulator_bytes_per_walker
+
+
+def test_the_cost_of_a_record_whose_slots_a_pilot_sizes_is_stated_as_none():
+    c = _cost(_Record64(), record_trials=TrialRecordSpec(modes=5, band_edges=_COST_SPEC.band_edges))
+    assert c.trial_record_bytes_per_walker is None and c.bytes_per_walker == 1364
+
+
+def test_the_cost_of_a_float64_accumulation_on_the_jax_kernels_counts_the_record_in_float64(x64):
+    c = _cost(None, record_trials=_COST_SPEC, accumulation_dtype="float64")
+    assert c.trial_record_bytes_per_walker == 632
+
+
+def test_the_cost_is_the_walks_own_statement_of_the_record():
+    for be, stated in ((None, 200), (_Recording64(_record_in(4, np.float64)[0]), 296)):
+        w = _walk(_packing(), record_trials=SPEC, **({} if be is None else dict(backend=be)))
+        rows = [r for r in w.run._events if r["kind"] == "cost"]
+        assert len(rows) == 1
+        assert rows[0]["trial_record_bytes_per_walker"] == w.work["trial_slots"]["bytes_per_walker"] == stated
+
+
+def test_the_cost_refuses_what_the_walk_refuses_about_the_record():
+    with pytest.raises(ValueError, match="the membrane trials are recorded by the JAX kernels"):
+        _cost(_Still(), record_trials=_COST_SPEC)
+    with pytest.raises(TypeError, match="record_trials is a TrialRecordSpec"):
+        _cost(None, record_trials="x")
+
+    class _NoDtype(_Record):
+        name = "nodtype"
+        trial_sum_dtype = None
+
+    with pytest.raises(ValueError, match="does not state: declare Backend.trial_sum_dtype"):
+        _cost(_NoDtype(), record_trials=_COST_SPEC)
+
+
+def test_the_memory_limited_batch_counts_the_record(monkeypatch):
+    monkeypatch.setattr(core, "_free_device_bytes", lambda: 20 * 1996)
+    c = _cost(_Record64(), record_trials=_COST_SPEC, walker_batch_size=None)
+    assert c.walker_batch_size == 20
+
+
+def test_a_backend_that_declares_the_trial_record_but_states_no_sum_dtype_is_refused_by_name_before_the_run(monkeypatch):
+    """A declaring backend that states no ``trial_sum_dtype``, or one other than 'float32'/'float64', is refused by
+    name before the run starts and receives no request."""
+    started = []
+    real = core.Run
+
+    def run(*a, **kw):
+        started.append(a)
+        return real(*a, **kw)
+    monkeypatch.setattr(core, "Run", run)
+
+    class _NoDtype(_Record):
+        name = "nodtype"
+        trial_sum_dtype = None
+
+    class _Half(_Record):
+        name = "half"
+        trial_sum_dtype = "float16"
+
+    for be in (_NoDtype(), _Half()):
+        with pytest.raises(ValueError) as e:
+            _walk(_packing(), backend=be, record_trials=SPEC)
+        assert be.name in str(e.value) and "trial_sum_dtype" in str(e.value)
+        assert not started and not be.requests
+
+
+def test_a_batch_whose_sums_are_of_another_dtype_than_declared_is_refused_by_name():
+    """Every batch's ``S`` is checked against the declared dtype: float64 declared with float32 returned, float32
+    declared with float64 returned, and a second batch alone that differs are each refused by name."""
+    base32, _ = _record(4)
+    base64, _ = _record(4)
+
+    def as64(request, r0):
+        tr = base64(request, r0)
+        return tr[:3] + (np.asarray(tr[3], np.float64),) + tr[4:]
+
+    with pytest.raises(ValueError, match=r"backend 'record64' returned the trial record's S as float32 where it declared "
+                                         r"trial_sum_dtype 'float64'"):
+        _walk(_packing(), backend=_Recording64(base32), record_trials=SPEC)
+    with pytest.raises(ValueError, match=r"backend 'record' returned the trial record's S as float64 where it declared "
+                                         r"trial_sum_dtype 'float32'"):
+        _walk(_packing(), backend=_Recording(as64), record_trials=SPEC)
+
+    seen = []
+
+    def flip(request, r0):
+        tr = base32(request, r0)
+        dtype = np.float32 if not seen else np.float64
+        seen.append(dtype)
+        return tr[:3] + (np.asarray(tr[3], dtype),) + tr[4:]
+
+    with pytest.raises(ValueError, match=r"backend 'record' returned the trial record's S as float64 where it declared "
+                                         r"trial_sum_dtype 'float32'"):
+        _walk(_packing(), backend=_Recording(flip), record_trials=SPEC)
+    assert len(seen) == 2                                       # the second batch alone differed
+
+
+def test_the_cap_limits_the_true_size_of_the_record_before_any_batch():
+    """50 modes at 200 slots: 4 bytes per sum is 42408 bytes per walker, below the cap, and the float32 stand-in walks
+    it; 8 bytes is 82408, above the cap, and the float64 stand-in is refused before any batch, with the record's own
+    size in the message."""
+    from dmipy_sim.trial_record import MAX_BYTES_PER_WALKER, bytes_per_walker
+    big = TrialRecordSpec(modes=50, band_edges=SPEC.band_edges, slots=200)
+    assert bytes_per_walker(200, 50, 4) == 200 * (12 + 50 * 4) + 8 == 42408 <= MAX_BYTES_PER_WALKER
+    assert bytes_per_walker(200, 50, 8) == 200 * (12 + 50 * 8) + 8 == 82408 > MAX_BYTES_PER_WALKER
+    be64 = _Recording64(_record_in(4, np.float64, modes=50)[0])
+    with pytest.raises(ValueError, match=r"^trial_record: 200 slots of 50 modes are 82408 bytes per walker, above 65536$"):
+        _walk(_packing(), backend=be64, record_trials=big)
+    assert be64.requests == []
+    w = _walk(_packing(), backend=_Recording(_record(4, modes=50)[0]), record_trials=big)
+    assert w.work["trial_slots"]["bytes_per_walker"] == 42408
