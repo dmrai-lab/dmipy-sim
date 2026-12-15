@@ -327,6 +327,21 @@ def test_a_walk_reads_the_near_far_field_and_records_it(x64):
     assert np.all(d_new <= f.remainder_bound(P) + 2.0 * d_old.max())
 
 
+def test_fixed_near_far_tables_match_main_bytes():
+    from dmipy_sim.fields.salted import g_channel_layout
+
+    field = _field(150, "near_far")
+    weights, _, sketch = g_channel_layout(field.outer_radii, [2**63], groups="quartile")
+    tables = field.weighted_near_far(weights, sketch=sketch["columns"])
+
+    # C-order table bytes recorded from the host build at de3e12c1.
+    expected = {
+        "coefficients": "62381ac0cb43c6452b6099431b8cf5fcd759cbffcec926f57e431c678018ab0b",
+        "bound": "c15dce1844be02e4129bc550bb75265f8b9e021f8a3a39cdaeb9dee55addaaed",
+    }
+    assert {name: sha256(tables[name].tobytes()).hexdigest() for name in expected} == expected
+
+
 @pytest.mark.parametrize("n", [150, 1000])
 def test_hybrid_fixed_columns_meet_the_cell_bounds(n, x64):
     from dmipy_sim.fields.salted import g_channel_layout

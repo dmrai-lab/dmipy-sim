@@ -448,7 +448,7 @@ class HollowCylinderField:
         return tables
 
     def weighted_near_far(self, weights, *, sketch=()):
-        """Return the host non-local series and dimensionless remainder bounds of the selected columns.
+        """Return the host non-local series and dimensionless remainder bounds of the fixed columns.
 
         Weights are a float matrix (sources, columns) in field source and layout order. Sketch gives the
         layout indices of the key-dependent columns. The returned 'columns' tuple holds the remaining
@@ -479,6 +479,25 @@ class HollowCylinderField:
             coefficients = np.empty((cells, 0, nf["order"] + 1), np.complex128)
             bound = np.empty((cells, 0), np.float64)
         return dict(columns=columns, coefficients=np.ascontiguousarray(coefficients), bound=bound)
+
+    def sketch_near_far(self, signed_weights):
+        """Return complex128 far series and float64 remainder bounds for sparse sketch weights.
+
+        Signed weights have shape (sources, columns), with sketch column varying faster than
+        salt group. Return the series (cells, columns, order + 1) and dimensionless bounds
+        (cells, columns) using the cell order, powers and nearest-image exclusions of
+        :meth:`weighted_near_far`.
+        """
+        from .weighted import weight_matrix
+
+        weights = weight_matrix(signed_weights)
+        if weights.shape[0] != len(self.centers):
+            raise ValueError("field_weights requires one row per field source, in source order")
+        nf = self.near_far()
+        areas = self.outer_radii**2 - self.inner_radii**2
+        # Sum the image bounds with the sources of each column contiguous in memory.
+        strengths = np.multiply(areas[:, None], weights, order="F")
+        return _build_near_far(self, ordinary=nf, strengths=strengths, sparse=True)
 
     def weighted_near_far_device_read(self, weights, coefficients, dtype):
         """Read the ordinary (12,) field and fixed (columns, 12) fields together.
@@ -677,11 +696,19 @@ def _wrap(v, L):
     return v - L * np.round(v / L)
 
 
-def _build_near_far(field, *, ordinary=None, strengths=None):
-    """The host build of :meth:`HollowCylinderField.near_far`, in float64 (JAX on the CPU device)."""
+def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
+    """Build the host near/far tables with float64 arithmetic on the CPU.
+
+    With an ordinary table and per-source weighted areas in m², return the weighted complex
+    series and dimensionless bounds on that grid. Sparse reductions serve salt-group sketches.
+    """
     import jax
     import jax.numpy as jnp
     from ..geometry._grid import bucket_periodic_plane
+
+    if sparse:
+        from scipy.sparse import csr_matrix
+
     L = field.L
     c = _wrap(field.centers, L)                                      # every source in [-L/2, L/2]^2
     cz = c[:, 0] + 1j * c[:, 1]
@@ -764,11 +791,13 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
     def _pole_sums(z0, keep, order_arr):
         dl = z0[:, None] - poles_j[None, :]
         dl = jnp.where(keep, dl, 1.0)
-        q = jnp.where(keep, pw_j / (dl * dl), 0.0)
+        q = (jnp.where(keep, pw_j / (dl * dl), 0.0) if ordinary is None
+             else jnp.where(keep, 1.0 / (dl * dl), 0.0))
         r = -cs / dl
         out = []
         for k in range(order_arr.shape[0]):
-            out.append(jnp.sum((k + 1) * q, axis=1))
+            term = (k + 1) * q
+            out.append(jnp.sum(term, axis=1) if ordinary is None else term @ pw_j)
             q = q * r
         return jnp.stack(out, axis=-1)
 
@@ -812,10 +841,9 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
         return chosen, tried
 
     def weighted_bounds(table, order):
-        from scipy.sparse import csr_matrix
-
         absolute = np.abs(w)
-        absolute_sparse = csr_matrix(absolute.T)
+        if sparse:
+            absolute_sparse = csr_matrix(absolute.T)
         images = absolute.sum(axis=0) * image_tail_bound(rho, L, order)
         out = []
         for s0 in range(0, G * G, chunk):
@@ -825,14 +853,16 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
             rows, slots = np.nonzero(near >= 0)
             d[rows, near[rows, slots]] = np.inf
             tails = series_tail(rho / d, order) / d**2
-            out.append((absolute_sparse @ np.ascontiguousarray(tails.T)).T + images)
+            reduced = (absolute_sparse @ np.ascontiguousarray(tails.T)).T if sparse else tails @ absolute
+            out.append(reduced + images)
         return np.concatenate(out)
 
     with _host():
         cz_j = jnp.asarray(cz)
         assert cz_j.device == jax.devices("cpu")[0]
-        if ordinary is None:
+        if not sparse:
             poles_j, pw_j = jnp.asarray(poles), jnp.asarray(pole_w)
+        if ordinary is None:
             wabs_j = jnp.asarray(np.abs(w))
             (order, width, table, M, own, bound), tried = choose_grid()
         else:
@@ -858,24 +888,27 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
                 e = u - (m + 1j * k) * L
                 drop = (pik[None, :, j] >= 0) & (idx != j)
                 val = val - jnp.where(drop, 1.0 / jnp.where(drop, e * e, 1.0), 0.0)
-            return jnp.sum(wk[None, :] * val, axis=1) if ordinary is None else val
+            if sparse:
+                return val
+            return jnp.sum(wk[None, :] * val, axis=1) if ordinary is None else val @ wk
 
         f = np.zeros((NEAR_FAR_SAMPLES,) + w.shape[1:], complex)
         step = max(1, int(2 ** 21 // NEAR_FAR_SAMPLES))
-        if ordinary is not None:
-            from scipy.sparse import csr_matrix
         for s0 in range(0, n, step):
             weights = w[s0:s0 + step]
             values = np.asarray(_global(jnp.asarray(zs), jnp.asarray(cz[s0:s0 + step]),
-                                        jnp.asarray(weights) if ordinary is None else None,
+                                        None if sparse else jnp.asarray(weights),
                                         jnp.asarray(pole_index[s0:s0 + step])))
-            if ordinary is not None:
+            if sparse:
                 values = _reduce_sparse_complex(csr_matrix(weights.T), values.T).T
             f += values
         alpha = np.fft.fft(f, axis=0).T / NEAR_FAR_SAMPLES             # V(Rg t) = sum_p alpha_p t^p
-        if ordinary is not None:
-            return _weighted_coefficients(alpha, Z0, Rg, order, cs, own, poles, pole_w, chunk), bound
+        if sparse:
+            return _sketch_coefficients(alpha, Z0, Rg, order, cs, own, poles, pole_w, chunk), bound
         tau = Z0 / Rg
+        if ordinary is not None:
+            # Keep the fixed-column Taylor shift in the original order of operations.
+            tau = tau[:, None]
         a = np.broadcast_to(alpha, (G * G,) + alpha.shape).copy()
         deg = NEAR_FAR_SAMPLES - 1
         for i in range(order + 1):                                     # Taylor shift to tau (Knuth 4.6.4)
@@ -891,6 +924,8 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
             keep[rr, o[rr, cc]] = False
             coef[s0:s0 + chunk] += np.asarray(_pole_sums(jnp.asarray(Z0[s0:s0 + chunk]), jnp.asarray(keep),
                                                          jnp.zeros(order + 1)))
+    if ordinary is not None:
+        return coef, bound
     assert (table.dtype, coef.dtype, bound.dtype, rms.dtype) == (
         np.dtype("int32"), np.dtype("complex128"), np.dtype("float64"), np.dtype("float64")
     )
@@ -907,8 +942,8 @@ def _reduce_sparse_complex(weights, values):
     return (weights @ interleaved).view(np.complex128)
 
 
-def _weighted_coefficients(alpha, centers, Rg, order, cs, own, poles, pole_weights, chunk):
-    """Shift the analytic remainder to each grid centre and add the explicit poles except ``own``.
+def _sketch_coefficients(alpha, centers, Rg, order, cs, own, poles, pole_weights, chunk):
+    """Shift the analytic remainder to each grid centre and add explicit poles with sparse sketch weights.
 
     ``alpha`` holds each column's coefficients in ascending powers of ``z / Rg``. Grid centres,
     poles, contour radius ``Rg`` and grid spacing ``cs`` are in metres. ``own`` indexes the nearest

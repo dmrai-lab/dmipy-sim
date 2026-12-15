@@ -306,10 +306,10 @@ def far_sketch_tables(field, weights, sketch):
     sources = np.arange(n_sources)
     masks = weights[sources, np.asarray(columns)[source_columns]]
     signed_weights[sources, np.arange(S)[:, None], source_columns] = np.sign(codes) * masks
-    tables = field.weighted_near_far(signed_weights.reshape(n_sources, -1))
-    coeff = np.ascontiguousarray(tables["coefficients"], dtype="<c16")
+    coefficients, bound = field.sketch_near_far(signed_weights.reshape(n_sources, -1))
+    coeff = np.ascontiguousarray(coefficients, dtype="<c16")
     coeff = coeff.reshape(len(coeff), S, len(columns), coeff.shape[-1])
-    return dict(columns=columns, coefficients=coeff, bound=tables["bound"].reshape(coeff.shape[:-1]),
+    return dict(columns=columns, coefficients=coeff, bound=bound.reshape(coeff.shape[:-1]),
                 sha256=sha256(memoryview(coeff)).hexdigest(), table_bytes=coeff.nbytes,
                 byte_definition=("little-endian complex128 (binary64 real then imaginary), "
                                  "C order (cell, salt_group, column, power)"),
