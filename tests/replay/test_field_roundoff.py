@@ -50,7 +50,7 @@ def test_versioned_field_roundoff_is_written_and_required(x64_walk, tmp_path):
     assert read_rpk(str(legacy)).fidelity == missing["fidelity"]
 
 
-def test_x64_roundoff_is_the_version_2_total_of_the_three_components(x64_walk, tmp_path):
+def test_x64_roundoff_uses_the_walks_squared_increments(x64_walk, tmp_path):
     from dmipy_sim.engine.field_roundoff import _accumulation_bound_channels, field_roundoff_v2
     walked = x64_walk
     n = walked.n_blocks * walked.reads_per_block
