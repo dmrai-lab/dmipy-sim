@@ -38,7 +38,6 @@ import pickle
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 from threading import Barrier
 from time import perf_counter
@@ -330,43 +329,39 @@ def test_a_walk_reads_the_near_far_field_and_records_it(x64):
 
 @pytest.fixture(scope="module")
 def fixed_near_far_reference():
-    """Load the original fixed-column tables after verifying the fixture bytes."""
-    path = Path(__file__).parent / "data" / "fixed_near_far" / "tables.npz"
+    """Verify the frozen source and load its fixed-column table builder."""
+    path = Path(__file__).with_name("reference") / "fixed_near_far_main.py"
     expected_sha, filename = path.with_suffix(".sha256").read_text(encoding="ascii").split()
     assert filename == path.name
-    data = path.read_bytes()
-    assert sha256(data).hexdigest() == expected_sha
-    with np.load(BytesIO(data), allow_pickle=False) as archive:
-        return dict(archive)
+    assert sha256(path.read_bytes()).hexdigest() == expected_sha
+
+    from tests.reference.fixed_near_far_main import HollowCylinderField as MainHollowCylinderField
+
+    return MainHollowCylinderField
 
 
 @pytest.mark.parametrize("n", [150, 1000])
 def test_fixed_near_far_tables_match_main(n, x64, fixed_near_far_reference):
-    """Match the fixed quartile columns of the original near/far series and bounds."""
+    """Match main's fixed quartile table bytes in the same CPU process."""
     from dmipy_sim.fields.salted import g_channel_layout
 
-    field = _field(n, "near_far")
-    weights, _, sketch = g_channel_layout(field.outer_radii, [2**63], groups="quartile")
+    centers, inner, outer, L = _sources(n)
+    field = HollowCylinderField(centers, inner, outer, L=L, read="near_far")
+    main_field = fixed_near_far_reference(centers, inner, outer, L=L, read="near_far")
+    weights, _, sketch = g_channel_layout(outer, [2**63], groups="quartile")
     tables = field.weighted_near_far(weights, sketch=sketch["columns"])
+    main_tables = main_field.weighted_near_far(weights, sketch=sketch["columns"])
 
-    coefficients = fixed_near_far_reference[f"coefficients_{n}"]
-    # Across 1, 2 and 4 CPU threads, Eigen threading on/off and caller x64 on/off,
-    # main at de3e12c1 spread by up to 7.02 and 3.98 ULPs of the array peak
-    # (165 and 990 ULPs at individual coefficient magnitudes), respectively.
-    # Allow 9 peak ULPs of absolute error per complex coefficient to account for
-    # cancellation in the series reductions.
-    atol = 9 * np.spacing(np.abs(coefficients).max())
-    np.testing.assert_allclose(tables["coefficients"], coefficients, rtol=0, atol=atol,
-                               equal_nan=False, strict=True)
-
-    bound = tables["bound"]
-    expected_bound = fixed_near_far_reference[f"bound_{n}"]
-    if n == 150:
-        np.testing.assert_array_equal(bound, expected_bound, strict=True)
-    else:
-        # The 1,000-cylinder NumPy bound varied by up to 11 ULPs per element.
-        assert bound.shape == expected_bound.shape and bound.dtype == expected_bound.dtype
-        np.testing.assert_array_max_ulp(bound, expected_bound, maxulp=16)
+    # Compare binary64 words so a sign change in zero is also detected.
+    matches = {}
+    for name in ("coefficients", "bound"):
+        actual, expected = tables[name], main_tables[name]
+        matches[name] = (
+            actual.shape == expected.shape
+            and actual.dtype == expected.dtype
+            and np.array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        )
+    assert matches == {"coefficients": True, "bound": True}
 
 
 @pytest.mark.parametrize("n", [150, 1000])
