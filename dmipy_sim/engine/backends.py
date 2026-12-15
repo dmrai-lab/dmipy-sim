@@ -363,6 +363,8 @@ class CoefficientBatch(NamedTuple):
                                       #: ``(n_b,)`` the trials whose overshoot exceeded the object's ``trial_u_max`` --
                                       #: each count an integer array with values in ``[0, 2^31)``, held as int32 --
                                       #: joined into the walk's record as returned; None otherwise
+    bounce_budget: Optional[int] = None  #: the enforced limit per step, 0 when there is no bounce loop.
+                                        #: None means the backend did not report it and the walk is refused.
 
 
 class Backend:
