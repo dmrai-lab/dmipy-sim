@@ -279,15 +279,16 @@ def test_cpu_recorded_rho_matches_traced_raster_read(periodic):
 
     nodes = np.linspace(-1, 0.75, 24).reshape(2, 3, 4)
     tensor = np.arange(6)[:, None, None, None] * nodes
+    origin = np.array([3.14159265e-3, -1.23456789e-3, 0.0]) if any(periodic) else np.zeros(3)
+    pitch = np.full(3, 2e-6)
     field = FieldGrid(dict(iso_local=nodes, iso_P=tensor, aniso_G=-2 * tensor,
-                           shape=nodes.shape, voxel_size=np.full(3, 2e-6)),
-                      np.zeros(3), periodic=periodic)
+                           shape=nodes.shape, voxel_size=pitch), origin, periodic=periodic)
     arrays, read, _ = field.device_read()
-    position = jnp.array([0.6e-6, 1.4e-6, 2.8e-6], dtype=jnp.float32)
+    position = jnp.array(origin + [0.6e-6, 1.4e-6, 2.8e-6], dtype=jnp.float32)
     _, operations = _trace_operations(read, arrays, position)
     # Count scalar arithmetic, all three coordinate lanes, and one lane
     # of each channel-wise operation. Floor, selection and indexing are exact.
-    n_op = 0
+    coordinate_ops = interpolation_ops = 0
     exact = {"broadcast_in_dim", "dynamic_slice", "floor", "gather", "select_n", "slice", "squeeze"}
     rounded = {"add", "sub", "mul", "div", "rem"}
     for result, equation in operations.items():
@@ -296,22 +297,99 @@ def test_cpu_recorded_rho_matches_traced_raster_read(periodic):
             continue
         assert primitive in rounded, primitive
         assert result.aval.shape in {(), (3,), (len(field.channel_names),)}
-        n_op += 3 if result.aval.shape == (3,) else 1
-    assert n_op > 0
+        if "grid_coordinates" in str(equation.source_info.name_stack):
+            coordinate_ops += 3 if result.aval.shape == (3,) else 1
+        else:
+            interpolation_ops += 1
+    assert coordinate_ops > 0 and interpolation_ops > 0
 
     model = field_roundoff_model(field, T_win=4 * H, n_blocks=4, K_c3=4, m=2, sub_steps=8,
                                  n_read=8, read_count=4, n_windows=1, acc_dtype=np.float32, fixed_step=True)
     components = model["components"]
     names = field.channel_names
     assert set(components["read"]["rho"]) == set(names)
-    F = np.abs(field.grids()).max(axis=(1, 2, 3))
+    grids = field.grids()
+    F = np.abs(grids).max(axis=(1, 2, 3))
     np.testing.assert_array_equal([components["projection"]["F"][name] for name in names], F)
-    nu = n_op * 2.0**-24
-    expected_rho = nu / (1 - nu) * F
+    u = 2.0**-24
+    expected_rho = interpolation_ops * u / (1 - interpolation_ops * u) * F
+    origin_error = np.abs(np.asarray(arrays[1], np.float64) - origin)
+    gamma_coord = coordinate_ops * u / (1 - coordinate_ops * u)
+    for axis, wrapped in enumerate(periodic):
+        neighbor = np.roll(grids, -1, axis=axis + 1)
+        differences = np.moveaxis(np.abs(grids - neighbor), axis + 1, -1)
+        if not wrapped:
+            differences = differences[..., :-1]
+        slope = differences.max(axis=(1, 2, 3))
+        index_error = gamma_coord * (nodes.shape[axis] + 0.5) + origin_error[axis] / pitch[axis] / (1 - coordinate_ops * u)
+        expected_rho += index_error * slope
     rho = np.array([components["read"]["rho"][name] for name in names])
     assert np.any(F == 0) and np.any(F > 0)
     assert np.all(rho[F > 0] > 0)
     np.testing.assert_allclose(rho, expected_rho, rtol=1e-14, atol=0)
+
+
+def test_cpu_raster_read_bounds_high_index_coordinate_roundoff(x64, record_property):
+    """Alternating nodes expose the error of float32 interpolation coordinates."""
+    import jax
+    import jax.numpy as jnp
+    from dmipy_sim.engine.field_roundoff import field_supremum, read_roundoff_rho
+    from dmipy_sim.fields.susceptibility_field import FieldGrid, grid_channels_at
+
+    rng = np.random.default_rng(1)
+    origin = np.zeros(3)
+    h = np.full(3, 2e-6)
+    ratios = {}
+    # Keep the first size to reproduce the random stream for the requested sizes.
+    for n in (8, 64, 512, 4096):
+        nodes = np.broadcast_to(np.where(np.arange(n) % 2 == 0, 1., -1.)[:, None, None], (n, 2, 2))
+        tensor = np.zeros((6, *nodes.shape))
+        for wrapped in (False, True):
+            periodic = (wrapped,) * 3
+            field = FieldGrid(dict(iso_local=nodes, iso_P=tensor, shape=nodes.shape, voxel_size=h),
+                              origin, periodic=periodic)
+            arrays, read, _ = field.device_read()
+            i = rng.uniform(0.6 * n, n - 1.2, 400)
+            points = np.column_stack(((i + 0.5) * h[0], np.full(i.size, 0.7e-6),
+                                      np.full(i.size, 1.3e-6))).astype(np.float32)
+            actual = np.asarray(jax.jit(jax.vmap(read, in_axes=(None, 0)))(arrays, points))
+            reference = np.asarray(jax.jit(jax.vmap(
+                lambda p: grid_channels_at(jnp.asarray(field.grids()), jnp.asarray(origin), jnp.asarray(h),
+                                           periodic, p)))(points.astype(np.float64)))
+            F = field_supremum(field, field.channel_names)
+            rho, _ = read_roundoff_rho(field, F, field.channel_names)
+            errors = np.abs(actual - reference)
+            assert np.all(errors[:, 1:] == 0)
+            ratios[n, wrapped] = float(errors[:, 0].max() / rho[0])
+    for n in (64, 512, 4096):
+        for wrapped in (False, True):
+            record_property(f"raster_{n}_periodic_{wrapped}", ratios[n, wrapped])
+    assert max(ratios.values()) <= 1, ratios
+
+
+def test_cpu_closed_form_read_bounds_small_source_coordinate_roundoff(x64, record_property):
+    """Compare the exact read at identical float32 positions well away from phase jumps."""
+    from dmipy_sim.engine.field_roundoff import field_supremum, read_roundoff_rho
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+
+    centers = np.array([[-0.3e-3, 0.2e-3], [0.94385713e-3, 0.86732457e-3]])
+    field = HollowCylinderField(centers, [2e-5, 8e-9], [3e-5, 16e-9], L=2e-3, read="exact")
+    theta = np.linspace(0, 2 * np.pi, 257, endpoint=False)
+    direction = np.stack((np.cos(theta), np.sin(theta)), axis=-1)
+    radii = np.array([1.13, 1.45, 1.79, 2.19, 3.17]) * field.inner_radii[1]
+    xy = centers[1] + radii[:, None, None] * direction
+    points = np.column_stack((xy.reshape(-1, 2), np.zeros(xy.size // 2))).astype(np.float32)
+    offsets = np.linalg.norm(points[:, :2].astype(np.float64) - centers[1], axis=1)
+    in_sheath = offsets < field.outer_radii[1]
+    assert np.all(offsets > field.inner_radii[1]) and in_sheath.any() and (~in_sheath).any()
+    actual = field.channels(points, dtype=np.float32)
+    reference = field.channels(points, dtype=np.float64)
+    F = field_supremum(field, field.channel_names)
+    rho, _ = read_roundoff_rho(field, F, field.channel_names)
+    errors = np.abs(actual - reference)
+    ratio = float(np.max(errors / rho))
+    record_property("closed_form_worst_ratio", ratio)
+    assert ratio <= 1, ratio
 
 
 def _sum_chain(output, operations):

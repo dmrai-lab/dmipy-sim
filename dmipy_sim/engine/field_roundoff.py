@@ -10,6 +10,7 @@ components, with ``per_voxel`` totals in version 1's shape.
 import hashlib
 import inspect
 import math
+from functools import lru_cache
 
 import numpy as np
 
@@ -302,42 +303,135 @@ def field_supremum(field, channel_names):
                      "version 2 record needs the closed form, a strand basis or a raster")
 
 
+@lru_cache(maxsize=8)
+def _raster_read_counts(periodic):
+    """Count scalar rounding operations in the float32 grid reader for one channel."""
+    import jax
+    import jax.numpy as jnp
+    from ..fields.susceptibility_field import grid_channels_at
+
+    grid = jax.ShapeDtypeStruct((1, 2, 2, 2), jnp.float32)
+    xyz = jax.ShapeDtypeStruct((3,), jnp.float32)
+    with jax.disable_jit():
+        graph = jax.make_jaxpr(lambda g, o, h, p: grid_channels_at(g, o, h, periodic, p))(grid, xyz, xyz, xyz)
+    k = c = 0
+    rounded = {"add", "sub", "mul", "div", "rem"}
+    exact = {"broadcast_in_dim", "dynamic_slice", "floor", "gather", "select_n", "slice", "squeeze"}
+    for eq in graph.jaxpr.eqns:
+        for out in eq.outvars:
+            if out.aval.dtype != jnp.float32 or eq.primitive.name in exact:
+                continue
+            if eq.primitive.name not in rounded:
+                raise ValueError(f"field_roundoff: unclassified raster operation {eq.primitive.name}")
+            lanes = math.prod(out.aval.shape)
+            if "grid_coordinates" in str(eq.source_info.name_stack):
+                c += lanes
+            else:
+                k += lanes
+    return k, c
+
+
+def _raster_read_roundoff(field, F):
+    """Per-channel trilinear read error over one raster box, including its periodic seams."""
+    periodic = tuple(bool(p) for p in field.periodic)
+    k, c = _raster_read_counts(periodic)
+    grids = field.grids()
+    # The outer faces of an n-node raster have indices -0.5 and n-0.5.
+    idx_max = np.asarray(grids.shape[1:], np.float64) - 0.5
+    # The cast of a translated origin can be large in index units even
+    # when the grid itself is small. A spacing cast scales with the index.
+    origin = np.asarray(field.origin, np.float64).reshape(3)
+    pitch = np.asarray(field.basis["voxel_size"], np.float64)
+    origin_cast = np.abs(origin.astype(np.float32).astype(np.float64) - origin)
+    coordinate = _gamma(c, U32) * (idx_max + 1)
+    coordinate += (1 + _gamma(c, U32)) * origin_cast / pitch
+    rho = _gamma(k, U32) * F
+    for axis, wrapped in enumerate(periodic):
+        # A trilinear slice is piecewise linear in this index, with slope
+        # a convex combination of adjacent differences. This holds across
+        # an integer index and, on periodic axes, across the seam.
+        for ch, nodes in enumerate(grids):
+            adjacent = np.diff(nodes, axis=axis)
+            np.abs(adjacent, out=adjacent)
+            slope = adjacent.max(initial=0.0)
+            if wrapped:
+                seam = nodes.take(-1, axis=axis) - nodes.take(0, axis=axis)
+                slope = max(slope, np.abs(seam).max())
+            rho[ch] += coordinate[axis] * slope
+    return rho
+
+
+def _closed_form_coordinate_roundoff(field, names):
+    """Smooth-phase coordinate error of the exact hollow-cylinder read, in basis units.
+
+    Bound the displacement in the cell before propagating it through the radius
+    and direction, as in the device read model. Phase changes at the two walls
+    require a separate bound. The periodic term includes the change in all
+    other image poles.
+    """
+    a, b = field.inner_radii, field.outer_radii
+    centers = field.centers
+    center_cast = np.linalg.norm(centers.astype(np.float32).astype(np.float64) - centers, axis=-1)
+    if field.L is None:
+        t = U32 + (1 + U32) * center_cast / a
+        offset = None
+    else:
+        L = field.L
+        # Two casts, subtraction, add half a period, signed remainder
+        # and its correction, subtract half a period. Half scaling is exact.
+        offset = _gamma(7, U32) * np.linalg.norm(2 * L + np.abs(centers), axis=-1)
+        t = offset / a
+    if np.any(t >= 0.5):
+        raise ValueError("field_roundoff: coordinate uncertainty is too large for the inner radii")
+    # For |delta d| / |d| <= t, |1/r_hat^2 - 1/r^2| relative
+    # to 1/r^2 is at most (1-t)^-2 - 1. S contains sin/cos(2 theta).
+    inverse_square = np.expm1(-2 * np.log1p(-t))
+    direction = 2 * t / (1 - t)
+    iso = (inverse_square + (1 + inverse_square) * direction) / 2
+    aniso = (inverse_square + (2 + inverse_square) * direction) / 12 - np.log1p(-t) / 2
+    if offset is not None:
+        # The other poles on square ring s are at least (s - 1/2)L
+        # away in the nearest-image cell. There are 8s poles. Bound
+        # the decreasing ring sum beyond s=1 by its integral from 1.
+        q = 0.5
+        pole_gradient = 16 / L**3 * (1 / (1 - q)**3 + 1 / (1 - q) + q / (2 * (1 - q)**2))
+        tail = (b - a) * (b + a) * pole_gradient * offset
+        iso += tail / 2
+        aniso += tail / 12
+    iso_xy = ("iso_P_xx", "iso_P_yy", "iso_P_xy")
+    aniso_xy = ("aniso_G_xx", "aniso_G_yy", "aniso_G_xy")
+    return np.array([iso.sum() if name in iso_xy else aniso.sum() if name in aniso_xy else 0. for name in names])
+
+
 def read_roundoff_rho(field, F, channel_names):
-    """``rho``: the read component's per-channel bound, and its source ``"<module>@<sha>"``.
+    """Return the CPU float32 per-channel read allowance and the read source digest.
 
-    The CPU walk has no per-read error model of its own -- this is the gap the version 2 record states -- so the
-    model is the generic float32 evaluation bound: the read evaluates each channel in float32 (the walk's own
-    precision, :meth:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField.device_read` ``dtype=None``) at a
-    float32 position, and with ``n_op`` a stated upper bound on its float32 operations per channel, every
-    intermediate being bounded as :func:`field_supremum` bounds the result::
-
-        |r_hat - r| <= rho_c = gamma_{n_op}(u_32) * F_c
-
-    ``n_op`` is :data:`READ_MODEL_OPS_PER_SOURCE` per source plus :data:`READ_MODEL_OPS_FIXED` for the closed-form
-    read. A raster counts the operations of its trilinear reader for the grid's periodic axes."""
+    ``F`` is the channel magnitude envelope in basis units. A raster combines
+    traced interpolation roundoff with the coordinate error propagated through
+    adjacent node differences. The exact hollow-cylinder read adds a smooth
+    coordinate allowance to its per-source evaluation model.
+    """
     names = list(channel_names)
     from ..fields.hollow_cylinder import HollowCylinderField
     from ..fields.strand_field import StrandFieldBasis
-    if isinstance(field, HollowCylinderField):
-        n_op = READ_MODEL_OPS_PER_SOURCE * int(np.asarray(field.centers).shape[0]) + READ_MODEL_OPS_FIXED
-        module = inspect.getsourcefile(type(field))
-    elif isinstance(field, StrandFieldBasis):
-        n_op = READ_MODEL_OPS_PER_SOURCE * int(field.n_segments) + READ_MODEL_OPS_GRID
-        module = inspect.getsourcefile(type(field))
-    elif callable(getattr(field, "grids", None)) and hasattr(field, "origin"):
-        # grid_channels_at: three operations per coordinate to normalise it,
-        # two per wrapped axis (remainder and sign correction), one subtraction
-        # per fractional coordinate, and one complement per lower branch of
-        # the interpolation loops (1 + 2 + 4). Each corner takes three
-        # multiplications and one addition per output channel.
-        n_op = 3 * 3 + 2 * sum(field.periodic) + 3 + (1 + 2 + 4) + 8 * 4
-        module = inspect.getsourcefile(type(field))
+    from ..fields.susceptibility_field import FieldGrid
+
+    F = np.asarray(F, np.float64)
+    if isinstance(field, FieldGrid):
+        rho = _raster_read_roundoff(field, F)
     else:
-        raise ValueError(f"field_roundoff: no read model for a field of type {type(field).__name__}")
-    u = U32
-    if n_op * u >= 0.5:
-        raise ValueError("field_roundoff: the read model's operation count is too large for float32")
-    rho = _gamma(n_op, u) * np.asarray(F, np.float64)
+        if isinstance(field, HollowCylinderField):
+            n_op = READ_MODEL_OPS_PER_SOURCE * len(field.centers) + READ_MODEL_OPS_FIXED
+        elif isinstance(field, StrandFieldBasis):
+            n_op = READ_MODEL_OPS_PER_SOURCE * int(field.n_segments) + READ_MODEL_OPS_GRID
+        else:
+            raise ValueError(f"field_roundoff: no read model for a field of type {type(field).__name__}")
+        if n_op * U32 >= 0.5:
+            raise ValueError("field_roundoff: the read model's operation count is too large for float32")
+        rho = _gamma(n_op, U32) * F
+        if isinstance(field, HollowCylinderField) and field.read == "exact":
+            rho += _closed_form_coordinate_roundoff(field, names)
+    module = inspect.getsourcefile(type(field))
     with open(module, "rb") as fh:
         source = f"{type(field).__module__}@{hashlib.sha256(fh.read()).hexdigest()}"
     return rho, source
