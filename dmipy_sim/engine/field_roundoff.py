@@ -145,7 +145,7 @@ def float32_cast_error(weights):
 
 
 def weighted_column_roundoff(absolute, *, T, n_reads, n_sources, periodic, cast_error, acc_dtype,
-                             served_by_ordinary=None, ordinary=None, include_extra_terms=True):
+                             served_by_ordinary=None, ordinary=None, include_extra_terms=True, read_error=None):
     """Bound the rounding of each weighted column of the in-process walk, in field units times seconds.
 
     A weighted column is read as ``sum_i w_i f_i`` over the field's sources (a compact component, ``-2 Re`` or
@@ -162,7 +162,8 @@ def weighted_column_roundoff(absolute, *, T, n_reads, n_sources, periodic, cast_
     ``absolute`` is float64 (walkers, windows, 2 * columns); the result is float64 (walkers, columns, 2) summed over
     the windows. A column served from the ordinary field's projection (``served_by_ordinary``, bool (columns,) or
     (walkers, columns)) adds twice the ordinary isotropic bound of the window (both compact components are isotropic
-    channels). ``include_extra_terms=False`` leaves out the cast and the product (a test's plant).
+    channels). ``read_error`` adds coordinate and wall-band bounds per window to other columns.
+    ``include_extra_terms=False`` leaves out the cast and the product (a test's plant).
     """
     absolute = np.asarray(absolute, np.float64)
     n_walkers, n_win, width = absolute.shape
@@ -186,6 +187,9 @@ def weighted_column_roundoff(absolute, *, T, n_reads, n_sources, periodic, cast_
         flag = np.broadcast_to(np.asarray(served_by_ordinary, bool), (n_walkers, n_columns))
         iso = 2 * np.asarray(ordinary, np.float64)[..., 0]                      # (walkers, windows)
         bound = bound + flag[:, None, :, None] * iso[:, :, None, None]
+    if read_error is not None:
+        extra = read_error if served_by_ordinary is None else np.where(flag[:, None, :], 0.0, read_error)
+        bound += np.asarray(extra)[..., None]
     n64 = float(np.finfo(np.float64).eps) / 2
     total = bound.sum(axis=1) / (1 - n_win * n64)
     total *= 1 + 8 * float(np.finfo(np.float64).eps)
@@ -361,14 +365,16 @@ def _raster_read_roundoff(field, F):
     return rho
 
 
-def _closed_form_coordinate_roundoff(field, names):
-    """Smooth-phase coordinate error of the exact hollow-cylinder read, in basis units.
+def closed_form_coordinate_roundoff(field, names):
+    """Smooth-phase coordinate error of the hollow-cylinder read, in basis units.
 
     Bound the displacement in the cell before propagating it through the radius
     and direction, as in the device read model. Phase changes at the two walls
     require a separate bound. The periodic term includes the change in all
     other image poles.
     """
+    from ..fields.hollow_cylinder import periodic_coordinate_offset
+
     a, b = field.inner_radii, field.outer_radii
     centers = field.centers
     center_cast = np.linalg.norm(centers.astype(np.float32).astype(np.float64) - centers, axis=-1)
@@ -377,9 +383,7 @@ def _closed_form_coordinate_roundoff(field, names):
         offset = None
     else:
         L = field.L
-        # Two casts, subtraction, add half a period, signed remainder
-        # and its correction, subtract half a period. Half scaling is exact.
-        offset = _gamma(7, U32) * np.linalg.norm(2 * L + np.abs(centers), axis=-1)
+        offset = periodic_coordinate_offset(centers, L)
         t = offset / a
     if np.any(t >= 0.5):
         raise ValueError("field_roundoff: coordinate uncertainty is too large for the inner radii")
@@ -408,8 +412,9 @@ def read_roundoff_rho(field, F, channel_names):
 
     ``F`` is the channel magnitude envelope in basis units. A raster combines
     traced interpolation roundoff with the coordinate error propagated through
-    adjacent node differences. The exact hollow-cylinder read adds a smooth
-    coordinate allowance to its per-source evaluation model.
+    adjacent node differences. Each hollow-cylinder read adds a smooth
+    coordinate allowance to its per-source evaluation model. Near/far also
+    allows for a change of series at a grid edge.
     """
     names = list(channel_names)
     from ..fields.hollow_cylinder import HollowCylinderField
@@ -429,8 +434,17 @@ def read_roundoff_rho(field, F, channel_names):
         if n_op * U32 >= 0.5:
             raise ValueError("field_roundoff: the read model's operation count is too large for float32")
         rho = _gamma(n_op, U32) * F
-        if isinstance(field, HollowCylinderField) and field.read == "exact":
-            rho += _closed_form_coordinate_roundoff(field, names)
+        if isinstance(field, HollowCylinderField):
+            rho += closed_form_coordinate_roundoff(field, names)
+            if field.read == "near_far":
+                # The two precisions can select different cells at an edge.
+                # Compare each local series to the common lattice value.
+                edge = 2 * field.near_far()["bound"].max()
+                for i, name in enumerate(names):
+                    if name in ("iso_P_xx", "iso_P_yy", "iso_P_xy"):
+                        rho[i] += edge / 2
+                    elif name in ("aniso_G_xx", "aniso_G_yy", "aniso_G_xy"):
+                        rho[i] += edge / 12
     module = inspect.getsourcefile(type(field))
     with open(module, "rb") as fh:
         source = f"{type(field).__module__}@{hashlib.sha256(fh.read()).hexdigest()}"
@@ -469,6 +483,12 @@ def window_l1_M(T_win, n_blocks, K_c3, m, sub_steps, n_read):
     ``M_{t,k} = half_t g_k(tau_t, b_t) + half_{t-1} g_k(tau_{t-1}, b_{t-1})`` (the two intervals adjacent to read
     ``t``) and ``||M_k||_1`` sums its absolute value over the window's ``N + 1`` reads. The table is the one definition
     the JAX kernels evaluate in the walk (:func:`~dmipy_sim.replay.compression.block_table`, host branch)."""
+    l1 = np.abs(window_read_weights(T_win, n_blocks, K_c3, m, sub_steps, n_read)).sum(axis=0)
+    return np.nextafter(l1, np.inf, where=l1 > 0, out=l1)
+
+
+def window_read_weights(T_win, n_blocks, K_c3, m, sub_steps, n_read):
+    """The float64 trapezoid weights in seconds, indexed by read endpoint and cosine mode."""
     from ..replay.compression import block_table
     from .accumulate import read_intervals
     T_win, n_blocks, K_c3, m = float(T_win), int(n_blocks), int(K_c3), int(m)
@@ -493,15 +513,15 @@ def window_l1_M(T_win, n_blocks, K_c3, m, sub_steps, n_read):
     M = np.zeros((n_int + 1, K_c3))
     M[:-1] += w                                                                    # read i as its interval's left end
     M[1:] += w                                                                     # read i as the previous interval's right end
-    l1 = np.abs(M).sum(axis=0)
-    return np.nextafter(l1, np.inf, where=l1 > 0, out=l1)
+    return M
 
 
 def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, read_count, n_windows,
-                         acc_dtype, fixed_step, backend="jax"):
+                         acc_dtype, fixed_step, backend="jax", counted_wall_band=False):
     """The version 2 record's pack-level part: ``version``, ``backend``, the three ``components`` and ``l1_M``.
 
-    ``read``: :func:`read_roundoff_rho` (``basis: sup_over_substrate``, never sampled). ``projection``: the
+    ``read``: :func:`read_roundoff_rho` (a supremum, with an endpoint tally for positional wall reads).
+    ``projection``: the
     ``sup`` form (the CPU walk does not accumulate ``sum_t |M_t| |r_t|`` per walker and mode, so no per-walker storage
     exists): :func:`projection_constants` and :func:`field_supremum`. ``accumulation``: version 1's
     :func:`accumulation_roundoff`, recorded as ``form: cpu_gamma_sqrtNQ`` with the accumulator's unit
@@ -540,7 +560,7 @@ def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, 
         backend=str(backend),
         components=dict(
             read=dict(rho={name: float(rho[i]) for i, name in enumerate(names)}, source=source,
-                      basis="sup_over_substrate"),
+                      basis=("sup_over_substrate_plus_counted_wall_band" if counted_wall_band else "sup_over_substrate")),
             projection=dict(c_P=float(c_P), delta_M=float(delta_M), u_p=float(u_p), form="sup",
                             F={name: float(F[i]) for i, name in enumerate(names)}),
             accumulation=dict(u_a=float(u_a), n_terms=int(read_count) + 1, form="cpu_gamma_sqrtNQ", stages=stages),
@@ -549,13 +569,15 @@ def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, 
     )
 
 
-def field_roundoff_v2(qv, n_reads, channels, model):
+def field_roundoff_v2(qv, n_reads, channels, model, *, wall_band_counts=None, max_read_weight=None):
     """The walk's per-walker version 2 total bound, float64 ``(walkers, windows, 2)`` in version 1's shape.
 
     Per window and channel ``c`` and mode ``k``, ``E = E_read + E_proj + E_acc`` with ``E_read = rho_c ||M_k||_1``,
     ``E_proj = c_P (F_c + rho_c) ||M_k||_1`` (the ``sup`` form) and ``E_acc`` version 1's per-channel accumulation
     bound; the channel's total takes the largest mode and each family the largest of its channels, as version 1
-    reduced. The final value is evaluated in float64 and multiplied by ``1 + 8 eps_64``."""
+    reduced. For a counted positional read, the wall jump is bounded by ``2 F`` per
+    band endpoint and carried through the largest absolute endpoint weight in seconds.
+    The final value is evaluated in float64 and multiplied by ``1 + 8 eps_64``."""
     names = list(channels)
     comp = model["components"]
     rho = np.asarray([comp["read"]["rho"][name] for name in names], np.float64)
@@ -569,6 +591,13 @@ def field_roundoff_v2(qv, n_reads, channels, model):
     l1 = np.stack([np.asarray(model["l1_M"][str(w)], np.float64) for w in range(n_win)], axis=0)  # (windows, K_c3)
     read_proj = (rho + c_P * (F + rho))[None, None, :] * l1[:, :, None]               # (windows, modes, n_ch)
     total = acc + read_proj.max(axis=1)
+    if comp["read"]["basis"] == "sup_over_substrate_plus_counted_wall_band":
+        if wall_band_counts is None or max_read_weight is None:
+            raise ValueError("field_roundoff_wall_band_missing: expected integer band counts and endpoint weight")
+        counts = np.asarray(wall_band_counts)
+        if counts.shape != acc.shape[:2] or counts.dtype.kind not in "iu" or np.any((counts < 0) | (counts > n_reads + 1)):
+            raise ValueError("field_roundoff_wall_band_count: expected a count of endpoints per walker and window")
+        total += counts[..., None] * (2 * F * max_read_weight)
     total *= 1 + 8 * np.finfo(np.float64).eps
     iso = np.asarray([name.startswith("iso_") for name in names])
     aniso = np.asarray([name.startswith("aniso_") for name in names])

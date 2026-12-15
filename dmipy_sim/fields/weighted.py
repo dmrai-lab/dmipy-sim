@@ -104,7 +104,7 @@ def check_modes(actual, expected, what):
 
 
 def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None, dtype=np.float32,
-                         absolute=False):
+                         absolute=False, walk=False):
     """Exact device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
 
     The field supplies the source geometry. A hybrid reader uses this same exact read for its sketch columns.
@@ -123,8 +123,7 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
     """
     import jax
     import jax.numpy as jnp
-    from dmipy_analytic.jax.fields import hollow_cylinder_basis
-    from .hollow_cylinder import HollowCylinderField, lattice_regular_part
+    from .hollow_cylinder import HollowCylinderField, canonical_walk_xy, cylinder_local_basis, lattice_regular_part
     from .salted import RULE_GROUPED
 
     grouped = sketch_rule == RULE_GROUPED
@@ -158,14 +157,15 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
         bucket_ids[list(sketch)] = np.arange(1, len(sketch) + 1, dtype=np.int8)
         arrays += (jnp.asarray(bucket_ids),)
 
-    def read(arrays, r, reference, codes):
+    def read(arrays, r, reference, codes, label=None):
         centers, a, b, tp, ta, length, weights = arrays[:7]
-        d = jnp.asarray(r[:2], centers.dtype) - centers
+        xy = jnp.asarray(r[:2], centers.dtype)
+        if walk:
+            xy = canonical_walk_xy(xy, length if periodic else None)
+        d = xy - centers
         if periodic:
             d = ((d + 0.5 * length) % length) - 0.5 * length
-        rho = jnp.concatenate((d, jnp.zeros_like(d[:, :1])), axis=-1)
-        axis = jnp.broadcast_to(jnp.asarray([0, 0, 1], centers.dtype), rho.shape)
-        local = hollow_cylinder_basis(rho, axis, a, b)
+        local = cylinder_local_basis(d, a, b, jnp.arange(centers.shape[0]), label)
         if periodic:
             tail = lattice_regular_part(jax.lax.complex(d[:, 0], d[:, 1]), length)
             pr, pi = tp * tail.real, tp * tail.imag
@@ -218,11 +218,11 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
            None if unsigned is None else unsigned.shape[1], sketch, bool(absolute))
     if sketch and grouped:
         key += ((RULE_GROUPED, int(sketch_G)),)
-    return arrays, read, key
+    return arrays, read, key + (("walk",) if walk else ())
 
 
 def hybrid_device_read(field, weights, tables, columns, unsigned, *, sketch=(), sketch_rule=None,
-                       sketch_G=None, dtype=np.float32):
+                       sketch_G=None, dtype=np.float32, walk=False):
     """Return arrays, a hybrid read and its compilation key for the active layout columns.
 
     The read returns the ordinary twelve channels and a flat weighted vector in layout order. Fixed
@@ -238,11 +238,11 @@ def hybrid_device_read(field, weights, tables, columns, unsigned, *, sketch=(), 
     series = [tables["columns"].index(c) for c in fixed]
     fi, si = np.asarray(fixed, np.int32), np.asarray(sketch, np.int32)
     near_arrays, near_read, near_key = field.weighted_near_far_device_read(
-        weights[:, fi], tables["coefficients"][:, series], dtype)
+        weights[:, fi], tables["coefficients"][:, series], dtype, walk=walk)
     if sketch:
         exact_arrays, exact_read, exact_key = weighted_device_read(
             field, weights[:, si], None, sketch=tuple(range(len(sketch))), sketch_rule=sketch_rule,
-            sketch_G=sketch_G, dtype=dtype)
+            sketch_G=sketch_G, dtype=dtype, walk=walk)
     else:
         exact_arrays, exact_key = (), None
     unit_columns = jnp.asarray(np.all(weights == 1, axis=0) & np.isin(np.arange(width), fixed))
@@ -250,12 +250,12 @@ def hybrid_device_read(field, weights, tables, columns, unsigned, *, sketch=(), 
     def compact(field_values):
         return jnp.stack((-2 * field_values[..., 1], 2 * field_values[..., 3]), axis=-1)
 
-    def read(arrays, r, reference, codes):
+    def read(arrays, r, reference, codes, label=None):
         near_arrays, exact_arrays, _ = arrays
-        ordinary, fixed_field = near_read(near_arrays, r)
+        ordinary, fixed_field = near_read(near_arrays, r, label)
         out = jnp.zeros((width, 2), dtype).at[fi].set(compact(fixed_field))
         if sketch:
-            exact = exact_read(exact_arrays, r, reference, codes)
+            exact = exact_read(exact_arrays, r, reference, codes, label)
             end = 2 * len(sketch)
             out = out.at[si].set(exact[:end].reshape(-1, 2))
         parts = [out.reshape(-1)]

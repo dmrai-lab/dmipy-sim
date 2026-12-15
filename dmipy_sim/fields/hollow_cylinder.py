@@ -479,13 +479,13 @@ class HollowCylinderField:
             bound = np.empty((cells, 0), np.float64)
         return dict(columns=columns, coefficients=np.ascontiguousarray(coefficients), bound=bound)
 
-    def weighted_near_far_device_read(self, weights, coefficients, dtype):
+    def weighted_near_far_device_read(self, weights, coefficients, dtype, *, walk=False):
         """Read the ordinary (12,) field and fixed (columns, 12) fields together.
 
         Weights (sources, columns) and coefficients from weighted_near_far select the same fixed columns.
         Return device arrays in the requested precision, a traceable read and its compilation key.
         """
-        return _near_far_read(self, dtype, weighted=(weights, coefficients))
+        return _near_far_read(self, dtype, weighted=(weights, coefficients), walk=walk)
 
     def remainder_bound(self, points):
         """``(n, 12)`` float64: the near / far read's remainder bound per channel at ``points`` ``(n, 2 or 3)``
@@ -510,12 +510,15 @@ class HollowCylinderField:
         out[:, [6, 7, 9]] = (B / 12.0)[:, None]
         return out
 
-    def device_read(self, dtype=None):
+    def device_read(self, dtype=None, *, walk=False):
         """``(arrays, read, key)``: the device arrays a walk passes as arguments, ``read(arrays, r) -> (12,)`` at one
         position ``r`` (metres; traceable, elementwise: no matmul touches a position, computed in the arrays'
         precision), and the key a compiled walk is cached on. ``dtype`` is ``jnp.float32`` (the default: the walk's
         precision) or ``jnp.float64`` (the reference evaluation of the same formula, under ``jax_enable_x64``). The read
-        is :attr:`read`'s: the exact sum over every cylinder, or the near cylinders plus the cell's series."""
+        is :attr:`read`'s: the exact sum over every cylinder, or the near cylinders plus the cell's series.
+        With ``walk=True``, ``read(arrays, r, label)`` takes a signed, one-based source label (positive lumen,
+        negative sheath, zero outside all sources), or None for a counted positional read. The
+        walk checks the input range and tallies positional wall reads with :meth:`walk_read_diagnostics`."""
         import jax
         import jax.numpy as jnp
         dtype = jnp.dtype(jnp.float32 if dtype is None else dtype)
@@ -524,8 +527,72 @@ class HollowCylinderField:
         if dtype.name == "float64" and not jax.config.read("jax_enable_x64"):
             raise ValueError("HollowCylinderField.device_read in float64 needs jax_enable_x64")
         if self.read == "near_far":
-            return _near_far_read(self, dtype)
-        return _exact_read(self, dtype)
+            return _near_far_read(self, dtype, walk=walk)
+        return _exact_read(self, dtype, walk=walk)
+
+    def walk_labels(self, geometry):
+        """Map the geometry's carried compartment IDs to signed field source labels, or None without a match."""
+        from ..geometry.myelin import MyelinatedCylinder, PackedMyelinatedCylinders
+
+        if isinstance(geometry, PackedMyelinatedCylinders):
+            cell = geometry.cell_arrays()
+            centers, inner, outer = cell.centers, cell.inner_radii, cell.outer_radii
+            length = cell.cell_size
+        elif isinstance(geometry, MyelinatedCylinder):
+            centers, inner, outer = [[0, 0]], [geometry.inner_radius], [geometry.outer_radius]
+            length = None
+        else:
+            return None
+        if self.L != length and (self.L is None or length is None or np.float32(self.L) != np.float32(length)):
+            return None
+        sections = np.column_stack((centers, inner, outer)).astype(np.float32)
+        owners = {tuple(row): i for i, row in enumerate(sections) if row[2] < row[3]}
+        labels = np.zeros(len(sections), np.int32)
+        for source, row in enumerate(np.column_stack((self.centers, self.inner_radii, self.outer_radii)).astype(np.float32)):
+            owner = owners.pop(tuple(row), None)
+            if owner is None:
+                return None
+            labels[owner] = source + 1
+        return np.concatenate(([0], labels, -labels)).astype(np.int32)
+
+    def check_walk_positions(self, points):
+        """Refuse non-finite positions or points more than one periodic translation from the canonical cell."""
+        points = np.asarray(points)
+        if not np.isfinite(points).all() or (self.L is not None and
+                np.any((points[..., :2] < -1.5 * self.L) | (points[..., :2] >= 1.5 * self.L))):
+            raise ValueError("field_read_outside_cell: expected finite positions within one cell translation")
+
+    def walk_read_diagnostics(self, *, counted):
+        """Return a device predicate pair (near either wall, outside the supported position range)."""
+        import jax.numpy as jnp
+
+        # Allow eight additional roundings for the wall comparison: norm,
+        # radius cast and subtraction, and construction of the band width.
+        u = 2.0**-24
+        gamma = 8 * u / (1 - 8 * u)
+        c, a, b = (jnp.asarray(v, jnp.float32) for v in (self.centers, self.inner_radii, self.outer_radii))
+        center_cast = np.linalg.norm(self.centers.astype(np.float32).astype(np.float64) - self.centers, axis=1)
+        L = None if self.L is None else jnp.float32(self.L)
+        if L is not None:
+            displacement = periodic_coordinate_offset(self.centers, self.L)
+            offset = jnp.asarray(np.nextafter(displacement.astype(np.float32), np.float32(np.inf)))
+
+        def diagnostics(r):
+            xy = r[:2]
+            outside = ~jnp.isfinite(r).all()
+            if L is not None:
+                outside |= jnp.any((xy < -1.5 * L) | (xy >= 1.5 * L))
+            band = jnp.bool_(False)
+            if counted:
+                d = canonical_walk_xy(xy, L) - c
+                if L is not None:
+                    d = (d + 0.5 * L) % L - 0.5 * L
+                rad = jnp.linalg.norm(d, axis=-1)
+                dr = gamma * (rad + b) + (offset if L is not None else jnp.asarray(center_cast, c.dtype))
+                band = jnp.any((jnp.abs(rad - a) <= dr) | (jnp.abs(rad - b) <= dr))
+            return jnp.stack((band, outside))
+
+        return diagnostics
 
     def device_arrays(self, dtype=None):
         """The six arrays :meth:`device_read` passes to the walk for the exact read, as read-only host arrays in
@@ -547,39 +614,94 @@ class HollowCylinderField:
             out.append(a)
         return tuple(out)
 
-    def channels(self, points, dtype=np.float32):
+    def channels(self, points, dtype=np.float32, *, labels=None):
         """``(n, 12)`` basis channels at ``points`` ``(n, 3)`` (metres): :meth:`device_read` in ``dtype`` (the points
-        rounded to it) evaluated on the host, returned in float64. Non-finite points are refused by name."""
+        rounded to it) evaluated on the host, returned in float64. Non-finite points are refused by name.
+        With signed source ``labels``, use the walk's read and require positions within one cell translation."""
         import jax
         dtype = np.dtype(dtype)
         P = np.asarray(points, np.float64).reshape(-1, 3)
         if not np.all(np.isfinite(P)):
             raise ValueError(f"HollowCylinderField.channels: {int((~np.isfinite(P).all(1)).sum())} points are not finite")
+        if labels is not None:
+            self.check_walk_positions(P)
+            labels = np.asarray(labels)
+            if labels.shape != P.shape[:1] or labels.dtype.kind not in "iu" or np.any(
+                    (labels < -len(self.centers)) | (labels > len(self.centers))):
+                raise ValueError("HollowCylinderField.channels: expected one signed source label per point")
+            arrays, read, _ = self.device_read(dtype, walk=True)
+            evaluate = jax.jit(jax.vmap(read, in_axes=(None, 0, 0)))
+            return np.asarray(evaluate(arrays, P.astype(dtype), labels.astype(np.int32)), np.float64)
         arrays, read, _ = self.device_read(dtype)
         return np.asarray(jax.jit(jax.vmap(lambda r: read(arrays, r)))(P.astype(dtype)), np.float64)
 
 
-def _exact_read(field, dtype):
+def periodic_coordinate_offset(centers, L):
+    """Float64 displacement allowance in metres for each source's float32 periodic coordinates."""
+    # Two casts, one cell translation, subtraction, add half a period,
+    # signed remainder and its correction, subtract half a period.
+    u = 2.0**-24
+    return (8 * u / (1 - 8 * u)) * np.linalg.norm(2 * L + np.abs(centers), axis=-1)
+
+
+def canonical_walk_xy(xy, L):
+    """Canonical transverse position, with at most one translation along each axis."""
+    import jax.numpy as jnp
+    if L is None:
+        return xy
+    half = 0.5 * L
+    return jnp.where(xy < -half, xy + L, jnp.where(xy >= half, xy - L, xy))
+
+
+def cylinder_local_basis(d, a, b, ids, label):
+    """The local hollow-cylinder basis per source, with an optional carried signed source label."""
+    import jax.numpy as jnp
+    from dmipy_analytic.jax.fields import hollow_cylinder_basis
+
+    if label is None:
+        rho_vec = jnp.concatenate([d, jnp.zeros_like(d[:, :1])], axis=-1)
+        axis = jnp.broadcast_to(jnp.asarray([0, 0, 1], d.dtype), rho_vec.shape)
+        return hollow_cylinder_basis(rho_vec, axis, a, b)
+
+    # The analytic JAX form exposes positional classification. Evaluate the same
+    # regional coefficients in the +z frame with the walk's region predicates.
+    lumen = label == ids + 1
+    sheath = label == -(ids + 1)
+    outside = ~(lumen | sheath)
+    rad = jnp.maximum(jnp.linalg.norm(d, axis=-1), jnp.asarray(1e-30, d.dtype))
+    x, y = (d / rad[:, None]).T
+    sxx, sxy = x * x - y * y, x * y + y * x
+    r2 = rad**2
+    a2, b2 = a**2, b**2
+    local = jnp.where(sheath, 0.5, 0.0)
+    iso = jnp.where(sheath, a2 / (2 * r2), jnp.where(outside, -(b2 - a2) / (2 * r2), 0.0))
+    ax = jnp.where(lumen, 0.5 * jnp.log(b / a), jnp.where(sheath, 0.5 * jnp.log(b / rad) - 5.0 / 18, 0.0))
+    az = jnp.where(sheath, -1.0 / 9, 0.0)
+    aniso = jnp.where(sheath, -(1 + a2 / r2) / 12, jnp.where(outside, (b2 - a2) / (12 * r2), 0.0))
+    z = jnp.zeros_like(rad)
+    return jnp.stack((sheath.astype(d.dtype) / 3, local + iso * sxx, local - iso * sxx, iso * sxy, z, z,
+                      ax + aniso * sxx, ax - aniso * sxx, az, aniso * sxy, z, z), axis=-1)
+
+
+def _exact_read(field, dtype, *, walk=False):
     """:meth:`HollowCylinderField.device_read` of the exact read: every cylinder at its nearest image, plus every
     other image's tail through :func:`lattice_regular_part` in a cell."""
     import jax
     import jax.numpy as jnp
-    from dmipy_analytic.jax.fields import hollow_cylinder_basis
     w = field.outer_radii ** 2 - field.inner_radii ** 2
     periodic = field.L is not None
     arrays = (jnp.asarray(field.centers, dtype), jnp.asarray(field.inner_radii, dtype),
               jnp.asarray(field.outer_radii, dtype), jnp.asarray(-0.5 * w, dtype), jnp.asarray(w / 12.0, dtype),
               jnp.asarray(field.L if periodic else 0.0, dtype))
 
-    def read(arrays, r):
+    def read(arrays, r, label=None):
         c, a, b, tP, tA, L = arrays
         r = jnp.asarray(r).astype(c.dtype)
-        d = r[:2][None, :] - c
+        xy = canonical_walk_xy(r[:2], L if periodic else None) if walk else r[:2]
+        d = xy[None, :] - c
         if periodic:
             d = ((d + 0.5 * L) % L) - 0.5 * L                              # (N, 2): each source's nearest image
-        rho_vec = jnp.concatenate([d, jnp.zeros_like(d[:, :1])], axis=-1)
-        u = jnp.broadcast_to(jnp.asarray([0.0, 0.0, 1.0], c.dtype), rho_vec.shape)
-        F = jnp.sum(hollow_cylinder_basis(rho_vec, u, a, b), axis=0)
+        F = jnp.sum(cylinder_local_basis(d, a, b, jnp.arange(c.shape[0]), label), axis=0)
         if not periodic:
             return F
         W = lattice_regular_part(jax.lax.complex(d[:, 0], d[:, 1]), L)
@@ -588,10 +710,10 @@ def _exact_read(field, dtype):
         z0 = jnp.zeros((), c.dtype)
         return F + jnp.stack([z0, pr, -pr, -pi_, z0, z0, ar, -ar, z0, -ai, z0, z0])
     key = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name)
-    return arrays, read, key
+    return arrays, read, key + (("walk",) if walk else ())
 
 
-def _near_far_read(field, dtype, weighted=None):
+def _near_far_read(field, dtype, weighted=None, *, walk=False):
     """:meth:`HollowCylinderField.device_read` of the near / far read: the position wrapped into the cell, its grid
     cell found (:func:`~dmipy_sim.geometry._grid.cell_index`), the cell's near cylinders gathered
     (:func:`~dmipy_sim.geometry._grid.gather` with the cell itself as the one offset) and summed in closed form at
@@ -599,7 +721,6 @@ def _near_far_read(field, dtype, weighted=None):
     added as ``-S / 2`` on ``iso_P`` and ``S / 12`` on ``aniso_G``."""
     import jax
     import jax.numpy as jnp
-    from dmipy_analytic.jax.fields import hollow_cylinder_basis
     from ..geometry._grid import cell_index, gather, wrap_periodic
     nf = field.near_far()
     G, order, M = nf["cells_per_side"], nf["order"], nf["list_length"]
@@ -617,20 +738,18 @@ def _near_far_read(field, dtype, weighted=None):
     DIMS = jnp.asarray([G, G, 1], jnp.int32)
     PER = jnp.ones(2, jnp.int32)
 
-    def read(arrays, r):
+    def read(arrays, r, label=None):
         c, a, b, L, NEAR, COEF, g0, cs, inv = arrays[:9]
         r = jnp.asarray(r).astype(c.dtype)
         xy = r[:2]
-        p = wrap_periodic(jnp.stack([g0, g0]), L, PER, xy)
+        p = canonical_walk_xy(xy, L) if walk else wrap_periodic(jnp.stack([g0, g0]), L, PER, xy)
         p3 = jnp.concatenate([p, jnp.zeros(1, c.dtype)])
         G3 = jnp.stack([g0, g0, jnp.zeros((), c.dtype)])
         ids, valid = gather(NEAR, OFF, G3, cs, DIMS, p3)
         cell = cell_index(G3, cs, DIMS, p3)
-        d = xy[None, :] - c[ids]
+        d = (p if walk else xy)[None, :] - c[ids]
         d = ((d + 0.5 * L) % L) - 0.5 * L                                  # (M, 2): each near source's nearest image
-        rho_vec = jnp.concatenate([d, jnp.zeros_like(d[:, :1])], axis=-1)
-        u = jnp.broadcast_to(jnp.asarray([0.0, 0.0, 1.0], c.dtype), rho_vec.shape)
-        local = jnp.where(valid[:, None], hollow_cylinder_basis(rho_vec, u, a[ids], b[ids]), 0.0)
+        local = jnp.where(valid[:, None], cylinder_local_basis(d, a[ids], b[ids], ids, label), 0.0)
         F = jnp.sum(local, axis=0)
         ctr = g0 + (cell[:2].astype(c.dtype) + 0.5) * cs
         zeta = jax.lax.complex((p[0] - ctr[0]) * inv, (p[1] - ctr[1]) * inv)
@@ -655,7 +774,7 @@ def _near_far_read(field, dtype, weighted=None):
            nf["near_cells"], G, M)
     if with_weights:
         key += (weights.shape[1],)
-    return arrays, read, key
+    return arrays, read, key + (("walk",) if walk else ())
 
 
 def _exact_rms(field, n_points=NEAR_FAR_RMS_POINTS, chunk=64):

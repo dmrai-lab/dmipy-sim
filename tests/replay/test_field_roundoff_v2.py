@@ -367,13 +367,14 @@ def test_cpu_raster_read_bounds_high_index_coordinate_roundoff(x64, record_prope
     assert max(ratios.values()) <= 1, ratios
 
 
-def test_cpu_closed_form_read_bounds_small_source_coordinate_roundoff(x64, record_property):
-    """Compare the exact read at identical float32 positions well away from phase jumps."""
+@pytest.mark.parametrize("read", ["exact", "near_far"])
+def test_cpu_closed_form_read_bounds_small_source_coordinate_roundoff(x64, read, record_property):
+    """Compare both reads at identical float32 positions well away from phase jumps."""
     from dmipy_sim.engine.field_roundoff import field_supremum, read_roundoff_rho
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
 
     centers = np.array([[-0.3e-3, 0.2e-3], [0.94385713e-3, 0.86732457e-3]])
-    field = HollowCylinderField(centers, [2e-5, 8e-9], [3e-5, 16e-9], L=2e-3, read="exact")
+    field = HollowCylinderField(centers, [2e-5, 8e-9], [3e-5, 16e-9], L=2e-3, read=read)
     theta = np.linspace(0, 2 * np.pi, 257, endpoint=False)
     direction = np.stack((np.cos(theta), np.sin(theta)), axis=-1)
     radii = np.array([1.13, 1.45, 1.79, 2.19, 3.17]) * field.inner_radii[1]
@@ -390,6 +391,154 @@ def test_cpu_closed_form_read_bounds_small_source_coordinate_roundoff(x64, recor
     ratio = float(np.max(errors / rho))
     record_property("closed_form_worst_ratio", ratio)
     assert ratio <= 1, ratio
+
+
+def _closed_form_wall_ratios(field, xy):
+    from dmipy_sim.engine.field_roundoff import field_supremum, read_roundoff_rho
+
+    points = np.column_stack((xy.reshape(-1, 2), np.zeros(xy.size // 2))).astype(np.float32)
+    wrapped = points[:, :2].astype(np.float64)
+    wrapped -= field.L * np.floor(wrapped / field.L + 0.5)
+    delta = wrapped[:, None, :] - field.centers
+    delta -= field.L * np.floor(delta / field.L + 0.5)
+    distance = np.linalg.norm(delta, axis=-1)
+    ids = np.arange(1, len(field.centers) + 1)
+    inside = distance < field.outer_radii
+    assert np.all(inside.sum(axis=1) <= 1)
+    labels = np.where(inside, np.where(distance < field.inner_radii, ids, -ids), 0).sum(axis=1)
+    actual = field.channels(points, dtype=np.float32, labels=labels)
+    # The independent positional reference classifies the exact float32 points in float64.
+    reference = field.channels(points, dtype=np.float64)
+    F = field_supremum(field, field.channel_names)
+    rho, _ = read_roundoff_rho(field, F, field.channel_names)
+    ratios = (np.abs(actual - reference) / rho).max(axis=-1)
+    return ratios.reshape(xy.shape[:-1])
+
+
+@pytest.mark.parametrize("read", ["exact", "near_far"])
+def test_cpu_closed_form_reads_follow_labels_at_tiny_source_walls(x64, read, record_property):
+    """The tiny source exposes near-wall errors on both sides of each radius."""
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+
+    centers = np.array([[-0.3e-3, 0.2e-3], [0.94385713e-3, 0.86732457e-3]])
+    field = HollowCylinderField(centers, [2e-5, 8e-9], [3e-5, 16e-9], L=2e-3, read=read)
+    theta = np.linspace(0, 2 * np.pi, 257, endpoint=False)
+    direction = np.stack((np.cos(theta), np.sin(theta)), axis=-1)
+    radii = np.array([field.inner_radii[1], field.outer_radii[1]])
+    ring = radii[:, None] * (1 + np.array([-3e-7, -1e-7, 1e-7, 3e-7]))
+    xy = centers[1] + ring[..., None, None] * direction
+    ratios = _closed_form_wall_ratios(field, xy)
+    record_property("tiny_source_wall_worst_ratio", float(ratios.max()))
+    assert np.all(ratios <= 1), ratios.max(axis=-1)
+
+    smooth = centers[1] + (np.array([1.13, 1.45, 1.79, 2.19, 3.17]) * radii[0])[:, None, None] * direction
+    shifted = _closed_form_wall_ratios(field, smooth + field.L)
+    record_property("one_period_worst_ratio", float(shifted.max()))
+    assert np.all(shifted <= 1), shifted.max()
+    for periods in (10, 100, 1000):
+        points = np.column_stack(((smooth + periods * field.L).reshape(-1, 2), np.zeros(smooth.size // 2)))
+        with pytest.raises(ValueError, match="field_read_outside_cell"):
+            field.channels(points, labels=np.zeros(len(points), np.int32))
+
+
+@pytest.mark.parametrize("read", ["exact", "near_far"])
+def test_cpu_closed_form_reads_follow_labels_in_drop_like_cell(x64, read, record_property):
+    """A 40-source cell exercises smooth reads and both sides of each wall over three band widths."""
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+
+    L = 60e-6
+    centers = np.random.default_rng(3).uniform(-0.45 * L, 0.45 * L, (40, 2))
+    a, b = 0.4e-6, 0.6e-6
+    field = HollowCylinderField(centers, np.full(40, a), np.full(40, b), L=L, read=read)
+    theta = np.linspace(0, 2 * np.pi, 513, endpoint=False)
+    direction = np.stack((np.cos(theta), np.sin(theta)), axis=-1)
+    smooth = centers[0] + np.array([1.5 * a, 2 * b])[:, None, None] * direction
+    ring = np.array([a, b])[:, None] * (1 + np.array([-1e-4, -1e-5, -1e-6, 1e-6, 1e-5, 1e-4]))
+    bands = centers[0] + ring[..., None, None] * direction
+    for name, xy in (("smooth", smooth), ("walls", bands)):
+        ratios = _closed_form_wall_ratios(field, xy)
+        record_property(f"drop_like_{name}_worst_ratio", float(ratios.max()))
+        assert np.all(ratios <= 1), ratios.max(axis=-1)
+
+
+@pytest.mark.parametrize("read", ["exact", "near_far"])
+@pytest.mark.parametrize("weighted", [False, True], ids=["ordinary", "weighted"])
+def test_walk_closed_form_reads_use_carried_compartment(x64, read, weighted):
+    import jax
+    from dmipy_sim.compartments import Compartments, Pool
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from dmipy_sim.geometry.myelin import PackedMyelinatedCylinders
+
+    D, L = 1e-11, 60e-6
+    center = np.array([-22.375e-6, -14.21e-6])
+    inner, outer = 0.4e-6, 0.6e-6
+    geometry = PackedMyelinatedCylinders([inner], [inner / outer], center[None, :], L, N_max=4,
+                                        compartments=Compartments(intra=Pool(D=D), myelin=Pool(D=D), extra=Pool(D=D)))
+    field = HollowCylinderField.of(geometry, read=read)
+    angles = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+    directions = np.stack((np.cos(angles), np.sin(angles)), axis=-1)
+    xy = field.centers[0] + field.outer_radii[0] * directions
+    points = np.column_stack((xy, np.zeros(len(xy)))).astype(np.float32)
+    options = {}
+    if weighted:
+        # Connected weighted walks seed exterior water. Use a non-unit column so
+        # its sampled full basis comes from the weighted reader.
+        exterior = np.asarray(jax.vmap(geometry.classify_position)(points)) == 0
+        points = points[exterior]
+        options = dict(field_weights=np.array([[0.5]]), field_selections=[dict(columns=[0], selector="all")])
+    walked = _walk_geometry(len(points), D, geometry, 2 * H, H, r0=points, K=2, K_c3=2, sub_steps=2,
+                            field_basis=field, field_read_interval=H, raw_subset=len(points), require_gpu=False,
+                            **options)
+    iso_local = walked.raw_field[..., 0]
+    expected = (walked.raw_compartment == 2).astype(np.float32) / np.float32(3)
+    np.testing.assert_array_equal(iso_local, expected)
+    assert walked.field_roundoff_model["components"]["read"]["basis"] == "sup_over_substrate"
+    if weighted:
+        reference = walked.weighted_field_reference
+        assert reference.shape[0] > 0
+        np.testing.assert_array_equal(reference[..., 0, :], 0)
+    else:
+        assert expected[:, 0].any() and np.any(expected[:, 0] == 0)
+        outside = points + np.array([10 * L, 0, 0])
+        with pytest.raises(ValueError, match="field_read_outside_cell"):
+            _walk_geometry(len(points), D, geometry, 2 * H, H, r0=outside, K=2, K_c3=2, sub_steps=2,
+                           field_basis=field, field_read_interval=H, require_gpu=False)
+
+
+@pytest.mark.parametrize("read", ["exact", "near_far"])
+def test_unlabelled_walk_measures_band_charge_per_window(x64, read):
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.engine.field_roundoff import window_read_weights
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from dmipy_sim.geometry.base import FreeDiffusion
+
+    L, D = 60e-6, 1e-12
+    center = np.array([-22.375e-6, -14.21e-6])
+    b = 0.6e-6
+    field = HollowCylinderField(center[None, :], [0.4e-6], [b], L=L, read=read)
+    points = np.array([[center[0] + b, center[1], 0], [0, 0, 0]], dtype=np.float32)
+    walked = _walk_geometry(len(points), D, FreeDiffusion(), 4 * H, H, r0=points, K=2, K_c3=2, sub_steps=2,
+                            window_T=2 * H, field_basis=field, field_read_interval=H, raw_subset=len(points),
+                            require_gpu=False)
+    read_component = walked.field_roundoff_model["components"]["read"]
+    assert read_component["basis"] == "sup_over_substrate_plus_counted_wall_band"
+    # The first endpoint of the first window is in the band, and the raw block endpoints let us
+    # independently check every other read is well beyond the coordinate uncertainty.
+    pos = walked.raw_positions
+    distances = np.linalg.norm(pos[..., :2].astype(np.float64) - center, axis=-1)
+    assert abs(distances[0, 0] - b) <= abs(np.spacing(points[0, 0]))
+    assert np.min(np.abs(distances[:, 1:, None] - np.array([0.4e-6, b]))) > 2e-10
+    counts = np.array([[1, 0], [0, 0]], np.int32)
+    names = field.channel_names
+    model = deepcopy(walked.field_roundoff_model)
+    peak = np.abs(window_read_weights(2 * H, 2, 2, walked.m, 2, 2)).max()
+    expected = field_roundoff_v2(walked.qv_field, 2, names, model, wall_band_counts=counts, max_read_weight=peak)
+    np.testing.assert_array_equal(walked.field_roundoff, expected)
+    model["components"]["read"]["basis"] = "sup_over_substrate"
+    smooth = field_roundoff_v2(walked.qv_field, 2, names, model)
+    np.testing.assert_array_equal(walked.field_roundoff[1], smooth[1])
+    assert np.all(walked.field_roundoff[0, 0] > smooth[0, 0])
 
 
 def _sum_chain(output, operations):

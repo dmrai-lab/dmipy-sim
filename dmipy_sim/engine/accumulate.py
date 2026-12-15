@@ -585,7 +585,8 @@ def _events_step(ev, lab, gstep):
 
 # ---------------------------------------------------------------------------------------------------- the block
 def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, dt_f=0.0, step0=None, checks=(),
-                keep_reads=False, exact_constant_checks=False, weighted_read=None, combined_read=False):
+                keep_reads=False, exact_constant_checks=False, weighted_read=None, combined_read=False,
+                read_diagnostics=None):
     """One block of ``length`` steps of ``kind`` from ``carry = (phys, b_prev, ev_comp, ev_bound)``: the physics carry
     stepped ``length`` times, with the moments of the increments ``M_j = sum_i tau_i^j (pos(c_i+1) - pos(c_i))`` (m+1,
     3) and the same ``B_j`` of the cumulative local time, ``tau_i = (i + 1/2) / length - 1/2``; each channel's
@@ -608,8 +609,12 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
 
     With ``weighted_read``, a flat vector of weighted field components is read at the same instants.
     With ``combined_read``, ``read`` itself returns both the ordinary field and the weighted vector.
-    Its previous read is appended to the carry and its trapezoid moments to the result."""
+    Its previous read is appended to the carry and its trapezoid moments to the result.
+    With ``read_diagnostics``, the final carry item is an integer tally of the predicates at read endpoints."""
     weighted = combined_read or weighted_read is not None
+    counts = None
+    if read_diagnostics is not None:
+        carry, counts = carry[:-1], carry[-1]
     if weighted:
         if read is None:
             raise ValueError("a weighted read goes with the total's read")
@@ -659,12 +664,15 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
         def group(c, start):
             if weighted:
                 c, (bgp, mfg) = c[:-1], c[-1]
-            cc, mp, mb, qp, qb, evc, evb, bp, mf, qf, qd, bpd, ec, varies = c
+            cc, mp, mb, qp, qb, evc, evb, bp, mf, qf, qd, bpd, ec, varies, tally = c
             idx = start + jnp.arange(L, dtype=jnp.int32)
             (cc, mp, mb, qp, qb, evc, evb), _ = jax.lax.scan(step, (cc, mp, mb, qp, qb, evc, evb), idx)
             b = None
             if read is not None:
-                value = read(kind.read_pos_of(cc))
+                arg = kind.read_pos_of(cc)
+                value = read(arg)
+                if read_diagnostics is not None:
+                    tally = tally + read_diagnostics(arg).astype(jnp.int32)
                 if combined_read:
                     b, bg = value
                 else:
@@ -697,12 +705,12 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
                     bpd = jnp.where(hit[:, None], b[None, :], bpd)
                 if weighted:                                                      # the groups at the same instant
                     if not combined_read:
-                        bg = weighted_read(kind.read_pos_of(cc))
+                        bg = weighted_read(arg)
                     incg = (bgp.astype(dtype) + bg.astype(dtype)) * half
                     mfg = mfg + (tau ** js)[:, None] * incg[None, :]
                     bgp = bg
                 bp = b
-            out = (cc, mp, mb, qp, qb, evc, evb, bp, mf, qf, qd, bpd, ec, varies)
+            out = (cc, mp, mb, qp, qb, evc, evb, bp, mf, qf, qd, bpd, ec, varies, tally)
             if weighted:
                 out = out + ((bgp, mfg),)
             return out, (b if keep_reads else None)
@@ -718,7 +726,7 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
     bpd0 = jnp.broadcast_to(b_prev[None, :], (len(checks), int(n_ch))) if (read is not None and checks) else None
     ec0 = jnp.zeros((2, len(checks), int(n_ch)), dtype) if (read is not None and checks) else None
     varies0 = jnp.zeros(int(n_ch), dtype=bool) if checks and exact_constant_checks else None
-    c = (phys, m0, b0, q0, qb0, ev_c, ev_b, b_prev, f0, qf0, qd0, bpd0, ec0, varies0)
+    c = (phys, m0, b0, q0, qb0, ev_c, ev_b, b_prev, f0, qf0, qd0, bpd0, ec0, varies0, counts)
     if weighted:
         c = c + ((bg_prev, jnp.zeros((m + 1,) + tuple(bg_prev.shape), dtype)),)
     c, reads = jax.lax.scan(group_of(n_read), c, jnp.arange(n_full, dtype=jnp.int32) * n_read)
@@ -727,13 +735,18 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
         reads = None if reads is None else jnp.concatenate([reads, last[None]], axis=0)
     if weighted:
         c, (bg_prev, mfg) = c[:-1], c[-1]
-    phys, mp, mb, qp, qb, ev_c, ev_b, b_prev, mf, qf, qd, _bpd, ec, varies = c
+    phys, mp, mb, qp, qb, ev_c, ev_b, b_prev, mf, qf, qd, _bpd, ec, varies, counts = c
     if varies is not None:
         # Both trapezoids integrate a constant sample series exactly in real arithmetic.
         ec = ec.at[0].set(jnp.where(varies, ec[0], 0.0))
+    carry = (phys, b_prev, ev_c, ev_b)
+    moments = (mp, mb, qp, qb, mf, qf, qd, ec, reads)
     if weighted:
-        return (phys, b_prev, ev_c, ev_b, bg_prev), (mp, mb, qp, qb, mf, qf, qd, ec, reads, mfg)
-    return (phys, b_prev, ev_c, ev_b), (mp, mb, qp, qb, mf, qf, qd, ec, reads)
+        carry += (bg_prev,)
+        moments += (mfg,)
+    if read_diagnostics is not None:
+        carry += (counts,)
+    return carry, moments
 
 
 def ring_projection(tab, mom):
