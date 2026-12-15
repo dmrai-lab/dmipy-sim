@@ -278,6 +278,10 @@ def far_sketch_tables(field, weights, sketch):
     cell index ``ix * cells_per_side + iy`` and ascending powers of the complex displacement
     from the cell centre divided by cell size, both in metres.
 
+    Each column uses the fixed columns' non-local series with the salt group's signed bucket
+    weights. It includes every image of a far source and every image except the nearest of a
+    near source.
+
     The returned ``bound[cell, salt_group, column]`` is the dimensionless absolute remainder of
     the complex series. Divide by two for the iso_P basis components or twelve for aniso_G.
     ``sha256`` hashes the C-order little-endian complex128 coefficient bytes (binary64 real then
@@ -291,15 +295,18 @@ def far_sketch_tables(field, weights, sketch):
         raise ValueError("far_sketch_tables requires a HollowCylinderField with read='near_far'")
     if not isinstance(sketch, dict) or sketch.get("rule") != RULE_SALT_GROUP:
         raise ValueError(f"far_sketch_tables requires field_sketch.rule {RULE_SALT_GROUP!r}")
-    columns = validate_sketch(sketch, weight_matrix(weights), None, outer_radii=field.outer_radii)
+    weights = weight_matrix(weights)
+    columns = validate_sketch(sketch, weights, None, outer_radii=field.outer_radii)
     G, S = int(sketch["G"]), int(sketch["S"])
     n_sources = len(field.centers)
     source_quartiles = quartile_groups(field.outer_radii, sketch["edges"])
     codes = signed_buckets(None, n_sources, G, RULE_SALT_GROUP, S=S)
     source_columns = G * source_quartiles + np.abs(codes) - 1
     signed_weights = np.zeros((n_sources, S, len(columns)), dtype=np.float64)
-    signed_weights[np.arange(n_sources), np.arange(S)[:, None], source_columns] = np.sign(codes)
-    tables = field.weighted_near_far(signed_weights.reshape(n_sources, -1), far_sources_only=True)
+    sources = np.arange(n_sources)
+    masks = weights[sources, np.asarray(columns)[source_columns]]
+    signed_weights[sources, np.arange(S)[:, None], source_columns] = np.sign(codes) * masks
+    tables = field.weighted_near_far(signed_weights.reshape(n_sources, -1))
     coeff = np.ascontiguousarray(tables["coefficients"], dtype="<c16")
     coeff = coeff.reshape(len(coeff), S, len(columns), coeff.shape[-1])
     return dict(columns=columns, coefficients=coeff, bound=tables["bound"].reshape(coeff.shape[:-1]),
@@ -315,13 +322,10 @@ def far_sketch_read(field, tables, points, salt_group):
     ``tables`` comes from :func:`far_sketch_tables` on this field. ``points`` has shape
     ``(n, 2)`` or ``(n, 3)``, or is a single position. The result has shape
     ``(n, columns, 12)`` in sketch column and field basis order, omitting the leading
-    axis for a single position. The near sources use their exact periodic field and
-    the same salt group codes used in the far series.
+    axis for a single position. The near sources use the closed form at their nearest
+    image with the same salt group codes used in the series.
     """
-    import jax
-    import jax.numpy as jnp
     from dmipy_analytic.fields import hollow_cylinder_basis
-    from .hollow_cylinder import lattice_regular_part
 
     if (not isinstance(salt_group, (int, np.integer)) or isinstance(salt_group, (bool, np.timedelta64))
             or not 0 <= salt_group < tables["S"]):
@@ -346,10 +350,7 @@ def far_sketch_read(field, tables, points, salt_group):
     rho = np.concatenate((delta, np.zeros_like(delta[..., :1])), axis=-1)
     a, b = field.inner_radii[source], field.outer_radii[source]
     basis = hollow_cylinder_basis(rho, np.array([0., 0., 1.]), a, b)
-    with jax.enable_x64(True), jax.default_device(jax.devices("cpu")[0]):
-        images = np.asarray(lattice_regular_part(jnp.asarray(delta[..., 0] + 1j * delta[..., 1]), L))
     near = np.einsum("psc,psk->pck", weights, basis)
-    periodic_near = np.einsum("psc,ps->pc", weights, (b**2 - a**2) * images)
 
     off = wrapped / cs - (ij + 0.5)
     zeta = (off[:, 0] + 1j * off[:, 1])[:, None]
@@ -357,8 +358,7 @@ def far_sketch_read(field, tables, points, salt_group):
     series = coefficients[..., -1]
     for m in range(coefficients.shape[-1] - 2, -1, -1):
         series = series * zeta + coefficients[..., m]
-    tail = periodic_near + series
-    out = near + host_components(np.stack((tail.real, tail.imag), axis=-1)[..., None])[..., 0]
+    out = near + host_components(np.stack((series.real, series.imag), axis=-1)[..., None])[..., 0]
     return out[0] if single else out
 
 

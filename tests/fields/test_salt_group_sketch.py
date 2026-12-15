@@ -147,6 +147,8 @@ def test_salt_group_exact_walk_matches_scalar_source_sums(salt_group_walk, x64):
 
 @pytest.mark.parametrize("S", [4, 32])
 def test_far_sketch_matches_exact_in_every_cell(S, x64):
+    from dmipy_analytic.fields import hollow_cylinder_basis
+
     field = HollowCylinderField.of(forty_cell(), read="near_far", order=10, near_cells=1)
     weights, _, spec = _layout(field, S)
     tables = far_sketch_tables(field, weights, spec)
@@ -178,9 +180,12 @@ def test_far_sketch_matches_exact_in_every_cell(S, x64):
     d = np.where(far_sources, np.linalg.norm(delta, axis=-1), np.inf)
     rho, order = nf["half_diagonal"], nf["order"]
     areas = field.outer_radii**2 - field.inner_radii**2
-    source_bound = (series_tail(rho / d, order) / d**2 + far_sources * image_tail_bound(rho, field.L, order)) * areas
+    source_bound = (series_tail(rho / d, order) / d**2 + image_tail_bound(rho, field.L, order)) * areas
     center_fields = fields[:, ::3, :]
-    far_values = center_fields[..., 1] * -2 + 2j * center_fields[..., 3]
+    offsets = np.concatenate((delta, np.zeros_like(delta[..., :1])), axis=-1)
+    nearest = hollow_cylinder_basis(offsets, [0., 0., 1.], field.inner_radii, field.outer_radii)
+    nonlocal_fields = center_fields.transpose(1, 0, 2) - np.where(far_sources[..., None], 0, nearest)
+    nonlocal_values = -2 * nonlocal_fields[..., 1] + 2j * nonlocal_fields[..., 3]
     # The separate roundoff allowance covers float64 lattice cancellation, FFT and reductions.
     eps = np.finfo(np.float64).eps
     roundoff = 4096 * eps * (np.abs(fields).sum(axis=0).max() + areas.sum() / field.L**2)
@@ -194,9 +199,34 @@ def test_far_sketch_matches_exact_in_every_cell(S, x64):
         err = np.abs(ref - exact)
         assert np.all(err <= bound + roundoff), (S, g, float(np.max(err - bound)), roundoff)
 
-        # At each cell centre, the constant term is the exact sum over far sources alone.
-        far_exact = np.einsum("sc,rs,sr->rc", explicit, far_sources, far_values)
-        np.testing.assert_allclose(tables["coefficients"][:, g, :, 0], far_exact, atol=roundoff, rtol=0)
+        # The constant term is the exact periodic sum less the near sources' nearest-image field.
+        np.testing.assert_allclose(tables["coefficients"][:, g, :, 0], nonlocal_values @ explicit,
+                                   atol=roundoff, rtol=0)
+
+
+def test_positive_single_bucket_sketch_matches_fixed_series(monkeypatch, x64):
+    from dmipy_sim.fields import salted
+
+    field = HollowCylinderField.of(forty_cell(), read="near_far", order=10, near_cells=1)
+    S = 4
+    weights, _, spec = g_channel_layout(field.outer_radii, [2**64], rule=RULE_SALT_GROUP, S=S,
+                                       G_group=1, group_rule=SALT_GROUP_RULE)
+
+    def positive_bucket(_keys, n_sources, G, rule, *, S):
+        assert G == 1 and rule == RULE_SALT_GROUP
+        return np.ones((S, n_sources), dtype=np.int8)
+
+    monkeypatch.setattr(salted, "signed_buckets", positive_bucket)
+    sketch = far_sketch_tables(field, weights, spec)
+    fixed = field.weighted_near_far(weights[:, spec["columns"]])
+    near_counts = (field.near_far()["near"] >= 0).sum(axis=1)
+    cell = near_counts.argmax()
+    assert near_counts[cell] > 0
+    expected = fixed["coefficients"][cell]
+    # A per-power scale also checks the high powers whose coefficients are much smaller.
+    scale = np.abs(expected).max(axis=0)
+    error = np.abs(sketch["coefficients"][cell] - expected)
+    assert np.all(error <= 64 * np.finfo(np.float64).eps * scale)
 
 
 def test_salt_group_record_rederives_the_walk_assignment(salt_group_walk):
