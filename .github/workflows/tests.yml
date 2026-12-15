@@ -267,8 +267,8 @@ jobs:
     timeout-minutes: 15
     env:
       JAX_PLATFORMS: cpu
-      # The default walk's baseline must come from before fixed-step calibration reuse.
-      FIXED_STEP_BASE_REF: d2867a9ac4ee74d8351d8910dbd926a47762e38f
+      # Freeze the default walk at the introduction of carried labels in the closed-form field read.
+      FIXED_STEP_BASE_REF: b5bf18f802a12d4701701e2aa3699785fbf7c598
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

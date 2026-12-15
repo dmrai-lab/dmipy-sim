@@ -14,7 +14,7 @@ evidence.
 Where the recorded tests run: wherever jax / jaxlib are :data:`RECORDED_WITH` and the canary names a recorded family.
 In the pinned ``recorded-bits`` CI job (which sets :data:`RECORDED_BITS_ENV` to ``1``) another build is an error and a
 canary of no recorded :data:`FAMILIES` entry is a failure that prints the canary. For a missing fixed-step baseline
-the job supplies one computed by the pre-calibration revision on the same runner. Local runs skip affected tests
+the job supplies one computed by the pinned reference revision on the same runner. Local runs skip affected tests
 when the build or reference is missing. ``tools/record_recorded_bits.py`` prints a host's entries for both mappings.
 """
 import hashlib
@@ -30,7 +30,7 @@ RECORDED_WITH = ("0.10.2", "0.10.2")
 #: The variable the pinned ``recorded-bits`` CI job sets to ``1``: there a build other than :data:`RECORDED_WITH` is an
 #: error and a canary of no recorded family a failure; elsewhere both are skips.
 RECORDED_BITS_ENV = "DMIPY_SIM_RECORDED_BITS"
-#: JSON reference generated on the runner by the pre-calibration simulator for an unrecorded fixed-step walk.
+#: JSON reference generated on the runner by the pinned simulator for an unrecorded fixed-step walk.
 FIXED_STEP_BASELINE_ENV = "DMIPY_SIM_FIXED_STEP_BASELINE"
 
 #: The recorded values per family, keyed by the family's canary (:func:`canary`): for each, the hashes of the
@@ -48,11 +48,11 @@ FAMILIES = {
             "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
             "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
-            "field_coeffs": "0885d62d5a6173f22669523cdd92fe3c501039ae9864283b589993db9bcd2316",
+            "field_coeffs": "1beb936570ff01c11937da75d0c4a8480b58a25adca5d4d22d3af1ab2bf608f7",
             "qv_positions": "01dc9bd13aa70c2848fa2f52d99302059f79419abfbc41c943fe86c26f3b53f0",
             "qv_boundary": "2a10f33414d66a537f794a962c6cd4eaa352d75ff9a7938c8bb0a7137e8333b9",
-            "qv_field": "4c685966cc3d7f4046fe27b4ed59cc46047fa35850ed95bb95a2f9439ea5c15f",
-            "qv_field_increments": "af21ef398b73a5b1748f3bdd6bc419cba9d538515b59e2475eaf44582d665ec0",
+            "qv_field": "30991c51169ef8c4003a3b542f65e19fd90e62d7965845206d8597dc52fb2cdb",
+            "qv_field_increments": "2fd6ce950e00452d76b6d009dfa2a22a53f5dd3c7cdae30e35f09e643837ebb1",
         },
         "no_field": {
             "position_coeffs": "2e5fca48f9c1f003775cf741a47b3a37b89cb2382fdb834ea4c9d466bba2c3a9",
@@ -78,11 +78,11 @@ FAMILIES = {
             "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
             "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
-            "field_coeffs": "f7c85c60296503b29d3fc80373a23b31b172b6e7ccf01b31f57d364b5fdf79ec",
+            "field_coeffs": "3658af53409bfb2070b79a8e2ac3114e0857eea523b28bd6e9d2d350574205fa",
             "qv_positions": "de399f6e9c861c167f17dab32dbf632fecd8bc964cfc4c2286ff121cd3fa55df",
             "qv_boundary": "0b5973718144555252a88ae97325eb9cbf3323b8455295366ef56147b023c434",
-            "qv_field": "99b50df513aa4b2cf6558fc3164fe3a94592b821d0962fcc75c8e0b694fc4251",
-            "qv_field_increments": "ec76d65574b0e5a9ae586234c7289b088d7034511271e8cb18bbc9595f38c359",
+            "qv_field": "45293dbfc31614b171d3a43c7a659d1787072b3386904f4f199bc831214d5b74",
+            "qv_field_increments": "8977580cf5eae675f83f9933bcef020f9187f61ee529ba352157341be7af70ea",
         },
         "no_field": {
             "position_coeffs": "95df9377574fccd72ab08f03a1aafdb982058727d31d8e84bd3bfb6f38afff18",
@@ -103,29 +103,29 @@ FAMILIES = {
 
 
 #: Full block and saved-array hashes of the default fixed-step field walk, keyed by canary.
-#: Record these hashes from the pre-calibration simulator.
+#: Record these hashes from FIXED_STEP_BASE_REF in the recorded-bits workflow.
 FIXED_STEP_DEFAULT = {
-    # From the default walk at d2867a9 with time.time fixed at 1000 s.
+    # From the default walk at b5bf18f8 with time.time fixed at 1000 s.
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "boundary_bands": "c2b4e7f01cdad7545689f0327b9db2f20d0371a42e42b71f014ea13023f0bb5b",
         "boundary_endpoint": "4d964515c4cafd4572b3707244d4766651c80a071c4838260a195bec4cdeaef7",
-        "field_coeffs": "c9595d30efbc1885c15f5e82fbbe33777a5f1428e7ff2f3cc993d9c84611df13",
+        "field_coeffs": "9ec549bb80e36fb3277f98c8f166175f8191cdf23384907b31f98027a694f2b0",
         "position_coeffs": "d21a361471fd25ff07a33fca8c9be65361f122835d642f7989c569398d1fdce1",
         "qv_boundary": "aaabb75945ca9f3206caefd7225c05e1e901bb27b609b7b8f1e6744ecc24852b",
-        "qv_field": "f72fdd3a50cb92f6d46f608db6216303049808821eb25da37bf0b517023b45ed",
-        "qv_field_increments": "67ed3b30aa8bb3087e8381e73104f284ad2890bf45fcb248c84ec28f967035b7",
+        "qv_field": "0110d55bdc993acd53416be0dae7d498994829f7af47284f98766948f55eb4ce",
+        "qv_field_increments": "e85039d34e8d11deddaa61f2272d341b4621ca649a0473e446ed552bcfdd05e6",
         "qv_positions": "266cdebff7a95b7fe0adcc84ba9ff13c2d564614ba2c560015112d8aa7942b57",
         "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
-        "block": "ce1443b33ae6e40e0fce297b8b6187891ca6b19a8ebfc0cf3a8fa87a20cf69fa",
+        "block": "8db0d2d06ad5bb779e639c4040eef5c819c876d92b61c38b0e62a5df292a933b",
     },
 }
 
 
 def fixed_step_default_hashes(path, *, require_field_roundoff):
-    """Hash the fixed-step walk's original block and tensors with a pinned clock.
+    """Hash the fixed-step walk's block and tensors with a pinned clock.
 
-    The historical baseline predates field roundoff evidence. The current walk
-    must carry versioned evidence, which is checked separately from these hashes.
+    Check versioned roundoff evidence separately from the numerical baseline.
+    Historical walks that predate roundoff evidence can also supply hashes.
     """
     from safetensors.numpy import load_file
     from dmipy_sim import walk

@@ -1,7 +1,6 @@
 """Print the canary and hashes of the reference walks as an entry of ``FAMILIES`` in ``tests/recorded_bits.py``.
 With ``--fixed-step-default CANARY``, print only a JSON entry of ``FIXED_STEP_DEFAULT`` keyed by the head's canary.
-Run that mode on the pre-calibration simulator revision (d2867a9) on the same CPU to record the baseline.
-That revision predates field roundoff evidence.
+Run that mode on the workflow's pinned ``FIXED_STEP_BASE_REF`` on the same CPU to record the baseline.
 
 The values are those of jax / jaxlib ``RECORDED_WITH`` on the CPU (``JAX_PLATFORMS=cpu``); the script refuses any
 other build or platform (exit 2). The entry is copied from its output, never edited by hand. The canary only selects
