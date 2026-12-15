@@ -270,6 +270,50 @@ def _trace_operations(fn, *inputs):
     return graph.outvars[0], {out: eq for eq in graph.eqns for out in eq.outvars}
 
 
+@pytest.mark.parametrize("periodic", [(False, False, False), (True, False, True)], ids=["clamped", "wrapped"])
+def test_cpu_recorded_rho_matches_traced_raster_read(periodic):
+    """Trace one float32 read and charge its arithmetic to every stored channel."""
+    import jax.numpy as jnp
+    from dmipy_sim.engine.field_roundoff import field_roundoff_model
+    from dmipy_sim.fields.susceptibility_field import FieldGrid
+
+    nodes = np.linspace(-1, 0.75, 24).reshape(2, 3, 4)
+    tensor = np.arange(6)[:, None, None, None] * nodes
+    field = FieldGrid(dict(iso_local=nodes, iso_P=tensor, aniso_G=-2 * tensor,
+                           shape=nodes.shape, voxel_size=np.full(3, 2e-6)),
+                      np.zeros(3), periodic=periodic)
+    arrays, read, _ = field.device_read()
+    position = jnp.array([0.6e-6, 1.4e-6, 2.8e-6], dtype=jnp.float32)
+    _, operations = _trace_operations(read, arrays, position)
+    # Count scalar arithmetic, all three coordinate lanes, and one lane
+    # of each channel-wise operation. Floor, selection and indexing are exact.
+    n_op = 0
+    exact = {"broadcast_in_dim", "dynamic_slice", "floor", "gather", "select_n", "slice", "squeeze"}
+    rounded = {"add", "sub", "mul", "div", "rem"}
+    for result, equation in operations.items():
+        primitive = equation.primitive.name
+        if result.aval.dtype != np.dtype("float32") or primitive in exact:
+            continue
+        assert primitive in rounded, primitive
+        assert result.aval.shape in {(), (3,), (len(field.channel_names),)}
+        n_op += 3 if result.aval.shape == (3,) else 1
+    assert n_op > 0
+
+    model = field_roundoff_model(field, T_win=4 * H, n_blocks=4, K_c3=4, m=2, sub_steps=8,
+                                 n_read=8, read_count=4, n_windows=1, acc_dtype=np.float32, fixed_step=True)
+    components = model["components"]
+    names = field.channel_names
+    assert set(components["read"]["rho"]) == set(names)
+    F = np.abs(field.grids()).max(axis=(1, 2, 3))
+    np.testing.assert_array_equal([components["projection"]["F"][name] for name in names], F)
+    nu = n_op * 2.0**-24
+    expected_rho = nu / (1 - nu) * F
+    rho = np.array([components["read"]["rho"][name] for name in names])
+    assert np.any(F == 0) and np.any(F > 0)
+    assert np.all(rho[F > 0] > 0)
+    np.testing.assert_allclose(rho, expected_rho, rtol=1e-14, atol=0)
+
+
 def _sum_chain(output, operations):
     """Return the sequential float32 additions' terms, and the initial value."""
     terms = []
@@ -376,7 +420,37 @@ def test_cpu_stage_counts_match_traced_float32_arithmetic(blocks):
         ring_counts.append(len(products))
     assert ring["n"] == max(ring_counts)
     traced_blocks = sum(ring_counts) // len(block["c_j"])
-    assert acc["n_terms"] == traced_blocks * len(increments) + 1  # includes the initial endpoint read
+    traced_intervals = traced_blocks * len(increments)
+    assert acc["n_terms"] == traced_intervals + 1  # includes the initial endpoint read
+
+    # Pin the helper's gamma independently, then use its result at the traced
+    # length to check the stored total. A shared error in the helper and writer
+    # would otherwise pass a comparison using the helper alone.
+    qv = np.asarray(walked.qv_field)
+    u = float(np.finfo(qv.dtype).eps) / 2
+    assert acc["u_a"] == u
+    qv_nu = (traced_intervals + 11) * u
+    sum_nu = (traced_intervals + 4) * u
+    pad = 1 + 8 * np.finfo(np.float64).eps
+    qv_exact = qv.astype(np.float64) / (1 - qv_nu / (1 - qv_nu))
+    expected_acc = (sum_nu / (1 - sum_nu)) * np.sqrt(traced_intervals * qv_exact) * pad
+    accumulation = _accumulation_bound_channels(qv, traced_intervals)
+    assert np.any(expected_acc > 0)
+    np.testing.assert_allclose(accumulation, expected_acc, rtol=1e-14, atol=0)
+
+    model = walked.field_roundoff_model
+    components = model["components"]
+    names = walked.field_basis.channel_names
+    rho = np.array([components["read"]["rho"][name] for name in names])
+    projection = components["projection"]
+    F = np.array([projection["F"][name] for name in names])
+    l1 = np.array([max(model["l1_M"][str(w)]) for w in range(walked.n_windows)])
+    channel_totals = accumulation + l1[:, None] * (rho + projection["c_P"] * (F + rho))
+    expected_total = np.stack([
+        channel_totals[..., [i for i, name in enumerate(names) if name.startswith(prefix)]].max(axis=-1)
+        for prefix in ("iso_", "aniso_")
+    ], axis=-1) * pad
+    np.testing.assert_allclose(walked.field_roundoff, expected_total, rtol=1e-14, atol=0)
 
 
 def test_reader_opens_the_regenerated_writer_fixture():

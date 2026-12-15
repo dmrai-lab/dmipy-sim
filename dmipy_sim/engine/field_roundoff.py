@@ -201,8 +201,7 @@ READ_MODEL_OPS_PER_SOURCE = 192
 #: the stated upper bound on the float32 operations of the read's fixed part (the wrap, the reductions and the
 #: channel assembly) beyond the per-source ones
 READ_MODEL_OPS_FIXED = 64
-#: the stated upper bound on the float32 operations of a raster read (trilinear gather of the eight nodes of a voxel
-#: and the channel assembly)
+#: the grid allowance in the blended strand read, which uses a separate interpolation path
 READ_MODEL_OPS_GRID = 320
 #: the lattice rings summed in the bound of the Weierstrass regular part's supremum over the cell
 W_SUP_RINGS = 1024
@@ -315,7 +314,7 @@ def read_roundoff_rho(field, F, channel_names):
         |r_hat - r| <= rho_c = gamma_{n_op}(u_32) * F_c
 
     ``n_op`` is :data:`READ_MODEL_OPS_PER_SOURCE` per source plus :data:`READ_MODEL_OPS_FIXED` for the closed-form
-    read, :data:`READ_MODEL_OPS_GRID` for a raster read. It is never sampled."""
+    read. A raster counts the operations of its trilinear reader for the grid's periodic axes."""
     names = list(channel_names)
     from ..fields.hollow_cylinder import HollowCylinderField
     from ..fields.strand_field import StrandFieldBasis
@@ -326,7 +325,12 @@ def read_roundoff_rho(field, F, channel_names):
         n_op = READ_MODEL_OPS_PER_SOURCE * int(field.n_segments) + READ_MODEL_OPS_GRID
         module = inspect.getsourcefile(type(field))
     elif callable(getattr(field, "grids", None)) and hasattr(field, "origin"):
-        n_op = READ_MODEL_OPS_GRID
+        # grid_channels_at: three operations per coordinate to normalise it,
+        # two per wrapped axis (remainder and sign correction), one subtraction
+        # per fractional coordinate, and one complement per lower branch of
+        # the interpolation loops (1 + 2 + 4). Each corner takes three
+        # multiplications and one addition per output channel.
+        n_op = 3 * 3 + 2 * sum(field.periodic) + 3 + (1 + 2 + 4) + 8 * 4
         module = inspect.getsourcefile(type(field))
     else:
         raise ValueError(f"field_roundoff: no read model for a field of type {type(field).__name__}")
