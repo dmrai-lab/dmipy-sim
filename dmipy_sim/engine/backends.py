@@ -81,6 +81,9 @@ FIELD_IN_WALK = "field_in_walk"
 #: The backend declares :attr:`Backend.weighted_capacity` and implements :meth:`Backend.walk_weighted`.
 WEIGHTED_FIELD = "weighted_field"
 
+#: A capability a weighted near/far backend declares to read a supplied salt-group series table.
+WEIGHTED_SALT_GROUP = "weighted_salt_group"
+
 #: A capability a backend declares in :attr:`Backend.capabilities`: it records the walk's membrane trials at its plain
 #: walls (``record_trials=``, :mod:`dmipy_sim.trial_record`), handed the spec and what the producer resolved from it
 #: (:attr:`WalkRequest.trial_record`, ``trial_steps``, ``trial_radii``, ``trial_u_max``, ``trial_slots``, with ``count_walls`` on) and
@@ -401,17 +404,25 @@ class Backend:
         raise NotImplementedError
 
     def walk_weighted(self, request: WalkRequest, r0: np.ndarray, keys: np.ndarray, *,
-                      mask, selections, weights, digest, start_voxel, sketch, partition, near_far_tables=None):
+                      mask, selections, weights, digest, start_voxel, sketch, partition, near_far_tables=None,
+                      salt_table=None):
         """Return the ordinary :class:`CoefficientBatch` and the weighted result for the same steps.
 
         ``request.field`` is the closed-form field, in the same source order as the canonical
         float64 ``weights`` matrix (sources by columns). ``digest`` is its canonical SHA-256.
         ``r0`` and ``keys`` follow :meth:`walk_batch`. Supply either the batch-local boolean
         ``mask`` or the ordered ``selections``, with batch-local ``start_voxel`` labels for a
-        g-subset/1 selection. ``sketch`` is the validated rule, G, ordered columns and, for
-        salted-hash/2, edges. ``partition`` is the optional unsigned partition's column indices.
+        g-subset/1 selection. ``sketch`` is the validated rule, G, ordered columns and, for the
+        source-quartile rules, edges. ``partition`` is the optional unsigned partition's column indices.
         Backends declaring ``weighted_near_far`` receive ``near_far_tables`` with the fixed-column
         coefficients in the field's grid and layout order for a near/far walk.
+
+        For ``salted-hash/3``, a backend declaring :data:`WEIGHTED_SALT_GROUP` receives
+        ``sketch`` with its ``S`` salt groups, ``group_rule`` and ``far_table_sha256``.
+        ``salt_table`` is the plan's C-contiguous little-endian complex128 series with axes
+        (cell, salt group, sketch column, power), in the same grid and power order as
+        ``near_far_tables``. The producer checks dtype, shape and contiguity. The backend must
+        verify the stated SHA-256 against the supplied complex128 bytes before device conversion.
 
         A backend with a native weighted request wraps ``request`` with these inputs and returns
         its ``WeightedResult`` alongside the ordinary batch. The result exposes ``digest``, ``shape``

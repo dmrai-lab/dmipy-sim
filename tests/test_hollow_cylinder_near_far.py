@@ -327,6 +327,43 @@ def test_a_walk_reads_the_near_far_field_and_records_it(x64):
     assert np.all(d_new <= f.remainder_bound(P) + 2.0 * d_old.max())
 
 
+@pytest.fixture(scope="module")
+def fixed_near_far_reference():
+    """Verify the frozen source and load its fixed-column table builder."""
+    path = Path(__file__).with_name("reference") / "fixed_near_far_main.py"
+    expected_sha, filename = path.with_suffix(".sha256").read_text(encoding="ascii").split()
+    assert filename == path.name
+    assert sha256(path.read_bytes()).hexdigest() == expected_sha
+
+    from tests.reference.fixed_near_far_main import HollowCylinderField as MainHollowCylinderField
+
+    return MainHollowCylinderField
+
+
+@pytest.mark.parametrize("n", [150, 1000])
+def test_fixed_near_far_tables_match_main(n, x64, fixed_near_far_reference):
+    """Match main's fixed quartile table bytes in the same CPU process."""
+    from dmipy_sim.fields.salted import g_channel_layout
+
+    centers, inner, outer, L = _sources(n)
+    field = HollowCylinderField(centers, inner, outer, L=L, read="near_far")
+    main_field = fixed_near_far_reference(centers, inner, outer, L=L, read="near_far")
+    weights, _, sketch = g_channel_layout(outer, [2**63], groups="quartile")
+    tables = field.weighted_near_far(weights, sketch=sketch["columns"])
+    main_tables = main_field.weighted_near_far(weights, sketch=sketch["columns"])
+
+    # Compare binary64 words so a sign change in zero is also detected.
+    matches = {}
+    for name in ("coefficients", "bound"):
+        actual, expected = tables[name], main_tables[name]
+        matches[name] = (
+            actual.shape == expected.shape
+            and actual.dtype == expected.dtype
+            and np.array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        )
+    assert matches == {"coefficients": True, "bound": True}
+
+
 @pytest.mark.parametrize("n", [150, 1000])
 def test_hybrid_fixed_columns_meet_the_cell_bounds(n, x64):
     from dmipy_sim.fields.salted import g_channel_layout

@@ -47,7 +47,7 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, field_sketch=None):
+              field_source_read=None, field_sketch=None, field_sketch_table=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
@@ -216,10 +216,20 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     ``field_selections`` assigns disjoint weight columns to all walkers or to a per-voxel subset.
     ``field_sketch`` supplies per-walker ``salted-hash/1`` weights for ordered zero columns in a single selection group,
     or ``salted-hash/2`` weights (one sketch per outer-radius quartile) on ordered columns that carry the group masks.
+    ``salted-hash/3`` uses the same source quartile masks and also requires ``S`` (1 to 256 salt groups).
+    :func:`~dmipy_sim.fields.salted.g_channel_layout` supplies these masks and the salt group rule.
+    The weighted JAX walk derives each walker's salt group from its original key and holds it for the entire walk.
     ``field_source_read`` selects the exact or near/far closed-form cylinder read. On JAX, the near/far read
     uses a far series for each fixed-weight column and reads the key-dependent sketch columns exactly.
     A backend that declares the weighted capability accepts these inputs through
     :meth:`~dmipy_sim.engine.backends.Backend.walk_weighted`, within its declared ``weighted_capacity``.
+    A routed ``salted-hash/3`` walk requires the near/far read (``field_source_read="near_far"``) and a backend declaring
+    :data:`~dmipy_sim.engine.backends.WEIGHTED_SALT_GROUP`. Supply the plan's C-contiguous little-endian
+    complex128 ``field_sketch_table`` with axes (cell, salt group, sketch column, power) and put its
+    ``far_table_sha256`` in ``field_sketch``. The producer checks the array's dtype, shape and contiguity.
+    The receiving backend verifies the supplied bytes against the digest, which the returned walk records
+    in ``work["far_table_sha256"]``. The JAX reader and rules ``salted-hash/1`` and ``salted-hash/2`` refuse
+    a supplied table.
     The CPU JAX producer supports signed ``field_partition`` checks and supplies the independent map reference
     required by the weighted replay writer. A weighted backend may supply the same reference for each group.
 
@@ -315,7 +325,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, field_sketch=None, _measure_read=False,
+              field_source_read=None, field_sketch=None, field_sketch_table=None, _measure_read=False,
               _measure_pilot_walkers=None, _cost_measure=None):
     import dataclasses
     from ..engine.core import _walk_geometry, walk_cost as geometry_cost
@@ -352,7 +362,10 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         raise SpecError("field_selections requires field_weights")
     if field_sketch is not None and field_weights is None:
         raise SpecError("field_sketch requires field_weights")
-    weighted_options = (field_weights, field_partition, field_mask, field_voxel_thresholds, field_selections, field_sketch)
+    if field_sketch_table is not None and field_weights is None:
+        raise SpecError("field_sketch_table requires field_weights")
+    weighted_options = (field_weights, field_partition, field_mask, field_voxel_thresholds, field_selections,
+                        field_sketch, field_sketch_table)
     if any(v is not None for v in (*weighted_options, field_source_read)):
         if kind != "grid" or _needs_bundle_walk(spec) or adaptive_steps:
             raise SpecError("weighted field options require a fixed-step cylinder field")
@@ -506,6 +519,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if field_weights is not None:
             walk_kw.update(field_weights=field_weights, field_partition=field_partition, field_mask=field_mask,
                            field_voxel_thresholds=field_voxel_thresholds, field_selections=field_selections, field_sketch=field_sketch,
+                           field_sketch_table=field_sketch_table,
                            start_voxel=None if drawn is None else drawn.start_voxel)
         if adaptive_steps:
             raise SpecError(f"adaptive_steps=True: adaptive stepping is for a bundle of curved tubes, and this spec "
@@ -515,7 +529,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if sub_steps is not None:
             excluded = {"sub_steps", "record_trials", "r0", "permeability_factor", "object_nodes",
                         "field_weights", "field_partition", "field_mask", "field_voxel_thresholds", "field_selections",
-                        "field_sketch", "start_voxel"}
+                        "field_sketch", "field_sketch_table", "start_voxel"}
             law = geometry_cost(1, float(D), g, T_max, block_h, tiers=tiers, field_basis=fb,
                                 **field_kw, **{k: v for k, v in walk_kw.items() if k not in excluded}).sub_steps
             if int(sub_steps) < int(law):

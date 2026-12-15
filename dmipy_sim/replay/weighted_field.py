@@ -11,7 +11,7 @@ from hashlib import sha256
 
 import numpy as np
 
-from ..fields.salted import RULE_GROUPED, check_sketch_record, sketch_columns
+from ..fields.salted import RULE_GROUPED, RULE_SALT_GROUP, check_sketch_record, sketch_columns
 from ..fields.selections import check_group_rows, check_selections, selection_groups
 from ..fields.weighted import FLOAT_RTOL, check_modes, check_sealed_lumen_field, host_components, weight_digest, weight_matrix
 from .compression import SLICE_BYTES, field_step, pack_bits
@@ -442,16 +442,23 @@ def _check_sketch(weights):
 
 def _sketch_rule(weights):
     """The recorded sketch columns and their rule (``((), None)`` without a sketch)."""
-    if "sketch" not in weights and "sketch_columns" not in weights:
+    if "sketch" not in weights and "sketch_columns" not in weights and "sketch_sha256" not in weights:
         return (), None
     sketch = weights.get("sketch")
-    if not isinstance(sketch, dict) or not isinstance(sketch.get("spec"), str):
+    if not isinstance(sketch, dict):
+        raise ValueError("weighted_field.sketch.spec requires canonical rule JSON")
+    width = weights["shape"][1]
+    columns = sketch_columns(weights.get("sketch_columns"), width)
+    if sketch.get("rule") == RULE_SALT_GROUP:
+        digest = weights.get("sketch_sha256")
+        if not isinstance(digest, str):
+            raise ValueError("weighted_field.sketch_sha256 requires the digest of the salt group record and columns")
+        return columns, check_sketch_record(sketch, columns, width, sketch_sha256=digest)
+    if not isinstance(sketch.get("spec"), str):
         raise ValueError("weighted_field.sketch.spec requires canonical rule JSON")
     spec = sketch["spec"]
     if sha256(spec.encode()).hexdigest() != sketch.get("spec_sha256"):
         raise ValueError("weighted_field.sketch.spec_sha256 does not match the stored spec")
-    width = weights["shape"][1]
-    columns = sketch_columns(weights.get("sketch_columns"), width)
     return columns, check_sketch_record(sketch, columns, width)
 
 
@@ -459,17 +466,18 @@ def check_weight_rule(meta, expected_weights, *, field=None, sealed_lumens=None)
     """Verify the fixed matrix digest, any sketch spec digest and any analytic sealed-lumen evidence.
 
     Supply the full source-ordered matrix: under ``salted-hash/1`` with zero placeholders in the sketch columns, its
-    digest covering only the fixed (moment) columns; under ``salted-hash/2`` with the group masks in the sketch
-    columns, its digest covering the whole matrix. Evidence consists of positions in metres, owning source indices
-    and compact fields for the fixed columns.
+    digest covering only the fixed (moment) columns. Under ``salted-hash/2`` and ``salted-hash/3`` the sketch columns
+    carry source quartile masks and the digest covers the whole matrix. Evidence consists of positions in metres,
+    owning source indices and compact fields for the fixed columns.
     """
     weights = meta["weights"]
     columns, rule = _sketch_rule(weights)
-    grouped = rule == RULE_GROUPED
+    grouped = rule in (RULE_GROUPED, RULE_SALT_GROUP)
     if columns:
         expected_weights = weight_matrix(expected_weights)
         if grouped and list(expected_weights.shape) != weights["shape"]:
-            raise ValueError("weighted_field_weights: expected the recorded shape with the salted-hash/2 group masks")
+            label = "group" if rule == RULE_GROUPED else "source quartile"
+            raise ValueError(f"weighted_field_weights: expected the recorded shape with the {rule} {label} masks")
         if not grouped and (list(expected_weights.shape) != weights["shape"] or np.any(expected_weights[:, columns] != 0)):
             raise ValueError("weighted_field_weights: expected the recorded shape and zero sketch columns")
     if weight_digest(expected_weights, sketch_columns=() if grouped else columns) != weights["sha256"]:
@@ -627,7 +635,7 @@ def identity(meta):
     for field in ("sha256", "shape", "partition", "selector"):
         if field not in weights or any(w["weights"].get(field) != weights[field] for w in windows[1:]):
             raise ValueError(f"{CHANNEL}.weights.{field} must agree across windows")
-    for field in ("sketch", "sketch_columns"):
+    for field in ("sketch", "sketch_columns", "sketch_sha256"):
         if any(w["weights"].get(field) != weights.get(field) for w in windows[1:]):
             raise ValueError(f"{CHANNEL}.weights.{field} must agree across windows")
     _check_sketch(weights)
@@ -647,7 +655,8 @@ def check_identity(expected, actual, *, where):
         raise ValueError(f"{where} differs in {CHANNEL}.selector")
     if expected.get("selections_digest") != actual.get("selections_digest"):
         raise ValueError(f"{where} differs in {CHANNEL}.selections_digest")
-    for field in ("sha256", "shape", "partition", "selector", "sketch", "sketch_columns", "selections_digest"):
+    for field in ("sha256", "shape", "partition", "selector", "sketch", "sketch_columns", "sketch_sha256",
+                  "selections_digest"):
         if expected["weights"].get(field) != actual["weights"].get(field):
             raise ValueError(f"{where} differs in {CHANNEL}.weights.{field}")
     for field in ("steps_sha256", "bits"):
