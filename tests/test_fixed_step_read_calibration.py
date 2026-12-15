@@ -13,7 +13,9 @@ from dmipy_sim import measure_field_read_calibration, walk
 from dmipy_sim.coefficient_walk import join_walks
 from dmipy_sim.engine import accumulate, core
 from dmipy_sim.engine.accumulate import READ_CONSTANT, field_read_term
-from dmipy_sim.engine.calibration import FieldReadCalibration, canonical, fingerprint, fixed_step_constants
+from dmipy_sim.engine.calibration import (
+    DegeneratePilotError, FieldReadCalibration, canonical, fingerprint, fixed_step_constants,
+)
 from dmipy_sim.replay.bank import build_replay_pack
 from dmipy_sim.run import current, read_events
 from tests.conftest import spec_without_source
@@ -562,6 +564,22 @@ def test_measurement_refuses_an_excursion_hidden_between_coarse_reads(monkeypatc
     monkeypatch.setattr(core, "_jax_field_pilot", pilot)
     with pytest.raises(ValueError, match=rf"channel {channels[0]!r} at rung \d+ .*zero coarse quadratic variation"):
         measure_field_read_calibration(spec, pilot_walkers=2, n_walkers=n_walkers, **_settings(spec))
+
+
+def test_degenerate_pilot_is_refused_by_name():
+    # The smallest pilot that triggers it: two walkers, one window, one channel whose coarse
+    # quadratic variation is zero while its fine-read error is positive, so no valid standard
+    # error exists. The refusal must be named, not a bare ValueError.
+    check = np.array([[[[1.0], [0.0]]], [[[3.0], [0.0]]]])
+    with pytest.raises(DegeneratePilotError, match="degenerate_pilot") as e:
+        fixed_step_constants(check, 0.5, 2, ["iso_local"])
+    assert e.value.code == "degenerate_pilot"
+    assert isinstance(e.value, ValueError)
+    message = str(e.value)
+    assert "channel 'iso_local' at rung 2" in message
+    assert "zero coarse quadratic variation" in message
+    assert "too small for the quadratic-variation statistic" in message
+    assert "grow the pilot" in message
 
 
 def test_backend_declares_precision_and_pilot_override_names_the_actual_engine(measured, monkeypatch):
