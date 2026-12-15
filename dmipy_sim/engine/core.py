@@ -3501,7 +3501,8 @@ def _walk_geometry(
                     read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
                     band = (dict(wall_band_counts=got["field_read_counts"][..., 0], max_read_weight=max_read_weight)
                             if counted_wall_band else {})
-                    ordinary_bound = field_roundoff_v2(got["qv_f"], read_count, field_basis.channel_names, fr_model, **band)
+                    ordinary_bound = field_roundoff_v2(got["qv_f"], read_count, field_basis.channel_names, fr_model,
+                                                       counted_wall_band=counted_wall_band, **band)
                     roundoff_rows.append(ordinary_bound)
                     if weighted and not hybrid_field:
                         absolute = got.get("weighted_absolute", np.zeros((b - a, n_win, 2 * n_channels)))

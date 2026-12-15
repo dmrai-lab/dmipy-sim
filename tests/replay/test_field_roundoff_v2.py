@@ -179,7 +179,8 @@ def test_projection_component_adds_to_the_bound(walks):
     rounding u_p F ||M||_1 (dropping the projection component must fail here)."""
     walked, _ = walks
     model = walked.field_roundoff_model
-    bound = field_roundoff_v2(walked.qv_field, _read_count(walked), walked.field_basis.channel_names, model)
+    bound = field_roundoff_v2(walked.qv_field, _read_count(walked), walked.field_basis.channel_names, model,
+                              counted_wall_band=False)
     np.testing.assert_array_equal(bound, walked.field_roundoff)
     comp = model["components"]
     names = list(walked.field_basis.channel_names)
@@ -545,12 +546,12 @@ def test_unlabelled_walk_measures_band_charge_per_window(x64, read):
     assert np.min(np.abs(distances[:, 1:, None] - np.array([0.4e-6, b]))) > 2e-10
     counts = np.array([[1, 0], [0, 0]], np.int32)
     names = field.channel_names
-    model = deepcopy(walked.field_roundoff_model)
+    model = walked.field_roundoff_model
     peak = np.abs(window_read_weights(2 * H, 2, 2, walked.m, 2, 2)).max()
-    expected = field_roundoff_v2(walked.qv_field, 2, names, model, wall_band_counts=counts, max_read_weight=peak)
+    expected = field_roundoff_v2(walked.qv_field, 2, names, model, counted_wall_band=True,
+                                 wall_band_counts=counts, max_read_weight=peak)
     np.testing.assert_array_equal(walked.field_roundoff, expected)
-    model["components"]["read"]["basis"] = "sup_over_substrate"
-    smooth = field_roundoff_v2(walked.qv_field, 2, names, model)
+    smooth = field_roundoff_v2(walked.qv_field, 2, names, model, counted_wall_band=False)
     np.testing.assert_array_equal(walked.field_roundoff[1], smooth[1])
     assert np.all(walked.field_roundoff[0, 0] > smooth[0, 0])
 

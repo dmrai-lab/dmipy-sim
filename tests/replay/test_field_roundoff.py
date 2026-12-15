@@ -61,7 +61,7 @@ def test_x64_roundoff_is_the_version_2_total_of_the_three_components(x64_walk, t
     acc = np.stack([per_channel[..., [name.startswith(prefix) for name in names]].max(axis=-1)
                     for prefix in ("iso_", "aniso_")], axis=-1)
     # version 2: the stored bound is the accumulation component plus the read and projection components
-    expected = field_roundoff_v2(walked.qv_field, n, names, walked.field_roundoff_model)
+    expected = field_roundoff_v2(walked.qv_field, n, names, walked.field_roundoff_model, counted_wall_band=False)
     np.testing.assert_array_equal(walked.field_roundoff, expected)
     assert np.all(walked.field_roundoff > acc)          # read and projection add to version 1's bound
     path = tmp_path / "field.walk"

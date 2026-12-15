@@ -569,14 +569,16 @@ def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, 
     )
 
 
-def field_roundoff_v2(qv, n_reads, channels, model, *, wall_band_counts=None, max_read_weight=None):
+def field_roundoff_v2(qv, n_reads, channels, model, *, counted_wall_band,
+                      wall_band_counts=None, max_read_weight=None):
     """The walk's per-walker version 2 total bound, float64 ``(walkers, windows, 2)`` in version 1's shape.
 
     Per window and channel ``c`` and mode ``k``, ``E = E_read + E_proj + E_acc`` with ``E_read = rho_c ||M_k||_1``,
     ``E_proj = c_P (F_c + rho_c) ||M_k||_1`` (the ``sup`` form) and ``E_acc`` version 1's per-channel accumulation
     bound; the channel's total takes the largest mode and each family the largest of its channels, as version 1
-    reduced. For a counted positional read, the wall jump is bounded by ``2 F`` per
-    band endpoint and carried through the largest absolute endpoint weight in seconds.
+    reduced. When ``counted_wall_band`` is true, the bound requires counts of endpoints
+    in the wall band and the largest absolute endpoint weight in seconds. Each counted
+    endpoint contributes a jump bound of ``2 F`` times that weight.
     The final value is evaluated in float64 and multiplied by ``1 + 8 eps_64``."""
     names = list(channels)
     comp = model["components"]
@@ -591,7 +593,7 @@ def field_roundoff_v2(qv, n_reads, channels, model, *, wall_band_counts=None, ma
     l1 = np.stack([np.asarray(model["l1_M"][str(w)], np.float64) for w in range(n_win)], axis=0)  # (windows, K_c3)
     read_proj = (rho + c_P * (F + rho))[None, None, :] * l1[:, :, None]               # (windows, modes, n_ch)
     total = acc + read_proj.max(axis=1)
-    if comp["read"]["basis"] == "sup_over_substrate_plus_counted_wall_band":
+    if counted_wall_band:
         if wall_band_counts is None or max_read_weight is None:
             raise ValueError("field_roundoff_wall_band_missing: expected integer band counts and endpoint weight")
         counts = np.asarray(wall_band_counts)

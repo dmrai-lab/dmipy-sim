@@ -1279,7 +1279,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
                 # A frozen walker integrates a single constant field value over the window.
                 qv_constant = np.square(np.asarray(T_w * values, dtype=acc))
                 if fr_model is not None:
-                    bound = field_roundoff_v2(qv_constant, 1, field.channel_names, fr_model)
+                    bound = field_roundoff_v2(qv_constant, 1, field.channel_names, fr_model, counted_wall_band=False)
                 else:
                     from ..engine.field_roundoff import accumulation_roundoff
                     bound = accumulation_roundoff(qv_constant, 1, field.channel_names)
@@ -1321,7 +1321,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
                     if fr_model is not None:
                         # the pool's own walkers, charged at the bundle's coarsest read (read_count) on their own series
                         field_bounds.append(field_roundoff_v2(np.asarray(w.qv_field), read_count, field.channel_names,
-                                                              fr_model))
+                                                              fr_model, counted_wall_band=False))
                     else:
                         field_bounds.append(np.broadcast_to(w.field_roundoff, (n, n_win, 2)))
         ids.append(np.full(n, pid, np.int8))

@@ -606,7 +606,8 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                 if K_f:
                     out["fc"] = fc_out
                     if fr_model is not None:
-                        out["field_roundoff"] = field_roundoff_v2(qv_f, n_bw * rpb, field_basis.channel_names, fr_model)
+                        out["field_roundoff"] = field_roundoff_v2(qv_f, n_bw * rpb, field_basis.channel_names,
+                                                                 fr_model, counted_wall_band=False)
                     else:                                  # an external backend's own evidence, at its own version
                         out["field_roundoff"] = accumulation_roundoff(qv_f, n_bw * rpb, field_basis.channel_names)
             if raw:
