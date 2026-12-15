@@ -1,6 +1,9 @@
 """Exact and periodic near/far references for a source-quartile sketch with salt groups."""
 
 import json
+import os
+import subprocess
+import sys
 from hashlib import sha256
 from pathlib import Path
 
@@ -12,8 +15,8 @@ from dmipy_sim.fields.salted import (RULE_SALT_GROUP, SALT_GROUP_RULE, check_ske
                                      salt_groups, signed_buckets, sketch_record)
 from dmipy_sim.fields.weighted import far_sketch_read, far_sketch_tables
 from dmipy_sim.replay.weighted_field import check_weight_rule
-from tests.fields.test_salted_field import N_GROUPED, compact_modes, forty_cell, grouped_walk
-from tests.replay.test_weighted_field import H, K, K_POSITION, run_walk
+from tests.fields.test_salted_field import N_GROUPED, compact_modes, forty_cell, make_grouped_walk
+from tests.replay.test_weighted_field import H, K, K_POSITION, assert_same_bits, run_walk
 
 
 # Key word 0, key word 1, salt group at S=32, salt group at S=4.
@@ -286,25 +289,63 @@ def test_public_walk_records_the_salt_groups(read):
     assert np.any(result.weighted_field_coeffs[:, :, sketch["columns"]] != 0)
 
 
-def test_salted_hash_2_walk_matches_main_baseline(grouped_walk):
-    import jax
-    import jaxlib
-    from tests.recorded_bits import canary
+def walk_ab_base(root):
+    """Resolve the walk comparison's base commit from an override, CI merge, or local main ancestry."""
+    override = os.environ.get("DMIPY_SIM_AB_BASE")
+    try:
+        if override is not None:
+            args = ["rev-parse", "--verify", "--end-of-options", f"{override}^{{commit}}"]
+        elif os.environ.get("GITHUB_ACTIONS") == "true":
+            args = ["rev-parse", "--verify", "HEAD^1^{commit}"]
+        else:
+            remote_main = subprocess.run(["git", "show-ref", "--verify", "--quiet", "refs/remotes/origin/main"],
+                                         cwd=root)
+            main = "refs/remotes/origin/main" if remote_main.returncode == 0 else "refs/heads/main"
+            args = ["merge-base", main, "HEAD"]
+        return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.STDOUT, text=True).strip()
+    except subprocess.CalledProcessError as exc:
+        pytest.fail(f"walk_ab_base_unavailable: git {' '.join(args)}: {exc.output.strip()}", pytrace=False)
+    except OSError as exc:
+        pytest.fail(f"walk_ab_base_unavailable: {exc}", pytrace=False)
 
-    fixture = Path(__file__).parents[1] / "data" / "salted_hash_2_walk_baseline.npz"
-    assert sha256(fixture.read_bytes()).hexdigest() == "e8102643b39d2d6e03abe56d91a97607f7939c0f42bf8feebaac6943c1b0003d"
-    with np.load(fixture, allow_pickle=False) as baseline:
+
+def test_salted_hash_2_walk_matches_main_baseline(tmp_path, record_property):
+    """The grouped fixture produces identical /2 coefficient bytes on main and the current checkout."""
+    root = Path(__file__).resolve().parents[2]
+    base = walk_ab_base(root)
+    record_property("walk_ab_base", base)
+    worktree = tmp_path / "base"
+    output = tmp_path / "coefficients.npz"
+    checkout = subprocess.run(["git", "worktree", "add", "--quiet", "--detach", str(worktree), base],
+                              cwd=root, capture_output=True, text=True)
+    if checkout.returncode:
+        pytest.fail(f"walk_ab_base_unavailable: worktree for {base}: {checkout.stderr.strip()}", pytrace=False)
+    # Import the base package before adding the current test harness so both walks
+    # use the same fixture code, including its original seeding and voxel labels.
+    script = """
+from pathlib import Path
+import sys
+import dmipy_sim
+
+assert Path(dmipy_sim.__file__).resolve().parent == Path.cwd() / "dmipy_sim"
+sys.path.insert(0, sys.argv[1])
+import tests.conftest  # configure the same persistent JAX cache as the parent
+import numpy as np
+from tests.fields.test_salted_field import make_grouped_walk
+
+walk, *_ = make_grouped_walk()
+np.savez(sys.argv[2], coefficients=walk.weighted_groups[1]["coeffs"])
+"""
+    try:
+        subprocess.run([sys.executable, "-c", script, str(root), str(output)], cwd=worktree,
+                       env={**os.environ, "PYTHONPATH": str(worktree)}, check=True)
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=root, check=True)
+
+    with np.load(output, allow_pickle=False) as baseline:
         expected = baseline["coefficients"]
-    actual = grouped_walk[0].weighted_groups[1]["coeffs"]
-    assert actual.shape == expected.shape and actual.dtype == expected.dtype
-    if ((jax.__version__, jaxlib.__version__) == ("0.10.2", "0.10.2")
-            and canary() == "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439"):
-        assert actual.tobytes() == expected.tobytes()
-    else:
-        # Use the same float32 error scale as the direct quadrature test, expressed
-        # as ulps at the fixture peak to accommodate cancellation in small modes.
-        ulp = np.spacing(np.abs(expected).max())
-        np.testing.assert_allclose(actual, expected, atol=2048 * ulp, rtol=0)
+    actual = make_grouped_walk()[0].weighted_groups[1]["coeffs"]
+    assert_same_bits(actual, expected, f"salted-hash/2 coefficients against base {base}")
 
 
 @pytest.mark.parametrize("invalid", [{}, {"S": 0}, {"S": 257}, {"S": True}, {"S": 4.0}])
