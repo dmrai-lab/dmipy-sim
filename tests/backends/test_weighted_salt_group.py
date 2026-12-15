@@ -29,7 +29,7 @@ class _WeightedStill(backends.Backend):
 
     def walk_weighted(self, request, r0, keys, *, mask, selections, weights, digest, start_voxel, sketch, partition,
                       **table_arguments):
-        self.weighted_calls.append((sketch, table_arguments))
+        self.weighted_calls.append((request, sketch, table_arguments))
         rows = np.flatnonzero(mask)
         metadata = sketch_record(sketch["columns"], weights.shape[1], rule=sketch["rule"], G=sketch["G"],
                                  edges=sketch.get("edges"), S=sketch.get("S"), group_rule=sketch.get("group_rule"))
@@ -58,11 +58,14 @@ def planned_walk():
 
 
 def test_salt_group_table_arrives_unchanged(planned_walk):
-    spec, _, settings = planned_walk
+    spec, radii, settings = planned_walk
     backend = _WeightedStill()
     result = walk(spec, backend=backend, **settings)
     assert len(backend.weighted_calls) == 2
-    for sketch, table_arguments in backend.weighted_calls:
+    source_ids = tuple(range(1, len(radii) + 1))
+    for request, sketch, table_arguments in backend.weighted_calls:
+        lumen = source_ids + (0,) * (request.geometry.N_max - len(source_ids))
+        assert request.field_source_labels == (0,) + lumen + tuple(-i for i in lumen)
         assert table_arguments["salt_table"] is settings["field_sketch_table"]
         assert sketch["S"] == settings["field_sketch"]["S"]
         assert sketch["group_rule"] == settings["field_sketch"]["group_rule"]
@@ -105,7 +108,7 @@ def test_legacy_sketch_dispatch_omits_salt_table(planned_walk, rule):
 
     walk(spec, backend=backend, **(settings | dict(field_sketch_table=None)))
     assert len(backend.weighted_calls) == 2
-    for received, table_arguments in backend.weighted_calls:
+    for _, received, table_arguments in backend.weighted_calls:
         assert received == sketch
         assert not table_arguments
 

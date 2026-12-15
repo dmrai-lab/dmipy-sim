@@ -462,18 +462,26 @@ def test_cpu_closed_form_reads_follow_labels_in_drop_like_cell(x64, read, record
 
 
 @pytest.mark.parametrize("read", ["exact", "near_far"])
-@pytest.mark.parametrize("weighted", [False, True], ids=["ordinary", "weighted"])
-def test_walk_closed_form_reads_use_carried_compartment(x64, read, weighted):
+@pytest.mark.parametrize("rule", [None, "fixed", "salted-hash/2", "salted-hash/3"],
+                         ids=["ordinary", "weighted", "salted-hash-2", "salted-hash-3"])
+def test_walk_closed_form_reads_use_carried_compartment(x64, read, rule):
     import jax
     from dmipy_sim.compartments import Compartments, Pool
     from dmipy_sim.engine.core import _walk_geometry
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from dmipy_sim.fields.salted import RULE_SALT_GROUP, SALT_GROUP_RULE, g_channel_layout
     from dmipy_sim.geometry.myelin import PackedMyelinatedCylinders
 
     D, L = 1e-11, 60e-6
     center = np.array([-22.375e-6, -14.21e-6])
-    inner, outer = 0.4e-6, 0.6e-6
-    geometry = PackedMyelinatedCylinders([inner], [inner / outer], center[None, :], L, N_max=4,
+    centers = center[None, :]
+    outer = np.array([0.6e-6])
+    if rule in ("salted-hash/2", RULE_SALT_GROUP):
+        centers = center + 10e-6 * np.array([[0, 0], [1, 0], [0, 1], [1, 1]])
+        # The first outer wall puts sampled exterior starts inside after float32 field wrapping.
+        outer = 1e-6 * np.array([0.625, 0.7, 0.8, 0.9])
+    g_ratio = np.full(len(outer), 2 / 3)
+    geometry = PackedMyelinatedCylinders(outer * g_ratio, g_ratio, centers, L, N_max=4,
                                         compartments=Compartments(intra=Pool(D=D), myelin=Pool(D=D), extra=Pool(D=D)))
     field = HollowCylinderField.of(geometry, read=read)
     angles = np.linspace(0, 2 * np.pi, 64, endpoint=False)
@@ -481,12 +489,18 @@ def test_walk_closed_form_reads_use_carried_compartment(x64, read, weighted):
     xy = field.centers[0] + field.outer_radii[0] * directions
     points = np.column_stack((xy, np.zeros(len(xy)))).astype(np.float32)
     options = {}
-    if weighted:
-        # Connected weighted walks seed exterior water. Use a non-unit column so
-        # its sampled full basis comes from the weighted reader.
+    if rule is not None:
+        # Connected weighted walks seed exterior water. Non-unit columns make the
+        # sampled full basis come from the weighted reader.
         exterior = np.asarray(jax.vmap(geometry.classify_position)(points)) == 0
         points = points[exterior]
-        options = dict(field_weights=np.array([[0.5]]), field_selections=[dict(columns=[0], selector="all")])
+        weights, sketch = np.array([[0.5]]), None
+        if rule != "fixed":
+            salt_options = dict(S=4, group_rule=SALT_GROUP_RULE) if rule == RULE_SALT_GROUP else {}
+            weights, _, sketch = g_channel_layout(field.outer_radii, [2**64], rule=rule, G_group=1,
+                                                  moment_order=1, **salt_options)
+        options = dict(field_weights=weights, field_sketch=sketch,
+                       field_selections=[dict(columns=list(range(weights.shape[1])), selector="all")])
     walked = _walk_geometry(len(points), D, geometry, 2 * H, H, r0=points, K=2, K_c3=2, sub_steps=2,
                             field_basis=field, field_read_interval=H, raw_subset=len(points), require_gpu=False,
                             **options)
@@ -494,7 +508,7 @@ def test_walk_closed_form_reads_use_carried_compartment(x64, read, weighted):
     expected = (walked.raw_compartment == 2).astype(np.float32) / np.float32(3)
     np.testing.assert_array_equal(iso_local, expected)
     assert walked.field_roundoff_model["components"]["read"]["basis"] == "sup_over_substrate"
-    if weighted:
+    if rule is not None:
         reference = walked.weighted_field_reference
         assert reference.shape[0] > 0
         np.testing.assert_array_equal(reference[..., 0, :], 0)
