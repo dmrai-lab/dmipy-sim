@@ -253,12 +253,130 @@ def test_accumulation_states_the_cpu_walk_stage_list(walks):
     rpb = int(walked.reads_per_block)
     expected = [
         dict(name="block_moments", n=rpb, precision=walked.block["precision"]),
-        dict(name="ring_projection", n=int(RING) * (int(walked.m) + 1), precision=walked.block["precision"]),
+        dict(name="ring_projection", n=min(n_bw, RING) * (int(walked.m) + 1), precision=walked.block["precision"]),
         dict(name="window_accumulator", n=-(-n_bw // int(RING)), precision=walked.block["precision"]),
     ]
     stages = [{k: st[k] for k in ("name", "n", "precision")} for st in acc["stages"]]
     assert stages == expected
     assert acc["n_terms"] == n_bw * rpb + 1
+
+
+def _trace_operations(fn, *inputs):
+    """Unroll scans in the production kernels and index equations by the value they produce."""
+    import jax
+
+    with jax.disable_jit():
+        graph = jax.make_jaxpr(fn)(*inputs).jaxpr
+    return graph.outvars[0], {out: eq for eq in graph.eqns for out in eq.outvars}
+
+
+def _sum_chain(output, operations):
+    """Return the sequential float32 additions' terms, and the initial value."""
+    terms = []
+    while operations[output].primitive.name == "add":
+        assert output.aval.dtype == np.dtype("float32")
+        output, term = operations[output].invars
+        terms.append(term)
+    return terms, output
+
+
+def _moment_term_roundings(term, operations):
+    """Count device arithmetic from the midpoint and endpoint reads, plus the half-interval cast."""
+    from jax.extend.core import Literal
+
+    pending = [term]
+    visited = set()
+    count = 0
+    half_casts = 0
+    while pending:
+        value = pending.pop()
+        if isinstance(value, Literal):
+            assert value.aval.dtype == np.dtype("float32")
+            half_casts += 1
+            continue
+        if value in visited or value not in operations:
+            continue
+        visited.add(value)
+        eq = operations[value]
+        if "field_moment_term" not in str(eq.source_info.name_stack):
+            continue
+        if eq.primitive.name in ("add", "mul"):
+            assert value.aval.dtype == np.dtype("float32")
+            count += 1
+        else:
+            assert eq.primitive.name == "broadcast_in_dim"
+        pending.extend(eq.invars)
+    assert half_casts == 1
+    return count + half_casts
+
+
+@pytest.mark.parametrize("blocks", [4, 17], ids=["partial-ring", "full-and-tail"])
+def test_cpu_stage_counts_match_traced_float32_arithmetic(blocks):
+    """Compare the fixed-step record with dataflow through a moment, a ring and a window."""
+    import jax.numpy as jnp
+    from dmipy_replay import Envelope
+    from dmipy_sim import walk
+    from dmipy_sim.engine.accumulate import Kind, moment_scan, ring_scan
+
+    block_h = H / 8
+    window_T = blocks * block_h
+    envelope = Envelope(name="fixture", band_hz=4000.0, G_max=0.08, B0_list=(3.0,),
+                        chi_max=1e-7, rho2_max=0.0, max_refocusing_pulses=2)
+    walked = walk(cell().spec, 2, 2 * window_T, block_h, envelope=envelope, seed=3, require_gpu=False,
+                  K=4, K_c3=4, window_T=window_T, field_read_interval=2 * block_h / 5,
+                  sub_steps=25, accumulation_dtype="float32")
+    assert walked.field_coeffs.shape[:2] == (2, 2)
+    acc = walked.field_roundoff_model["components"]["accumulation"]
+    block, ring, window = acc["stages"]
+    assert [s["name"] for s in (block, ring, window)] == ["block_moments", "ring_projection", "window_accumulator"]
+    assert all(s["precision"] == "float32" for s in (block, ring, window))
+
+    # One dynamic read lane suffices: the same field-independent loops run for every
+    # walker and window. Supply positions without tracing unrelated wall and field physics.
+    kind = Kind(inner=lambda pos, _: (pos + jnp.float32(0.1), None), pos_of=lambda pos: pos,
+                read_pos_of=lambda pos: pos)
+    cadence = walked.block["field_read"]
+    assert (cadence["steps_per_block"], cadence["n_read"]) == (25, 10)
+
+    def moments(pos, previous):
+        _, values = moment_scan(kind, (pos, previous, None, None), cadence["steps_per_block"], walked.m,
+                                dtype=jnp.float32, read=lambda p: p[:1], n_ch=1,
+                                n_read=cadence["n_read"], dt_f=cadence["dt_f"])
+        return values[4]
+
+    output, operations = _trace_operations(moments, jnp.ones(3, jnp.float32), jnp.ones(1, jnp.float32))
+    increments, zero = _sum_chain(output, operations)
+    assert operations[zero].primitive.name == "broadcast_in_dim"
+    assert block["n"] == len(increments)
+    for increment in increments:
+        stack = operations[increment]
+        assert stack.primitive.name in ("stack", "concatenate")
+        assert block["c_j"] == [_moment_term_roundings(term, operations) for term in stack.invars]
+
+    def window_projection(field_moments):
+        # A distinct dynamic moment for each block prevents folding away a ring term.
+        def interval(carry, b):
+            return carry, None, (jnp.zeros((walked.m + 1, 3), jnp.float32), None,
+                                 jnp.zeros(3, jnp.float32), None, field_moments[b],
+                                 jnp.zeros(1, jnp.float32), jnp.zeros(1, jnp.float32), None, None)
+
+        return ring_scan(interval, None, blocks, walked.K, walked.m, has_blt=False, dtype=jnp.float32,
+                         K_c3=walked.K_c3, n_ch=1)[3]
+
+    output, operations = _trace_operations(window_projection, jnp.ones((blocks, walked.m + 1, 1), jnp.float32))
+    rings, zero = _sum_chain(output, operations)
+    assert operations[zero].primitive.name == "broadcast_in_dim"
+    assert window["n"] == len(rings)
+    ring_counts = []
+    for projected in rings:
+        terms, first_product = _sum_chain(projected, operations)
+        products = [first_product, *terms]
+        assert all(operations[p].primitive.name == "mul" and p.aval.dtype == np.dtype("float32") for p in products)
+        # The first product seeds the sum, so a ring of n terms has n - 1 adds.
+        ring_counts.append(len(products))
+    assert ring["n"] == max(ring_counts)
+    traced_blocks = sum(ring_counts) // len(block["c_j"])
+    assert acc["n_terms"] == traced_blocks * len(increments) + 1  # includes the initial endpoint read
 
 
 def test_reader_opens_the_regenerated_writer_fixture():
@@ -271,4 +389,6 @@ def test_reader_opens_the_regenerated_writer_fixture():
     assert term["version"] == 2 and term["backend"] == "jax"
     for name in ("read", "projection", "accumulation"):
         assert name in term["components"]
+    block_moments = term["components"]["accumulation"]["stages"][0]
+    assert block_moments["name"] == "block_moments" and block_moments["c_j"] == [3, 4, 5, 6]
     assert len(term["l1_M"]) == pack.n_windows

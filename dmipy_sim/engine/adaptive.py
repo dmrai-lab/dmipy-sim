@@ -775,7 +775,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             _read_count = n_bw * len(read_intervals(n_rounds, _n_read))
             fr_model = field_roundoff_model(field_basis, T_win=T_win, n_blocks=n_bw, K_c3=int(K_f), m=m,
                                             sub_steps=n_rounds, n_read=_n_read, read_count=_read_count, n_windows=n_win,
-                                            acc_dtype=np.float32, backend="jax")
+                                            acc_dtype=np.float32, fixed_step=False, backend="jax")
         run.phase("walk")
         rows = {}
         n_free = n_kernel_steps = n_illegal = 0

@@ -400,16 +400,18 @@ def window_l1_M(T_win, n_blocks, K_c3, m, sub_steps, n_read):
 
 
 def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, read_count, n_windows,
-                         acc_dtype, backend="jax"):
+                         acc_dtype, fixed_step, backend="jax"):
     """The version 2 record's pack-level part: ``version``, ``backend``, the three ``components`` and ``l1_M``.
 
     ``read``: :func:`read_roundoff_rho` (``basis: sup_over_substrate``, never sampled). ``projection``: the
     ``sup`` form (the CPU walk does not accumulate ``sum_t |M_t| |r_t|`` per walker and mode, so no per-walker storage
-    exists): :func:`projection_constants` and :func:`field_supremum`. ``accumulation``: the CPU walk's sequential
-    float32 (or float64) summation of the ``read_count + 1`` trapezoid terms, version 1's
-    :func:`accumulation_roundoff` unchanged, recorded as ``form: cpu_gamma_sqrtNQ`` with the accumulator's unit
-    roundoff and the term count. ``l1_M``: :func:`window_l1_M` per window (every window of a walk shares the read
-    cadence, so each window's list is the same)."""
+    exists): :func:`projection_constants` and :func:`field_supremum`. ``accumulation``: version 1's
+    :func:`accumulation_roundoff`, recorded as ``form: cpu_gamma_sqrtNQ`` with the accumulator's unit
+    roundoff and ``read_count + 1`` endpoints for ``read_count`` trapezoid intervals. ``l1_M``: :func:`window_l1_M`
+    per window (every window of a walk shares the read
+    cadence, so each window's list is the same). For the fixed-step ring scan, stage counts are per output lane
+    and report the longest chain for a partial or full ring. ``c_j`` counts the roundings that form a block-moment
+    term of order j, starting with the computed midpoint tau and including the rounding of the half interval."""
     names = list(field.channel_names)
     F = field_supremum(field, names)
     rho, source = read_roundoff_rho(field, F, names)
@@ -418,19 +420,23 @@ def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, 
     u_a = float(np.finfo(np.dtype(acc_dtype)).eps) / 2
     acc_name = np.dtype(acc_dtype).name
     # the CPU walk's own stage list, from the code: the block moments' sequential chain per read interval
-    # (accumulate.moment_scan), the ring projection's chain from zero over the ring's blocks and moment orders
+    # (accumulate.moment_scan), the ring projection's chain over the ring's blocks and moment orders
     # (accumulate.ring_projection), and the window accumulator's additions of the ring results (accumulate.ring_scan);
     # the accumulation component is version 1's proved gamma(N+4) sqrt(N Q) bound over the composed chain
     from .accumulate import RING
     n_bw = int(n_blocks)
+    ring_blocks = min(n_bw, RING) if fixed_step else RING
     stages = [
         dict(name="block_moments", n=int(read_count) // n_bw, precision=acc_name,
              absolute_sum="sum over the block's read intervals of |tau|^j |inc| per moment order j, from Q (form)"),
-        dict(name="ring_projection", n=int(RING) * (int(m) + 1), precision=acc_name,
+        dict(name="ring_projection", n=ring_blocks * (int(m) + 1), precision=acc_name,
              absolute_sum="sum over the ring's blocks and moment orders of |table[b, k, j]| |mom[q, j]|"),
         dict(name="window_accumulator", n=-(-n_bw // int(RING)), precision=acc_name,
              absolute_sum="sum over the window's rings of the ring projections"),
     ]
+    if fixed_step:
+        # Half interval cast, endpoint add, trapezoid multiply, then j multiplications for tau**j * inc.
+        stages[0]["c_j"] = [3 + j for j in range(int(m) + 1)]
     return dict(
         version=FIELD_ROUNDOFF_VERSION,
         backend=str(backend),

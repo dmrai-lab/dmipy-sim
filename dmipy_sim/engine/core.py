@@ -3376,7 +3376,7 @@ def _walk_geometry(
             _read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
             fr_model = field_roundoff_model(field_basis, T_win=T_win, n_blocks=n_bw, K_c3=K_c3_, m=m,
                                             sub_steps=sub_steps, n_read=_n_read, read_count=_read_count,
-                                            n_windows=n_win, acc_dtype=_acc, backend="jax")
+                                            n_windows=n_win, acc_dtype=_acc, fixed_step=True, backend="jax")
         for start, end in run.batches(n_walkers, walker_batch_size):
             pieces = ([(start, min(end, n_raw), True)] if start < n_raw else []) + \
                      ([(max(start, n_raw), end, False)] if end > n_raw else [])

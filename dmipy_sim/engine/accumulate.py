@@ -669,9 +669,18 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
                     b, bg = value
                 else:
                     b = value
-                inc = (bp.astype(dtype) + b.astype(dtype)) * half                # the trapezoid over the read interval
                 tau = (start.astype(dtype) + 0.5 * L) * inv_len - 0.5              # the interval's midpoint
-                mf = mf + (tau ** js)[:, None] * inc[None, :]
+                with jax.named_scope("field_moment_term"):
+                    inc = (bp.astype(dtype) + b.astype(dtype)) * half
+                    # Explicit integer powers give a fixed rounding count for each moment.
+                    terms = [inc]
+                    power = tau
+                    for j in range(1, m + 1):
+                        if j > 1:
+                            power = power * tau
+                        terms.append(power * inc)
+                    field_terms = jnp.stack(terms)
+                mf = mf + field_terms
                 qf = qf + inc * inc
                 db = (b.astype(dtype) - bp.astype(dtype)) * wq
                 qd = qd + db * db                                                # the read series' quadratic variation

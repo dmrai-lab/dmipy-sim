@@ -1188,7 +1188,7 @@ def _raw_allocation(counts, n_raw):
     return got
 
 
-def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_counts=None, voxel_of=None):
+def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_counts=None, voxel_of=None, *, fixed_step):
     """The pools' coefficient walks of a bundle as one :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`:
     ``parts`` is ``(pool id, walk or seats)`` per pool, a frozen pool (``D = 0``) its seats ``(n, 3)``, held there
     over every window (its displacement and bands zero, no contact, the field at its seat: the ``k = 0`` mode alone,
@@ -1237,7 +1237,8 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         read_count = _n_bw * int(w_read.reads_per_block)
         fr_model = field_roundoff_model(field, T_win=T_w, n_blocks=_n_bw, K_c3=int(w0.K_c3), m=int(w0.m),
                                         sub_steps=int(w0.sub_steps), n_read=int(w_read.block["field_read"]["n_read"]),
-                                        read_count=read_count, n_windows=int(n_win), acc_dtype=acc, backend="jax")
+                                        read_count=read_count, n_windows=int(n_win), acc_dtype=acc, fixed_step=fixed_step,
+                                        backend="jax")
     pc, be, bb, ids, wts, fc, qf, qd, qp, qb = [], [], [], [], [], [], [], [], [], []
     raw_counts = {pid: int((raw_counts or {}).get(pid, 0)) for pid, _ in parts}
     n_raw = sum(raw_counts.values())
@@ -1594,7 +1595,8 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
     if walked is None:
         raise SpecError("no seeded pool diffuses; nothing to walk")
     current().phase("finalize")
-    walk = _join_pool_walks(parts, weights_of, seed, spec, sf if sf is not None else fg, works, envelope, raw_counts, voxel_of)
+    walk = _join_pool_walks(parts, weights_of, seed, spec, sf if sf is not None else fg, works, envelope, raw_counts,
+                           voxel_of, fixed_step=not adaptive_steps)
     if seeding_record is not None:
         walk = dataclasses.replace(walk, work=dict(walk.work or {}, seeding=seeding_record))
     if drop_pool_changes is not None:
