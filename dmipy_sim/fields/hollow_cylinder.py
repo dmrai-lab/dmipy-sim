@@ -447,7 +447,7 @@ class HollowCylinderField:
                 tables[key] = np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
         return tables
 
-    def weighted_near_far(self, weights, *, sketch=()):
+    def weighted_near_far(self, weights, *, sketch=(), far_sources_only=False):
         """Return the host far series and dimensionless remainder bounds of the fixed columns.
 
         Weights are a float matrix (sources, columns) in field source and layout order. Sketch gives the
@@ -462,6 +462,10 @@ class HollowCylinderField:
         complex-series remainder bound is the sum of |v_k| series_tail(rho / d_k, order) / d_k² over
         the far nearest images, plus sum_k |v_k| image_tail_bound(rho, L, order). By positivity it is
         at most max_k |W_kc| times the ordinary bound. Divide by two for iso_P or twelve for aniso_G.
+
+        With ``far_sources_only=True``, the series and bound include only sources outside the cell's
+        near list, including their periodic images. The corresponding near read evaluates the
+        complete periodic field of the near sources.
         """
         from .weighted import weight_matrix
 
@@ -472,7 +476,8 @@ class HollowCylinderField:
         columns = tuple(c for c in range(weights.shape[1]) if c not in sketch)
         if columns:
             strengths = (self.outer_radii**2 - self.inner_radii**2)[:, None] * weights[:, columns]
-            coefficients, bound = _build_near_far(self, ordinary=nf, strengths=strengths)
+            coefficients, bound = _build_near_far(self, ordinary=nf, strengths=strengths,
+                                                   far_sources_only=far_sources_only)
         else:
             cells = len(nf["near"])
             coefficients = np.empty((cells, 0, nf["order"] + 1), np.complex128)
@@ -483,6 +488,7 @@ class HollowCylinderField:
         """Read the ordinary (12,) field and fixed (columns, 12) fields together.
 
         Weights (sources, columns) and coefficients from weighted_near_far select the same fixed columns.
+        The coefficients include the periodic images of the near sources.
         Return device arrays in the requested precision, a traceable read and its compilation key.
         """
         return _near_far_read(self, dtype, weighted=(weights, coefficients))
@@ -675,7 +681,7 @@ def _wrap(v, L):
     return v - L * np.round(v / L)
 
 
-def _build_near_far(field, *, ordinary=None, strengths=None):
+def _build_near_far(field, *, ordinary=None, strengths=None, far_sources_only=False):
     """The host build of :meth:`HollowCylinderField.near_far`, in float64 (JAX on the CPU device)."""
     import jax
     import jax.numpy as jnp
@@ -813,7 +819,12 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
 
     def weighted_bounds(table, order):
         absolute = np.abs(w)
-        images = absolute.sum(axis=0) * image_tail_bound(rho, L, order)
+        image_bound = image_tail_bound(rho, L, order)
+        if far_sources_only:
+            from scipy.sparse import csr_matrix
+            absolute_sparse = csr_matrix(absolute.T)
+        else:
+            images = absolute.sum(axis=0) * image_bound
         out = []
         for s0 in range(0, G * G, chunk):
             near = table[s0:s0 + chunk]
@@ -821,7 +832,13 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
             d = np.hypot(_wrap(delta.real, L), _wrap(delta.imag, L))
             rows, slots = np.nonzero(near >= 0)
             d[rows, near[rows, slots]] = np.inf
-            out.append((series_tail(rho / d, order) / d**2) @ absolute + images)
+            tails = series_tail(rho / d, order) / d**2
+            if far_sources_only:
+                # The image tail applies to the same far sources as the nearest-image tail.
+                tails += np.isfinite(d) * image_bound
+                out.append((absolute_sparse @ np.ascontiguousarray(tails.T)).T)
+            else:
+                out.append(tails @ absolute + images)
         return np.concatenate(out)
 
     with _host():
@@ -854,14 +871,24 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
                 e = u - (m + 1j * k) * L
                 drop = (pik[None, :, j] >= 0) & (idx != j)
                 val = val - jnp.where(drop, 1.0 / jnp.where(drop, e * e, 1.0), 0.0)
+            if far_sources_only:
+                return val
             return jnp.sum(wk[None, :] * val, axis=1) if ordinary is None else val @ wk
 
         f = np.zeros((NEAR_FAR_SAMPLES,) + w.shape[1:], complex)
         step = max(1, int(2 ** 21 // NEAR_FAR_SAMPLES))
+        if far_sources_only:
+            from scipy.sparse import csr_matrix
         for s0 in range(0, n, step):
-            f += np.asarray(_global(jnp.asarray(zs), jnp.asarray(cz[s0:s0 + step]), jnp.asarray(w[s0:s0 + step]),
-                                    jnp.asarray(pole_index[s0:s0 + step])))
+            weights = w[s0:s0 + step]
+            values = np.asarray(_global(jnp.asarray(zs), jnp.asarray(cz[s0:s0 + step]), jnp.asarray(weights),
+                                        jnp.asarray(pole_index[s0:s0 + step])))
+            if far_sources_only:
+                values = _reduce_sparse_complex(csr_matrix(weights.T), values.T).T
+            f += values
         alpha = np.fft.fft(f, axis=0).T / NEAR_FAR_SAMPLES             # V(Rg t) = sum_p alpha_p t^p
+        if far_sources_only:
+            return _far_source_coefficients(alpha, Z0, Rg, order, cs, table, own, poles, pole_w, cz, w, L, chunk), bound
         tau = Z0 / Rg
         if ordinary is not None:
             tau = tau[:, None]
@@ -890,6 +917,77 @@ def _build_near_far(field, *, ordinary=None, strengths=None):
                 list_length=int(M), near=table, coefficients=coef, bound=bound, rms=rms, tolerance_abs=tol_abs,
                 bound_max=float(bound.max() / 2.0), table_bytes=table_bytes, widths=tried,
                 explicit_poles=int(len(poles)))
+
+
+def _reduce_sparse_complex(weights, values):
+    """Apply sparse real weights to both components of complex128 values."""
+    interleaved = np.ascontiguousarray(values).view(np.float64)
+    return (weights @ interleaved).view(np.complex128)
+
+
+def _far_source_coefficients(alpha, centers, Rg, order, cs, near, own, poles, pole_weights, sources, weights, L, chunk):
+    """Complex128 series of the global part and explicit poles, excluding all images of near sources."""
+    import jax
+    import jax.numpy as jnp
+    from scipy.sparse import csr_matrix
+
+    sparse_poles = csr_matrix(pole_weights.T)
+    coefficients = np.empty((len(centers), weights.shape[1], order + 1), dtype=np.complex128)
+
+    # Each other pole is at least L/2 from the nearest-image offset. The contour
+    # exceeds the cell half-diagonal. The first alias of a coefficient is smaller
+    # by at least the contour-to-pole radius ratio to the sample count, apart
+    # from the linear growth of the Taylor coefficients of a second-order pole.
+    small_contour = cs / np.sqrt(2) < L / 8
+    radius = L / 8 if small_contour else 3 * L / 8
+    count = max(order + 1, 32 if small_contour else 256)
+    samples = radius * np.exp(2j * np.pi * np.arange(count) / count)
+
+    @jax.jit
+    def near_images(offsets):
+        z = offsets[..., None] + jnp.asarray(samples)
+        shift = jnp.round(z.real / L) + 1j * jnp.round(z.imag / L)
+        nearest = z - L * shift
+        crossing = shift != 0
+        delta = jnp.where(crossing, nearest, 1)
+        original = jnp.where(crossing, z, 1)
+        # Continue W across the nearest-image cut using periodicity of P.
+        return lattice_regular_part(nearest, L) + jnp.where(crossing, delta**-2 - original**-2, 0)
+
+    # Bounded batches share the expensive geometry across all columns and avoid a
+    # (cells, columns, samples) Taylor workspace.
+    chunk = min(chunk, max(1, 2**17 // (near.shape[1] * len(samples))))
+    for start in range(0, len(centers), chunk):
+        rows = slice(start, start + chunk)
+        z0 = centers[rows]
+        powers = np.vander(z0 / Rg, alpha.shape[-1], increasing=True)
+        factors = np.ones(alpha.shape[-1])
+
+        nearest_poles = own[rows]
+        row, slot = np.nonzero(nearest_poles >= 0)
+        delta = z0[None, :] - poles[:, None]
+        delta[nearest_poles[row, slot], row] = np.inf
+        inverse = 1 / delta
+        pole_term = inverse**2
+        ratio = -cs * inverse
+
+        ids = near[rows]
+        safe_ids = np.maximum(ids, 0)
+        offsets = z0[:, None] - sources[safe_ids]
+        offsets = _wrap(offsets.real, L) + 1j * _wrap(offsets.imag, L)
+        images = np.fft.fft(np.asarray(near_images(offsets)), axis=-1)[..., :order + 1]
+        near_weights = np.where(ids[..., None] >= 0, weights[safe_ids], 0)
+        near_coef = np.einsum("crm,crk->ckm", images, near_weights) / len(samples)
+        near_coef *= (cs / radius) ** np.arange(order + 1)
+
+        for m in range(order + 1):
+            shifted = powers[:, :len(factors)] @ (alpha[:, m:] * factors).T
+            explicit = _reduce_sparse_complex(sparse_poles, pole_term).T * (m + 1)
+            coefficients[rows, :, m] = shifted + explicit - near_coef[..., m]
+            pole_term *= ratio
+            # C(p, m + 1) = C(p, m) * (p - m) / (m + 1).
+            factors = factors[1:] * (cs / Rg) * np.arange(1, len(factors)) / (m + 1)
+    return coefficients
 
 
 def __getattr__(name):

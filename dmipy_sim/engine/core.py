@@ -1504,7 +1504,9 @@ def _walk_geometry(
         ``columns`` (group ``q``'s block ``columns[q G:(q + 1) G]``) and the three quartile ``edges``; every column
         of a block carries its group's 0/1 mask in ``field_weights`` (the blocks partition the sources), and the
         walk multiplies it by the walker's salted sign where the source's bucket is the column's. The masks and
-        edges are checked against the field sources' outer radii. See :mod:`dmipy_sim.fields.salted`.
+        edges are checked against the field sources' outer radii. ``rule="salted-hash/3"`` uses the same
+        source quartiles and applies the sign and bucket of the walker's salt group at every read. It
+        requires ``S`` salt groups (1 to 256). See :mod:`dmipy_sim.fields.salted`.
     start_voxel : (n_walkers,) int array, optional
         C-order start-voxel labels for threshold selection.
     K_c3 : int, optional
@@ -1778,10 +1780,12 @@ def _walk_geometry(
         weighted_width = 0
         hybrid_field = False
         sketch_rule, sketch_G, sketch_grouped = None, None, False
+        sketch_S = None
         if weighted:
             from functools import lru_cache
             from ..fields.hollow_cylinder import HollowCylinderField
-            from ..fields.salted import RULE_GROUPED, signed_buckets, sketch_record, validate_sketch
+            from ..fields.salted import (RULE_GROUPED, RULE_SALT_GROUP, SALT_GROUP_RULE, salt_groups, signed_buckets,
+                                         sketch_record, validate_sketch)
             from ..fields.selections import SUBSET, bind_group_rows, check_group_rows, selection_groups, selections_digest
             from ..fields.weighted import (MAP_SAMPLE_WALKERS, check_modes, hybrid_device_read, partition_weights, voxel_mask,
                                            weight_digest, weight_matrix, weighted_device_read)
@@ -1807,7 +1811,11 @@ def _walk_geometry(
                 outer_radii=field_basis.outer_radii if isinstance(field_basis, HollowCylinderField) else None)
             if sketch_cols:
                 sketch_rule, sketch_G = field_sketch["rule"], int(field_sketch["G"])
-                sketch_grouped = sketch_rule == RULE_GROUPED
+                sketch_grouped = sketch_rule in (RULE_GROUPED, RULE_SALT_GROUP)
+                if sketch_rule == RULE_SALT_GROUP:
+                    sketch_S = int(field_sketch["S"])
+                    if _backend is not None:
+                        raise ValueError(f"field_sketch.rule {sketch_rule!r} requires the JAX weighted reader")
             if field_selections is None:
                 # The legacy explicit mask is a single selection in input walker order.
                 selector = "field_mask" if field_mask is not None else {SUBSET: tuple(field_voxel_thresholds)}
@@ -1823,7 +1831,8 @@ def _walk_geometry(
             sketch_meta = {}
             if sketch_grouped:
                 sketch_meta = sketch_record(sketch_cols, n_channels, rule=sketch_rule, G=sketch_G,
-                                            edges=field_sketch["edges"])
+                                            edges=field_sketch["edges"], S=sketch_S,
+                                            group_rule=SALT_GROUP_RULE if sketch_rule == RULE_SALT_GROUP else None)
             elif sketch_cols:
                 sketch_meta = sketch_record(sketch_cols, n_channels)
             if hybrid_field:
@@ -1839,7 +1848,8 @@ def _walk_geometry(
                 active_sketch = sketch_cols if sketch_cols and sketch_cols[0] in columns else ()
                 if hybrid_field:
                     arrays, read, key = hybrid_device_read(field_basis, matrix, hybrid_tables, columns, with_unsigned,
-                                                           sketch=active_sketch, sketch_rule=sketch_rule, sketch_G=sketch_G)
+                                                           sketch=active_sketch, sketch_rule=sketch_rule, sketch_G=sketch_G,
+                                                           sketch_S=sketch_S)
                     return arrays, read, key, active_partition, with_unsigned, active_sketch
                 # Keep the legacy read and projection layout even when only one column is active. Zero weights
                 # make the inactive channels accumulate zero and leave the active ones in their original lanes.
@@ -1849,7 +1859,7 @@ def _walk_geometry(
                     active_weights[:, columns] = matrix[:, columns]
                 arrays, read, key = weighted_device_read(field_basis, active_weights,
                                                         unsigned if with_unsigned else None, sketch=active_sketch,
-                                                        sketch_rule=sketch_rule, sketch_G=sketch_G)
+                                                        sketch_rule=sketch_rule, sketch_G=sketch_G, sketch_S=sketch_S)
                 return arrays, read, key, active_partition, with_unsigned, active_sketch
 
             # Validate the source even if no walker is selected.
@@ -2586,9 +2596,10 @@ def _walk_geometry(
                     f_arrays, w_arrays = f_arrays
                     unit_columns = w_arrays[2] if combined else w_arrays[7]
                     if sketch and not combined:
-                        unit_bucket = jnp.all(codes == codes[0]) & (codes[0] > 0)
-                        unit_sketch = unit_bucket & (w_arrays[-1] == codes[0])
-                        if sketch_grouped:                     # salted-hash/2: the mask must hold every source too
+                        row = codes if sketch_S is None else w_arrays[-3][codes]
+                        unit_bucket = jnp.all(row == row[0]) & (row[0] > 0)
+                        unit_sketch = unit_bucket & (w_arrays[-1] == row[0])
+                        if sketch_grouped:                     # The source quartile mask must hold every source too.
                             unit_sketch = unit_sketch & w_arrays[-2]
                         unit_columns = unit_columns | unit_sketch
                 if fac_w is None and node_w is None:
@@ -2740,8 +2751,10 @@ def _walk_geometry(
             if kernel is not None:
                 w_arrays, read, key, _, with_unsigned, sketch = kernel
                 if sketch:
-                    codes = signed_buckets(np.asarray(keys_b), matrix.shape[0], sketch_G, sketch_rule)
-                    sketch_args = (jnp.asarray(codes),)
+                    key_words = np.asarray(keys_b)
+                    salt_input = (signed_buckets(key_words, matrix.shape[0], sketch_G, sketch_rule)
+                                  if sketch_S is None else salt_groups(key_words, sketch_S))
+                    sketch_args = (jnp.asarray(salt_input),)
                 arrays = (_f_arrays, w_arrays)
                 width = (14 if reference else 2) * n_channels + 2 * with_unsigned
             out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(

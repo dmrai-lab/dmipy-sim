@@ -34,8 +34,8 @@ def weight_matrix(weights):
 def weight_digest(weights, *, sketch_columns=()):
     """Hash the fixed (moment) columns only when sketch columns are present.
 
-    Pass the ``salted-hash/1`` placeholder columns as ``sketch_columns``; ``salted-hash/2``'s columns carry the
-    group masks, which are weights, and are hashed with the rest (pass none). The SHA-256 input is the two
+    Pass the ``salted-hash/1`` placeholder columns as ``sketch_columns``. Rules /2 and /3 carry the source quartile
+    masks in their sketch columns and hash them with the rest of the matrix. The SHA-256 input is the two
     little-endian uint64 dimensions of the fixed matrix followed by its canonical little-endian float64 bytes in
     source and column order.
     """
@@ -103,7 +103,8 @@ def check_modes(actual, expected, what):
         raise ValueError(f"{what}: field modes differ by more than {FLOAT_RTOL:g} of the row peak")
 
 
-def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None, dtype=np.float32):
+def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None,
+                         sketch_S=None, dtype=np.float32):
     """Exact device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
 
     The field supplies the source geometry. A hybrid reader uses this same exact read for its sketch columns.
@@ -114,14 +115,19 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
     is the column's (the column is a zero placeholder). Under ``salted-hash/2`` the columns are the groups' blocks of
     ``sketch_G`` (column ``(q, j)`` is ``sketch[q sketch_G + j]``, bucket ``j``), and the salted sign multiplies the
     column's weight, the group's 0/1 mask: ``sign_i [bucket_i == j] W[i, col]``.
+    Under ``salted-hash/3`` the caller passes a scalar salt group ID instead of a code row. The
+    same source quartile masks apply and the read takes its codes from an ``(S, n_sources)`` int8 table.
     """
     import jax
     import jax.numpy as jnp
     from dmipy_analytic.jax.fields import hollow_cylinder_basis
     from .hollow_cylinder import HollowCylinderField, lattice_regular_part
-    from .salted import RULE_GROUPED
+    from .salted import RULE_GROUPED, RULE_SALT_GROUP, salt_group_count, signed_buckets
 
-    grouped = sketch_rule == RULE_GROUPED
+    salt_grouped = sketch_rule == RULE_SALT_GROUP
+    grouped = sketch_rule in (RULE_GROUPED, RULE_SALT_GROUP)
+    if salt_grouped:
+        sketch_S = salt_group_count(sketch_S)
 
     if not isinstance(field, HollowCylinderField):
         raise ValueError("field_weights requires a HollowCylinderField")
@@ -145,6 +151,8 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
         arrays += (jnp.asarray(unsigned.T, dtype),)
     if sketch and grouped:
         bucket_ids = np.zeros(weights.shape[1], dtype=np.int8)
+        if salt_grouped:
+            arrays += (jnp.asarray(signed_buckets(None, len(field.centers), sketch_G, sketch_rule, S=sketch_S)),)
         bucket_ids[list(sketch)] = np.arange(len(sketch), dtype=np.int8) % np.int8(sketch_G) + np.int8(1)
         arrays += (jnp.asarray(np.all(weights == 1, axis=0) & in_sketch), jnp.asarray(bucket_ids))
     elif sketch:
@@ -154,6 +162,8 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
 
     def read(arrays, r, reference, codes):
         centers, a, b, tp, ta, length, weights = arrays[:7]
+        if sketch and salt_grouped:
+            codes = arrays[-3][codes]
         d = jnp.asarray(r[:2], centers.dtype) - centers
         if periodic:
             d = ((d + 0.5 * length) % length) - 0.5 * length
@@ -203,17 +213,19 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
     key = ("weighted cylinder field", field.summation, np.dtype(dtype).name, weights.shape,
            None if unsigned is None else unsigned.shape[1], sketch)
     if sketch and grouped:
-        key += ((RULE_GROUPED, int(sketch_G)),)
+        key += ((sketch_rule, int(sketch_G)),)
+        if salt_grouped:
+            key += (sketch_S,)
     return arrays, read, key
 
 
 def hybrid_device_read(field, weights, tables, columns, unsigned, *, sketch=(), sketch_rule=None,
-                       sketch_G=None, dtype=np.float32):
+                       sketch_G=None, sketch_S=None, dtype=np.float32):
     """Return arrays, a hybrid read and its compilation key for the active layout columns.
 
     The read returns the ordinary twelve channels and a flat weighted vector in layout order. Fixed
     columns share the ordinary near list and use their host series from field.weighted_near_far.
-    Ordered sketch columns use the exact read with the walker's signed codes. Inactive columns are
+    Ordered sketch columns use the exact read with the walker's signed codes or salt group ID. Inactive columns are
     zero. If an unsigned partition is requested, its sum is the ordinary compact read. The sampled
     twelve-component reference uses the same source read as each column's compact value.
     """
@@ -228,7 +240,7 @@ def hybrid_device_read(field, weights, tables, columns, unsigned, *, sketch=(), 
     if sketch:
         exact_arrays, exact_read, exact_key = weighted_device_read(
             field, weights[:, si], None, sketch=tuple(range(len(sketch))), sketch_rule=sketch_rule,
-            sketch_G=sketch_G, dtype=dtype)
+            sketch_G=sketch_G, sketch_S=sketch_S, dtype=dtype)
     else:
         exact_arrays, exact_key = (), None
     unit_columns = jnp.asarray(np.all(weights == 1, axis=0) & np.isin(np.arange(width), fixed))
@@ -255,6 +267,99 @@ def hybrid_device_read(field, weights, tables, columns, unsigned, *, sketch=(), 
         return ordinary, jnp.concatenate(parts)
 
     return (near_arrays, exact_arrays, unit_columns), read, (near_key, exact_key, width, fixed, sketch, unsigned)
+
+
+def far_sketch_tables(field, weights, sketch):
+    """Build the float64 far series of a salted-hash/3 sketch on a periodic near/far cylinder field.
+
+    ``weights`` is the source-ordered layout matrix, and ``sketch`` is the walk input with the
+    rule, ordered columns, source quartile edges, buckets per source quartile ``G`` and salt
+    group count ``S``. The coefficient axes are (cell, salt group, sketch column, power), with
+    cell index ``ix * cells_per_side + iy`` and ascending powers of the complex displacement
+    from the cell centre divided by cell size, both in metres.
+
+    The returned ``bound[cell, salt_group, column]`` is the dimensionless absolute remainder of
+    the complex series. Divide by two for the iso_P basis components or twelve for aniso_G.
+    ``sha256`` hashes the C-order little-endian complex128 coefficient bytes (binary64 real then
+    imaginary), ``byte_definition`` states this encoding and ``table_bytes`` counts those same
+    bytes. The int8 codes and bounds are separate.
+    """
+    from .hollow_cylinder import HollowCylinderField
+    from .salted import RULE_SALT_GROUP, quartile_groups, signed_buckets, validate_sketch
+
+    if not isinstance(field, HollowCylinderField) or field.read != "near_far":
+        raise ValueError("far_sketch_tables requires a HollowCylinderField with read='near_far'")
+    if not isinstance(sketch, dict) or sketch.get("rule") != RULE_SALT_GROUP:
+        raise ValueError(f"far_sketch_tables requires field_sketch.rule {RULE_SALT_GROUP!r}")
+    columns = validate_sketch(sketch, weight_matrix(weights), None, outer_radii=field.outer_radii)
+    G, S = int(sketch["G"]), int(sketch["S"])
+    n_sources = len(field.centers)
+    source_quartiles = quartile_groups(field.outer_radii, sketch["edges"])
+    codes = signed_buckets(None, n_sources, G, RULE_SALT_GROUP, S=S)
+    source_columns = G * source_quartiles + np.abs(codes) - 1
+    signed_weights = np.zeros((n_sources, S, len(columns)), dtype=np.float64)
+    signed_weights[np.arange(n_sources), np.arange(S)[:, None], source_columns] = np.sign(codes)
+    tables = field.weighted_near_far(signed_weights.reshape(n_sources, -1), far_sources_only=True)
+    coeff = np.ascontiguousarray(tables["coefficients"], dtype="<c16")
+    coeff = coeff.reshape(len(coeff), S, len(columns), coeff.shape[-1])
+    return dict(columns=columns, coefficients=coeff, bound=tables["bound"].reshape(coeff.shape[:-1]),
+                sha256=sha256(memoryview(coeff)).hexdigest(), table_bytes=coeff.nbytes,
+                byte_definition=("little-endian complex128 (binary64 real then imaginary), "
+                                 "C order (cell, salt_group, column, power)"),
+                codes=codes, source_quartiles=source_quartiles, G=G, S=S)
+
+
+def far_sketch_read(field, tables, points, salt_group):
+    """Read the float64 sketch basis at positions in metres for one salt group.
+
+    ``tables`` comes from :func:`far_sketch_tables` on this field. ``points`` has shape
+    ``(n, 2)`` or ``(n, 3)``, or is a single position. The result has shape
+    ``(n, columns, 12)`` in sketch column and field basis order, omitting the leading
+    axis for a single position. The near sources use their exact periodic field and
+    the same salt group codes used in the far series.
+    """
+    import jax
+    import jax.numpy as jnp
+    from dmipy_analytic.fields import hollow_cylinder_basis
+    from .hollow_cylinder import lattice_regular_part
+
+    if (not isinstance(salt_group, (int, np.integer)) or isinstance(salt_group, (bool, np.timedelta64))
+            or not 0 <= salt_group < tables["S"]):
+        raise ValueError("far_sketch_read: salt_group must be an integer in [0, S)")
+    p = np.asarray(points, dtype=np.float64)
+    single = p.ndim == 1
+    p = np.atleast_2d(p)
+    if p.ndim != 2 or p.shape[1] not in (2, 3) or not np.isfinite(p).all():
+        raise ValueError("far_sketch_read requires finite points with two or three coordinates")
+    nf = field.near_far()
+    L, cs, G = field.L, nf["cell_size"], nf["cells_per_side"]
+    wrapped = np.mod(p[:, :2] + L / 2, L)
+    ij = np.minimum(np.floor(wrapped / cs).astype(np.int64), G - 1)
+    cell = ij[:, 0] * G + ij[:, 1]
+    ids = nf["near"][cell]
+    source = np.maximum(ids, 0)
+    codes = tables["codes"][salt_group, source]
+    column = tables["G"] * tables["source_quartiles"][source] + np.abs(codes) - 1
+    weights = (np.sign(codes) * (ids >= 0))[..., None] * (column[..., None] == np.arange(len(tables["columns"])))
+
+    delta = (p[:, None, :2] - field.centers[source] + L / 2) % L - L / 2
+    rho = np.concatenate((delta, np.zeros_like(delta[..., :1])), axis=-1)
+    a, b = field.inner_radii[source], field.outer_radii[source]
+    basis = hollow_cylinder_basis(rho, np.array([0., 0., 1.]), a, b)
+    with jax.enable_x64(True), jax.default_device(jax.devices("cpu")[0]):
+        images = np.asarray(lattice_regular_part(jnp.asarray(delta[..., 0] + 1j * delta[..., 1]), L))
+    near = np.einsum("psc,psk->pck", weights, basis)
+    periodic_near = np.einsum("psc,ps->pc", weights, (b**2 - a**2) * images)
+
+    off = wrapped / cs - (ij + 0.5)
+    zeta = (off[:, 0] + 1j * off[:, 1])[:, None]
+    coefficients = tables["coefficients"][cell, salt_group]
+    series = coefficients[..., -1]
+    for m in range(coefficients.shape[-1] - 2, -1, -1):
+        series = series * zeta + coefficients[..., m]
+    tail = periodic_near + series
+    out = near + host_components(np.stack((tail.real, tail.imag), axis=-1)[..., None])[..., 0]
+    return out[0] if single else out
 
 
 def check_sealed_lumen_field(field, positions, source_indices, weights, actual):

@@ -216,6 +216,9 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     ``field_selections`` assigns disjoint weight columns to all walkers or to a per-voxel subset.
     ``field_sketch`` supplies per-walker ``salted-hash/1`` weights for ordered zero columns in a single selection group,
     or ``salted-hash/2`` weights (one sketch per outer-radius quartile) on ordered columns that carry the group masks.
+    ``salted-hash/3`` uses the same source quartile masks and also requires ``S`` (1 to 256 salt groups).
+    :func:`~dmipy_sim.fields.salted.g_channel_layout` supplies these masks and the salt group rule.
+    The weighted JAX walk derives each walker's salt group from its original key and holds it for the entire walk.
     ``field_source_read`` selects the exact or near/far closed-form cylinder read. On JAX, the near/far read
     uses a far series for each fixed-weight column and reads the key-dependent sketch columns exactly.
     A backend that declares the weighted capability accepts these inputs through
