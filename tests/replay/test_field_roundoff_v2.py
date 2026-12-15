@@ -541,6 +541,45 @@ def test_unlabelled_walk_measures_band_charge_per_window(x64, read):
     assert np.all(walked.field_roundoff[0, 0] > smooth[0, 0])
 
 
+@pytest.mark.parametrize("read", ["exact", "near_far"])
+def test_walk_refuses_a_read_position_outside_the_cell_during_the_walk(x64, read, monkeypatch):
+    """A walker whose read position drifts beyond one cell translation (±1.5 L) DURING the walk is refused by name
+    at the walk's runtime check: the start positions pass the input range check, the drifted read position does
+    not. A monkeypatched ``read_pos_of`` shifts the read one full period out mid-walk."""
+    import jax.numpy as jnp
+    from dmipy_sim.engine import accumulate
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from dmipy_sim.geometry.base import FreeDiffusion
+
+    L, D = 60e-6, 1e-12
+    center = np.array([-22.375e-6, -14.21e-6])
+    b = 0.6e-6
+    field = HollowCylinderField(center[None, :], [0.4e-6], [b], L=L, read=read)
+    points = np.array([[center[0] + b, center[1], 0], [0, 0, 0]], dtype=np.float32)
+    assert np.all(np.abs(points[:, :2]) < 1.5 * L)          # the starts are inside the cell
+
+    Kind = accumulate.Kind
+
+    class DriftingKind(Kind):
+        """A kind whose field read position drifts one full period out of the cell mid-walk."""
+
+        def __new__(cls, *args, **kwargs):
+            read_pos_of = kwargs["read_pos_of"]
+
+            def drifted(c):
+                return read_pos_of(c).at[0].add(jnp.asarray(2.0 * L, read_pos_of(c).dtype))
+
+            kwargs["read_pos_of"] = drifted
+            return super().__new__(cls, *args, **kwargs)
+
+    monkeypatch.setattr(accumulate, "Kind", DriftingKind)
+    with pytest.raises(ValueError, match="field_read_outside_cell"):
+        _walk_geometry(len(points), D, FreeDiffusion(), 4 * H, H, r0=points, K=2, K_c3=2, sub_steps=2,
+                       window_T=2 * H, field_basis=field, field_read_interval=H, raw_subset=len(points),
+                       require_gpu=False)
+
+
 def _sum_chain(output, operations):
     """Return the sequential float32 additions' terms, and the initial value."""
     terms = []
