@@ -1,0 +1,274 @@
+"""FIELD_ROUNDOFF_VERSION 2: the complete walk-level field roundoff record of the CPU walk.
+
+Version 1 bounded only the float32 accumulation; version 2 records the three named components (``read``,
+``projection``, ``accumulation``), ``l1_M`` per window and per-mode, and ``per_voxel`` totals in version 1's
+shape. The science tests: T1 the harness of the walk's coefficient error against the float64 reference per
+walker, window, channel and mode (on this box the CPU side), T2 the CPU harness at the walk and per-voxel level,
+T3 ``||M||_1`` against an independent float64 computation from the mode basis.
+"""
+
+import math
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from dmipy_replay import read_rpk
+from dmipy_replay.replay.compression import cosine_mode_scale
+from dmipy_sim.coefficient_walk import CoefficientWalk
+from dmipy_sim.engine.field_roundoff import (_accumulation_bound_channels, field_roundoff_v2, projection_constants)
+from dmipy_sim.replay.container import write_rpk
+from dmipy_sim.replay.field_roundoff import validate_field_roundoff
+from tests.data.field_roundoff.make_fixture import H, cell, fixture_pack, fixture_walk
+
+
+def _walk(accumulation_dtype):
+    from dmipy_sim import walk
+    from dmipy_replay import Envelope
+    envelope = Envelope(name="fixture", band_hz=4000.0, G_max=0.08, B0_list=(3.0,),
+                        chi_max=1e-7, rho2_max=0.0, max_refocusing_pulses=2)
+    return walk(cell().spec, 16, 4 * H, H, envelope=envelope, seed=3, require_gpu=False, K=4,
+                K_c3=4, field_read_interval=H, accumulation_dtype=accumulation_dtype)
+
+
+@pytest.fixture(scope="module")
+def walks():
+    """The fixture cell walked twice on the same seed: float32 accumulation (the production CPU walk) and the
+    float64 reference accumulation of the same float32 walk."""
+    import jax
+    with jax.enable_x64():
+        return _walk("float32"), _walk("float64")
+
+
+def _read_count(walked):
+    return (int(walked.n_blocks) // int(walked.n_windows)) * int(walked.reads_per_block)
+
+
+def _E_per_mode(walked, model):
+    """E per (walker, window, mode, channel) from the record's components:
+    E_acc + (rho_c + c_P (F_c + rho_c)) ||M_m||_1."""
+    names = list(walked.field_basis.channel_names)
+    comp = model["components"]
+    rho = np.asarray([comp["read"]["rho"][n] for n in names])
+    F = np.asarray([comp["projection"]["F"][n] for n in names])
+    c_P = float(comp["projection"]["c_P"])
+    acc = _accumulation_bound_channels(walked.qv_field, _read_count(walked))              # (walkers, windows, n_ch)
+    l1 = np.stack([np.asarray(model["l1_M"][str(w)], np.float64) for w in range(walked.n_windows)])
+    read_proj = (rho + c_P * (F + rho))[None, None, None, :] * l1[:, :, None, None]       # (win, modes, 1, n_ch)
+    return acc[:, :, None, :] + read_proj                                              # (walkers, windows, modes, n_ch)
+
+
+def test_v2_record_is_complete_and_per_voxel_keeps_version_1_shape(x64, tmp_path):
+    path = tmp_path / "v2.rpk"
+    pack = fixture_pack(fixture_walk(), str(path))
+    term = pack.fidelity["terms"]["field_roundoff"]
+    assert term["version"] == 2 and term["backend"] == "jax"
+    comp = term["components"]
+    assert set(comp) == {"read", "projection", "accumulation"}
+    assert set(comp["read"]) == {"rho", "source", "basis"} and comp["read"]["basis"] == "sup_over_substrate"
+    assert set(comp["read"]["rho"]) == set(fixture_walk().field_basis.channel_names)
+    assert "@" in comp["read"]["source"] and len(comp["read"]["source"].split("@")[1]) == 64
+    assert set(comp["projection"]) == {"c_P", "delta_M", "u_p", "form", "F"}
+    assert comp["projection"]["form"] == "sup" and set(comp["projection"]["F"]) == set(comp["read"]["rho"])
+    assert {"u_a", "n_terms", "form", "stages"} <= set(comp["accumulation"])
+    assert comp["accumulation"]["form"] == "cpu_gamma_sqrtNQ"
+    assert set(term["l1_M"]) == {str(w) for w in range(pack.n_windows)}
+    for modes in term["l1_M"].values():
+        assert len(modes) == 4 and all(m > 0 for m in modes)
+    # per_voxel keeps version 1's shape
+    row = term["per_voxel"]["0"]
+    assert set(row) >= {"n_walkers", "weight_sum", "iso_mean", "iso_max", "aniso_mean", "aniso_max"}
+    assert term["n_walkers"] == pack.n_walkers and row["n_walkers"] == pack.n_walkers
+    for family in ("iso", "aniso"):
+        assert 0 < row[f"{family}_mean"] <= row[f"{family}_max"]
+
+
+def test_walk_file_round_trips_the_model(x64, tmp_path):
+    walked = fixture_walk()
+    path = tmp_path / "w.walk"
+    walked.save(path)
+    restored = CoefficientWalk.load(path)
+    assert restored.field_roundoff_model == walked.field_roundoff_model
+    np.testing.assert_array_equal(restored.field_roundoff, walked.field_roundoff)
+
+
+def test_version_one_record_is_refused(x64, tmp_path):
+    """A version-1 record handed to a version 2 walk is refused by name: field_roundoff_model_incomplete."""
+    pack = fixture_pack(fixture_walk())
+    meta = deepcopy(pack.meta)
+    term = meta["fidelity"]["terms"]["field_roundoff"]
+    v1 = {k: term[k] for k in ("n_walkers", "weights", "per_voxel")}                      # version 1's shape
+    meta["fidelity"]["terms"]["field_roundoff"] = v1
+    with pytest.raises(ValueError, match="field_roundoff_model_incomplete"):
+        write_rpk(tmp_path / "v1.rpk", pack.arrays, meta)
+    for component in ("read", "projection", "accumulation"):
+        broken = deepcopy(pack.meta)
+        del broken["fidelity"]["terms"]["field_roundoff"]["components"][component]
+        with pytest.raises(ValueError, match="field_roundoff_model_incomplete"):
+            validate_field_roundoff(broken)
+    broken = deepcopy(pack.meta)
+    del broken["fidelity"]["terms"]["field_roundoff"]["l1_M"]
+    with pytest.raises(ValueError, match="field_roundoff_model_incomplete"):
+        validate_field_roundoff(broken)
+
+
+def test_T3_l1_M_equals_an_independent_float64_mode_basis(walks):
+    """The record's ||M_m||_1 equals an independent float64 computation from the mode basis: the block table's
+    entries written out per entry with math.cos/math.sin (not the vectorised table), the trapezoid weights of the
+    read intervals, and the per-read weights accumulated in read order."""
+    walked, _ = walks
+    model = walked.field_roundoff_model
+    T_win, n_bw = walked.T_window, int(walked.n_blocks) // int(walked.n_windows)
+    K_c3, m = int(walked.K_c3), int(walked.m)
+    fr = walked.block["field_read"]
+    sub_steps, n_read = int(fr["steps_per_block"]), int(fr["n_read"])
+    dt_step = T_win / n_bw / sub_steps
+    q, r = divmod(sub_steps, n_read)
+    intervals = (n_read,) * q + ((r,) if r else ())
+    # the table per entry: table[b, k, j] = (pi k / n_bw)^j / j! * cos^(j)(pi k (2b+1) / (2 n_bw))
+    table = np.empty((n_bw, K_c3, m + 1))
+    for b in range(n_bw):
+        for k in range(K_c3):
+            theta = math.pi * k * (2 * b + 1) / (2.0 * n_bw)
+            wh = math.pi * k / n_bw
+            deriv = (math.cos(theta), -math.sin(theta), -math.cos(theta), math.sin(theta))
+            fact = 1.0
+            for j in range(m + 1):
+                if j:
+                    fact *= j
+                table[b, k, j] = (wh ** j) * deriv[j % 4] / fact
+    half, tau, blk = [], [], []
+    for b in range(n_bw):
+        start = 0
+        for length in intervals:
+            half.append(0.5 * length * dt_step)
+            tau.append((start + 0.5 * length) / sub_steps - 0.5)
+            blk.append(b)
+            start += length
+    half, tau, blk = np.asarray(half), np.asarray(tau), np.asarray(blk)
+    n_int = len(half)
+    # per-interval mode weights, accumulated onto the reads in read order (the record sums per interval)
+    M = np.zeros((n_int + 1, K_c3))
+    for i in range(n_int):
+        g = np.array([sum(table[blk[i], k, j] * tau[i] ** j for j in range(m + 1)) for k in range(K_c3)])
+        M[i] += half[i] * g
+        M[i + 1] += half[i] * g
+    l1 = np.abs(M).sum(axis=0)
+    np.testing.assert_allclose(model["l1_M"]["0"], l1, rtol=1e-12, atol=0)
+    assert model["l1_M"]["0"][0] == pytest.approx(T_win, rel=1e-12)      # mode 0: the trapezoid of 1 over the window
+
+
+def test_delta_M_matches_the_block_table_rounding_count(x64):
+    """The record's delta_M is the relative error of the block table as the backend computes it: evaluated on the
+    device in the accumulation dtype with the exactly reduced phase and accurate float32 cos/sin, m + 8 roundings
+    per entry -- not zero, and not a float64-rounded-once table."""
+    walked = fixture_walk()
+    comp = walked.field_roundoff_model["components"]["projection"]
+    u = float(np.finfo(np.dtype(walked.block["precision"])).eps) / 2
+    delta_M, u_p, c_P = projection_constants(walked.block["precision"], walked.m)
+    assert comp["delta_M"] == delta_M and delta_M > 0
+    assert comp["u_p"] == u_p == u and comp["c_P"] == c_P == pytest.approx(delta_M + u_p + delta_M * u_p, rel=1e-15)
+    gamma = lambda k: k * u / (1 - k * u)
+    assert delta_M == pytest.approx(gamma(int(walked.m) + 8), rel=1e-15)
+
+
+def test_projection_component_adds_to_the_bound(walks):
+    """The walk's stored bound is the three components' sum, and the projection part alone is at least the product
+    rounding u_p F ||M||_1 (dropping the projection component must fail here)."""
+    walked, _ = walks
+    model = walked.field_roundoff_model
+    bound = field_roundoff_v2(walked.qv_field, _read_count(walked), walked.field_basis.channel_names, model)
+    np.testing.assert_array_equal(bound, walked.field_roundoff)
+    comp = model["components"]
+    names = list(walked.field_basis.channel_names)
+    u_p = float(comp["projection"]["u_p"])
+    rho = np.asarray([comp["read"]["rho"][n] for n in names])
+    F = np.asarray([comp["projection"]["F"][n] for n in names])
+    l1_max = max(max(modes) for modes in model["l1_M"].values())
+    acc = _accumulation_bound_channels(walked.qv_field, _read_count(walked))       # (walkers, windows, n_ch)
+    read_part = rho * l1_max
+    proj = float(comp["projection"]["c_P"]) * (F + rho) * l1_max
+    proj_min = u_p * F * l1_max                                    # at least the one product rounding, largest mode
+    iso = np.asarray([n.startswith("iso_") for n in names])
+    total_ch = acc + read_part + proj
+    total = np.stack((total_ch[..., iso].max(axis=-1, initial=0), total_ch[..., ~iso].max(axis=-1, initial=0)), axis=-1)
+    total *= 1 + 8 * np.finfo(np.float64).eps
+    assert np.all(walked.field_roundoff >= total * (1 - 1e-12))
+    base_ch = acc + read_part
+    base = np.stack((base_ch[..., iso].max(axis=-1, initial=0), base_ch[..., ~iso].max(axis=-1, initial=0)), axis=-1)
+    residual = walked.field_roundoff - base
+    proj_family = np.stack((proj_min[iso].max(initial=0), proj_min[~iso].max(initial=0)), axis=-1)
+    assert np.all(residual >= proj_family * (1 - 1e-12))
+
+
+def test_T1_cpu_side_harness_error_within_E_per_walker_window_channel_mode(walks):
+    """T1 (on this box the CPU side): the production float32 walk's coefficient error against the float64 reference
+    is within E per walker, window, channel and mode."""
+    w32, w64 = walks
+    assert w32.field_coeffs.shape == w64.field_coeffs.shape
+    model = w32.field_roundoff_model
+    E = _E_per_mode(w32, model)                                                     # (walkers, windows, modes, n_ch)
+    scale = np.asarray(cosine_mode_scale(int(w32.K_c3) - 1, w32.T_window), np.float64)
+    u32 = 2.0 ** -24
+    fc32 = np.asarray(w32.field_coeffs, np.float64)
+    fc64 = np.asarray(w64.field_coeffs, np.float64)
+    err = np.abs(fc32 - fc64)
+    bound = scale[None, None, :, None] * E * (1 + 2 * u32) + 2 * u32 * np.abs(fc64)
+    assert np.all(err <= bound), f"max ratio {(err / bound).max():.3f}"
+
+
+def test_T2_cpu_harness_walk_and_per_voxel_level(walks, x64, tmp_path):
+    """T2: the same CPU harness at the walk's and the pack's per-voxel level: each walker's family error is within
+    the stored bound, and the per_voxel mean and max enclose the walkers' errors."""
+    w32, w64 = walks
+    E = _E_per_mode(w32, w32.field_roundoff_model)                                  # (walkers, windows, modes, n_ch)
+    scale = np.asarray(cosine_mode_scale(int(w32.K_c3) - 1, w32.T_window), np.float64)
+    u32 = 2.0 ** -24
+    fc32 = np.asarray(w32.field_coeffs, np.float64)
+    fc64 = np.asarray(w64.field_coeffs, np.float64)
+    err_a = np.abs(fc32 - fc64) / scale[None, None, :, None]                        # in the projection's units
+    names = list(w32.field_basis.channel_names)
+    iso = np.asarray([n.startswith("iso_") for n in names])
+    err_family = np.stack((err_a[..., iso].max(axis=-1), err_a[..., ~iso].max(axis=-1)), axis=-1)
+    assert np.all(err_family <= np.asarray(w32.field_roundoff, np.float64) * (1 + 2 * u32))
+    pack = fixture_pack(w32, str(tmp_path / "f32.rpk"))
+    term = pack.fidelity["terms"]["field_roundoff"]
+    row = term["per_voxel"]["0"]
+    for i, family in enumerate(("iso", "aniso")):
+        walker_err = err_family[:, 0, i]
+        assert row[f"{family}_mean"] >= walker_err.mean() * (1 - 1e-9)
+        assert row[f"{family}_max"] >= walker_err.max()
+
+
+def test_accumulation_states_the_cpu_walk_stage_list(walks):
+    """The record's accumulation component states the CPU walk's own stage list from the code -- the block
+    moments' chain, the ring projection's chain and the window accumulator's additions, each with its term count
+    and precision (a stage omitted from the composition must fail here)."""
+    from dmipy_sim.engine.accumulate import RING
+    walked, _ = walks
+    acc = walked.field_roundoff_model["components"]["accumulation"]
+    n_bw = int(walked.n_blocks) // int(walked.n_windows)
+    rpb = int(walked.reads_per_block)
+    expected = [
+        dict(name="block_moments", n=rpb, precision=walked.block["precision"]),
+        dict(name="ring_projection", n=int(RING) * (int(walked.m) + 1), precision=walked.block["precision"]),
+        dict(name="window_accumulator", n=-(-n_bw // int(RING)), precision=walked.block["precision"]),
+    ]
+    stages = [{k: st[k] for k in ("name", "n", "precision")} for st in acc["stages"]]
+    assert stages == expected
+    assert acc["n_terms"] == n_bw * rpb + 1
+
+
+def test_reader_opens_the_regenerated_writer_fixture():
+    path = Path(__file__).parents[1] / "data" / "field_roundoff" / "field_roundoff.rpk"
+    expected, _ = path.with_suffix(".sha256").read_text().split()
+    assert sha256(path.read_bytes()).hexdigest() == expected
+    pack = read_rpk(str(path))
+    assert pack.meta["walk_params"]["block"]["field_roundoff_version"] == 2
+    term = pack.fidelity["terms"]["field_roundoff"]
+    assert term["version"] == 2 and term["backend"] == "jax"
+    for name in ("read", "projection", "accumulation"):
+        assert name in term["components"]
+    assert len(term["l1_M"]) == pack.n_windows

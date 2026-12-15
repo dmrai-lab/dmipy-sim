@@ -7,18 +7,49 @@ import numpy as np
 from ..engine.field_roundoff import FIELD_ROUNDOFF_VERSION
 
 
+#: the fields a version 2 record's ``components`` must hold, by component name
+_V2_COMPONENT_FIELDS = {
+    "read": ("rho", "source", "basis"),
+    "projection": ("c_P", "delta_M", "u_p", "form", "F"),
+    "accumulation": ("u_a", "n_terms", "form"),
+}
+
+
+def _check_v2_term(term, where):
+    """Refuse a version 2 record that is not complete, by name: ``field_roundoff_model_incomplete``.
+
+    A version 2 record must carry ``version: 2`` and all three named components, each with its fields, and
+    ``l1_M`` per window; a version 1 record handed to a version 2 walk is refused the same way."""
+    if term.get("version") != 2:
+        raise ValueError(f"field_roundoff_model_incomplete: {where} carries a field_roundoff record of version "
+                         f"{term.get('version')!r}, not 2")
+    components = term.get("components")
+    if not isinstance(components, dict):
+        raise ValueError(f"field_roundoff_model_incomplete: {where} has no components")
+    for name, fields in _V2_COMPONENT_FIELDS.items():
+        component = components.get(name)
+        if not isinstance(component, dict) or any(field not in component for field in fields):
+            raise ValueError(f"field_roundoff_model_incomplete: {where} is missing the {name} component or one of "
+                             f"its fields {fields}")
+    if not isinstance(term.get("l1_M"), dict) or not term["l1_M"]:
+        raise ValueError(f"field_roundoff_model_incomplete: {where} carries no l1_M per window")
+
+
 def validate_field_roundoff(meta):
-    """Require field roundoff on field-bearing packs of the versioned walk contract."""
+    """Require field roundoff on field-bearing packs of the versioned walk contract, and for a version 2 walk
+    require the complete version 2 record."""
     block = (meta.get("walk_params") or {}).get("block") or {}
     channels = (meta.get("compression") or {}).get("channels") or {}
     version = block.get("field_roundoff_version")
-    if version is None or version < FIELD_ROUNDOFF_VERSION or channels.get("susc_field_basis") is None:
+    if version is None or channels.get("susc_field_basis") is None:
         return
     fidelity = meta.get("fidelity") or {}
     for record in (fidelity, *fidelity.get("windows", ())):
         term = (record.get("terms") or {}).get("field_roundoff")
         if term is None:
             raise ValueError("field_roundoff_missing: a versioned field walk requires fidelity.terms.field_roundoff")
+        if int(version) >= 2:
+            _check_v2_term(term, "fidelity.terms.field_roundoff" if record is fidelity else "a window's record")
         for voxel, row in term.get("per_voxel", {}).items():
             for column, record_ in (row.get("columns") or {}).items():
                 if "absent" in record_:
@@ -95,7 +126,7 @@ def _voxel_rows(bounds, labels, weights):
     }
 
 
-def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None, absent=None):
+def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None, absent=None, model=None):
     """Summarize field-unit seconds by C-order start voxel on the shard's walker census.
 
     ``weights`` are the walkers' spin weights, the ones the replay's signal is the mean under (None: all one,
@@ -104,7 +135,8 @@ def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=No
     per voxel over the walkers that read the column under the same weights, as ``per_voxel[v]["columns"][c]``.
     A walk with weighted columns and no bound for them (``columns`` None, ``absent`` the reason) records each
     column its walkers of a voxel read as ``{"absent": reason}``: a term that cannot be computed is stated absent,
-    never left out.
+    never left out. ``model`` is the walk's version 2 pack-level record (``version``, ``backend``, ``components``,
+    ``l1_M``): the term carries it beside ``per_voxel``, which keeps version 1's shape.
     """
     labels = np.asarray(labels)
     bounds = np.asarray(bounds, np.float64)
@@ -133,17 +165,23 @@ def field_roundoff_term(bounds, labels, weights=None, *, columns=None, active=No
             if len(rows):
                 for voxel, row in _voxel_rows(columns[rows, c], labels[rows], w[rows]).items():
                     per_voxel[voxel].setdefault("columns", {})[str(c)] = row
-    return dict(n_walkers=len(labels), weights="uniform" if weights is None else "spin_weights", per_voxel=per_voxel)
+    term = dict(n_walkers=len(labels), weights="uniform" if weights is None else "spin_weights", per_voxel=per_voxel)
+    if model is not None:
+        if model.get("version") != FIELD_ROUNDOFF_VERSION:
+            raise ValueError("field_roundoff_model_incomplete: the walk's model is not a version 2 record")
+        term = dict(model, **term)
+    return term
 
 
-def walk_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None, absent=None):
+def walk_roundoff_term(bounds, labels, weights=None, *, columns=None, active=None, absent=None, model=None):
     """Summarize the full-path bounds, adding separately measured windows in walker order."""
     n_windows = bounds.shape[1]
     if n_windows == 1:
-        return field_roundoff_term(bounds[:, 0], labels, weights, columns=columns, active=active, absent=absent)
+        return field_roundoff_term(bounds[:, 0], labels, weights, columns=columns, active=active, absent=absent,
+                                   model=model)
     total = bounds.sum(axis=1) / (1 - n_windows * _U64)
     np.nextafter(total, np.inf, where=total > 0, out=total)
-    return field_roundoff_term(total, labels, weights, columns=columns, active=active, absent=absent)
+    return field_roundoff_term(total, labels, weights, columns=columns, active=active, absent=absent, model=model)
 
 
 def _pool_columns(held, renormalised):
@@ -180,14 +218,48 @@ def _pool_rows(rows, renormalised):
     return row
 
 
+def _pool_model(records):
+    """The version 2 pack-level part of pooled records. ``version``, ``backend`` and the cadence-free components
+    (``read``, ``projection``, the accumulator's precision and form) are E-class: the same across shards or windows,
+    or the merge is refused by name. The read cadence is not an identity key (a shard's read snaps to a whole number
+    of its own rounds per block): ``accumulation.n_terms`` and ``l1_M`` may differ, and the pooled record carries
+    the COARSEST read's -- the fewest terms per window, the largest read interval the pack states."""
+    models = [r for r in records if any(k in r for k in ("version", "backend", "components", "l1_M"))]
+    if not models:
+        return {}
+    for key in ("version", "backend"):
+        if any(r.get(key) != models[0].get(key) for r in models[1:]):
+            raise ValueError(f"field_roundoff_model_incomplete: the records' {key} disagree across shards or windows; "
+                             "the version 2 record is per pack")
+    for key in ("read", "projection"):
+        if any(r["components"].get(key) != models[0]["components"].get(key) for r in models[1:]):
+            raise ValueError(f"field_roundoff_model_incomplete: the records' {key} component disagrees across shards "
+                             "or windows; the version 2 components are per pack")
+    accs = [r["components"]["accumulation"] for r in models]
+    for r in models[1:]:
+        if {k: v for k, v in accs[0].items() if k != "n_terms"} != {k: v for k, v in r["components"]["accumulation"].items() if k != "n_terms"}:
+            raise ValueError("field_roundoff_model_incomplete: the records' accumulation component disagrees across "
+                             "shards or windows beyond the read cadence; it is per pack")
+    coarsest = min(models, key=lambda r: r["components"]["accumulation"]["n_terms"])
+    l1s = {tuple(tuple(m) for m in r["l1_M"].values()) for r in models
+           if r["components"]["accumulation"]["n_terms"] == coarsest["components"]["accumulation"]["n_terms"]}
+    if len(l1s) != 1:
+        raise ValueError("field_roundoff_model_incomplete: the records' l1_M disagree at the coarsest read; the "
+                         "version 2 record is per pack")
+    return {k: coarsest[k] for k in ("version", "backend", "components", "l1_M")}
+
+
 def combine_roundoff(records, *, windows, renormalised=False):
     """Sum window bounds or pool shard bounds by voxel, weighted by their spin-weight sums.
 
     ``renormalised`` states that the merge replaced the shards' weights by the union's: the pooled mean is then
-    the maximum (``weights = "union_renormalised"``), a bound under any weights.
+    the maximum (``weights = "union_renormalised"``), a bound under any weights. The version 2 pack-level part
+    (``version``, ``backend``, ``components``, ``l1_M``) is carried through unchanged and must agree across the
+    records (:func:`_pool_model`).
     """
     if not records or any(record is None for record in records):
         return None
+    model = _pool_model(records)
     grouped = {}
     for record in records:
         for voxel, row in record["per_voxel"].items():
@@ -213,7 +285,7 @@ def combine_roundoff(records, *, windows, renormalised=False):
         result[voxel] = row
     sources = {record.get("weights") for record in records}
     source = "union_renormalised" if renormalised else (sources.pop() if len(sources) == 1 else "mixed")
-    return dict(n_walkers=sum(row["n_walkers"] for row in result.values()), weights=source, per_voxel=result)
+    return dict(model, n_walkers=sum(row["n_walkers"] for row in result.values()), weights=source, per_voxel=result)
 
 
 def _upper_sum(values):

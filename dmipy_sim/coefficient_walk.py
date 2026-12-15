@@ -140,6 +140,9 @@ class CoefficientWalk:
     field_basis: object = field(default=None, compare=False, repr=False)
     field_coeffs: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    field_roundoff_model: Optional[dict] = None
+    #: the version 2 pack-level part of ``fidelity.terms.field_roundoff`` (``version``, ``backend``, the three
+    #: ``components`` and ``l1_M``); None when the walk recorded no field roundoff
     field_roundoff_columns: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff_active: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff_absent: Optional[str] = None
@@ -428,7 +431,8 @@ class CoefficientWalk:
                     "weighted_field_coeffs", "weighted_field_rows", "weighted_field_indices", "weighted_field_sample",
                     "weighted_field_reference", "weighted_field_keys", "weighted_ordinary_indices")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
-                     "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping", "field_roundoff_absent")
+                     "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping", "field_roundoff_absent",
+                     "field_roundoff_model")
 
     def save(self, path):
         """The walk as one safetensors file: its arrays as tensors (an event list as ``<column>_events_offsets`` /

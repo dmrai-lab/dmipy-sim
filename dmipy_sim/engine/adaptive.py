@@ -39,7 +39,8 @@ import jax
 import jax.numpy as jnp
 
 from .backends import JAX, WalkRequest, FieldSampling, capability_refusal, resolve as resolve_backend
-from .field_roundoff import FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff, backend_roundoff_kwargs
+from .field_roundoff import (BACKEND_ROUNDOFF_VERSION, FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,
+                             backend_roundoff_kwargs, field_roundoff_model, field_roundoff_v2)
 from .tables import jit_with_tables
 from .physics import seed_walkers, pair_step, start_record
 from ..math.step_law import LONGEST_STEP
@@ -177,8 +178,8 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                                                             T_max=T_max, block_h=block_h, walker_batch_size=walker_batch_size)) as run:
         from .gpu import check_gpu
         from .accumulate import (block_length, default_K, window_count, BLOCK_ORDER, PILOT_WALKERS, accumulation_dtype as _acc_dtype,
-                                 coefficient_form, field_mode_form, field_rule_scale, read_checks, pilot_walkers, FIELD_READ_FLOOR,
-                                 calibrate_field_reads)
+                                 coefficient_form, field_mode_form, field_rule_scale, read_checks, read_intervals, pilot_walkers,
+                                 FIELD_READ_FLOOR, calibrate_field_reads)
         from ..replay.compression import block_table
         from dmipy_replay.replay.compression import cosine_band_scale
         from ..coefficient_walk import CoefficientWalk
@@ -604,7 +605,10 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                     out["chk"] = chk
                 if K_f:
                     out["fc"] = fc_out
-                    out["field_roundoff"] = accumulation_roundoff(qv_f, n_bw * rpb, field_basis.channel_names)
+                    if fr_model is not None:
+                        out["field_roundoff"] = field_roundoff_v2(qv_f, n_bw * rpb, field_basis.channel_names, fr_model)
+                    else:                                  # an external backend's own evidence, at its own version
+                        out["field_roundoff"] = accumulation_roundoff(qv_f, n_bw * rpb, field_basis.channel_names)
             if raw:
                 out.update(pos=pos, dlog=dlog_raw)
                 if sampling:
@@ -763,6 +767,15 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             K_f = int(field_band["K"])
             field_read.update(reused=True, calibration_digest=field_calibration.record["digest"], pilot_seconds=0.0)
             _rd[0] = (int(field_read["n_read"]), float(field_read["dt_f"]), (), True)
+        fr_model = None
+        if sampling and _backend is None:
+            # the version 2 record's pack-level part (the sup form): one model for the whole adaptive walk, from the
+            # strand field, the block table's mode basis and the read cadence in rounds
+            _n_read = int(field_read["n_read"])
+            _read_count = n_bw * len(read_intervals(n_rounds, _n_read))
+            fr_model = field_roundoff_model(field_basis, T_win=T_win, n_blocks=n_bw, K_c3=int(K_f), m=m,
+                                            sub_steps=n_rounds, n_read=_n_read, read_count=_read_count, n_windows=n_win,
+                                            acc_dtype=np.float32, backend="jax")
         run.phase("walk")
         rows = {}
         n_free = n_kernel_steps = n_illegal = 0
@@ -827,7 +840,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                                               boundary_mean_m2=float(cat("qv_blt").sum(axis=1).mean())))
         roundoff = None
         if sampling:
-            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
+            block["field_roundoff_version"] = (FIELD_ROUNDOFF_VERSION if _backend is None else BACKEND_ROUNDOFF_VERSION)
             pieces = rows.get("field_roundoff", ())
             if sum(len(piece) for piece in pieces) == n_walkers:
                 roundoff = cat("field_roundoff")
@@ -843,6 +856,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             position_coeffs=cat("C"), T=float(T_max), K=K, m=m, block=block, n_windows=n_win, dt_sim=float(dt_min), sub_steps=int(n_min),
             boundary_endpoint=cat("blt_end"), boundary_bands=cat("blt_bands"), compartment=comp_all,
             field_basis=(field_basis if sampling else None), field_coeffs=cat("fc"), field_roundoff=roundoff,
+            field_roundoff_model=(fr_model if sampling else None),
             K_c3=(int(K_f) if sampling else None),
             field_read_interval=(float(field_read["dt_f"]) if sampling else None), qv_field=cat("qv_f"), qv_field_increments=cat("qv_d"),
             raw_positions=cat("pos"), raw_boundary=cat("dlog"), raw_compartment=(None if not n_raw else np.repeat(comp_all[:n_raw, None], n_t, axis=1)),

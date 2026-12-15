@@ -1,15 +1,47 @@
-"""Numerical evidence for the ordinary susceptibility field integral."""
+"""Numerical evidence for the ordinary susceptibility field integral.
 
+Version 1 bounded only the CPU float32 accumulation and treated the reads as exact inputs. Version 2
+(:data:`FIELD_ROUNDOFF_VERSION`) records all three error sources of the walk's field coefficient
+``a_{c,m} = sum_t M_{t,m} r_{t,c}`` -- the per-read evaluation (``read``), the forming of each term
+``M_t . r_t`` (``projection``) and the sum over ``t`` (``accumulation``) -- as ``fidelity.terms.field_roundoff``
+components, with ``per_voxel`` totals in version 1's shape.
+"""
+
+import hashlib
 import inspect
+import math
 
 import numpy as np
 
 
-FIELD_ROUNDOFF_VERSION = 1
+FIELD_ROUNDOFF_VERSION = 2
+
+#: the version an EXTERNAL backend's own roundoff evidence is recorded at: the backend's producer states its record
+#: itself (the card's is version 2 as well, by its own job); only the in-process CPU walk records version 2 here
+BACKEND_ROUNDOFF_VERSION = 1
+
+#: the unit roundoff of float32, the walk's own (read and position) precision
+U32 = 2.0 ** -24
+#: the unit roundoff of float64
+U64 = 2.0 ** -53
 
 #: the reason a weighted column's term is stated absent when the walk's read is the near/far hybrid: its sums are
 #: tabulated, so no absolute-term integral is accumulated for a column bound
 WEIGHTED_COLUMN_ABSENT_NEAR_FAR = "in-process near_far hybrid read: no weighted-column roundoff bound is computed"
+
+
+def _accumulation_bound_channels(qv, n_reads):
+    """Version 1's accumulation bound per channel, float64 ``(..., n_channels)``: see :func:`accumulation_roundoff`."""
+    qv = np.asarray(qv)
+    u = float(np.finfo(qv.dtype).eps) / 2
+    nu = (n_reads + 11) * u
+    if nu >= 0.5:
+        raise ValueError("field_roundoff: too many reads for the accumulation precision")
+    qv_exact = qv.astype(np.float64) / (1 - nu / (1 - nu))
+    su = (n_reads + 4) * u
+    bound = (su / (1 - su)) * np.sqrt(n_reads * qv_exact)
+    bound *= 1 + 8 * np.finfo(np.float64).eps  # roundoff in evaluating the bound
+    return bound
 
 
 def accumulation_roundoff(qv, n_reads, channels):
@@ -30,17 +62,10 @@ def accumulation_roundoff(qv, n_reads, channels):
 
     Returns float64 bounds per walker and window, taking the largest channel
     bound in each of the isotropic and anisotropic families. A family with
-    no stored channels has zero error.
+    no stored channels has zero error. In version 2 this is the record's
+    ``accumulation`` component, unchanged.
     """
-    qv = np.asarray(qv)
-    u = float(np.finfo(qv.dtype).eps) / 2
-    nu = (n_reads + 11) * u
-    if nu >= 0.5:
-        raise ValueError("field_roundoff: too many reads for the accumulation precision")
-    qv_exact = qv.astype(np.float64) / (1 - nu / (1 - nu))
-    su = (n_reads + 4) * u
-    bound = (su / (1 - su)) * np.sqrt(n_reads * qv_exact)
-    bound *= 1 + 8 * np.finfo(np.float64).eps  # roundoff in evaluating the bound
+    bound = _accumulation_bound_channels(qv, n_reads)
     iso = np.asarray([name.startswith("iso_") for name in channels])
     aniso = np.asarray([name.startswith("aniso_") for name in channels])
     return np.stack((bound[..., iso].max(axis=-1, initial=0), bound[..., aniso].max(axis=-1, initial=0)), axis=-1)
@@ -164,3 +189,284 @@ def weighted_column_roundoff(absolute, *, T, n_reads, n_sources, periodic, cast_
     total = bound.sum(axis=1) / (1 - n_win * n64)
     total *= 1 + 8 * float(np.finfo(np.float64).eps)
     return np.nextafter(total, np.inf, where=total > 0, out=total)
+
+
+# --------------------------------------------------------------------- version 2
+
+#: the stated upper bound on the float32 operations one source of the closed-form read contributes to one channel
+#: (the per-cylinder basis of :func:`dmipy_analytic.jax.fields.hollow_cylinder_basis` -- norm, unit vectors, cross,
+#: the three outer products, the region selects and the channel assembly -- plus the lattice regular part), used by
+#: the read component's float32 evaluation model
+READ_MODEL_OPS_PER_SOURCE = 192
+#: the stated upper bound on the float32 operations of the read's fixed part (the wrap, the reductions and the
+#: channel assembly) beyond the per-source ones
+READ_MODEL_OPS_FIXED = 64
+#: the stated upper bound on the float32 operations of a raster read (trilinear gather of the eight nodes of a voxel
+#: and the channel assembly)
+READ_MODEL_OPS_GRID = 320
+#: the lattice rings summed in the bound of the Weierstrass regular part's supremum over the cell
+W_SUP_RINGS = 1024
+
+
+def _lattice_W_sup(L, rings=W_SUP_RINGS):
+    """An upper bound of ``|W(z)|`` over the cell ``|Re z|, |Im z| <= L/2``, ``W`` the regular part of the square
+    lattice's Weierstrass function (:func:`~dmipy_sim.fields.hollow_cylinder.lattice_regular_part`).
+
+    ``W(z) = sum'_{w != 0} [1/(z - w)^2 - 1/w^2]``, so with ``|z| <= L/sqrt(2)`` (the cell's half-diagonal) and
+    ``|z - w| >= |w| - |z|``::
+
+        |W(z)| <= sum'_{w != 0} |z| (2|w| + |z|) / (|w|^2 (|w| - |z|)^2)
+
+    summed over the lattice points ``w = L (m + i n)`` within ``rings``, with the geometric tail beyond them bounded
+    by ``12 |z| sum_{|w| > rings L} 1/|w|^3 <= 24 pi |z| / (L^3 rings)`` (there ``|w| - |z| >= |w|/2`` and
+    ``2|w| + |z| <= 3|w|``)."""
+    L = float(L)
+    z = L / math.sqrt(2.0)
+    m = np.arange(-rings, rings + 1, dtype=np.float64)
+    mm, nn = np.meshgrid(m, m, indexing="ij")
+    r = np.hypot(mm, nn)
+    keep = r > 0
+    w = L * r[keep]
+    total = float(np.sum(z * (2.0 * w + z) / (w * w * (w - z) ** 2)))
+    tail = 24.0 * math.pi * z / (L ** 3 * rings)
+    return total + tail
+
+
+def field_supremum(field, channel_names):
+    """``F``: the supremum of ``|r_c|`` over the substrate for every channel, derived on the host, as float64.
+
+    A :class:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField` reads the closed form, whose per-cylinder
+    channels are bounded by the absolute coefficients of its regions (each entry of the projector ``P = I - u u^T``,
+    of ``S = e1 e1^T - e2 e2^T`` and of ``u u^T`` is at most 1 in modulus): ``iso_local <= 1/3``, each stored
+    ``iso_P`` channel ``<= 0.5 + a^2 / (2 a^2) = 1``, each ``aniso_G`` channel
+    ``<= 0.5 ln(b/a) + 5/18 + 1/9 + 1/6``; in a periodic cell the lattice tail adds
+    ``sum_k (b_k^2 - a_k^2) / 2`` times the bound of :func:`_lattice_W_sup` on ``iso_P_{xx,yy,xy}`` and
+    ``sum_k (b_k^2 - a_k^2) / 12`` times it on ``aniso_G_{xx,yy,xy}``. A raster
+    (:class:`~dmipy_sim.fields.susceptibility_field.FieldGrid`) is read by trilinear interpolation, whose modulus
+    over a voxel attains its maximum at a node, so its supremum is the largest node value of each channel grid. A
+    strand basis (:class:`~dmipy_sim.fields.strand_field.StrandFieldBasis`) reads each gathered segment's closed
+    form (:func:`dmipy_analytic.jax.fields.segment_basis`), whose modulus decreases with the distance from the
+    axis and is continued at the outer wall within the sheath, so one segment's channels are bounded by the
+    infinite-line values at its outer wall, ``(b^2 - a^2) / (2 b^2)`` on ``iso_P`` and ``(b^2 - a^2) / (12 b^2)``
+    on ``aniso_G`` (no local term); summed over every segment, and with a far grid the switch blends the near sum
+    and the grid's trilinear read convexly, so the channel's supremum is the larger of the two. Any other field
+    is refused by name."""
+    names = list(channel_names)
+    n_ch = len(names)
+    from ..fields.hollow_cylinder import HollowCylinderField
+    if isinstance(field, HollowCylinderField):
+        a = np.asarray(field.inner_radii, np.float64)
+        b = np.asarray(field.outer_radii, np.float64)
+        n = len(a)
+        F = np.zeros(n_ch)
+        for i, name in enumerate(names):
+            if name == "iso_local":
+                per = 1.0 / 3.0
+            elif name.startswith("iso_P_"):
+                per = 1.0
+            else:
+                per = 0.5 * float(np.log((b / a).max())) + 5.0 / 18.0 + 1.0 / 9.0 + 1.0 / 6.0
+            F[i] = n * per
+            if field.L is not None and name in ("iso_P_xx", "iso_P_yy", "iso_P_xy"):
+                F[i] += float(np.sum(b * b - a * a)) / 2.0 * _lattice_W_sup(field.L)
+            elif field.L is not None and name in ("aniso_G_xx", "aniso_G_yy", "aniso_G_xy"):
+                F[i] += float(np.sum(b * b - a * a)) / 12.0 * _lattice_W_sup(field.L)
+        return F
+    from ..fields.strand_field import StrandFieldBasis
+    if isinstance(field, StrandFieldBasis):
+        sid = np.asarray(field._sid, np.int64)
+        a = np.asarray(field.inner_radii, np.float64)[sid]
+        b = np.asarray(field.outer_radii, np.float64)[sid]
+        F = np.zeros(n_ch)
+        for i, name in enumerate(names):
+            if name == "iso_local":
+                continue                                    # the segment basis carries no local term
+            per_seg = (b * b - a * a) / (2.0 * b * b) if name.startswith("iso_P_") else (b * b - a * a) / (12.0 * b * b)
+            F[i] = float(per_seg.sum())
+        if getattr(field, "far", None) is not None:
+            values = np.asarray(field.far.values, np.float64)
+            if values.shape[-1] == 13:                       # a grid stored with iso_P_zz: dropped on reading
+                values = np.delete(values, 3, axis=-1)
+            if values.shape[-1] != n_ch:
+                raise ValueError(f"field_roundoff: the far grid's {values.shape[-1]} channels do not match the "
+                                 f"{n_ch} channel names")
+            F = np.maximum(F, np.abs(values).reshape(-1, n_ch).max(axis=0))
+        return F
+    grids = getattr(field, "grids", None)
+    if callable(grids) and hasattr(field, "origin"):
+        g = np.asarray(grids(np.float64))
+        if g.shape[0] != n_ch:
+            raise ValueError(f"field_roundoff: the raster's {g.shape[0]} channel grids do not match the "
+                             f"{n_ch} channel names")
+        return np.abs(g).reshape(n_ch, -1).max(axis=1)
+    raise ValueError(f"field_roundoff: no supremum derivation for a field of type {type(field).__name__}; the "
+                     "version 2 record needs the closed form, a strand basis or a raster")
+
+
+def read_roundoff_rho(field, F, channel_names):
+    """``rho``: the read component's per-channel bound, and its source ``"<module>@<sha>"``.
+
+    The CPU walk has no per-read error model of its own -- this is the gap the version 2 record states -- so the
+    model is the generic float32 evaluation bound: the read evaluates each channel in float32 (the walk's own
+    precision, :meth:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField.device_read` ``dtype=None``) at a
+    float32 position, and with ``n_op`` a stated upper bound on its float32 operations per channel, every
+    intermediate being bounded as :func:`field_supremum` bounds the result::
+
+        |r_hat - r| <= rho_c = gamma_{n_op}(u_32) * F_c
+
+    ``n_op`` is :data:`READ_MODEL_OPS_PER_SOURCE` per source plus :data:`READ_MODEL_OPS_FIXED` for the closed-form
+    read, :data:`READ_MODEL_OPS_GRID` for a raster read. It is never sampled."""
+    names = list(channel_names)
+    from ..fields.hollow_cylinder import HollowCylinderField
+    from ..fields.strand_field import StrandFieldBasis
+    if isinstance(field, HollowCylinderField):
+        n_op = READ_MODEL_OPS_PER_SOURCE * int(np.asarray(field.centers).shape[0]) + READ_MODEL_OPS_FIXED
+        module = inspect.getsourcefile(type(field))
+    elif isinstance(field, StrandFieldBasis):
+        n_op = READ_MODEL_OPS_PER_SOURCE * int(field.n_segments) + READ_MODEL_OPS_GRID
+        module = inspect.getsourcefile(type(field))
+    elif callable(getattr(field, "grids", None)) and hasattr(field, "origin"):
+        n_op = READ_MODEL_OPS_GRID
+        module = inspect.getsourcefile(type(field))
+    else:
+        raise ValueError(f"field_roundoff: no read model for a field of type {type(field).__name__}")
+    u = U32
+    if n_op * u >= 0.5:
+        raise ValueError("field_roundoff: the read model's operation count is too large for float32")
+    rho = _gamma(n_op, u) * np.asarray(F, np.float64)
+    with open(module, "rb") as fh:
+        source = f"{type(field).__module__}@{hashlib.sha256(fh.read()).hexdigest()}"
+    return rho, source
+
+
+def projection_constants(acc_dtype, m):
+    """``(delta_M, u_p, c_P)``: the projection component's constants for a walk whose block table and projection
+    products are evaluated in ``acc_dtype`` (the accumulation dtype, float32 in production).
+
+    The window's projection matrix M is the block table (:func:`~dmipy_sim.replay.compression.block_table`) evaluated
+    ON THE DEVICE in the accumulation dtype, not in float64 rounded once: its phase is reduced exactly in integers
+    (``r = k (2 b + 1) mod 4 N``) and ``cos``/``sin`` are the accurate float32 functions of the device's math library
+    (at most one unit roundoff each), so each table entry ``(omega h)^j cos^(j)(omega t_b) / j!`` carries at most
+    ``m + 8`` roundings (the two constants, the phase and ``omega h`` multiplications, ``j`` powers, the derivative,
+    the division, and the two transcendentals): ``delta_M = gamma_{m+8}(u)``. The projection product
+    ``tab[q, :, j] * mom[q, j]`` (:func:`~dmipy_sim.engine.accumulate.ring_projection`) is one rounding in the same
+    dtype: ``u_p = u``. ``c_P = delta_M + u_p + delta_M u_p``."""
+    u = float(np.finfo(np.dtype(acc_dtype)).eps) / 2
+    m = int(m)
+    if (m + 8) * u >= 0.5:
+        raise ValueError("field_roundoff: the block order is too large for the projection precision")
+    delta_M = _gamma(m + 8, u)
+    u_p = u
+    c_P = delta_M + u_p + delta_M * u_p
+    return delta_M, u_p, c_P
+
+
+def window_l1_M(T_win, n_blocks, K_c3, m, sub_steps, n_read):
+    """``l1_M``: per mode ``k = 0..K_c3-1`` the window's ``||M_k||_1 = sum_t |M_{t,k}|``, float64, computed on the host
+    from the same mode basis the backend uses.
+
+    Read ``t`` enters the window's projection through the trapezoid of its interval: interval ``i`` (of half-length
+    ``half_i`` at block-midpoint ``tau_i`` of block ``b_i``) contributes ``g_k(tau_i, b_i) half_i r`` to mode ``k``
+    with ``g_k = sum_j table[b, k, j] tau^j`` the block table in float64, so the per-read weight is
+    ``M_{t,k} = half_t g_k(tau_t, b_t) + half_{t-1} g_k(tau_{t-1}, b_{t-1})`` (the two intervals adjacent to read
+    ``t``) and ``||M_k||_1`` sums its absolute value over the window's ``N + 1`` reads. The table is the one definition
+    the JAX kernels evaluate in the walk (:func:`~dmipy_sim.replay.compression.block_table`, host branch)."""
+    from ..replay.compression import block_table
+    from .accumulate import read_intervals
+    T_win, n_blocks, K_c3, m = float(T_win), int(n_blocks), int(K_c3), int(m)
+    sub_steps, n_read = int(sub_steps), int(n_read)
+    tab = np.asarray(block_table(1.0, n_blocks, K_c3 - 1, m), np.float64)       # (n_blocks, K_c3, m+1)
+    dt_step = T_win / n_blocks / sub_steps
+    intervals = read_intervals(sub_steps, n_read)
+    half, tau, blk = [], [], []
+    for b in range(n_blocks):
+        start = 0
+        for length in intervals:
+            half.append(0.5 * length * dt_step)
+            tau.append((start + 0.5 * length) / sub_steps - 0.5)
+            blk.append(b)
+            start += length
+    half = np.asarray(half); tau = np.asarray(tau); blk = np.asarray(blk)
+    n_int = len(half)
+    # g[i, k] = sum_j tab[blk[i], k, j] tau[i]^j
+    taupow = tau[:, None] ** np.arange(m + 1)[None, :]                              # (n_int, m+1)
+    g = np.einsum("ikj,ij->ik", tab[blk], taupow)                                   # (n_int, K_c3)
+    w = half[:, None] * g                                                          # (n_int, K_c3)
+    M = np.zeros((n_int + 1, K_c3))
+    M[:-1] += w                                                                    # read i as its interval's left end
+    M[1:] += w                                                                     # read i as the previous interval's right end
+    l1 = np.abs(M).sum(axis=0)
+    return np.nextafter(l1, np.inf, where=l1 > 0, out=l1)
+
+
+def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, read_count, n_windows,
+                         acc_dtype, backend="jax"):
+    """The version 2 record's pack-level part: ``version``, ``backend``, the three ``components`` and ``l1_M``.
+
+    ``read``: :func:`read_roundoff_rho` (``basis: sup_over_substrate``, never sampled). ``projection``: the
+    ``sup`` form (the CPU walk does not accumulate ``sum_t |M_t| |r_t|`` per walker and mode, so no per-walker storage
+    exists): :func:`projection_constants` and :func:`field_supremum`. ``accumulation``: the CPU walk's sequential
+    float32 (or float64) summation of the ``read_count + 1`` trapezoid terms, version 1's
+    :func:`accumulation_roundoff` unchanged, recorded as ``form: cpu_gamma_sqrtNQ`` with the accumulator's unit
+    roundoff and the term count. ``l1_M``: :func:`window_l1_M` per window (every window of a walk shares the read
+    cadence, so each window's list is the same)."""
+    names = list(field.channel_names)
+    F = field_supremum(field, names)
+    rho, source = read_roundoff_rho(field, F, names)
+    delta_M, u_p, c_P = projection_constants(acc_dtype, m)
+    l1 = window_l1_M(T_win, n_blocks, K_c3, m, sub_steps, n_read)
+    u_a = float(np.finfo(np.dtype(acc_dtype)).eps) / 2
+    acc_name = np.dtype(acc_dtype).name
+    # the CPU walk's own stage list, from the code: the block moments' sequential chain per read interval
+    # (accumulate.moment_scan), the ring projection's chain from zero over the ring's blocks and moment orders
+    # (accumulate.ring_projection), and the window accumulator's additions of the ring results (accumulate.ring_scan);
+    # the accumulation component is version 1's proved gamma(N+4) sqrt(N Q) bound over the composed chain
+    from .accumulate import RING
+    n_bw = int(n_blocks)
+    stages = [
+        dict(name="block_moments", n=int(read_count) // n_bw, precision=acc_name,
+             absolute_sum="sum over the block's read intervals of |tau|^j |inc| per moment order j, from Q (form)"),
+        dict(name="ring_projection", n=int(RING) * (int(m) + 1), precision=acc_name,
+             absolute_sum="sum over the ring's blocks and moment orders of |table[b, k, j]| |mom[q, j]|"),
+        dict(name="window_accumulator", n=-(-n_bw // int(RING)), precision=acc_name,
+             absolute_sum="sum over the window's rings of the ring projections"),
+    ]
+    return dict(
+        version=FIELD_ROUNDOFF_VERSION,
+        backend=str(backend),
+        components=dict(
+            read=dict(rho={name: float(rho[i]) for i, name in enumerate(names)}, source=source,
+                      basis="sup_over_substrate"),
+            projection=dict(c_P=float(c_P), delta_M=float(delta_M), u_p=float(u_p), form="sup",
+                            F={name: float(F[i]) for i, name in enumerate(names)}),
+            accumulation=dict(u_a=float(u_a), n_terms=int(read_count) + 1, form="cpu_gamma_sqrtNQ", stages=stages),
+        ),
+        l1_M={str(w): [float(x) for x in l1] for w in range(int(n_windows))},
+    )
+
+
+def field_roundoff_v2(qv, n_reads, channels, model):
+    """The walk's per-walker version 2 total bound, float64 ``(walkers, windows, 2)`` in version 1's shape.
+
+    Per window and channel ``c`` and mode ``k``, ``E = E_read + E_proj + E_acc`` with ``E_read = rho_c ||M_k||_1``,
+    ``E_proj = c_P (F_c + rho_c) ||M_k||_1`` (the ``sup`` form) and ``E_acc`` version 1's per-channel accumulation
+    bound; the channel's total takes the largest mode and each family the largest of its channels, as version 1
+    reduced. The final value is evaluated in float64 and multiplied by ``1 + 8 eps_64``."""
+    names = list(channels)
+    comp = model["components"]
+    rho = np.asarray([comp["read"]["rho"][name] for name in names], np.float64)
+    F = np.asarray([comp["projection"]["F"][name] for name in names], np.float64)
+    c_P = float(comp["projection"]["c_P"])
+    acc = _accumulation_bound_channels(qv, n_reads)
+    windowless = acc.ndim == 2                                       # (walkers, n_ch): one window, no window axis
+    if windowless:
+        acc = acc[:, None, :]
+    n_win = acc.shape[1]
+    l1 = np.stack([np.asarray(model["l1_M"][str(w)], np.float64) for w in range(n_win)], axis=0)  # (windows, K_c3)
+    read_proj = (rho + c_P * (F + rho))[None, None, :] * l1[:, :, None]               # (windows, modes, n_ch)
+    total = acc + read_proj.max(axis=1)
+    total *= 1 + 8 * np.finfo(np.float64).eps
+    iso = np.asarray([name.startswith("iso_") for name in names])
+    aniso = np.asarray([name.startswith("aniso_") for name in names])
+    out = np.stack((total[..., iso].max(axis=-1, initial=0), total[..., aniso].max(axis=-1, initial=0)), axis=-1)
+    return out[:, 0] if windowless else out

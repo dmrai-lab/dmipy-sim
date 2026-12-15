@@ -146,7 +146,7 @@ def fixed_step_default_hashes(path, *, require_field_roundoff):
         field_roundoff = arrays.pop("field_roundoff")
         assert field_roundoff.dtype == np.float64 and field_roundoff.shape == (24, 1, 2)
         assert np.isfinite(field_roundoff).all() and (field_roundoff > 0).any()
-        assert block.pop("field_roundoff_version") == 1
+        assert block.pop("field_roundoff_version") == 2
     else:
         assert "field_roundoff" not in arrays
     hashes = {name: hashlib.sha256(array.tobytes()).hexdigest() for name, array in arrays.items()}

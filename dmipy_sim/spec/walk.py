@@ -1204,7 +1204,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
     agree, ``"mixed"`` when every pool states one and they differ, ``None`` when any pool states none; the raw arrays are the walk's float32."""
     import dataclasses
     from ..coefficient_walk import merge_work
-    from ..engine.field_roundoff import FIELD_ROUNDOFF_VERSION, accumulation_roundoff
+    from ..engine.field_roundoff import (FIELD_ROUNDOFF_VERSION, field_roundoff_model, field_roundoff_v2)
     walks = [w for _, w in parts if not isinstance(w, np.ndarray)]
     w0 = walks[0]
     acc = {np.asarray(w.position_coeffs).dtype for w in walks}
@@ -1227,6 +1227,17 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         # every pool reads at its own interval (its pilot's, snapped to a whole number of ITS steps per block): the pack
         # records the coarsest read, and its certificate charges the term at it on every pool's read series
         w_read = max(walks, key=lambda w: float(w.field_read_interval))
+    fr_model = None
+    read_count = None
+    versions = {w.block.get("field_roundoff_version") for w in walks if w.block.get("field_roundoff_version") is not None}
+    if sampled and versions == {FIELD_ROUNDOFF_VERSION}:
+        # the version 2 pack-level record of the bundle, at the coarsest pool's read: the certificate charges every
+        # pool's read series at it
+        _n_bw = int(w0.n_blocks) // int(n_win)
+        read_count = _n_bw * int(w_read.reads_per_block)
+        fr_model = field_roundoff_model(field, T_win=T_w, n_blocks=_n_bw, K_c3=int(w0.K_c3), m=int(w0.m),
+                                        sub_steps=int(w0.sub_steps), n_read=int(w_read.block["field_read"]["n_read"]),
+                                        read_count=read_count, n_windows=int(n_win), acc_dtype=acc, backend="jax")
     pc, be, bb, ids, wts, fc, qf, qd, qp, qb = [], [], [], [], [], [], [], [], [], []
     raw_counts = {pid: int((raw_counts or {}).get(pid, 0)) for pid, _ in parts}
     n_raw = sum(raw_counts.values())
@@ -1252,7 +1263,11 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
                 modes[:, :, 0, :] = (np.sqrt(T_w) * values)[:, None, :]
                 # A frozen walker integrates a single constant field value over the window.
                 qv_constant = np.square(np.asarray(T_w * values, dtype=acc))
-                bound = accumulation_roundoff(qv_constant, 1, field.channel_names)
+                if fr_model is not None:
+                    bound = field_roundoff_v2(qv_constant, 1, field.channel_names, fr_model)
+                else:
+                    from ..engine.field_roundoff import accumulation_roundoff
+                    bound = accumulation_roundoff(qv_constant, 1, field.channel_names)
                 field_bounds.append(np.broadcast_to(bound[:, None, :], (n, n_win, 2)))
                 fc.append(modes); qf.append(np.zeros((n, n_win, n_ch), acc))
                 qd.append(np.zeros((n, n_win, n_ch), acc))                  # a frozen walker reads one value
@@ -1288,7 +1303,12 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
                 fc.append(np.asarray(w.field_coeffs, acc)); qf.append(np.asarray(w.qv_field, acc))
                 qd.append(np.asarray(w.qv_field_increments, acc))
                 if w.field_roundoff is not None:
-                    field_bounds.append(np.broadcast_to(w.field_roundoff, (n, n_win, 2)))
+                    if fr_model is not None:
+                        # the pool's own walkers, charged at the bundle's coarsest read (read_count) on their own series
+                        field_bounds.append(field_roundoff_v2(np.asarray(w.qv_field), read_count, field.channel_names,
+                                                              fr_model))
+                    else:
+                        field_bounds.append(np.broadcast_to(w.field_roundoff, (n, n_win, 2)))
         ids.append(np.full(n, pid, np.int8))
         wts.append(np.asarray(weights_of[pid], float))
         rc.append(np.full((n_r, nb1), pid, np.int8))
@@ -1319,7 +1339,9 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         block["calibration_pools"] = calibration_pools
     if sampled:
         if any(w.block.get("field_roundoff_version") is not None for w in walks):
-            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
+            if len(versions) != 1:
+                raise SpecError("the pools of a bundle carry different field roundoff versions; two walks disagree")
+            block["field_roundoff_version"] = versions.pop()
         # the coarsest pool's read; every pool's own record under ``pools``, and the largest trapezoid constant per
         # channel any pool's pilot charged
         reads = [w.block["field_read"] for w in walks]
@@ -1348,6 +1370,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         field_basis=(field if sampled else None), field_coeffs=(cat(fc) if sampled else None), qv_field=(cat(qf) if sampled else None),
         qv_field_increments=(cat(qd) if sampled else None),
         field_roundoff=(cat(field_bounds) if len(field_bounds) == len(parts) else None),
+        field_roundoff_model=(fr_model if sampled else None),
         field_read_interval=(w_read.field_read_interval if sampled else w0.field_read_interval),
         raw_positions=cat_raw(rp), raw_boundary=(cat_raw(rb) if surface else None), raw_compartment=cat_raw(rc), raw_bound=None,
         raw_field=(cat_raw(rf) if sampled else None), qv_positions=cat(qp),

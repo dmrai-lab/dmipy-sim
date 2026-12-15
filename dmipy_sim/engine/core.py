@@ -27,9 +27,10 @@ log = logging.getLogger(__name__)
 
 from dmipy_replay.acquisition.waveforms import band_hz
 from .accumulate import default_K
-from .field_roundoff import (FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,
-                             backend_roundoff_columns, backend_roundoff_kwargs, float32_cast_error,
-                             weighted_column_roundoff, WEIGHTED_COLUMN_ABSENT_NEAR_FAR)
+from .field_roundoff import (BACKEND_ROUNDOFF_VERSION, FIELD_ROUNDOFF_VERSION, backend_roundoff,
+                             backend_roundoff_columns, backend_roundoff_kwargs, field_roundoff_model,
+                             field_roundoff_v2, float32_cast_error, weighted_column_roundoff,
+                             WEIGHTED_COLUMN_ABSENT_NEAR_FAR)
 from .physics import (make_myelin_traj_step_fn, make_packed_myelin_traj_step_fn,
                       seed_walkers, pair_step, start_record as _start_record, transient_error as _transient_error)
 from ..geometry._boundary import LOCAL_TIME_RULE
@@ -3367,6 +3368,15 @@ def _walk_geometry(
                 return got, lo[1] + hi[1], None, lo[3] + hi[3]
 
         run.phase("walk")
+        fr_model = None
+        if _sampling and _backend is None:
+            # the version 2 record's pack-level part: one model for the whole walk, computed on the host from the
+            # field basis, the block table's mode basis and the read cadence (the sup form: the walk accumulates no
+            # per-walker sum_t |M_t| |r_t|)
+            _read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
+            fr_model = field_roundoff_model(field_basis, T_win=T_win, n_blocks=n_bw, K_c3=K_c3_, m=m,
+                                            sub_steps=sub_steps, n_read=_n_read, read_count=_read_count,
+                                            n_windows=n_win, acc_dtype=_acc, backend="jax")
         for start, end in run.batches(n_walkers, walker_batch_size):
             pieces = ([(start, min(end, n_raw), True)] if start < n_raw else []) + \
                      ([(max(start, n_raw), end, False)] if end > n_raw else [])
@@ -3389,7 +3399,7 @@ def _walk_geometry(
                     rows[k].append(got[k])
                 if _sampling and _backend is None:
                     read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
-                    ordinary_bound = accumulation_roundoff(got["qv_f"], read_count, field_basis.channel_names)
+                    ordinary_bound = field_roundoff_v2(got["qv_f"], read_count, field_basis.channel_names, fr_model)
                     roundoff_rows.append(ordinary_bound)
                     if weighted and not hybrid_field:
                         absolute = got.get("weighted_absolute", np.zeros((b - a, n_win, 2 * n_channels)))
@@ -3547,7 +3557,9 @@ def _walk_geometry(
             if groups_digest is not None:
                 work["weighted_field"]["selections_digest"] = groups_digest
         if _sampling:
-            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
+            # the in-process CPU walk records version 2 (the complete three-component record, fr_model above); an
+            # external backend's own evidence is recorded at its own version, which its producer states
+            block["field_roundoff_version"] = (FIELD_ROUNDOFF_VERSION if _backend is None else BACKEND_ROUNDOFF_VERSION)
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
@@ -3557,6 +3569,7 @@ def _walk_geometry(
             field_basis=(field_basis if _sampling else None),
             field_coeffs=(rows["fc"].array() if _sampling else None),
             field_roundoff=(roundoff_rows.array() if roundoff_rows.filled == n_walkers else None),
+            field_roundoff_model=fr_model,
             field_roundoff_columns=(roundoff_column_rows.array() if roundoff_column_rows.filled == n_walkers else None),
             field_roundoff_active=(roundoff_active_rows.array() if roundoff_column_rows.filled == n_walkers
                                    else active_columns if weighted and _sampling and _backend is None else None),

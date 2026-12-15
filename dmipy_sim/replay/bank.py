@@ -3802,7 +3802,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                 fid["terms"]["field_roundoff"] = walk_roundoff_term(cw.field_roundoff, roundoff_labels, spin_weights_f32(weights),
                                                                          columns=cw.field_roundoff_columns,
                                                                          active=cw.field_roundoff_active,
-                                                                         absent=cw.field_roundoff_absent)
+                                                                         absent=cw.field_roundoff_absent,
+                                                                         model=cw.field_roundoff_model)
             voxel_table = _combine_window_certificates(voxel_rows)
             pv = per_voxel_summary(voxel_grid.to_meta(), voxel_table[1], voxel_table[2],
                                    windows_combined="worst over windows")
@@ -4163,7 +4164,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
     if roundoff_labels is not None:
         fid["terms"]["field_roundoff"] = field_roundoff_term(cw.field_roundoff[:, 0], roundoff_labels, spin_weights_f32(weights),
                                                          columns=cw.field_roundoff_columns, active=cw.field_roundoff_active,
-                                                         absent=cw.field_roundoff_absent)
+                                                         absent=cw.field_roundoff_absent, model=cw.field_roundoff_model)
     _cover_terms(_measured_truncation(fid) if fid.get("measured_by") == "raw_subset" else fid)
     env_acq = _envelope_summary(envelope, env, T, float(K) / (2.0 * T))
     if channels["susceptibility"]:
