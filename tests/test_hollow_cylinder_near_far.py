@@ -38,6 +38,7 @@ import pickle
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier
 from time import perf_counter
@@ -327,19 +328,45 @@ def test_a_walk_reads_the_near_far_field_and_records_it(x64):
     assert np.all(d_new <= f.remainder_bound(P) + 2.0 * d_old.max())
 
 
-def test_fixed_near_far_tables_match_main_bytes():
+@pytest.fixture(scope="module")
+def fixed_near_far_reference():
+    """Load the original fixed-column tables after verifying the fixture bytes."""
+    path = Path(__file__).parent / "data" / "fixed_near_far" / "tables.npz"
+    expected_sha, filename = path.with_suffix(".sha256").read_text(encoding="ascii").split()
+    assert filename == path.name
+    data = path.read_bytes()
+    assert sha256(data).hexdigest() == expected_sha
+    with np.load(BytesIO(data), allow_pickle=False) as archive:
+        return dict(archive)
+
+
+@pytest.mark.parametrize("n", [150, 1000])
+def test_fixed_near_far_tables_match_main(n, x64, fixed_near_far_reference):
+    """Match the fixed quartile columns of the original near/far series and bounds."""
     from dmipy_sim.fields.salted import g_channel_layout
 
-    field = _field(150, "near_far")
+    field = _field(n, "near_far")
     weights, _, sketch = g_channel_layout(field.outer_radii, [2**63], groups="quartile")
     tables = field.weighted_near_far(weights, sketch=sketch["columns"])
 
-    # C-order table bytes recorded from the host build at de3e12c1.
-    expected = {
-        "coefficients": "62381ac0cb43c6452b6099431b8cf5fcd759cbffcec926f57e431c678018ab0b",
-        "bound": "c15dce1844be02e4129bc550bb75265f8b9e021f8a3a39cdaeb9dee55addaaed",
-    }
-    assert {name: sha256(tables[name].tobytes()).hexdigest() for name in expected} == expected
+    coefficients = fixed_near_far_reference[f"coefficients_{n}"]
+    # Across 1, 2 and 4 CPU threads, Eigen threading on/off and caller x64 on/off,
+    # main at de3e12c1 spread by up to 7.02 and 3.98 ULPs of the array peak
+    # (165 and 990 ULPs at individual coefficient magnitudes), respectively.
+    # Allow 9 peak ULPs of absolute error per complex coefficient to account for
+    # cancellation in the series reductions.
+    atol = 9 * np.spacing(np.abs(coefficients).max())
+    np.testing.assert_allclose(tables["coefficients"], coefficients, rtol=0, atol=atol,
+                               equal_nan=False, strict=True)
+
+    bound = tables["bound"]
+    expected_bound = fixed_near_far_reference[f"bound_{n}"]
+    if n == 150:
+        np.testing.assert_array_equal(bound, expected_bound, strict=True)
+    else:
+        # The 1,000-cylinder NumPy bound varied by up to 11 ULPs per element.
+        assert bound.shape == expected_bound.shape and bound.dtype == expected_bound.dtype
+        np.testing.assert_array_max_ulp(bound, expected_bound, maxulp=16)
 
 
 @pytest.mark.parametrize("n", [150, 1000])
