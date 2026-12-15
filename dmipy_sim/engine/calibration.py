@@ -14,6 +14,15 @@ SIGNAL_METRIC = "max_abs_complex_signal_error"
 REQUIRED_TERMS = ("trajectory", "spatial_field", "field_read", "field_band", "representation")
 
 
+class DegeneratePilotError(ValueError):
+    """Refused by name: the pilot is too small for the quadratic-variation statistic, so there is no valid
+    standard error; ``code`` names the refusal (``degenerate_pilot``)."""
+
+    def __init__(self, code, message):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -248,8 +257,11 @@ def fixed_step_constants(check, step_s, rung, channels):
     for channel, zero_qv, has_error in zip(channels, (variations == 0).all(axis=(0, 1)),
                                            (check[:, :, 0] != 0).any(axis=(0, 1)), strict=True):
         if zero_qv and has_error:
-            raise ValueError(f"field-read calibration: channel {channel!r} at rung {rung} "
-                             "has positive fine-read error with zero coarse quadratic variation")
+            raise DegeneratePilotError(
+                "degenerate_pilot",
+                f"field-read calibration: channel {channel!r} at rung {rung} has positive fine-read error "
+                "with zero coarse quadratic variation: the pilot is too small for the quadratic-variation "
+                "statistic, so grow the pilot")
     error_sq = errors_sq.mean(axis=1)
     scaled_qv = (rung * step_s) ** 2 * variations.mean(axis=1)
     qv = scaled_qv.mean(axis=0)

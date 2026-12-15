@@ -326,8 +326,8 @@ def forty_cell():
 N_GROUPED = 64
 
 
-@pytest.fixture(scope="module")
-def grouped_walk():
+def make_grouped_walk():
+    """Walk the 64-walker, two-window quartile fixture with all walkers selected for the sketch."""
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
     from dmipy_sim.fields.salted import g_channel_layout
 
@@ -337,6 +337,11 @@ def grouped_walk():
     settings = dict(geometry=geometry, n=N_GROUPED, raw_subset=N_GROUPED, start_voxel=np.zeros(N_GROUPED, np.int32))
     walk, env = run_walk(**settings, field_weights=W, field_selections=selections, field_sketch=sketch)
     return walk, env, W, selections, sketch, settings
+
+
+@pytest.fixture(scope="module")
+def grouped_walk():
+    return make_grouped_walk()
 
 
 def source_fields(walk):
