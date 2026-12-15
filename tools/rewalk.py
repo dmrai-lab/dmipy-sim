@@ -1,15 +1,16 @@
-"""The replayable-MC paper's substrate families walked once each, on a stated certificate envelope.
+"""The replayable-MC paper's substrate recipes walked once each, on a stated certificate envelope.
 
-Three families: the canonical pores (planes, cylinders and spheres, 0.1 to 20 um, the ids and seeds of
+Three recipes: the canonical pores (planes, cylinders and spheres, 0.1 to 20 um, the ids and seeds of
 ``examples/substrate_bank/build_canonical_pores.py``), the closed permeable slab (4 um, a membrane at its middle,
 kappa 10 and 100 um/s, a field layer in one compartment) and the CACTUS bundle (inner and outer meshes of each
 strand, three pools: intra, frozen myelin water, extra). Each pack is walked once at every tier its substrate
-carries and built with :func:`~dmipy_sim.replay.bank.build_replay_pack` on the family's ENVELOPE:
+carries and built with :func:`~dmipy_sim.replay.bank.build_replay_pack` on its own substrate's ENVELOPE (:meth:`Recipe.envelope_of`: the campaign's keys, then the keys the substrate itself
+states, such as the refocusing depth its physics asks; none is read from the recipe's name):
 
 * the gradient side for a scanner class (``scanner``: every waveform within its ``G_max`` per axis),
 * the contact tier at the surface relaxivities ``rho2_list`` (m/s),
 * the field tier at the one maximum field strength ``B0_max`` (T) and the susceptibility scale ``chi_max`` (the spec's magnetic
-  pools', or the family's where its field is not a pool's).
+  pools', or the substrate's own where its field is not a pool's).
 
 The defaults are the DiSCo recipe's (connectome_2, rho2 <= 3 um/s, B0 up to 7 T); ``--envelope`` replaces
 any of them from a JSON file.
@@ -34,10 +35,10 @@ independent of the pilot's, whose variance chose their number, and the pilot is 
 
 Stages::
 
-    python tools/family_rewalk.py plan pores                          # counts, step resolution, cost, backend
-    python tools/family_rewalk.py plan pores --pilot 4000 --out DIR   # the counts from a pilot bound per pore
-    python tools/family_rewalk.py walk pores --out DIR --backend NAME # walk + pack every substrate not yet in DIR
-    python tools/family_rewalk.py check DIR                           # every pack: stated envelope, certificate, a replay
+    python tools/rewalk.py plan pores                          # counts, step resolution, cost, backend
+    python tools/rewalk.py plan pores --pilot 4000 --out DIR   # the counts from a pilot bound per pore
+    python tools/rewalk.py walk pores --out DIR --backend NAME # walk + pack every substrate not yet in DIR
+    python tools/rewalk.py check DIR                           # every pack: stated envelope, certificate, a replay
 
 ``walk --keep-walk DIR`` also saves each substrate's float ``CoefficientWalk`` to ``DIR/<pack id>.safetensors``
 (``--keep-walk-ids`` restricts it to the substrates named there), its path and sha256 in the pack's receipt;
@@ -53,7 +54,7 @@ when it is there and writes it when it builds it, and the pack's receipt records
 sha256 of the raster's channels, whether it was a hit).
 
 ``walk`` is resumable: a substrate whose pack and receipt exist in ``DIR`` is not walked again, and
-``--shard i/n`` takes every n-th substrate from the i-th, so n jobs share one family. ``--smoke`` is the same
+``--shard i/n`` takes every n-th substrate from the i-th, so n jobs share one recipe. ``--smoke`` is the same
 pipeline on a few substrates at a few hundred walkers over a short window, for a CPU (``JAX_PLATFORMS=cpu``).
 """
 import argparse
@@ -70,9 +71,9 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
-#: The certificate envelope every family states: DiSCo's (the recipe's ``pack`` table: rho2_max_m_s, the largest of B0_list_T; its
-#: ``walk.scanner``). The battery's shapes are the library default's; ``chi_max`` is the spec's unless a family
-#: states its own.
+#: The certificate envelope every substrate starts from: DiSCo's (the recipe's ``pack`` table: rho2_max_m_s, the largest of B0_list_T; its
+#: ``walk.scanner``). The battery's shapes are the library default's; ``chi_max`` is the spec's unless a
+#: substrate states its own.
 ENVELOPE = dict(scanner="connectome_2", rho2_list=[3e-6], B0_max=7.0)
 
 #: Bands per 100 ms storage window: the storage band (1280 Hz), DiSCo's.
@@ -216,24 +217,24 @@ def pilot_count(V, floor, n_min):
 
 
 # ------------------------------------------------------------------ the envelope
-def family_envelope(base, overrides=None, **family):
-    """The envelope a family's packs are certified under: the library's default battery, :data:`ENVELOPE` over it,
-    the family's own declaration ``base`` over that (a family builder's ``ENVELOPE``), then ``family`` keys, then
-    ``overrides`` (the ``--envelope`` file)."""
+def substrate_envelope(base, overrides=None, **own):
+    """The envelope ONE substrate's pack is certified under: the library's default battery, :data:`ENVELOPE` over it,
+    the recipe's base ``base`` over that (a builder's ``ENVELOPE``), then the substrate's ``own`` keys (what its
+    physics asks: the refocusing depth, say), then ``overrides`` (the ``--envelope`` file)."""
     from dmipy_sim.replay import compression as cx
     env = dict(cx.default_battery())
     env.update(ENVELOPE)
     env.update(base or {})
-    env.update(family)
+    env.update(own)
     env.update(overrides or {})
     if "B0_list" in env:
-        raise ValueError("a family's envelope states one maximum field strength: the key 'B0_list' is not read; state B0_max (T)")
+        raise ValueError("a substrate's envelope states one maximum field strength: the key 'B0_list' is not read; state B0_max (T)")
     return env
 
 
 def pack_envelope(env, spec):
-    """The :class:`~dmipy_replay.Envelope` a family's packs are walked and certified for, from the campaign's keys
-    ``env`` (:func:`family_envelope`): its ``scanner`` class (:func:`~dmipy_replay.envelope_of`) with the field
+    """The :class:`~dmipy_replay.Envelope` a substrate's pack is walked and certified for, from the campaign's keys
+    ``env`` (:func:`substrate_envelope`): its ``scanner`` class (:func:`~dmipy_replay.envelope_of`) with the field
     strength ``B0_max``, the largest of ``rho2_list`` and the refocusing depth ``max_refocus_pulses`` the campaign
     states, and the susceptibility scale ``chi_max`` it states -- for a substrate ``spec`` with a field and no stated
     ``chi_max``, the spec's own (:func:`~dmipy_sim.engine.accumulate.spec_chi_scale`)."""
@@ -278,7 +279,7 @@ def missing_statements(pack):
     return out
 
 
-# ------------------------------------------------------------------ the families
+# ------------------------------------------------------------------ the substrate generators
 def _pores_module():
     path = os.path.join(ROOT, "examples", "substrate_bank", "build_canonical_pores.py")
     import dmipy_sim  # noqa: F401  (bound first: the builder puts its own checkout on sys.path)
@@ -292,9 +293,10 @@ def _pores_module():
     return mod
 
 
-class Family:
-    """One family's recipe: its substrates by name, each with a pack id, a dataset path and the call that walks
-    it; its envelope, walker floor, bands and licences."""
+class Recipe:
+    """A generator of substrates for the re-walk: its substrates by name, each with a pack id, a dataset path, its own
+    envelope keys and the call that walks it; walker floor, bands and licences. The recipe is only where the
+    substrates come from: nothing a pack is certified for is read from its name."""
     name = None
     floor = 5e-3
     blt_K = 8
@@ -310,8 +312,19 @@ class Family:
         self.floor = float(args.floor) if args.floor else self.floor
         self.overrides = json.load(open(args.envelope)) if args.envelope else {}
 
+    #: The envelope keys every substrate of this recipe starts from, under :data:`ENVELOPE`; a substrate states
+    #: its own on top (its row's ``envelope``).
+    base_envelope = None
+
     def substrates(self):
+        """``{name: row}``; a row states ``id``, ``path`` and ``envelope``: the envelope keys THIS substrate needs
+        over the campaign's (``{}`` when it needs none), such as the refocusing depth its own physics asks."""
         raise NotImplementedError
+
+    def envelope_of(self, name):
+        """The envelope substrate ``name`` is walked and certified under: its own row's keys over the recipe's base
+        and the campaign's, then the ``--envelope`` file. No value of it is read from the recipe's name."""
+        return substrate_envelope(self.base_envelope, self.overrides, **self.substrates()[name]["envelope"])
 
     def shares(self, name):
         return {"water": 1.0}
@@ -329,7 +342,7 @@ class Family:
 
     def field_raster(self, name):
         """The plan of the field raster this substrate's walk builds (:func:`dmipy_sim.spec.field_raster_plan`), or
-        ``None`` for a family whose walk builds none."""
+        ``None`` for a recipe whose walk builds none."""
         return None
 
     def field_check(self, name):
@@ -359,13 +372,13 @@ class Family:
         return None
 
 
-class Pores(Family):
+class Pores(Recipe):
     """The canonical pores: three shapes at every 0.1 um from 0.1 to 20 um, one pool, impermeable, no field;
     walked by ``_walk_geometry`` at the pack's own seed (``pack_seed`` of its id)."""
     name = "pores"
     blt_K = 8
     #: The axes each shape confines, in its own frame (the cylinder along z, the plates' normal along x): the
-    #: family's packs are certified for waveforms on these (``build_canonical_pores``'s envelope caveat).
+    #: recipe's packs are certified for waveforms on these (``build_canonical_pores``'s envelope caveat).
     CONFINED = {"sphere": (0, 1, 2), "cylinder": (0, 1), "plane": (0,)}
 
     def __init__(self, args):
@@ -373,12 +386,13 @@ class Pores(Family):
         self.m = _pores_module()
         dia = tuple(args.diameters) if args.diameters else ((5.0, 20.0) if args.smoke else self.m.DIAMETERS_UM)
         self.rows = self.m.grid_rows(diameters_um=dia)
-        self.envelope = family_envelope(self.m.BATTERY, self.overrides)
+        self.base_envelope = self.m.BATTERY
         self.license = self.m.LICENCE
         self.citation = self.m.CITATION
 
     def substrates(self):
-        return {n: dict(id=r["id"], path=r["path"], shape=r["shape"], d_um=r["d_um"]) for n, r in sorted(self.rows.items())}
+        return {n: dict(id=r["id"], path=r["path"], shape=r["shape"], d_um=r["d_um"], envelope={})
+                for n, r in sorted(self.rows.items())}
 
     def geometry(self, name):
         r = self.rows[name]
@@ -397,7 +411,7 @@ class Pores(Family):
         spec = self.m.spec_of(r["shape"], r["d_um"])
         return _walk_geometry(self.n_walkers(name), self.m.D0, geometry_from_spec(spec), T_max=self.T, K=self.K,
                                        seed=int(seed), tiers="all", require_gpu=(backend != "jax"), backend=backend,
-                                       window_T=self.T, raw_subset=self.raw_subset, envelope=self.envelope)
+                                       window_T=self.T, raw_subset=self.raw_subset, envelope=self.envelope_of(name))
 
     def pack_kw(self, name, walk):
         return dict(K=self.K, blt_temporal_K=min(self.blt_K, self.K), diffusivity=self.m.D0)
@@ -413,26 +427,27 @@ class Pores(Family):
         from dmipy_replay.acquisition.scanners import ScannerLimits
         from dmipy_sim.spec import geometry_from_spec
         r = self.rows[name]
+        env = self.envelope_of(name)
         w = _walk_geometry(int(n), self.m.D0, geometry_from_spec(self.m.spec_of(r["shape"], r["d_um"])),
                                     T_max=self.T, K=self.K, seed=int(seed), tiers="all", require_gpu=(backend != "jax"),
-                                    backend=backend, window_T=self.T, raw_subset=int(n), envelope=self.envelope)
-        G_max = float(self.envelope.get("G_max") or ScannerLimits.of(self.envelope["scanner"]).G_max)
+                                    backend=backend, window_T=self.T, raw_subset=int(n), envelope=env)
+        G_max = float(env.get("G_max") or ScannerLimits.of(env["scanner"]).G_max)
         axes = self.CONFINED[r["shape"]] if self.args.pilot_axes == "confined" else (0, 1, 2)
         ph = phase_variance_bound(w.position_coeffs, self.T, G_max=G_max, axes=axes)
         V, where = toggle_variance_bound(ph["var_phi"], w.raw_boundary, D=self.m.D0,
-                                         rho2_max=max(self.envelope.get("rho2_list") or [0.0]))
+                                         rho2_max=max(env.get("rho2_list") or [0.0]))
         n_pore = pilot_count(V, self.floor, self.args.n_min)
         free = [a for a in (0, 1, 2) if a not in axes]
         return w, dict(phase=ph, V=V, toggle_at=where, n=n_pore, floor=self.floor, n_min=int(self.args.n_min),
                        sub_steps=int(w.sub_steps), certified_axes=list(axes), free_axes=free,
-                       certifies=(f"the standard error of any refocused waveform of {self.envelope['scanner']} on the "
+                       certifies=(f"the standard error of any refocused waveform of {env['scanner']} on the "
                                   f"pore's confined axes {list(axes)} under any toggle up to rho2 "
-                                  f"{max(self.envelope.get('rho2_list') or [0.0]):g} m/s is at most {self.floor:g}"
+                                  f"{max(env.get('rho2_list') or [0.0]):g} m/s is at most {self.floor:g}"
                                   + (f"; along its free axes {free} the attenuation is free diffusion's, analytic, "
                                      "and not what the count is set for" if free else "")))
 
 
-class Slab(Family):
+class Slab(Recipe):
     """The closed permeable slab: [0, L] split at L/2 by a membrane of permeability kappa, reflecting x faces, every
     walker starting in compartment A = [0, L/2]. Compartment B's pool is magnetic (``chi_iso`` = -0.1 ppm, which
     the envelope's ``chi_max`` is read from) and its field is the Lorentz-corrected dipole field of B, an infinite
@@ -448,13 +463,13 @@ class Slab(Family):
 
     def __init__(self, args):
         super().__init__(args)
-        self.envelope = family_envelope(None, self.overrides, max_refocus_pulses=8)
 
     def substrates(self):
         kap = self.KAPPAS if not self.args.kappas else tuple(self.args.kappas)
         return {f"slab-L{self.L * 1e6:.1f}um-k{k * 1e6:g}um_s": dict(
             id=f"permeable-slab/L{self.L * 1e6:.1f}um-kappa{k * 1e6:g}um_s",
-            path=f"packs/L{self.L * 1e6:.1f}um_kappa{k * 1e6:g}um_s.rpk", kappa=float(k)) for k in kap}
+            path=f"packs/L{self.L * 1e6:.1f}um_kappa{k * 1e6:g}um_s.rpk", kappa=float(k),
+            envelope=dict(max_refocus_pulses=8)) for k in kap}
 
     def geometry(self, name):
         """The slab as a two-voxel label volume (``--slab-geometry label``, the default: A the first voxel, B the
@@ -503,7 +518,7 @@ class Slab(Family):
         return _walk_geometry(self.n_walkers(name), self.D0, self.spec(name), T_max=self.T, K=self.K,
                                        seed=int(seed), tiers="all", require_gpu=(backend != "jax"), backend=backend,
                                        window_T=self.T, raw_subset=self.raw_subset, field_basis=self.field_grid(),
-                                       field_target_floor=0.5 * self.floor, envelope=self.envelope)
+                                       field_target_floor=0.5 * self.floor, envelope=self.envelope_of(name))
 
     def pack_kw(self, name, walk):
         return dict(K=self.K, blt_temporal_K=min(self.blt_K, self.K), diffusivity=self.D0,
@@ -511,7 +526,7 @@ class Slab(Family):
                                     D0=self.D0, field="the isotropic dipole basis of compartment B (x > L/2), a layer of normal x"))
 
 
-class Cactus(Family):
+class Cactus(Recipe):
     """The CACTUS bundle: every strand an inner and an outer mesh in a voxel with reflecting faces, three pools
     (intra, myelin water frozen in its sheath, extra), the myelin sheath's susceptibility field rasterised and read
     along the path. Walked by ``walk`` pool by pool, seeded in proportion to the water (``thin``), which is the
@@ -525,7 +540,6 @@ class Cactus(Family):
 
     def __init__(self, args):
         super().__init__(args)
-        self.envelope = family_envelope(None, self.overrides, max_refocus_pulses=8)
         self.run_dir = args.cactus_run or (_smoke_cactus_run(args) if args.smoke else None)
         if self.run_dir is None:
             raise SystemExit("cactus: --cactus-run DIR (a CACTUS run directory: optimized_final.txt and "
@@ -578,7 +592,8 @@ class Cactus(Family):
     def substrates(self):
         base = os.path.basename(os.path.normpath(self.run_dir)).replace("cactus_", "").replace("_", "")
         tag = f"{base}-{self.T * 1e3:g}ms"
-        return {f"cactus-{tag}": dict(id=f"cactus/{tag}", path=f"packs/{tag.replace('-', '_')}.rpk")}
+        return {f"cactus-{tag}": dict(id=f"cactus/{tag}", path=f"packs/{tag.replace('-', '_')}.rpk",
+                                         envelope=dict(max_refocus_pulses=8))}
 
     def shares(self, name):
         """Water share per seeded pool: its volume fraction (a probe of the cell) times its water fraction."""
@@ -631,8 +646,8 @@ class Cactus(Family):
             kw["K_c3"] = int(self.args.field_band)
         else:                                                    # a band the pilot derives at half the floor
             kw["field_target_floor"] = 0.5 * self.floor
-        return walk(self.spec(), self.n_walkers(name), self.T, envelope=pack_envelope(self.envelope, self.spec()), seed=int(seed),
-                         K=self.K, window_T=self.T, raw_subset=self.raw_subset, battery=battery_of(self.envelope),
+        return walk(self.spec(), self.n_walkers(name), self.T, envelope=pack_envelope(self.envelope_of(name), self.spec()), seed=int(seed),
+                         K=self.K, window_T=self.T, raw_subset=self.raw_subset, battery=battery_of(self.envelope_of(name)),
                          backend=backend, require_gpu=(backend != "jax"), **kw)
 
     def pack_kw(self, name, walk):
@@ -640,7 +655,7 @@ class Cactus(Family):
                     provenance=dict(source=os.path.abspath(self.run_dir)))
 
 
-FAMILIES = {"pores": Pores, "slab": Slab, "cactus": Cactus}
+SOURCES = {"pores": Pores, "slab": Slab, "cactus": Cactus}
 
 
 def _cactus_reference(path, mesh_dir, out):
@@ -758,7 +773,7 @@ def stage_plan(fam, args):
         pilot = None
         if int(args.pilot) > 0:
             if not hasattr(fam, "pilot"):
-                raise SystemExit(f"{fam.name}: no pilot bound for this family (one pool, no field: the pores)")
+                raise SystemExit(f"{fam.name}: no pilot bound for this recipe (one pool, no field: the pores)")
             held = os.path.join(os.path.abspath(args.out), "pilots", f"{name}.json") if args.out else None
             if held and os.path.exists(held):               # a plan resumed: the pilot is not walked again
                 pilot = json.load(open(held))
@@ -798,7 +813,7 @@ def stage_plan(fam, args):
         row = dict(name=name, id=sub["id"], n_walkers=n, counts=counts,
                    se_bound=toggle_proof_bound(fam.shares(name), counts), backend=args.backend,
                    accepted=bool(ok), refusal=refusal,
-                   pilot=pilot, field_raster=field)
+                   pilot=pilot, field_raster=field, envelope=fam.envelope_of(name))
         if field is not None and not field["device_checked"]:
             print(f"{name}: the device memory limit is unknown on this host (cpu): the raster's device bytes "
                   f"({field['device_bytes'] / 2 ** 30:.2f} GiB) are not checked; state the target's with --device-memory-gib",
@@ -812,9 +827,10 @@ def stage_plan(fam, args):
         rows.append(row)
         print(json.dumps({k: v for k, v in row.items() if k != "counts"}, default=str), flush=True)
     rate = float(args.rate)
-    summary = dict(family=fam.name, n_substrates=len(rows), n_walkers=tot_n, walker_steps=tot_steps,
+    summary = dict(source=fam.name, n_substrates=len(rows), n_walkers=tot_n, walker_steps=tot_steps,
                    gpu_hours_at_rate=tot_steps / rate / 3600.0, rate_walker_steps_per_s=rate,
-                   floor=fam.floor, T=fam.T, K=fam.K, blt_K=fam.blt_K, envelope=fam.envelope,
+                   floor=fam.floor, T=fam.T, K=fam.K, blt_K=fam.blt_K,
+                   envelopes={r["name"]: r["envelope"] for r in rows},
                    walker_rule=("pilot bound: n = max(n_min, V / f^2)" if int(args.pilot) > 0
                                 else "toggle-proof: n_p = a_p / f^2"), pilot_n=int(args.pilot), n_min=int(args.n_min),
                    refused=[r["name"] for r in rows if not r["accepted"]])
@@ -883,7 +899,7 @@ def _field_cache_receipt(fam, name):
 
 
 def pack_and_receipt(fam, name, sub, walk, *, seed, seed_is, t_walk, args, out, walked_as):
-    """``walk`` packed on the family's envelope into ``out`` with its receipt, its codec built for the numerical cap
+    """``walk`` packed on the recipe's envelope into ``out`` with its receipt, its codec built for the numerical cap
     ``sigma_star`` = half the walker floor: what the walk stage and a pilot that
     IS its pack (``walked_as="pilot"``) both write."""
     from dmipy_sim.replay.bank import build_replay_pack
@@ -906,7 +922,7 @@ def pack_and_receipt(fam, name, sub, walk, *, seed, seed_is, t_walk, args, out, 
                                      certified_axes=pilot["certified_axes"], free_axes=pilot["free_axes"],
                                      n_pilot=pilot["phase"]["n_pilot"], n_min=pilot["n_min"]))))
     pack = build_replay_pack(walk, id=sub["id"], license=fam.license, citation=fam.citation,
-                             envelope=pack_envelope(fam.envelope, walk.spec), battery=battery_of(fam.envelope),
+                             envelope=pack_envelope(fam.envelope_of(name), walk.spec), battery=battery_of(fam.envelope_of(name)),
                              fidelity=fidelity, provenance=prov,
                              sigma_star=0.5 * fam.floor, planned_floor=fam.floor, out_path=path + ".part", **kw)
     os.replace(path + ".part", path)
@@ -926,7 +942,7 @@ def pack_and_receipt(fam, name, sub, walk, *, seed, seed_is, t_walk, args, out, 
         kept_walk=kept,
         field_cache=_field_cache_receipt(fam, name),
         err_max=fid.get("err_max"), floor_max=fid.get("floor_max"), terms=fid.get("terms"),
-        envelope=fam.envelope, stated=stated(pack), missing_statements=missing_statements(pack),
+        envelope=fam.envelope_of(name), stated=stated(pack), missing_statements=missing_statements(pack),
         pilot=pilot, dmipy_sim=_sim_identity(), smoke=bool(args.smoke))
     with open(receipt_path + ".part", "w") as fh:
         json.dump(receipt, fh, indent=1, default=str)
@@ -962,7 +978,7 @@ def stage_walk(fam, args):
                 raise
             continue
         done.append(name)
-    print(json.dumps(dict(family=fam.name, walked=len(done), failed=failed)), flush=True)
+    print(json.dumps(dict(source=fam.name, walked=len(done), failed=failed)), flush=True)
     if failed:
         raise SystemExit(1)
 
@@ -1003,10 +1019,10 @@ def stage_check(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("stage", choices=("plan", "walk", "check"))
-    p.add_argument("family", nargs="?", choices=tuple(FAMILIES))
-    p.add_argument("--out", default=None, help="the family's output directory (packs/, receipts/)")
+    p.add_argument("recipe", nargs="?", choices=tuple(SOURCES))
+    p.add_argument("--out", default=None, help="the recipe's output directory (packs/, receipts/)")
     p.add_argument("--backend", default="jax", help="an installed backend's name for production, 'jax' for a CPU smoke")
-    p.add_argument("--envelope", default=None, help="a JSON file of envelope keys over the family's (scanner, "
+    p.add_argument("--envelope", default=None, help="a JSON file of envelope keys over the recipe's (scanner, "
                                                     "rho2_list, B0_max, chi_max, ...)")
     p.add_argument("--floor", type=float, default=None, help="the toggle-proof standard-error floor f")
     p.add_argument("--T", type=float, default=None, help="the walk's window (s); 0.1 by default")
@@ -1075,15 +1091,15 @@ def main(argv=None):
         if not a.out:
             p.error("check needs --out")
         return stage_check(a)
-    if a.family is None:
-        p.error(f"{a.stage} needs a family")
-    fam = FAMILIES[a.family](a)
+    if a.recipe is None:
+        p.error(f"{a.stage} needs a recipe")
+    fam = SOURCES[a.recipe](a)
     if a.stage == "plan":
         return stage_plan(fam, a)
     if not a.out:
         p.error("walk needs --out")
     if not a.smoke and a.backend == "jax" and not a.allow_jax:
-        p.error("a production walk names an installed --backend; --smoke for the CPU check, --allow-jax for a family "
+        p.error("a production walk names an installed --backend; --smoke for the CPU check, --allow-jax for a recipe "
                 "no installed backend walks and the campaign walks on the JAX kernels (its receipts say so)")
     return stage_walk(fam, a)
 

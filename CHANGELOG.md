@@ -3,8 +3,33 @@
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 the project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased (next major)
+
+- **`ReferenceFamily` is removed; `SubstratePublication` replaces it.** The code no longer treats a "family" as a
+  special kind of substrate group. A substrate is an environment defined through the API and a pack comes out of it;
+  `dmipy_sim.replay.reference.SubstratePublication` is a plain publication of the substrates it names, run through the
+  same nine stages, and every bound a stage states derives from each substrate's own input. There is no alias and no
+  shim: change the import and the constructor name, the arguments are the same. The brief moved to
+  `docs/substrate-publication.md`, the protocol's tests to `tests/replay/test_substrate_publication.py`, and the
+  organisation page's section, table column and publish record key (`families`) now say "publications".
+- **Source records are versioned.** A new `records/source.json` carries `record_version: 2` and the publication's
+  `name`; the key it replaces, `family`, is never written again. A record written before it (no `record_version`) is
+  read as history by `reference.publication_name`, routed on `record_version`, and is never rewritten. A `records/`
+  directory that belongs to another publication is refused by name.
+- **The re-walk driver takes each substrate's own envelope.** `tools/family_rewalk.py` is now `tools/rewalk.py`. The
+  refocusing depth (`max_refocus_pulses`) was one number fixed per group of substrates; it is now a key of each
+  substrate's row (`envelope`), read by `Recipe.envelope_of(name)`, so two substrates that need different values get
+  them. `family_envelope` is now `substrate_envelope`; the `FAMILIES` table and the `Family` class are gone (the
+  generators of substrates are `SOURCES` and `Recipe`), and a plan states an envelope per substrate (`envelopes`).
+
 ## [Unreleased]
 
+- **A light check on pull requests; the full matrix once, on the merge commit.** `tools/select_tests.py` reads a pull
+  request's change and selects either the test files the import graph reaches (one Python, job `light`) or, for anything
+  it cannot place (a `conftest.py`, data or a fixture, configuration, a workflow, a deleted module, an unresolvable
+  import, a selector error, a selection past its budget), the full matrix. The 16-job matrix runs on a push to
+  `gate/**` (the merge queue's push of the exact merge commit), on `workflow_dispatch` and nightly on `main`; a push to
+  `main` no longer runs it again. `tests-passed` is the one job that states a pull request's tests passed in either mode.
 - **Subtractive dither for the host positions and field, and linked field channels (opt-in).**
   `build_replay_pack(host_dither=True)` stores the position bands and the field modes with subtractive dither at
   the same containers and bits (`dmipy_sim.replay.host_dither`): a splitmix64 stream per value at

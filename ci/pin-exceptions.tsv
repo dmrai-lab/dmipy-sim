@@ -1,0 +1,37 @@
+# Path	Exact input statement	Reason
+.github/workflows/gpu-tier.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/gpu-tier.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/gpu-tier.yml	uses: actions/upload-artifact@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/guards.yml	uses: dmrai-lab/.github/.github/workflows/guards.yml@main	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/integration.yml	uses: dmrai-lab/.github/.github/workflows/integration.yml@main	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/publish.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/publish.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/publish.yml	uses: pypa/gh-action-pypi-publish@release/v1	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/cache/restore@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/cache/save@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/upload-artifact@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	python -m pip install --upgrade pip	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
+.github/workflows/tests.yml	pip install pytest	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
+.github/workflows/tests.yml	pip install "dmipy-analytic[special,jax] @ git+https://github.com/dmrai-lab/dmipy-analytic@${DMIPY_ANALYTIC_REF}"	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
+.github/workflows/tests.yml	pip install torch --index-url https://download.pytorch.org/whl/cpu	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
+.github/workflows/tests.yml	pip install "dmipy-replay[torch] @ git+https://github.com/dmrai-lab/dmipy-replay@${DMIPY_REPLAY_REF}"	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
+.github/workflows/tests.yml	pip install -e .	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
+.github/workflows/tests.yml	uses: actions/upload-artifact@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+tools/gpu_tier.py	f"{name}[{extras[name]}] @ git+https://github.com/dmrai-lab/{name}@{commit}"	The GPU builder's pinned_stack validates the exact Git refs in the CPU workflow.
+tools/gpu_tier.py	.apt_install("git")	The base runner or image supplies the OS repository. A distro snapshot lock is still needed.
+tools/gpu_tier.py	.run_commands(f"pip install --require-hashes -r {gpu_lock}")	The builder copies the checked-in lock to this container path before pip enforces its hashes.
+tools/gpu_tier.py	.run_commands('pip install --no-deps --no-build-isolation -e "/repo[dev,interop]"'))	This installs source already copied into the container using the hash-locked build tools.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/cache/restore@v4	The action or shared workflow commit must be resolved and reviewed upstream.
+.github/workflows/tests.yml	uses: actions/upload-artifact@v4	The action or shared workflow commit must be resolved and reviewed upstream.

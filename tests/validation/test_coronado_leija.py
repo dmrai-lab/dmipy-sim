@@ -1,9 +1,9 @@
-"""The Coronado-Leija 2024 reference family's DECLARATIONS (examples/substrate_bank/build_coronado_leija.py).
+"""The Coronado-Leija 2024 reference publication's DECLARATIONS (examples/substrate_bank/build_coronado_leija.py).
 
 Nothing of the study's 21 GB is needed and nothing here reaches the network: the released files are replaced
 by empty ones of the same names, the licence text by a cached copy, the Crossref resolver by a stub, and the
 measurement of ``f`` by its own cache, keyed with the module's own :func:`cache_key`. What is asserted is what
-the family SAYS -- the regions it reads from the authors' released limits, the grade its reference record
+the publication SAYS -- the regions it reads from the authors' released limits, the grade its reference record
 earns by rule, and the three refusals that stand in for the stages it cannot run: the walk's (dmipy-sim#478),
 the spec producer's, and the pack's.
 
@@ -19,7 +19,7 @@ import pytest
 
 from dmipy_sim.replay.reference import ReferenceRefusal, grade_of, grade_reason
 
-from examples.substrate_bank import build_coronado_leija as B    # imported, not skipped: a family that cannot
+from examples.substrate_bank import build_coronado_leija as B    # imported, not skipped: a publication that cannot
 #                                                                 be imported is a failure, not an absence
 
 LICENCE = "SYNTHETIC CC BY 4.0 LEGALCODE\n\n" + ("This stands in for the text fetched from the host. " * 20)
@@ -50,7 +50,7 @@ def _write_limits(path, rows=None):
 
 
 def _data_dir(tmp_path):
-    """A directory of empty files at every path the family's source record names."""
+    """A directory of empty files at every path the publication's source record names."""
     data = tmp_path / "data"
     for sample in B.SAMPLES:
         d = data / "em" / "White matter EM" / sample
@@ -107,20 +107,20 @@ def _seed_caches(work, data, rois, substrates):
 
 
 def _resolver(doi, **kw):
-    """Crossref and DataCite, stubbed: the one DOI this family resolves, with a fixed timestamp."""
+    """Crossref and DataCite, stubbed: the one DOI this publication resolves, with a fixed timestamp."""
     assert doi == B.PAPER_DOI, doi
     return dict(doi=doi, title=B.PAPER_TITLE, type="journal-article", container="Imaging Neuroscience",
                 agency="crossref", resolved="2026-01-01T00:00:00Z")
 
 
-def _family(tmp_path, substrates=None):
+def _publication(tmp_path, substrates=None):
     data = _data_dir(tmp_path)
-    work = str(tmp_path / "family")
+    work = str(tmp_path / "publication")
     rois = B.roi_limits(os.path.join(data, "nyu-analysis", "EM_analysis",
                                      "000_animal_exp_axons_cells_nx_ny_nz_cclims_cglims.txt"))
     names = list(substrates) if substrates else sorted(rois)
     _seed_caches(work, data, rois, names)
-    return B.family(data, work, substrates=names, resolver=_resolver), rois
+    return B.publication(data, work, substrates=names, resolver=_resolver), rois
 
 
 # --------------------------------------------------------------------- the regions, as the authors wrote them
@@ -179,7 +179,7 @@ def test_the_sub_step_counts_the_refusal_quotes_are_the_engines_own():
 
 
 def test_the_walk_refuses_by_name_with_the_number_that_makes_it_a_refusal(tmp_path):
-    fam, _ = _family(tmp_path, ["sham_25_contra_cc"])
+    fam, _ = _publication(tmp_path, ["sham_25_contra_cc"])
     with pytest.raises(ReferenceRefusal) as e:
         fam.build.walk(None, 10, T=B.TE, K=B.K_BANDS, seed=0)
     assert "dmipy-sim#478" in str(e.value)
@@ -195,7 +195,7 @@ def test_the_chain_stops_at_the_spec_stage_and_the_design_stage_cannot_reach_its
     that names #478 -- is what the design's pilot would meet if it got that far, which is why it is asserted
     directly (``test_the_walk_refuses_by_name_...``) rather than through a stage that cannot reach it.
     """
-    fam, _ = _family(tmp_path, ["sham_25_contra_cc"])
+    fam, _ = _publication(tmp_path, ["sham_25_contra_cc"])
     fam.stage("source")
     fam.stage("reference")
     with pytest.raises(ReferenceRefusal, match="label_volume_spec cannot write this substrate"):
@@ -207,7 +207,7 @@ def test_the_chain_stops_at_the_spec_stage_and_the_design_stage_cannot_reach_its
 
 def test_the_spec_producer_refuses_with_all_three_limits_and_names_its_issue(tmp_path):
     """A refusal that names an issue NUMBER is one a reader can act on; prose about a missing producer is not."""
-    fam, _ = _family(tmp_path, ["sham_25_contra_cc"])
+    fam, _ = _publication(tmp_path, ["sham_25_contra_cc"])
     with pytest.raises(ReferenceRefusal) as e:
         fam.build.specs["sham_25_contra_cc"]()
     m = str(e.value)
@@ -217,7 +217,7 @@ def test_the_spec_producer_refuses_with_all_three_limits_and_names_its_issue(tmp
 
 @pytest.mark.parametrize("what", ["reproduce", "served_vs_channel", "snippet"])
 def test_the_pack_and_card_callables_refuse_rather_than_estimate_from_a_pack_that_is_not_there(tmp_path, what):
-    fam, _ = _family(tmp_path, ["sham_25_contra_cc"])
+    fam, _ = _publication(tmp_path, ["sham_25_contra_cc"])
     fn = {"reproduce": lambda: fam.build.reproduce(None, None, None),
           "served_vs_channel": lambda: fam.build.served_vs_channel(None),
           "snippet": lambda: fam.publication.snippet("hf://nothing")}[what]
@@ -228,7 +228,7 @@ def test_the_pack_and_card_callables_refuse_rather_than_estimate_from_a_pack_tha
 
 # --------------------------------------------------------------------- the records
 def test_the_source_record_is_three_hosts_with_a_licence_text_and_a_digest_per_file(tmp_path):
-    fam, rois = _family(tmp_path)
+    fam, rois = _publication(tmp_path)
     rec = fam.stage("source")
     assert sorted(rec["sources"]) == ["fairdata-dmri", "fairdata-em", "nyu-analysis"]
     for key, s in rec["sources"].items():
@@ -246,7 +246,7 @@ def test_the_source_record_is_three_hosts_with_a_licence_text_and_a_digest_per_f
 
 
 def test_the_reference_record_earns_an_A_by_rule_because_no_parameter_of_ours_changes_the_geometry(tmp_path):
-    fam, rois = _family(tmp_path)
+    fam, rois = _publication(tmp_path)
     fam.stage("source")
     rec = fam.stage("reference")
     assert rec["published_kind"] == "data"                     # the released segmentation IS the measurement
@@ -272,7 +272,7 @@ def test_the_only_parameter_of_ours_that_touches_the_geometry_would_cost_the_A(t
     Their ROI crop keeps the grade at ``A`` precisely because it is THEIRS. Marked ours, the same crop makes
     the substrate something other than the released geometry and the rule says ``B``.
     """
-    fam, _ = _family(tmp_path, ["sham_25_contra_cc"])
+    fam, _ = _publication(tmp_path, ["sham_25_contra_cc"])
     fam.stage("source")
     rec = fam.stage("reference")
     assert grade_of(rec) == "A"
@@ -283,7 +283,7 @@ def test_the_only_parameter_of_ours_that_touches_the_geometry_would_cost_the_A(t
 
 def test_the_pilot_is_named_and_is_the_cheapest_region(tmp_path):
     """An unnamed pilot walks whichever region sorts first, which here is one of the largest of the nineteen."""
-    fam, rois = _family(tmp_path)
+    fam, rois = _publication(tmp_path)
     voxels = {n: int(np.prod([r["crop"][i + 3] - r["crop"][i] for i in range(3)])) for n, r in rois.items()}
     assert fam.design.pilot_substrate == min(voxels, key=voxels.get)
     assert fam.design.pilot_substrate != sorted(rois)[0]
@@ -294,7 +294,7 @@ def test_the_contact_tier_is_probed_at_a_relaxivity_that_can_fail_it():
 
     ``_measure_floor`` scales the stored local time by ``rho2 / D``, so at ``rho2 = 0`` both the raw and the
     decoded signal are 1 for every walker, the split-half floor is 0, and ``meets_target`` is vacuously true --
-    a certificate that certifies nothing, which is the first entry on docs/reference-family.md's list.
+    a certificate that certifies nothing, which is the first entry on docs/substrate-publication.md's list.
     """
     assert B.ENVELOPE.rho2_max == max(B.RHO_PROBE)                      # the contact tier is read up to the largest probe
     assert all(r > 0.0 for r in B.RHO_PROBE)

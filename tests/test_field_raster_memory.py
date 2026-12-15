@@ -125,7 +125,7 @@ def test_one_channels_work_is_held_at_a_time():
 # ---------------------------------------------------------------- the refusals, the plan and the cache
 @pytest.fixture(scope="module")
 def fr():
-    spec = importlib.util.spec_from_file_location("family_rewalk", ROOT / "tools" / "family_rewalk.py")
+    spec = importlib.util.spec_from_file_location("rewalk", ROOT / "tools" / "rewalk.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -281,7 +281,7 @@ def test_a_failed_walk_of_a_family_run_returns_promptly(tmp_path):
         "import trimesh\n"
         "if __name__ == '__main__':\n"
         "    jax.devices()                                    # JAX is up, as in a walk\n"
-        "    spec = importlib.util.spec_from_file_location('family_rewalk', sys.argv[1])\n"
+        "    spec = importlib.util.spec_from_file_location('rewalk', sys.argv[1])\n"
         "    fr = importlib.util.module_from_spec(spec); spec.loader.exec_module(fr)\n"
         "    def walk(self, name, seed, backend):\n"
         "        ms = [trimesh.creation.icosphere(subdivisions=1) for _ in range(2)]\n"
@@ -292,7 +292,7 @@ def test_a_failed_walk_of_a_family_run_returns_promptly(tmp_path):
         "    fr.main(['walk', 'cactus', '--smoke', '--smoke-n', '60', '--T', '0.004', '--backend', 'jax', '--out', sys.argv[2]])\n")
     env = dict(os.environ, JAX_PLATFORMS="cpu", PYTHONPATH=str(ROOT))
     t0 = time.time()
-    r = subprocess.run([sys.executable, str(driver), str(ROOT / "tools" / "family_rewalk.py"), str(tmp_path / "out")],
+    r = subprocess.run([sys.executable, str(driver), str(ROOT / "tools" / "rewalk.py"), str(tmp_path / "out")],
                        env=env, capture_output=True, text=True, timeout=180)
     assert r.returncode == 1 and "FAILED RuntimeError: injected walk failure" in r.stdout, (r.stdout[-800:], r.stderr[-800:])
     assert time.time() - t0 < 120

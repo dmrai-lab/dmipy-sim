@@ -237,12 +237,34 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     every finished walker batch is written into it at once, and a call with the same arguments and the same
     ``run_dir`` resumes: the batches found there are read back, the rest walked -- a killed walk costs the batch
     in progress, not the walk.
+
+    :func:`walk_cost` estimates or profiles this walk's resolved fixed-step request on a single geometry.
     """
     settings = locals().copy()
     settings.pop("run_dir")
     with Run("walk", params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
                                  adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker), run_dir=run_dir):
         return _walk_spec(**settings)
+
+
+def walk_cost(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, measure=False, **walk_settings):
+    """Return a :class:`~dmipy_sim.engine.core.WalkCost` for a fixed-step :func:`walk` on one geometry.
+
+    Give the same spec, envelope, optional battery, and either the walker count or the seeding.
+    ``T_max`` and ``block_h`` are in seconds. As in :func:`~dmipy_sim.engine.core.walk_cost`, ``measure=True`` times
+    pilots and ``measure="profile"`` also compares batch sizes. The pilots use prefixes of the resolved walker rows.
+    The cost records the seeding and the resolved closed-form field read, if present. Spec preparation, including
+    drawing stratified starts, precedes the timing. Adaptive stepping, pool-by-pool walks, ``run_dir`` and spooling
+    are refused.
+    """
+    from inspect import signature
+
+    signature(walk).bind(spec, n_walkers, T_max, block_h, envelope=envelope, **walk_settings)
+    if "run_dir" in walk_settings or walk_settings.get("spool"):
+        raise TypeError("spec walk_cost refuses run_dir and spool for timing pilots")
+    if measure not in (False, True, "profile"):
+        raise ValueError(f"spec walk_cost measure must be False, True or 'profile'; got {measure!r}")
+    return _walk_spec(spec, n_walkers, T_max, block_h, envelope=envelope, _cost_measure=measure, **walk_settings)
 
 
 def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed, K_c3=None,
@@ -304,9 +326,9 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
               field_source_read=None, field_sketch=None, field_sketch_table=None, _measure_read=False,
-              _measure_pilot_walkers=None):
-    import logging
-    from ..engine.core import _walk_geometry
+              _measure_pilot_walkers=None, _cost_measure=None):
+    import dataclasses
+    from ..engine.core import _walk_geometry, walk_cost as geometry_cost
     from ..engine.accumulate import accumulation_dtype as _accumulation_dtype
     from dmipy_replay.replay.envelope import Envelope
     from ..replay.compression import certificate_settings
@@ -331,6 +353,9 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
     if T_max is None:
         raise TypeError("walk needs T_max (seconds)")
     kind = field_source_kind(spec)
+    bundle = _needs_bundle_walk(spec)
+    if _cost_measure is not None and (bundle or adaptive_steps):
+        raise SpecError("spec walk_cost requires a fixed-step single geometry; pool-by-pool walks and adaptive_steps are refused")
     if field_selections is not None and (field_mask is not None or field_voxel_thresholds is not None):
         raise SpecError("field_selections cannot be combined with field_mask or field_voxel_thresholds")
     if field_selections is not None and field_weights is None:
@@ -393,7 +418,6 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if field_far is not None:
             raise TypeError("the context carries the far grid: give context= or field_far=, not both")
         context.check(spec)
-    bundle = _needs_bundle_walk(spec)
     if seeding is not None:
         from .seeding import DrawnSeeds, StratifiedByVoxel
         if not isinstance(seeding, (StratifiedByVoxel, DrawnSeeds)):
@@ -500,16 +524,14 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if adaptive_steps:
             raise SpecError(f"adaptive_steps=True: adaptive stepping is for a bundle of curved tubes, and this spec "
                             f"walks one {type(g).__name__} (fused steps)")
+        field_kw = {} if fb is None else dict(K_c3=K_c3, field_read_interval=field_read_interval,
+                                              field_target_floor=field_target_floor)
         if sub_steps is not None:
-            from ..engine.core import walk_cost
-            field_kw = {} if fb is None else dict(field_basis=fb, K_c3=K_c3, field_read_interval=field_read_interval,
-                                                  field_target_floor=field_target_floor)
-            law = walk_cost(1, float(D), g, T_max, block_h, tiers=tiers,
-                            **field_kw, **{k: v for k, v in walk_kw.items() if k not in ("sub_steps", "record_trials", "permeability_factor", "object_nodes",
-                                                                                 "field_weights", "field_partition", "field_mask",
-                                                                                 "field_voxel_thresholds", "field_selections", "field_sketch",
-                                                                                 "field_sketch_table",
-                                                                                 "start_voxel")}).sub_steps
+            excluded = {"sub_steps", "record_trials", "r0", "permeability_factor", "object_nodes",
+                        "field_weights", "field_partition", "field_mask", "field_voxel_thresholds", "field_selections",
+                        "field_sketch", "field_sketch_table", "start_voxel"}
+            law = geometry_cost(1, float(D), g, T_max, block_h, tiers=tiers, field_basis=fb,
+                                **field_kw, **{k: v for k, v in walk_kw.items() if k not in excluded}).sub_steps
             if int(sub_steps) < int(law):
                 raise SpecError(f"sub_steps={int(sub_steps)} is coarser than the step law's {int(law)} physics steps per "
                                 f"block for this walk; a pinned step may be finer, never coarser")
@@ -517,14 +539,15 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             walk_kw.update(field_calibration=field_calibration, _measure_read=_measure_read,
                            _calibration_spec=spec, walker_rule=walker_rule,
                            _measure_pilot_walkers=_measure_pilot_walkers)
-        w = _walk_geometry(int(n_walkers), float(D), g, T_max=T_max, block_h=block_h, seed=seed, tiers=tiers,
-                           first_walker=int(first_walker),
-                                  field_basis=fb, **({} if fb is None else dict(K_c3=K_c3, field_read_interval=field_read_interval,
-                                                                               field_target_floor=field_target_floor)),
-                                  **walk_kw)
+        walk_kw.update(seed=seed, tiers=tiers, first_walker=int(first_walker), field_basis=fb, **field_kw)
+        args = (int(n_walkers), float(D), g, T_max, block_h)
+        if _cost_measure is not None:
+            cost = geometry_cost(*args, measure=_cost_measure, **walk_kw)
+            resolved_seeding = spec.to_dict()["seeding"] if drawn is None else drawn.metadata()
+            return dataclasses.replace(cost, seeding=resolved_seeding)
+        w = _walk_geometry(*args, **walk_kw)
         if _measure_read:
             return w
-        import dataclasses
         rule = PERMEABLE_POOL_RULE if permeable else IMPERMEABLE_POOL_RULE
         work = dict(w.work or {}, pool_rule=rule)
         if drawn is not None:
@@ -1195,6 +1218,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
     agree, ``"mixed"`` when every pool states one and they differ, ``None`` when any pool states none; the raw arrays are the walk's float32."""
     import dataclasses
     from ..coefficient_walk import merge_work
+    from ..engine.field_roundoff import FIELD_ROUNDOFF_VERSION, accumulation_roundoff
     walks = [w for _, w in parts if not isinstance(w, np.ndarray)]
     w0 = walks[0]
     acc = {np.asarray(w.position_coeffs).dtype for w in walks}
@@ -1222,6 +1246,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
     n_raw = sum(raw_counts.values())
     nb1 = int(w0.n_blocks) + 1                                         # the block ends of a raw walker
     rp, rb, rc, rf = [], [], [], []
+    field_bounds = []
     if n_raw and sampled:
         t_read = np.asarray(w_read.field_read_instants, np.float64)
     offset, raw_global = 0, []
@@ -1237,7 +1262,12 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
                 qb.append(np.zeros((n, n_win), acc))
             if sampled:
                 modes = np.zeros((n, n_win, K_f, n_ch), acc)
-                modes[:, :, 0, :] = (np.sqrt(T_w) * _frozen_channels(field, w))[:, None, :]
+                values = _frozen_channels(field, w)
+                modes[:, :, 0, :] = (np.sqrt(T_w) * values)[:, None, :]
+                # A frozen walker integrates a single constant field value over the window.
+                qv_constant = np.square(np.asarray(T_w * values, dtype=acc))
+                bound = accumulation_roundoff(qv_constant, 1, field.channel_names)
+                field_bounds.append(np.broadcast_to(bound[:, None, :], (n, n_win, 2)))
                 fc.append(modes); qf.append(np.zeros((n, n_win, n_ch), acc))
                 qd.append(np.zeros((n, n_win, n_ch), acc))                  # a frozen walker reads one value
             if n_r:
@@ -1271,6 +1301,8 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
             if sampled:
                 fc.append(np.asarray(w.field_coeffs, acc)); qf.append(np.asarray(w.qv_field, acc))
                 qd.append(np.asarray(w.qv_field_increments, acc))
+                if w.field_roundoff is not None:
+                    field_bounds.append(np.broadcast_to(w.field_roundoff, (n, n_win, 2)))
         ids.append(np.full(n, pid, np.int8))
         wts.append(np.asarray(weights_of[pid], float))
         rc.append(np.full((n_r, nb1), pid, np.int8))
@@ -1300,6 +1332,8 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
     if calibration_pools:
         block["calibration_pools"] = calibration_pools
     if sampled:
+        if any(w.block.get("field_roundoff_version") is not None for w in walks):
+            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
         # the coarsest pool's read; every pool's own record under ``pools``, and the largest trapezoid constant per
         # channel any pool's pilot charged
         reads = [w.block["field_read"] for w in walks]
@@ -1327,6 +1361,7 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         boundary_bands=(cat(bb) if surface else None), compartment=cat(ids), comp_events=None, bound_start=None, bound_events=None,
         field_basis=(field if sampled else None), field_coeffs=(cat(fc) if sampled else None), qv_field=(cat(qf) if sampled else None),
         qv_field_increments=(cat(qd) if sampled else None),
+        field_roundoff=(cat(field_bounds) if len(field_bounds) == len(parts) else None),
         field_read_interval=(w_read.field_read_interval if sampled else w0.field_read_interval),
         raw_positions=cat_raw(rp), raw_boundary=(cat_raw(rb) if surface else None), raw_compartment=cat_raw(rc), raw_bound=None,
         raw_field=(cat_raw(rf) if sampled else None), qv_positions=cat(qp),
@@ -1520,6 +1555,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
             w = simulate_trajectories_adaptive(n, float(pool.D), geo, T_max, block_h, seed=seed + 13 * pid, r0=r0, spec=spec,
                                                field_basis=sf, field_reuse_intervals=int(field_gather_every),
                                                spool=(pool.name if spool else None),
+                                               start_voxel=None if voxel_of is None else voxel_of[pid],
                                                **({} if sf is None else dict(field_kw,
                                                     field_calibration=(None if field_calibration is None else field_calibration[pool.name]),
                                                     calibration_floor=calibration_floor, query_scope=query_scope)),
@@ -1527,6 +1563,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
         else:
             w = _walk_geometry(n, float(pool.D), geo, T_max=T_max, block_h=block_h, seed=seed + 13 * pid, r0=r0,
                                       field_basis=fg, **({} if fg is None else fixed_kw), **walk_kw,
+                                      start_voxel=None if voxel_of is None else voxel_of[pid],
                                       **({} if drop_pool_changes is None else dict(drop_pool_changes=True)))
         if voxel_of is not None:
             w = dataclasses.replace(w, start_voxel=voxel_of[pid])

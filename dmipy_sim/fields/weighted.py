@@ -104,7 +104,7 @@ def check_modes(actual, expected, what):
 
 
 def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=None, sketch_G=None,
-                         sketch_S=None, dtype=np.float32):
+                         sketch_S=None, dtype=np.float32, absolute=False):
     """Exact device reads of (Re S, Im S) and a sampled independent 12-component accumulation.
 
     The field supplies the source geometry. A hybrid reader uses this same exact read for its sketch columns.
@@ -117,6 +117,11 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
     column's weight, the group's 0/1 mask: ``sign_i [bucket_i == j] W[i, col]``.
     Under ``salted-hash/3`` the caller passes a scalar salt group ID instead of a code row. The
     same source quartile masks apply and the read takes its codes from an ``(S, n_sources)`` int8 table.
+
+    With ``absolute`` the read ends with one more block of ``2 * columns`` values, the compact components of
+    ``sum_i |w_i| (|local_i| + |tail_i|)`` under the same effective (salted) weights: the sum of the absolute
+    terms of each column's read, from which the walk bounds the column's roundoff. Its trapezoid is accumulated
+    beside the column's modes and its mode 0 is the integral.
     """
     import jax
     import jax.numpy as jnp
@@ -182,6 +187,12 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
                 im = im - jnp.sum(w * pi)
             return jnp.stack((-2 * re, 2 * im))
 
+        def compact_abs(w):
+            aw = jnp.abs(w)
+            re = jnp.abs(local[:, 1]) + (jnp.abs(pr) if periodic else 0)
+            im = jnp.abs(local[:, 3]) + (jnp.abs(pi) if periodic else 0)
+            return jnp.stack((2 * jnp.sum(aw * re), 2 * jnp.sum(aw * im)))
+
         def weighted_columns(project):
             if codes is None:
                 return jax.lax.map(project, weights)
@@ -208,10 +219,12 @@ def weighted_device_read(field, weights, unsigned, *, sketch=(), sketch_rule=Non
                     value = value + jnp.stack((z, p, -p, -q, z, z, u, -u, z, -v, z, z))
                 return value
             parts.append(weighted_columns(full).reshape(-1))
+        if absolute:
+            parts.append(weighted_columns(compact_abs).reshape(-1))
         return jnp.concatenate(parts)
 
     key = ("weighted cylinder field", field.summation, np.dtype(dtype).name, weights.shape,
-           None if unsigned is None else unsigned.shape[1], sketch)
+           None if unsigned is None else unsigned.shape[1], sketch, bool(absolute))
     if sketch and grouped:
         key += ((sketch_rule, int(sketch_G)),)
         if salt_grouped:

@@ -32,6 +32,10 @@ def test_the_assembled_walk_is_the_concatenation_of_its_batches(monkeypatch):
     from dmipy_sim.engine import core
 
     class _ListRows(list):
+        @property
+        def filled(self):
+            return sum(len(rows) for rows in self)
+
         def array(self):
             return np.concatenate(self, axis=0)
 

@@ -114,6 +114,10 @@ E2   = pack.replay(seq, tissue=pack.nominal.replace(T2={"intra": 0.08}), scanner
                                                     # every value is a knob: same walk, one T2 changed, another scanner, another pose
 ```
 
+To estimate or profile a fixed-step spec walk on one geometry, import `walk_cost` from `dmipy_sim.spec.walk`.
+Pass the same settings as to `walk`, including `envelope` and any `seeding`, `field_source_read`, or `battery`.
+With `measure="profile"`, the cost includes a recommended batch size in `cost.profile`.
+
 The susceptibility convention shared with dmipy-analytic is
 `chi = chi_I*I + chi_A*(n n^T - I/3)`, where `n` is the radial unit director,
 `chi_I = chi_iso = tr(chi)/3` and `chi_A = chi_aniso = chi_radial - chi_tangential`.

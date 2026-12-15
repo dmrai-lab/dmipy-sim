@@ -212,6 +212,162 @@ def test_profile_times_the_pilot_at_several_batches(monkeypatch):
     assert q.max_batch_memory == 300
 
 
+@pytest.mark.parametrize("selection", ["field_mask", "start_voxel"])
+def test_weighted_profile_walks_the_selected_prefix(monkeypatch, selection):
+    from dmipy_sim.engine import core
+    from dmipy_sim.engine.accumulate import accumulator_bytes
+    from dmipy_sim.engine.physics import ObjectNodes, seed_walkers
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from tests.replay.test_weighted_field import H, cell
+
+    n, batch, blocks = 3, 2, 1
+    geometry = cell(static=selection == "field_mask")
+    seed, first = 3, 17
+    field = HollowCylinderField.of(geometry, read="exact")
+    weights = np.zeros((len(field.outer_radii), 2))
+    weights[:, 0] = 1
+    settings = dict(seed=seed, first_walker=first, require_gpu=False, field_basis=field,
+                    K=3, K_c3=1, f_band=8000., field_read_interval=H, raw_subset=n,
+                    field_weights=weights, field_partition=[0],
+                    field_sketch=dict(rule="salted-hash/1", G=1, columns=[1]))
+    selected = np.array([True, False, True])
+    if selection == "field_mask":
+        _, settings["r0"], _, _ = seed_walkers(geometry, n, seed, first_walker=first)
+        settings[selection] = selected
+    else:
+        settings[selection] = selected.astype(np.int32)
+        settings["field_selections"] = [
+            dict(columns=[0, 1], selector={"g-subset/1": [0, 2**64, 0]})
+        ]
+        settings["events_capacity"] = 24
+        settings["permeability_factor"] = np.array([0.5, 1., 0.75], np.float32)
+        settings["object_nodes"] = ObjectNodes(np.array([0.5, 1.], np.float32), np.array([0.5, 0.5]), 5, ~selected)
+
+    pilots = {}
+
+    def time_walk(call):
+        walk = call()
+        pilots[walk.n_walkers, walk.n_blocks] = walk
+        return walk.n_blocks * 0.001
+
+    monkeypatch.setattr(core, "_free_device_bytes", lambda: None)
+    monkeypatch.setattr(core, "_pilot_seconds", time_walk)
+    result = cost(geometry, blocks * H, H, n, walker_batch_size=batch, measure="profile", **settings)
+    ordinary = cost(geometry, blocks * H, H, n, field_basis=field, K=result.K, K_c3=result.K_c3,
+                    block_order=result.block_order, f_band=settings["f_band"], field_read_interval=H,
+                    events_capacity=result.events_capacity)
+    # Each column adds two compact, twelve map-sample and two absolute-term lanes.
+    field_lanes = (2 + 12 + 2) * weights.shape[1]
+    with_lanes = accumulator_bytes(result.K, result.block_order, False, K_c3=result.K_c3, n_ch=field_lanes,
+                                   itemsize=np.dtype(np.float32).itemsize)
+    without_lanes = accumulator_bytes(result.K, result.block_order, False, itemsize=np.dtype(np.float32).itemsize)
+    assert result.accumulator_bytes_per_walker - ordinary.accumulator_bytes_per_walker == with_lanes - without_lanes
+    assert result.measured.batch == batch
+    assert set(result.profile.seconds_per_block) == {1, batch}
+    assert set(pilots) == {(1, blocks), (batch, blocks)}
+    for (b, length), walk in pilots.items():
+        assert walk.work["walker_steps"] == b * length * result.sub_steps
+        assert walk.raw_positions.shape == (b, length + 1, 3)
+        np.testing.assert_array_equal(walk.weighted_field_rows, np.flatnonzero(selected[:b]))
+
+    direct_settings = settings | {selection: settings[selection][:batch]}
+    if "r0" in settings:
+        direct_settings["r0"] = settings["r0"][:batch]
+    else:
+        nodes = settings["object_nodes"]
+        direct_settings["object_nodes"] = ObjectNodes(nodes.factors, nodes.fractions, nodes.seed, nodes.walkers[:batch])
+        direct_settings["permeability_factor"] = settings["permeability_factor"][:batch]
+    direct = _walk_geometry(batch, D, geometry, blocks * H, H, walker_batch_size=batch, **direct_settings)
+    pilot = pilots[batch, blocks]
+    for name in ("raw_positions", "position_coeffs", "field_coeffs", "weighted_field_coeffs",
+                 "weighted_field_keys", "weighted_field_indices", "permeability_factor", "object_node_index"):
+        np.testing.assert_array_equal(getattr(pilot, name), getattr(direct, name), err_msg=name)
+    if "object_nodes" in settings:
+        np.testing.assert_array_equal(pilot.object_nodes.walkers, direct.object_nodes.walkers)
+
+
+def test_spec_weighted_profile_matches_the_public_walk(monkeypatch):
+    from dmipy_replay.phantom import Grid
+    from dmipy_sim.engine import core
+    from dmipy_sim.spec.seeding import StratifiedByVoxel
+    from dmipy_sim.spec.walk import walk_cost
+    from tests._envelope import walk_envelope
+    from tests.replay.test_weighted_field import H
+
+    side = 32e-6
+    centers = 1e-6 * np.array([[-8., -8.], [1., 7.], [9., -2.]])
+    pools = d.Compartments(intra=d.Pool(D=D), myelin=d.Pool(D=0.), extra=d.Pool(D=D))
+    spec = d.PackedMyelinatedCylinders(np.full(3, 1.4e-6), .7, centers, side, N_max=3,
+                                      compartments=pools, seed_pools=("extra",)).spec
+    grid = Grid(shape=(2, 1, 1), voxel_size_m=(side / 2, side, side))
+    seeding = StratifiedByVoxel(grid, {"extra": np.array([1, 2]).reshape(grid.shape)})
+    mask = np.array([True, False, True])
+    weights = np.array([[1., 0.], [1., 1.], [1., 0.]])
+    settings = dict(T_max=2 * H, block_h=H, window_T=2 * H, K=1, block_order=0, K_c3=2,
+                    field_read_interval=H, envelope=walk_envelope(of=spec), battery={"theta_deg": [30., 90.]},
+                    seeding=seeding, field_source_read="near_far", field_weights=weights, field_partition=[0],
+                    field_mask=mask, seed=3, first_walker=17, require_gpu=False, walker_batch_size=2, raw_subset=3)
+    assert walk_cost(spec, **(settings | {"field_source_read": None})).field_source_read == "exact"
+    settings["sub_steps"] = walk_cost(spec, **settings).sub_steps
+    pilots = {}
+    time_walk = core._pilot_seconds
+
+    def time_and_capture(call):
+        def capture():
+            result = call()
+            pilots[result.n_walkers, result.n_blocks] = result
+            return result
+
+        return time_walk(capture)
+
+    monkeypatch.setattr(core, "_free_device_bytes", lambda: None)
+    monkeypatch.setattr(core, "_pilot_seconds", time_and_capture)
+    cost = walk_cost(spec, measure="profile", **settings)
+    direct = d.walk(spec, **settings)
+
+    assert isinstance(cost.profile, core.WalkProfile)
+    assert set(pilots) == {(1, direct.n_blocks), (2, direct.n_blocks)}
+    assert cost.profile.recommended_batch in (1, 2)
+    assert cost.measured.projected_s > 0
+    assert cost.profile.bytes_per_walker == cost.bytes_per_walker
+    for (batch, _), pilot in pilots.items():
+        np.testing.assert_array_equal(pilot.weighted_field_rows, np.flatnonzero(mask[:batch]))
+        for name in ("raw_positions", "position_coeffs", "field_coeffs", "start_voxel"):
+            np.testing.assert_array_equal(getattr(pilot, name), getattr(direct, name)[:batch], err_msg=name)
+        for name in ("weighted_field_coeffs", "weighted_field_keys", "weighted_field_indices"):
+            np.testing.assert_array_equal(getattr(pilot, name), getattr(direct, name)[:mask[:batch].sum()], err_msg=name)
+    assert cost.field_source_read == "near_far"
+    assert cost.seeding == direct.work["seeding"]
+
+
+def test_spec_walk_cost_names_unknown_keyword():
+    from dmipy_sim.spec.walk import walk_cost
+    from tests._envelope import walk_envelope
+
+    with pytest.raises(TypeError, match="field_source_reed"):
+        walk_cost(d.FreeDiffusion().spec, 2, T, envelope=walk_envelope(), field_source_reed="near_far")
+
+
+def test_spec_walk_cost_validates_the_battery():
+    from dmipy_sim.spec.walk import walk_cost
+    from tests._envelope import walk_envelope
+
+    with pytest.raises(ValueError, match="the battery states .*B0_max"):
+        walk_cost(d.FreeDiffusion().spec, 2, T, envelope=walk_envelope(), battery={"B0_max": 3.})
+
+
+@pytest.mark.parametrize("name", ["r0", "permeability_factor", "field_mask", "start_voxel", "object_nodes.walkers"])
+def test_walk_cost_refuses_misaligned_walker_rows(name):
+    from dmipy_sim.engine.physics import ObjectNodes
+
+    wrong_rows = np.zeros(N + 1 if name == "r0" else N - 1, dtype=bool)
+    kwargs = {name: wrong_rows}
+    if name == "object_nodes.walkers":
+        kwargs = dict(object_nodes=ObjectNodes(np.array([1.], np.float32), np.array([1.]), 3, wrong_rows))
+    with pytest.raises(ValueError, match=rf"^walk_cost_per_walker_length: {name} requires {N} walker rows"):
+        cost(d.Sphere(radius=2e-6), walker_batch_size=N - 1, measure=True, **kwargs)
+
+
 def test_a_cost_is_frozen_and_its_row_is_its_fields():
     import dataclasses
     p = cost(d.Sphere(radius=2e-6))

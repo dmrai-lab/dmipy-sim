@@ -1,6 +1,6 @@
 """A dataset repository behind one small interface: files down, ONE write primitive, and a fake of it for tests.
 
-:func:`~dmipy_sim.replay.publish.publish` and the reference-family builders put packs on a repository and read them
+:func:`~dmipy_sim.replay.publish.publish` and the reference-publication builders put packs on a repository and read them
 back through this interface. The repository allows 128 commits an hour (huggingface.co, per repository), so
 everything one step leaves goes up in one :meth:`Hub.commit`. A 429 from the hub waits :data:`RATE_LIMIT_WAIT_S` and
 tries again; any other error backs off; a caller that must not block passes ``tries=1``. Every added file is

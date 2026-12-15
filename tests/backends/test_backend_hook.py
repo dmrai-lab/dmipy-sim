@@ -377,8 +377,11 @@ def test_the_adaptive_producer_takes_the_start_pool_from_the_batch():
     g = backends.parity_cases()["strands_intra"]()                     # every walker is seeded inside a tube:
     n = 32                                                              # classify_positions_exact would give pool 1 for all
     comp0 = np.zeros(n, np.int8); comp0[::2] = 1                        # a pattern no real classification of these starts gives
-    w = simulate_trajectories_adaptive(n, D, g, 1e-3, 2.5e-4, seed=3, require_gpu=False, walker_batch_size=n, backend=_Still(comp=comp0))
+    voxels = np.arange(n, dtype=np.int64) % 3
+    w = simulate_trajectories_adaptive(n, D, g, 1e-3, 2.5e-4, seed=3, require_gpu=False, walker_batch_size=n,
+                                       backend=_Still(comp=comp0), start_voxel=voxels)
     np.testing.assert_array_equal(np.asarray(w.compartment), comp0)
+    np.testing.assert_array_equal(w.start_voxel, voxels)
     assert w.illegal_crossings == 0
 
 
@@ -469,3 +472,69 @@ def test_the_parity_statistics_read_the_references_own_spread():
     assert got["ok"] is False and got["Z"] < -got["z_crit"] and got["sign_test"]["below"] == 15
     mixed = [(f"c{i}", (-1.0) ** i * 1.2, 8, 0.0, 2000 + i, "Sphere") for i in range(15)]
     assert pooled_bias(mixed, 1e-2)["ok"] is True
+
+
+def test_backend_field_roundoff_reduces_ordinary_rows_into_shard_voxels(monkeypatch):
+    from types import SimpleNamespace
+
+    from dmipy_sim.engine import accumulate
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    from dmipy_sim.replay.bank import build_replay_pack
+    from dmipy_sim.replay.compression import certificate_settings
+    from tests.data.field_roundoff.make_fixture import cell, H
+
+    class RoundoffBatch(backends.CoefficientBatch):
+        pass
+
+    class RoundoffBackend(_Still):
+        capabilities = frozenset({backends.PACKED_MYELINATED, backends.FIELD_IN_WALK})
+        name = "roundoff"
+
+        def walk_batch(self, request, r0, keys, *, roundoff_voxel=None):
+            assert roundoff_voxel is not None
+            self.labels.append(roundoff_voxel.copy())
+            indices = np.arange(self.n_seen + 1, self.n_seen + len(r0) + 1, dtype=np.float64)
+            self.n_seen += len(r0)
+            ordinary = np.column_stack((indices, 3 * indices)) * 1e-14
+            walker = np.stack((ordinary, 100 * ordinary, 7 * ordinary), axis=1)
+            active = np.ones(walker.shape[:2], dtype=bool)
+            active[:, 2] = indices % 2 == 0                 # the second weighted column is read by every other walker
+            walker[~active] = 0
+            voxels, counts = np.unique(roundoff_voxel, return_counts=True)
+            selected = [walker[roundoff_voxel == voxel] for voxel in voxels]
+            batch = RoundoffBatch(*coefficient_batch(request, r0))
+            batch.roundoff = SimpleNamespace(
+                walker=walker, active=active, voxel=voxels, voxel_sum=np.stack([a.sum(axis=0) for a in selected]),
+                voxel_max=np.stack([a.max(axis=0) for a in selected]), voxel_mean=np.stack([a.mean(axis=0) for a in selected]),
+                voxel_count=np.repeat(counts[:, None], 3, axis=1),
+            )
+            return batch
+
+    monkeypatch.setattr(accumulate, "PILOT_WALKERS", 4)
+    geometry = cell()
+    envelope = walk_envelope(of=geometry, rho2_max=0.0)
+    labels = np.array([4, 9, 4, 9, 4, 9, 4, 9], np.int64)
+    backend = RoundoffBackend()
+    backend.labels, backend.n_seen = [], 0
+    walked = _walk_geometry(len(labels), D, geometry, 4 * H, H, K=4, K_c3=4, field_read_interval=H,
+                            field_basis=HollowCylinderField.of(geometry), field_pilot="jax", backend=backend,
+                            start_voxel=labels, walker_batch_size=4, require_gpu=False, envelope=certificate_settings(envelope))
+    np.testing.assert_array_equal(np.concatenate(backend.labels), labels)
+    pack = build_replay_pack(walked, envelope=envelope, id="backend-field", license="CC0-1.0", citation="Field test",
+                             K=4, susc_path_K=4, position_container=None, field_container=None, device="numpy")
+    # The pack is a whole-cell one: its certificate has ONE voxel, so the term has one voxel (0) holding all
+    # eight walkers, whatever labels the launch was partitioned by.
+    term = pack.fidelity["terms"]["field_roundoff"]
+    assert term["n_walkers"] == 8 and term["weights"] == "uniform"
+    assert list(term["per_voxel"]) == ["0"]
+    row = term["per_voxel"]["0"]
+    assert row["n_walkers"] == 8 and row["weight_sum"] == 8.0
+    for family, scale in (("iso", 1e-14), ("aniso", 3e-14)):
+        assert row[f"{family}_mean"] == pytest.approx(4.5 * scale, rel=1e-12, abs=0)
+        assert row[f"{family}_max"] == pytest.approx(8 * scale, rel=1e-12, abs=0)
+    # The backend's weighted columns are serialised with their own bounds over the walkers that read them.
+    first, second = row["columns"]["0"], row["columns"]["1"]
+    assert first["n_walkers"] == 8 and second["n_walkers"] == 4
+    assert first["iso_max"] == pytest.approx(100 * 8e-14, rel=1e-12, abs=0)
+    assert second["iso_mean"] == pytest.approx(7 * 5 * 1e-14, rel=1e-12, abs=0)     # walkers 2, 4, 6, 8
+    assert second["iso_max"] == pytest.approx(7 * 8e-14, rel=1e-12, abs=0)

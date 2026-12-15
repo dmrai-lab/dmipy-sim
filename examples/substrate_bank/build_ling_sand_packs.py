@@ -1,4 +1,4 @@
-"""Ling et al. 2022's quartz/garnet sand packs as a reference family, run through the reference-pack protocol.
+"""Ling et al. 2022's quartz/garnet sand packs as a reference publication, run through the reference-pack protocol.
 
 Five resin-set synthetic sediment packs whose CPMG was measured and whose pore space was THEN imaged by
 micro-CT -- the same physical object, both halves released (figshare 10.6084/m9.figshare.17161730, CC BY 4.0) --
@@ -9,10 +9,10 @@ walked as a ``geometry.LabelVolume`` on the released 450^3 Avizo lattices and pu
 surface relaxivity ``rho2`` and the bulk ``T2B`` are replay knobs and Ling's two relaxivities are a sweep over
 one pack rather than a walk per number.
 
-This file is the family's DECLARATION, expressed through :class:`~dmipy_sim.replay.reference.ReferenceFamily` so
-that its records have the same shape as every other family's. Every pack is walked through the producer over the
+This file is the publication's DECLARATION, expressed through :class:`~dmipy_sim.replay.reference.SubstratePublication` so
+that its records have the same shape as every other publication's. Every pack is walked through the producer over the
 longest released train's 3.5 s, keeping ``K`` bands per 100 ms storage window (35 windows, the band's own blocks of
-199 us) and no path. The family's earlier measurements -- its reproduction of Ling's trains and its direct walk --
+199 us) and no path. The publication's earlier measurements -- its reproduction of Ling's trains and its direct walk --
 are read from ``reproduction.json`` and ``direct.json`` beside the records.
 
 **The grade changes, by rule.** The pre-protocol record stated ``B`` as a FIELD, reasoning that the paper prints
@@ -24,7 +24,7 @@ graded like a number for exactly that reason. No record states its own grade any
 
     JAX_PLATFORMS=cpu OMP_NUM_THREADS=8 \\
       nice -n 10 python examples/substrate_bank/build_ling_sand_packs.py --data <the .am images> \\
-      --work <the family dir> --stage source     # then reference, spec, design, walk, pack, gate, card
+      --work <the publication dir> --stage source     # then reference, spec, design, walk, pack, gate, card
 """
 import argparse
 import hashlib
@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from dmipy_replay import envelope_of
 from examples.substrate_bank import common
 from dmipy_sim.replay.reference import (Build, Design, Direct, FreeParameter, Published, Reference,
-                                        ReferenceFamily, ReferenceQuantity, Publication, Source, SourceFile,
+                                        SubstratePublication, ReferenceQuantity, Publication, Source, SourceFile,
                                         Systematic, Tier, Tolerance, pack_seed)
 
 REPO = "SubstrateCommons/ling-sand-packs"
@@ -52,9 +52,9 @@ CITATION = ("Ling N, Hussaini SR, Elsayed M, Connolly P, El-Husseiny A, Mahmoud 
 
 D0 = 2.3e-9         #: m^2/s, the brine's self-diffusion the walk uses -- theirs
 T2B = 3.0           #: s, the brine's bulk T2 -- OURS, applied at replay (the paper states none)
-TE_REF = 100e-6     #: s, the echo spacing whose train this family reproduces (their rho2 was fitted on it)
+TE_REF = 100e-6     #: s, the echo spacing whose train this publication reproduces (their rho2 was fitted on it)
 INVERT_MS = 1.0     #: ms, the sampling of the decay the inversion runs on -- part of the measurement
-SIGMA = 5e-3        #: the floor per tier the family targets
+SIGMA = 5e-3        #: the floor per tier the publication targets
 K_BANDS = 128       #: bands per 100 ms storage window: the band 640 Hz, the band's own block 199 us
 SE_N = 4000         #: walkers of the walk the direct number's standard error is measured on (``measured_se``)
 BUDGET_BYTES = 60_000_000_000
@@ -97,7 +97,7 @@ PROBE_RHO = RHO["quartz"]
 T2_GRID = dict(kind="log", n=60, from_s=1e-3, to_s=10.0)
 SOLVER = "non-negative least squares with a second-difference penalty, lam = 0.1 (t2_distribution)"
 
-#: What these packs say they are FOR: a relaxometry envelope. The acquisition this family reproduces plays no
+#: What these packs say they are FOR: a relaxometry envelope. The acquisition this publication reproduces plays no
 #: gradient at all, so the declared waveforms are a clinical diffusion pair and the band is small and stated --
 #: a consumer asking for more is refused by ``waveform_band`` rather than served a wrong number.
 ENVELOPE = envelope_of("connectom", rho2_max=max(RHO.values()))
@@ -105,20 +105,20 @@ BATTERY = dict(bvals=[0.0, 0.5e9, 1e9], dirs=[[0, 0, 1], [1, 0, 0], [1, 0, 1]],
                ogse_periods=[1, 2, 3], shortd_b=1e9, delta_frac=60e-3 / 3.5,
                shortd_deltas_frac=[80e-3 / 3.5, 60e-3 / 3.5], Delta_frac=160e-3 / 3.5)
 
-#: The deltas the family declares, in seconds: the envelope's own clinical pair, which the stored band (640 Hz,
+#: The deltas the publication declares, in seconds: the envelope's own clinical pair, which the stored band (640 Hz,
 #: K = 128 per 100 ms window) holds on every pack.
 DECLARED_DELTAS = (60e-3, 80e-3)
 
 
 def waveforms():
-    """Every waveform the family declares, checked against ``waveform_band`` per pack by the pack stage."""
+    """Every waveform the publication declares, checked against ``waveform_band`` per pack by the pack stage."""
     from dmipy_replay import pgse
     return tuple((f"pgse-delta{delta * 1e3:.0f}ms",
                   pgse([[1, 0, 0]], delta, max(2 * delta, 160e-3), bvalues=[max(BATTERY["bvals"])], n_t=400))
                  for delta in DECLARED_DELTAS)
 
 
-# ----------------------------------------------------------------- the family's earlier measurements
+# ----------------------------------------------------------------- the publication's earlier measurements
 def reproduction(work_dir):
     return json.load(open(os.path.join(work_dir, "reproduction.json")))
 
@@ -171,7 +171,7 @@ def spec_of(sample, data_dir, work_dir):
 
 
 def walk(spec, n, *, T, K, seed, sub_steps=None):
-    """The protocol's walk hook: :func:`examples.substrate_bank.common.walk` at this family's ``D0``, in the storage
+    """The protocol's walk hook: :func:`examples.substrate_bank.common.walk` at this publication's ``D0``, in the storage
     rule's 100 ms windows (C2 stored as a channel: no relaxivity in the walk)."""
     return common.walk(spec, n, D=D0, T=T, K=K, seed=seed, sub_steps=sub_steps)
 
@@ -232,10 +232,10 @@ print("T2 log-mean %.1f ms" % (1e3 * log_mean_T2(g, t2_distribution(t[every::eve
 '''
 
 
-# ----------------------------------------------------------------- the family
+# ----------------------------------------------------------------- the publication
 def measured_se(sample, data_dir, work_dir, grid, *, T, n=SE_N):
     """The DIRECT walk's relative delta-method standard error on the log-mean, measured on a walk of ``n``
-    walkers of this family's own (the same substrate, window and band, packed in memory, read at the same rho2 on
+    walkers of this publication's own (the same substrate, window and band, packed in memory, read at the same rho2 on
     the same channel and grid) and scaled to the direct walk's count by 1/sqrt(N).
 
     The direct fused walk's per-walker decays were not retained, and the relative per-echo spread is a property
@@ -271,7 +271,7 @@ def t2b_systematic(work_dir):
     """The relative spread the comparison inherits from ``T2B`` being OURS, MEASURED rather than asserted.
 
     The paper states no bulk T2, so the log-mean carries whatever that parameter's range does. What the range is
-    worth is not the range itself: the family's own reproduction replays each pack at T2B = 2.4 and 3.1 s (the
+    worth is not the range itself: the publication's own reproduction replays each pack at T2B = 2.4 and 3.1 s (the
     stated range) and the LOG-MEAN moves by 3.94 % of itself on the quartz pack and 1.27 % on the garnet one,
     where half the parameter's own range over the 3.0 s used is 11.67 %. Writing 11.67 % here -- which this
     declaration did -- put a term three times the measurement into the gate's budget and made it the dominant
@@ -291,7 +291,7 @@ def t2b_systematic(work_dir):
     return dict(
         name="bulk_T2_is_ours", value=float(per[worst]["half_spread"]),
         measured_on=f"{worst}, the largest of the packs that carry a quantity",
-        evidence=("the paper states no bulk T2 for the brine. The family's own reproduction replays each pack at "
+        evidence=("the paper states no bulk T2 for the brine. The publication's own reproduction replays each pack at "
                   "the ends of the stated range and the LOG-MEAN moves by: "
                   + "; ".join(f"{s} {per[s]['low'][1]:.3f} ms at T2B {per[s]['low'][0]:g} s and "
                               f"{per[s]['high'][1]:.3f} at {per[s]['high'][0]:g}, against "
@@ -302,7 +302,7 @@ def t2b_systematic(work_dir):
                     f"using it would be widening a threshold by a number nothing measured"))
 
 
-def family(data_dir, work_dir, *, samples, dry, create_dataset):
+def publication(data_dir, work_dir, *, samples, dry, create_dataset):
     rep = reproduction(work_dir)
     window = max(SAMPLES[s]["window_s"] for s in samples)
     grid = dict(T2_GRID, sample_ms=INVERT_MS, solver=SOLVER)
@@ -340,13 +340,13 @@ def family(data_dir, work_dir, *, samples, dry, create_dataset):
             value=float(se[s]["direct_ms"]), unit="ms", se=float(se[s]["se"]), se_kind="delta_method",
             se_derivation=(
                 "the delta method over walkers on the log-mean (talabi_micro_ct_rocks.log_mean_gradient), "
-                f"MEASURED at record time on a walk of this family's own -- {se[s]['se_walk']:.6f} over "
+                f"MEASURED at record time on a walk of this publication's own -- {se[s]['se_walk']:.6f} over "
                 f"{se[s]['n_walk']:,} walkers at the same rho2, channel and grid -- and scaled to the direct "
                 f"walk's {se[s]['n_direct']:,} by 1/sqrt(N) (x {se[s]['scale']:.6f}). The direct walk's own "
                 f"per-walker decays were not retained; the relative per-echo spread is a property of the "
                 f"substrate and the estimator, not of the walk"),
             n_walkers=int(se[s]["n_direct"]), grid=grid, solver=SOLVER,
-            source="examples/validation/ling_sand_packs.py, recorded in this family's direct.json by the "
+            source="examples/validation/ling_sand_packs.py, recorded in this publication's direct.json by the "
                    "DIRECT fused-engine walk at the walker count and step stated with it; that walk is read, "
                    "never repeated")) for s in samples if s in PURE)
 
@@ -397,7 +397,7 @@ def family(data_dir, work_dir, *, samples, dry, create_dataset):
                           "internal-gradient effect, and a label-volume pack carries no C3 field channel, so a "
                           "longer-te train is refused by name rather than served as a decay without its "
                           "dephasing."),
-            grade=("The pre-protocol record of this family stated grade B as a FIELD, reasoning that the paper "
+            grade=("The pre-protocol record of this publication stated grade B as a FIELD, reasoning that the paper "
                    "prints no T2 value. grade_of assigns A by rule: the quantity is read from their own "
                    "RELEASED echo trains, which ARE the measurement, on the same physical object. What the "
                    "absence of a printed number costs is the reference's uncertainty -- it is 0.0 with a "
@@ -429,7 +429,7 @@ def family(data_dir, work_dir, *, samples, dry, create_dataset):
                               snippet_substrate=("1_G100" if "1_G100" in samples else sorted(samples)[0]),
                               pack_path=lambda name: f"packs/{name.lower()}.rpk",
                               create_dataset=create_dataset, dry=dry)
-    return ReferenceFamily("ling-sand-packs", work_dir, sources=sources, reference=reference, design=design,
+    return SubstratePublication("ling-sand-packs", work_dir, sources=sources, reference=reference, design=design,
                            build=build, publication=publication)
 
 
@@ -447,7 +447,7 @@ def main(argv=None):
     logging.getLogger("dmipy_sim").setLevel(logging.INFO)
     os.environ.setdefault("HF_HUB_CACHE", os.path.expanduser("~/.cache/hf-session"))
     os.environ.setdefault("DMIPY_SIM_SURFACE_DIR", os.path.abspath(a.data))
-    fam = family(os.path.abspath(a.data), os.path.abspath(a.work), samples=list(a.samples), dry=a.dry,
+    fam = publication(os.path.abspath(a.data), os.path.abspath(a.work), samples=list(a.samples), dry=a.dry,
                  create_dataset=a.create_dataset)
     fam.stage(a.stage) if a.stage else fam.run()
     print(f"records in {fam.records.dir}")

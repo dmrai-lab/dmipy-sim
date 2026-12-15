@@ -1,6 +1,6 @@
-"""The paper families' re-walk driver (``tools/family_rewalk.py``): its walker rule holds the toggle-proof bound
-at the floor it is given and is the cheapest set of counts that does, and the envelope it certifies under is
-the family's own declaration over the campaign's."""
+"""The re-walk driver (``tools/rewalk.py``): its walker rule holds the toggle-proof bound
+at the floor it is given and is the cheapest set of counts that does, and the envelope each substrate is
+certified under is its own declaration over the campaign's."""
 from __future__ import annotations
 
 import importlib.util
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(scope="module")
 def fr():
-    spec = importlib.util.spec_from_file_location("family_rewalk", ROOT / "tools" / "family_rewalk.py")
+    spec = importlib.util.spec_from_file_location("rewalk", ROOT / "tools" / "rewalk.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -48,12 +48,47 @@ def test_a_floor_or_share_that_is_not_positive_is_refused(fr):
         fr.toggle_proof_counts({"a": 1.0}, 1e-2, {"a": 0.0})
 
 
-def test_a_family_declaration_is_stated_over_the_campaign_envelope(fr):
-    env = fr.family_envelope({"rho2_list": [1e-5], "bvals": [0.0, 1e9]}, {"B0_max": 3.0}, max_refocus_pulses=8)
+def test_a_substrate_declaration_is_stated_over_the_campaign_envelope(fr):
+    env = fr.substrate_envelope({"rho2_list": [1e-5], "bvals": [0.0, 1e9]}, {"B0_max": 3.0}, max_refocus_pulses=8)
     assert env["scanner"] == fr.ENVELOPE["scanner"]
     assert env["rho2_list"] == [1e-5] and env["bvals"] == [0.0, 1e9]
     assert env["B0_max"] == 3.0 and env["max_refocus_pulses"] == 8
     assert "ogse_periods" in env                             # the library's battery shapes underneath
+
+
+def test_two_substrates_needing_different_envelopes_each_get_their_own(fr):
+    """The refocusing depth was one number per group of substrates (8 for the slab and the bundle, none for the
+    pores). It is now a key of each substrate's own row: two substrates of ONE recipe that need different depths get
+    them, in the envelope the pack is built under, and a substrate that states none gets none."""
+    class Two(fr.Recipe):
+        name = "two"
+
+        def __init__(self):
+            self.overrides = {}
+
+        def substrates(self):
+            return {"deep": dict(id="x/deep", path="packs/deep.rpk", envelope=dict(max_refocus_pulses=8)),
+                    "shallow": dict(id="x/shallow", path="packs/shallow.rpk", envelope=dict(max_refocus_pulses=2)),
+                    "plain": dict(id="x/plain", path="packs/plain.rpk", envelope={})}
+
+    rec = Two()
+    from dmipy_sim.spec import geometry_from_spec  # noqa: F401  (the spec of a free box needs no field)
+    import dmipy_sim as d
+    spec = d.Cylinder(radius=5e-6, orientation=(0, 0, 1)).spec
+    got = {n: fr.pack_envelope(rec.envelope_of(n), spec).max_refocusing_pulses for n in rec.substrates()}
+    assert got["deep"] == 8 and got["shallow"] == 2
+    assert got["plain"] != 8 and got["plain"] != 2
+    # the overrides file still has the last word over a substrate's own statement
+    rec.overrides = {"max_refocus_pulses": 4}
+    assert {rec.envelope_of(n)["max_refocus_pulses"] for n in ("deep", "shallow", "plain")} == {4}
+
+
+def test_the_generators_state_each_substrates_envelope_on_its_row_and_keep_no_table_by_name(fr):
+    assert not hasattr(fr, "FAMILIES") and not hasattr(fr, "Family")
+    ns = fr.argparse.Namespace(T=None, K=None, floor=None, envelope=None, kappas=None, smoke=False)
+    slab = fr.Slab(ns)
+    assert all(r["envelope"] == dict(max_refocus_pulses=8) for r in slab.substrates().values())
+    assert not hasattr(fr.Slab, "envelope")                 # no recipe-wide attribute stands in for the rows
 
 
 # ------------------------------------------------------------------ the pilot's variance bound

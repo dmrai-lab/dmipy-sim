@@ -1,0 +1,21 @@
+-c ../constraints.txt
+pip
+setuptools>=68
+wheel
+pytest-cov
+pytest-timeout
+pytest>=7.0
+jax>=0.6.2
+numpy>=2.0
+scipy>=1.11
+safetensors>=0.4
+threadpoolctl>=3.1
+zstandard>=0.25
+torch
+matplotlib>=3.5
+dipy>=1.8
+trimesh[easy]>=4.0
+networkx>=2.8
+nibabel>=5.0
+tifffile>=2023.1
+h5py>=3.8

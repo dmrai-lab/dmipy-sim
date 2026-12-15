@@ -1,8 +1,10 @@
-"""The reference-pack protocol: one deterministic pipeline every SubstrateCommons family runs (dmipy-sim#482),
+"""The reference-pack protocol: one deterministic pipeline every SubstrateCommons publication runs (dmipy-sim#482),
 with a card producer (#480) as its eighth stage and a gate that can fail.
 
-A **reference family** is a set of replay packs of one released substrate that reproduces a published quantity.
-Every family runs the same nine stages in order, each writing ONE record file into the family directory:
+A **substrate publication** is a set of replay packs of the released substrates it names, run through these stages
+to reproduce a published quantity. It is not a kind of substrate: each substrate in it is defined through the API,
+and every bound a stage states is derived from that substrate's own input.
+Every publication runs the same nine stages in order, each writing ONE record file into the publication directory:
 
 =============== ================================ ==========================================================
 stage           record                           what it is
@@ -46,8 +48,8 @@ The rules are in the code, not in a convention:
 * **Publication is explicit**: the pack list comes from the gate's record, a stray pack is fatal, the code
   commit must be clean and pushed, and creating the dataset is its own logged step.
 
-An agent producing a family fills the source and reference records by hand from primary sources and then
-operates the pipeline; its judgement stops at the reference record. ``docs/reference-family.md`` is its brief.
+An agent producing a publication fills the source and reference records by hand from primary sources and then
+operates the pipeline; its judgement stops at the reference record. ``docs/substrate-publication.md`` is its brief.
 """
 from __future__ import annotations
 
@@ -125,7 +127,7 @@ MIN_LICENCE_TEXT_CHARS = 400
 #: The ``licence_id`` of a host that states NO licence. dmipy-sim#459's own survey records such hosts verbatim
 #: ("unstated"), and the protocol has to be able to record one too: the Winther G6 morphology is served by
 #: resources.drcmr.dk, whose pages carry a copyright line and no licence at all, and a rule that only a licence
-#: TEXT may be recorded leaves an agent two choices, both wrong -- not record the family, or write down a licence
+#: TEXT may be recorded leaves an agent two choices, both wrong -- not record the publication, or write down a licence
 #: nobody granted (the packs on the hub today assert CC-BY-4.0 for that morphology). Such a source is READ and
 #: CITED; not one of its bytes may be redistributed, which :class:`Source` declares and the source stage refuses.
 LICENCE_NONE_STATED = "none stated"
@@ -142,8 +144,8 @@ FORBIDDEN_TOLERANCE_KEYS = ("coverage", "coverage_factor", "k", "fold_spread", "
 #: written. A snippet a reader will not wait for is not a snippet.
 SNIPPET_CEILING_S = 60.0
 
-__all__ = ["ReferenceFamily", "ReferenceRefusal", "Records", "STAGES", "GRADES", "LICENCE_NONE_STATED",
-           "RECORDED_WALK_COUNTERS", "grade_of", "crossref",
+__all__ = ["SubstratePublication", "ReferenceRefusal", "Records", "STAGES", "GRADES", "LICENCE_NONE_STATED",
+           "RECORDED_WALK_COUNTERS", "RECORD_VERSION", "record_version", "publication_name", "grade_of", "crossref",
            "code_commit", "tolerance_of", "gate_verdict", "pass_band", "grade_reason", "Source", "SourceFile", "Reference",
            "ReferenceQuantity", "Published", "Direct", "FreeParameter", "Design", "Tier", "Systematic",
            "Tolerance", "Build", "RecordedWalk", "Publication", "organisation_index", "organisation_card", "organisation_example",
@@ -151,10 +153,10 @@ __all__ = ["ReferenceFamily", "ReferenceRefusal", "Records", "STAGES", "GRADES",
 
 
 class ReferenceRefusal(ValueError):
-    """A family that does not meet the protocol. The message names the stage and the field."""
+    """A publication that does not meet the protocol. The message names the stage and the field."""
 
 
-# --------------------------------------------------------------- what a family author writes, as data
+# --------------------------------------------------------------- what a publication author writes, as data
 @dataclass(frozen=True)
 class SourceFile:
     """One input file: where it is now, the name a dataset cites it by, and what it is for."""
@@ -173,7 +175,7 @@ class Source:
     what an auditor checks the absence against, and ``redistributes_bytes`` must be false: a source whose
     licence nobody granted may be read and cited, never republished.
 
-    ``redistributes_bytes`` says whether this family puts the source's OWN bytes on the hub. A family that
+    ``redistributes_bytes`` says whether this publication puts the source's OWN bytes on the hub. A publication that
     publishes only packs of its own walk does not.
     """
     key: str
@@ -263,7 +265,7 @@ class Direct:
 
 @dataclass(frozen=True)
 class ReferenceQuantity:
-    """The quantity one substrate of the family reproduces: theirs, and ours measured directly."""
+    """The quantity one substrate of the publication reproduces: theirs, and ours measured directly."""
     substrate: str
     name: str
     published: Published
@@ -277,8 +279,8 @@ class Reference:
     geometry is the released one, which the reference stage DERIVES from the parameters (no free parameter
     marked ``ours`` may change it) -- neither the grade nor that fact is a field anyone sets.
 
-    ``description``, ``source_note`` and ``licence_note`` are the family's own row on the organisation page:
-    the descriptions live with the family, not in the page's renderer.
+    ``description``, ``source_note`` and ``licence_note`` are the publication's own row on the organisation page:
+    the descriptions live with the publication, not in the page's renderer.
     """
     doi: str
     title: str
@@ -295,7 +297,7 @@ class Reference:
 
 @dataclass(frozen=True)
 class Tier:
-    """A tier of the pack's certificate and the floor this family targets for it. ``floor_key`` / ``err_key``
+    """A tier of the pack's certificate and the floor this publication targets for it. ``floor_key`` / ``err_key``
     name the fields of the pack's own ``fidelity`` that carry it, so nothing is "not applicable"."""
     name: str
     floor_key: str
@@ -337,18 +339,18 @@ class Design:
     ``envelope`` is the :class:`~dmipy_replay.replay.envelope.Envelope` the packs are certified for, and ``battery``
     where their certificates are read (:func:`~dmipy_sim.replay.compression.default_battery`'s keys).
 
-    ``waveforms`` is a callable returning ``((label, ScannerSequence), ...)`` -- every waveform the family
+    ``waveforms`` is a callable returning ``((label, ScannerSequence), ...)`` -- every waveform the publication
     DECLARES, which the pack stage checks against ``waveform_band`` and the gate then reads.
 
     ``false_failure_rate`` is the probability, DECLARED here and recorded before the gate runs, that the gate
-    fails a correct family; :func:`pass_band` turns it and the number of comparisons into the multiplier the
+    fails a correct publication; :func:`pass_band` turns it and the number of comparisons into the multiplier the
     gate applies to its standard uncertainty. Without it the criterion is one standard error, which fails a
     correct pack a third of the time per comparison.
 
     ``pilot_substrate`` NAMES the substrate the pilot walks. Unnamed it is the first in sorted order, which is
-    an arbitrary choice the moment a family has more than a handful: canonical-pores' first is the 0.1 um
+    an arbitrary choice the moment a publication has more than a handful: canonical-pores' first is the 0.1 um
     cylinder, whose sub-step rule is 1/R^2 and whose pilot would cost more than every pack it sizes. The name is
-    refused when it is not one of this family's substrates, and the design record carries it either way.
+    refused when it is not one of this publication's substrates, and the design record carries it either way.
     """
     window_s: float
     K: int
@@ -372,18 +374,18 @@ class RecordedWalk:
 
     A counter the producing run did not report is ``None``, and ``not_recorded`` then NAMES it and says why it
     is absent -- measured on this conversion: the canonical-pores build logged the floor and the bytes, and the
-    Winther G6 rebuild set the ``dmipy_sim`` logger to ``WARNING``, so neither family's published walks reported
+    Winther G6 rebuild set the ``dmipy_sim`` logger to ``WARNING``, so neither publication's published walks reported
     ``sub_steps`` or ``illegal_crossings`` anywhere, and the packs' headers carry neither. The alternatives were
-    to refuse the family or to let an agent type a plausible number into a measurement; recording the absence by
+    to refuse the publication or to let an agent type a plausible number into a measurement; recording the absence by
     name is neither, and the card prints "not recorded" where the number would be.
 
     ``peak_rss_bytes`` may be named in ``not_recorded`` too, for a pack whose walk left no resident-bytes
     measurement at all (118 of canonical-pores' 600). The budget is then not checked against a measurement for
-    that pack and the gate SAYS so per pack, rather than the family being refused over a number about a walk
+    that pack and the gate SAYS so per pack, rather than the publication being refused over a number about a walk
     that has already happened.
 
     ``not_recorded`` is a tuple of :data:`RECORDED_WALK_COUNTERS` names, PER PACK, and a string is refused. It
-    was matched as a substring of prose, so one sentence set on every pack of a family -- "sub_steps,
+    was matched as a substring of prose, so one sentence set on every pack of a publication -- "sub_steps,
     illegal_crossings and, for 118 of the 600, peak_rss_bytes" -- declared every counter absent on all 600
     instead of naming the 118 that lacked a peak, and the refusal it was meant to arm never fired.
     """
@@ -396,7 +398,7 @@ class RecordedWalk:
 
 @dataclass(frozen=True)
 class Build:
-    """How stages 3, 5 and 6 are performed for this family.
+    """How stages 3, 5 and 6 are performed for this publication.
 
     ``specs`` maps a substrate name to a zero-argument callable returning its
     :class:`~dmipy_replay.spec.substrate.SubstrateSpec`; ``pack_id`` names the pack built from it. ``walk`` walks a spec at
@@ -404,9 +406,9 @@ class Build:
     CoefficientWalk``: ``T`` the window in seconds, ``K`` the bands per storage window, ``sub_steps`` None for the
     engine's own rule and a count for the step pilot's coarse walk; the producer is called with keywords and no block,
     so the block is the band's own) and is what the pilot and the walk stage call, with
-    ``seed = pack_seed(pack_id)``: one seed per pack, so no two packs of a family share a random stream (a
-    family walked at one seed has residuals that are one draw read many times); ``recorded`` gives a
-    :class:`RecordedWalk` per substrate instead, for a family whose packs already exist and must not be
+    ``seed = pack_seed(pack_id)``: one seed per pack, so no two packs of a publication share a random stream (a
+    publication walked at one seed has residuals that are one draw read many times); ``recorded`` gives a
+    :class:`RecordedWalk` per substrate instead, for a publication whose packs already exist and must not be
     re-walked or re-encoded.
 
     ``served_tier`` names the tier whose codec error bounds that difference -- the channel the served number
@@ -428,7 +430,7 @@ class Build:
 
 @dataclass(frozen=True)
 class Publication:
-    """The dataset a family publishes to, and the snippet its card teaches.
+    """The dataset a publication publishes to, and the snippet its card teaches.
 
     ``snippet(uri)`` returns the source of the "Use me" snippet reading the pack at ``uri``; the card renders
     it at the hub URI and EXECUTES it at the local path of the same bytes, recording both.
@@ -478,9 +480,9 @@ def _protocol_reference(reference_record, *, where="grade"):
     """``reference_record`` if the reference stage of this protocol wrote it, else a refusal naming what is
     missing.
 
-    A pre-protocol family publishes a ``records/reference.json`` of its own shape -- ling-sand-packs' carries
+    A pre-protocol publication publishes a ``records/reference.json`` of its own shape -- ling-sand-packs' carries
     ``grade`` as a FIELD and no ``published_kind`` -- and reading a grade off it raised ``KeyError`` from inside
-    the organisation page's renderer, after this family's own publish had already succeeded. A record the
+    the organisation page's renderer, after this publication's own publish had already succeeded. A record the
     protocol did not write is refused by name; it is not graded, and it is not guessed at.
     """
     missing = [k for k in ("published_kind", "same_released_geometry") if k not in reference_record]
@@ -490,7 +492,7 @@ def _protocol_reference(reference_record, *, where="grade"):
             f"reference-pack protocol (dmipy-sim#482) did not write it"
             + (f" (it states a grade of {reference_record['grade']!r} as a FIELD, which no protocol record does: "
                f"grade_of assigns it)" if "grade" in reference_record else "")
-            + "; convert the family through the protocol rather than grading a record of another shape")
+            + "; convert the publication through the protocol rather than grading a record of another shape")
     return reference_record
 
 
@@ -553,7 +555,7 @@ def crossref(doi, *, timeout=30.0):
     This is the default resolver of the reference stage. Crossref first, then DataCite: a journal article is
     registered with Crossref and a thesis or a dataset with DataCite (Imperial's Spiral gives Talabi's thesis
     the DOI ``10.25560/4261``, which Crossref answers 404 for), and a protocol that could only resolve one of
-    them pushed a family into citing the paper for a number printed in the thesis. A DOI that resolves with
+    them pushed a publication into citing the paper for a number printed in the thesis. A DOI that resolves with
     neither is a refusal, not a warning: the record's whole point is that the citation was checked.
     """
     tried = {}
@@ -605,8 +607,39 @@ def _digest(path):
     return dict(path=os.path.basename(path), sha256=sha256_of(path), bytes=os.path.getsize(path))
 
 
+#: The schema of the records this revision writes. A source record carries ``record_version`` and the publication's
+#: ``name``; a record written before it carries neither, and its name is under the key ``family``.
+RECORD_VERSION = 2
+
+
+def record_version(record):
+    """The schema version of a stored record: its ``record_version``, and 1 for a record that states none."""
+    if "record_version" not in record:
+        return 1                       # a record written before versions states none: version 1
+    return int(record["record_version"])
+
+
+def publication_name(source_record):
+    """The name of the publication a stored ``source`` record belongs to, read by the record's own version.
+
+    Version 2 states it as ``name``. Version 1 (a record written before the publication was named so) states it as
+    ``family``, a key this revision reads as history and never writes: the record on disk is not rewritten, so its
+    seal still holds. A record of a version this revision does not know, or one that lacks its version's key, is
+    refused by name.
+    """
+    version = record_version(source_record)
+    key = {1: "family", 2: "name"}.get(version)
+    if key is None:
+        raise ReferenceRefusal(f"source: this record is of version {version}, which this revision does not read "
+                               f"(it reads 1 and {RECORD_VERSION})")
+    if key not in source_record:
+        raise ReferenceRefusal(f"source: a version-{version} record states the publication's name under "
+                               f"{key!r}, and this one has no such key")
+    return str(source_record[key])
+
+
 class Records:
-    """The family's ``records/`` directory: one file per stage, written once, each carrying the digest of the
+    """The publication's ``records/`` directory: one file per stage, written once, each carrying the digest of the
     record before it and of its own inputs.
 
     A stage's record is returned unchanged when its ``inputs`` digest is the one on disk -- that is what
@@ -741,7 +774,7 @@ def tolerance_of(tol, context):
 
 def pass_band(n_comparisons, dof, *, false_failure_rate):
     """The multiplier ``k`` a gate of ``n_comparisons`` comparisons applies to its standard uncertainty so that
-    the whole gate fails a CORRECT family with probability ``false_failure_rate``.
+    the whole gate fails a CORRECT publication with probability ``false_failure_rate``.
 
     A criterion of one standard error is not a criterion: a correct pack sits outside its own 1-sigma band a
     third of the time, and over several comparisons that is most runs. The band is the two-sided Student-t
@@ -762,7 +795,7 @@ def pass_band(n_comparisons, dof, *, false_failure_rate):
                 distribution=f"Student-t on {nu} degrees of freedom",
                 rule=(f"the gate makes {m} comparisons against a standard uncertainty on {nu} degrees of "
                       f"freedom; a band of {k:.4f} standard uncertainties per comparison fails a correct "
-                      f"family with probability {alpha:g} over the whole gate (two-sided, Bonferroni). A "
+                      f"publication with probability {alpha:g} over the whole gate (two-sided, Bonferroni). A "
                       f"one-sigma criterion would fail one about {one_sigma:.0%} of the time."))
 
 
@@ -802,7 +835,7 @@ def _gate_checks(rec):
 
     # ---- the reference: a resolved DOI whose title matches
     if ref.get("absent"):
-        check(True, "reference/absent", f"this family reproduces no published quantity: {ref.get('absent')}")
+        check(True, "reference/absent", f"this publication reproduces no published quantity: {ref.get('absent')}")
     else:
         check(bool(ref.get("doi")) and bool(ref.get("crossref", {}).get("resolved")) and ref.get("title_matches"),
               "reference/doi",
@@ -848,7 +881,7 @@ def _gate_checks(rec):
 
         st = des["pilot"].get("step")
         if st is None:
-            raise ReferenceRefusal(f"gate: the design record carries no step certificate (pilot.step) for the family; "
+            raise ReferenceRefusal(f"gate: the design record carries no step certificate (pilot.step) for the publication; "
                                    f"delete records/design.json onwards and run the design stage again")
         k = float(des["pass_band"]["k"])
         check(st["eps_measured"] <= st["eps_declared"] + k * st["eps_se"],
@@ -913,7 +946,7 @@ def _gate_checks(rec):
                   relative=rel, tolerance=tol, sigma=rel / u, standard_uncertainty=u, k=k, terms=terms)
 
             # and against THEM: the `reproduces-` check above compares two routes of one engine, and the
-            # published number is what the family exists to reproduce. A publication that states an uncertainty
+            # published number is what the publication exists to reproduce. A publication that states an uncertainty
             # is compared within it; one that states none cannot be failed on, so the disagreement is RECORDED
             # as a number and the card's first paragraph states it.
             pub = q["published"]
@@ -938,14 +971,14 @@ def _gate_checks(rec):
 
 
 def gate_verdict(checks):
-    """``(passed, failures, per_substrate)``: a pack ships iff every check naming it and every family-level
+    """``(passed, failures, per_substrate)``: a pack ships iff every check naming it and every publication-level
     check passed. The check NAME carries which pack it is about, as ``"<substrate>/<check>"``."""
-    family = [c for c in checks if c["check"].split("/")[0] in ("source", "reference")]
+    publication = [c for c in checks if c["check"].split("/")[0] in ("source", "reference")]
     names = sorted({c["check"].split("/")[0] for c in checks} - {"source", "reference"})
     per = {}
     for n in names:
         mine = [c for c in checks if c["check"].startswith(n + "/")]
-        bad = [c["check"] for c in mine + family if not c["passed"]]
+        bad = [c["check"] for c in mine + publication if not c["passed"]]
         per[n] = dict(passed=not bad, n_checks=len(mine), failures=bad)
     failures = [f"{c['check']}: {c['detail']}" for c in checks if not c["passed"]]
     return (not failures), failures, per
@@ -965,7 +998,7 @@ class _PeakRSS:
     """The peak resident bytes of the PHASE it wraps, sampled.
 
     ``ru_maxrss`` is the whole process's high-water mark, so in a process that has already done something large
-    -- a pytest session, a family script that walked before it packed -- it says nothing about this phase and
+    -- a pytest session, a publication script that walked before it packed -- it says nothing about this phase and
     the "resident bytes per walker" measured from it comes out zero or negative. A sampler measures the phase.
     """
 
@@ -990,13 +1023,13 @@ class _PeakRSS:
         return False
 
 
-def _walk_from_pack(name, recorded, budget, design_n, family_dir):
+def _walk_from_pack(name, recorded, budget, design_n, publication_dir):
     """The walk record of a pack that already exists: its own header and run record, plus the counters the
     engine reported in the log the declaration cites.
 
     Nothing is walked. The budget check is the RECORDED peak of that walk and its pack stage -- a measurement,
-    where a fresh walk has only the pilot's projection. ``pack_path`` is recorded relative to ``family_dir``
-    when the pack lives under it (the same spelling :meth:`ReferenceFamily._pack` reads back), else by
+    where a fresh walk has only the pilot's projection. ``pack_path`` is recorded relative to ``publication_dir``
+    when the pack lives under it (the same spelling :meth:`SubstratePublication._pack` reads back), else by
     basename alone -- never the machine's absolute path.
     """
     from .publish import header_of
@@ -1046,7 +1079,7 @@ def _walk_from_pack(name, recorded, budget, design_n, family_dir):
         + (f"its own RECORDED peak of {_size(peak)} rather than the pilot's projection" if peak is not None else
            "nothing measured: the producing run recorded no resident peak for it, which the walk record says"))
     abs_pack = os.path.abspath(recorded.pack_path)
-    rel_pack = os.path.relpath(abs_pack, family_dir)
+    rel_pack = os.path.relpath(abs_pack, publication_dir)
     pack_path = rel_pack if not rel_pack.startswith("..") else os.path.basename(abs_pack)
     return dict(from_pack=True, design_n_walkers=int(design_n), design_note=note,
                 pack_path=pack_path,
@@ -1077,11 +1110,11 @@ def _walk_params(walk):
     return block, windows, qv
 
 
-# --------------------------------------------------------------- the family
-class ReferenceFamily:
-    """One SubstrateCommons family, run as the nine stages of :data:`STAGES`.
+# --------------------------------------------------------------- the publication
+class SubstratePublication:
+    """One SubstrateCommons publication, run as the nine stages of :data:`STAGES`.
 
-    ``directory`` holds ``records/``, ``previews/`` and the family's ``README.md``; the packs live wherever
+    ``directory`` holds ``records/``, ``previews/`` and the publication's ``README.md``; the packs live wherever
     :class:`Build` says. :meth:`run` runs every stage in order and returns the records; :meth:`stage` runs one,
     and refuses when the stage before it has not run or has changed since.
     """
@@ -1099,7 +1132,7 @@ class ReferenceFamily:
         self._hub = hub
         self.records = Records(self.dir)
         if not self.build.specs:
-            raise ReferenceRefusal(f"{self.name}: a family has at least one substrate")
+            raise ReferenceRefusal(f"{self.name}: a publication has at least one substrate")
         if self.build.walk is None and not self.build.recorded:
             raise ReferenceRefusal(f"{self.name}: build declares neither a walk nor a recorded walk per substrate")
 
@@ -1162,7 +1195,7 @@ class ReferenceFamily:
                        f"can be checked the way a licence would be"))
             if not stated and s.redistributes_bytes:
                 raise ReferenceRefusal(
-                    f"source {s.key!r}: its host states no licence, and this family declares that it "
+                    f"source {s.key!r}: its host states no licence, and this publication declares that it "
                     f"redistributes the source's own bytes; a source whose licence nobody granted is read and "
                     f"cited, never republished (dmipy-sim#459: an unstated source needs the authors' written "
                     f"permission first)")
@@ -1189,8 +1222,13 @@ class ReferenceFamily:
                               licence_copy=dict(_digest(lic), chars=len(s.licence_text),
                                                 first_line=s.licence_text.strip().splitlines()[0][:120]))
         inputs = self._inputs([asdict(s) for s in self.sources])
-        return self.records.write("source", dict(family=self.name, sources=out), inputs_digest=inputs,
-                                  previous_sha256=None)
+        rec = self.records.write("source", dict(record_version=RECORD_VERSION, name=self.name, sources=out),
+                                 inputs_digest=inputs, previous_sha256=None)
+        held = publication_name(rec)
+        if held != self.name:
+            raise ReferenceRefusal(f"source: {self.records.path('source')} belongs to the publication {held!r}, "
+                                   f"not {self.name!r}; a records/ directory serves one publication")
+        return rec
 
     # ---------------- 2. reference
     def _reference(self):
@@ -1203,7 +1241,7 @@ class ReferenceFamily:
         prev, prev_sha = self._prev("reference")
         r = self.reference
         if r is None:
-            rec = dict(absent="this family reproduces no published quantity", quantities=[], parameters=[])
+            rec = dict(absent="this publication reproduces no published quantity", quantities=[], parameters=[])
             inputs = self._inputs(prev_sha, None)
             return self.records.write("reference", rec, inputs_digest=inputs, previous_sha256=prev_sha)
         if r.published_kind not in PUBLISHED_KINDS:
@@ -1234,7 +1272,7 @@ class ReferenceFamily:
         for q in r.quantities:
             if q.substrate not in known:
                 raise ReferenceRefusal(f"reference: the quantity {q.name!r} is about {q.substrate!r}, which is not "
-                                       f"one of this family's substrates {sorted(known)}")
+                                       f"one of this publication's substrates {sorted(known)}")
             pub, dr = q.published, q.direct
             if not pub.printed_in or not pub.locator:
                 raise ReferenceRefusal(f"reference: {q.substrate}/{q.name} names no document or no locator")
@@ -1288,7 +1326,7 @@ class ReferenceFamily:
                    geometry_derivation=(
                        "the geometry is the released one when no free parameter marked 'ours' changes it; "
                        + (f"these do: {', '.join(ours_geometry)}" if ours_geometry else
-                          "none of this family's parameters does")),
+                          "none of this publication's parameters does")),
                    sample=r.sample, sample_relation=r.sample_relation, quantities=quantities, parameters=params,
                    description=r.description, source_note=r.source_note, licence_note=r.licence_note,
                    caveats=dict(r.caveats))
@@ -1343,7 +1381,7 @@ class ReferenceFamily:
         """The declared envelope, the target floor per tier, the memory budget, and a PILOT measured on the
         real window from which the walker count follows.
 
-        The count is never an estimate: the pilot walks and PACKS ``pilot_n`` walkers over this family's own
+        The count is never an estimate: the pilot walks and PACKS ``pilot_n`` walkers over this publication's own
         window at its own band, and the record carries the walk's block, windows and quadratic variation, the measured floor, the measured bytes per walker of the
         pack file and the measured resident bytes per walker of the pack stage. The floor scaling gives one
         count, the memory budget another, and the smaller wins; when they cannot both hold, the record states
@@ -1358,12 +1396,12 @@ class ReferenceFamily:
         if held is not None:                                  # unchanged inputs: the pilot is not walked again
             return held
         if self.build.walk is None:
-            raise ReferenceRefusal("design: the pilot walks, so build.walk is required even for a family whose packs "
+            raise ReferenceRefusal("design: the pilot walks, so build.walk is required even for a publication whose packs "
                                    "already exist; the pilot is what makes the walker count measured")
         if d.pilot_substrate is not None and d.pilot_substrate not in spc["substrates"]:
             raise ReferenceRefusal(f"design: the pilot is declared on {d.pilot_substrate!r}, which is not one of "
-                                   f"this family's {len(spc['substrates'])} substrates; the pilot walks a "
-                                   f"substrate of the family")
+                                   f"this publication's {len(spc['substrates'])} substrates; the pilot walks a "
+                                   f"substrate of the publication")
         name = d.pilot_substrate or sorted(spc["substrates"])[0]
         spec = self.build.specs[name]()
         rss0 = _rss_bytes()
@@ -1480,7 +1518,7 @@ class ReferenceFamily:
                    pilot=dict(n_walkers=int(d.pilot_n), on_real_window=True, block=block, windows=windows, qv=qv,
                               substrate=name,
                               substrate_is=("declared" if d.pilot_substrate else
-                                            "the first of this family's substrates in sorted order, undeclared"),
+                                            "the first of this publication's substrates in sorted order, undeclared"),
                               walk_seconds=round(walk_s, 1), pack_seconds=round(pack_s, 1),
                               sub_steps=int(walk.sub_steps), illegal_crossings=int(walk.illegal_crossings),
                               envelope_floor=floor0, tier_floor=tier_floor, pack_bytes=int(pack_bytes),
@@ -1557,7 +1595,7 @@ class ReferenceFamily:
     def _walk(self):
         """The walk at the design, with the engine's own counters, and the memory budget checked before it.
 
-        A family whose packs already exist declares a :class:`RecordedWalk` per substrate: the walk record is
+        A publication whose packs already exist declares a :class:`RecordedWalk` per substrate: the walk record is
         then written from the pack's own header and run record plus the counters the engine reported in the log
         that is cited, and nothing is walked again.
 
@@ -1627,7 +1665,7 @@ class ReferenceFamily:
         """The pack per substrate on the declared envelope, its certificate per tier with ``meets_target``, the
         served-vs-decoded check, every declared waveform against ``waveform_band``, and the reproduced quantity.
 
-        These are the measurements the gate reads. A family whose packs exist reads them as they are: the pack
+        These are the measurements the gate reads. A publication whose packs exist reads them as they are: the pack
         is neither re-walked nor re-encoded, and its certificate is the one it was built with.
         """
         prev, prev_sha = self._prev("pack")
@@ -1761,7 +1799,7 @@ class ReferenceFamily:
                                           title=f"{name}: {s['spec'].get('description') or s['spec']['id']}")
         sub = self.publication.snippet_substrate
         if sub not in rec["pack"]["substrates"]:
-            raise ReferenceRefusal(f"card: the snippet reads {sub!r}, which is not one of this family's packs "
+            raise ReferenceRefusal(f"card: the snippet reads {sub!r}, which is not one of this publication's packs "
                                    f"({sorted(rec['pack']['substrates'])})")
         row = rec["pack"]["substrates"][sub]["pack"]
         hub_path = self._hub_path(sub, row)
@@ -1795,7 +1833,7 @@ class ReferenceFamily:
 
     # ---------------- 9. publish
     def _publish(self):
-        """The packs the gate passed, the records, the previews and the card, to the dataset the family names.
+        """The packs the gate passed, the records, the previews and the card, to the dataset the publication names.
 
         The pack list comes from the gate's record and never from a glob; a pack the gate has not seen is
         fatal, since not being seen by the gate is what the gate is for. The code commit must be clean and
@@ -1821,7 +1859,7 @@ class ReferenceFamily:
         passing = sorted(n for n in rec["pack"]["substrates"] if per.get(n, {}).get("passed"))
         withheld = sorted(n for n in rec["pack"]["substrates"] if not per.get(n, {}).get("passed"))
         if not passing:
-            raise ReferenceRefusal(f"publish: the gate passed no pack of this family (withheld: {withheld}); "
+            raise ReferenceRefusal(f"publish: the gate passed no pack of this publication (withheld: {withheld}); "
                                    f"the failures are\n  " + "\n  ".join(gate["failures"]))
         created = None
         if create_dataset and not dry:
@@ -1851,12 +1889,12 @@ class ReferenceFamily:
             uploaded.append(dict(substrate=name, path=path, sha256=row["sha256"], uri=uri))
         # the gate's verdict belongs in the manifest, which is what a consumer reads: a withheld pack was left
         # advertised beside the others with nothing to say it had failed (its bytes are the maintainer's to
-        # delete, not this stage's). Every row this family owns gets its verdict, including one uploaded by an
+        # delete, not this stage's). Every row this publication owns gets its verdict, including one uploaded by an
         # earlier run.
         held = dict(self.publication.hold or {})
         unknown = sorted(set(held) - set(rec["pack"]["substrates"]))
         if unknown:
-            raise ReferenceRefusal(f"publish: a hold is declared on {unknown}, which this family has no pack of")
+            raise ReferenceRefusal(f"publish: a hold is declared on {unknown}, which this publication has no pack of")
         failed_and_held = sorted(n for n in held if not per.get(n, {}).get("passed"))
         if failed_and_held:
             raise ReferenceRefusal(
@@ -1965,7 +2003,7 @@ def _render_card(name, repo, rec, gate, previews, snippet_shown, snippet_ran, hu
     bad = _disagreements(gate)
     opening = [ref.get("description") or name]
     if ref.get("absent"):
-        opening.append("**This family reproduces no published quantity** (" + str(ref["absent"]) + "), so its "
+        opening.append("**This publication reproduces no published quantity** (" + str(ref["absent"]) + "), so its "
                        "reference grade is `none` and its card states no comparison.")
     else:
         opening.append(f"The reference it reproduces is [{ref['title']}](https://doi.org/{ref['doi']}) "
@@ -2150,8 +2188,8 @@ ORGANISATION_CARD = f"{ORGANISATION}/README"
 def organisation_index(org=ORGANISATION, *, api=None, get=None):
     """Every dataset of ``org`` with its pack count, total bytes and its own ``records/reference.json``.
 
-    The one-line description, the source and the licence of a family come from THAT record -- the descriptions
-    live with the family they describe, never in this renderer, which is why a family is on the page only once
+    The one-line description, the source and the licence of a publication come from THAT record -- the descriptions
+    live with the publication they describe, never in this renderer, which is why a publication is on the page only once
     it has run the protocol.
     """
     if api is None:
@@ -2185,12 +2223,12 @@ def organisation_index(org=ORGANISATION, *, api=None, get=None):
 def organisation_card(rows, *, example=None):
     """The organisation page, rendered from :func:`organisation_index`.
 
-    ``example`` is the pack the "Use a pack" snippet reads -- ``owner/name/path`` of a pack a family's manifest
+    ``example`` is the pack the "Use a pack" snippet reads -- ``owner/name/path`` of a pack a publication's manifest
     holds and its gate PASSED. It hardcoded a path that did not exist and named the one pack the gate withheld;
     :func:`organisation_example` picks one from the index instead.
 
-    Refused when any listed dataset has no ``records/reference.json``: the page states each family's grade and
-    what it reproduces, and those are the reference record's words. A family that has not run the protocol has
+    Refused when any listed dataset has no ``records/reference.json``: the page states each publication's grade and
+    what it reproduces, and those are the reference record's words. A publication that has not run the protocol has
     no such words, and inventing them in this renderer is how a page came to grade a figure as `A`.
     """
     for r in rows:
@@ -2201,23 +2239,23 @@ def organisation_card(rows, *, example=None):
         raise ReferenceRefusal(
             f"organisation: {', '.join(missing)} publish no records/reference.json, so this page has nothing to say "
             f"about what they reproduce. Run the reference-pack protocol (dmipy-sim#482) for them before "
-            f"regenerating the page -- the descriptions belong to the families, not to this renderer")
+            f"regenerating the page -- the descriptions belong to the publications, not to this renderer")
     out = [f"# {ORGANISATION}\n",
            "**A library of replayable Monte-Carlo substrates for MRI microstructure.** Each dataset here is a "
-           "*family* of replay packs: one substrate, walked once at a certified precision, stored so that any "
+           "*publication* of replay packs: one substrate, walked once at a certified precision, stored so that any "
            "acquisition can be replayed on it later, on your machine, in seconds. A pack carries the walkers' "
            "paths in a band-limited form, their compartment occupancy, their wall contact, and the substrate's "
            "internal field, plus the specification of the substrate it came from and a certificate stating the "
            "Monte-Carlo floor and the codec error per tier. The tissue (T2, T1, surface relaxivity, "
            "susceptibility), the scanner's field and the pose are knobs applied at replay, never baked into the "
            "walk.\n",
-           "Every family credits the people whose substrate it is, and every row below is read from that "
-           "family's own records.\n",
+           "Every publication credits the people whose substrate it is, and every row below is read from that "
+           "publication's own records.\n",
            "## Use a pack\n",
            "```python\n"
            "# pip install dmipy-replay\n"
            "import dmipy_replay as dr\n"
-           f"pack = dr.ReplayPack.load('hf://{example or ORGANISATION + '/<family>/packs/<pack>.rpk'}')\n"
+           f"pack = dr.ReplayPack.load('hf://{example or ORGANISATION + '/<publication>/packs/<pack>.rpk'}')\n"
            "seq = dr.pgse([[1, 0, 0]], 0.04, 0.08, bvalues=[1e9], TE=0.15)\n"
            "S = pack.replay(seq)                                              # the bare diffusion signal\n"
            "S = pack.replay(seq, tissue=pack.nominal)                         # the paper's replay\n"
@@ -2227,8 +2265,8 @@ def organisation_card(rows, *, example=None):
            "[replay-pack-spec](https://github.com/dmrai-lab/replay-pack-spec); the reader is "
            "[dmipy-replay](https://github.com/dmrai-lab/dmipy-replay), the engine and the producers are "
            "[dmipy-sim](https://github.com/dmrai-lab/dmipy-sim).\n",
-           "## Families\n",
-           "| family | what it is | source | reference it reproduces | grade | packs | licence |",
+           "## Publications\n",
+           "| publication | what it is | source | reference it reproduces | grade | packs | licence |",
            "|---|---|---|---|---|---|---|"]
     from .publish import _size
     for r in rows:
@@ -2242,26 +2280,26 @@ def organisation_card(rows, *, example=None):
                    f"{r['packs'] if r['packs'] is not None else '?'}{size} | {ref.get('licence_note', '')} |")
     out += ["",
             "Grades follow [dmipy-sim#459](https://github.com/dmrai-lab/dmipy-sim/issues/459) and are assigned BY "
-            "RULE from the family's reference record: **A** a published number on the same released geometry, "
+            "RULE from the publication's reference record: **A** a published number on the same released geometry, "
             "**B** a published figure or a number on something else, **analytic** a closed form, **none** no "
-            "published reference. No family states its own grade.\n",
-            "## How a family is made\n",
+            "published reference. No publication states its own grade.\n",
+            "## How a publication is made\n",
             "One producer reads the released substrate into a substrate specification; one walk at a floor set by "
             "a measured pilot; one pack per substrate with its certificate; a gate that reads the recorded "
             "numbers and refuses to publish a pack that does not reproduce them; a card generated from the "
             "records. The protocol is "
             "[dmipy-sim#482](https://github.com/dmrai-lab/dmipy-sim/issues/482), the card "
-            "[dmipy-sim#480](https://github.com/dmrai-lab/dmipy-sim/issues/480), and every family's `records/` "
+            "[dmipy-sim#480](https://github.com/dmrai-lab/dmipy-sim/issues/480), and every publication's `records/` "
             "is published beside its packs.\n",
             "## Contribute, request, or object\n",
             "Open an issue on [dmipy-sim](https://github.com/dmrai-lab/dmipy-sim/issues): to propose a released "
-            "substrate for a family (say where it is, its licence, and what was measured on it), to request an "
-            "acquisition or a tier on an existing family, or, if you hold rights in a source and want a family "
+            "substrate for a publication (say where it is, its licence, and what was measured on it), to request an "
+            "acquisition or a tier on an existing publication, or, if you hold rights in a source and want a publication "
             "taken down, to say so; the card is deleted on request.\n",
             "## Cite\n",
             "The Commons and the replay method are described in the replayable Monte-Carlo paper (Fick, 2026, in "
-            "preparation); until it has a DOI, cite the family's own source paper and the dmipy-sim commit "
-            "recorded in the family's manifest.\n"]
+            "preparation); until it has a DOI, cite the publication's own source paper and the dmipy-sim commit "
+            "recorded in the publication's manifest.\n"]
     return "\n".join(out)
 
 
@@ -2273,7 +2311,7 @@ def _is_the_real_hub(hub):
 
 def organisation_example(rows):
     """``owner/name/path`` of a pack the snippet on the organisation page may read: the first row of the first
-    family whose manifest marks it gate-passed, so the page cannot teach a withheld pack."""
+    publication whose manifest marks it gate-passed, so the page cannot teach a withheld pack."""
     for r in sorted(rows, key=lambda x: x["name"]):
         for row in r.get("packs_rows") or ():
             if row.get("gate") in (None, "pass") and not row.get("withheld") and row.get("path"):
@@ -2284,18 +2322,18 @@ def organisation_example(rows):
 def _organisation_after_publish(repo, *, skip):
     """Regenerate the organisation page from the hub after a publish, and record what happened.
 
-    The page is rendered from every family's own ``records/reference.json``; a family that has not run the
+    The page is rendered from every publication's own ``records/reference.json``; a publication that has not run the
     protocol has none, and the renderer refuses rather than invent a row. That refusal is recorded, not raised:
-    this family's publish has already succeeded.
+    this publication's publish has already succeeded.
     """
     out = dict(page=ORGANISATION_CARD, after=repo, rendered=False, pushed=False, refused=None,
-               families=None)
+               publications=None)
     if skip:
         out["refused"] = "not attempted: a dry run, or a hub that is not the organisation's"
         return out
     try:
         rows = organisation_index()
-        out["families"] = [r["name"] for r in rows]
+        out["publications"] = [r["name"] for r in rows]
         text = organisation_card(rows, example=organisation_example(rows))
         out["rendered"] = True
     except ReferenceRefusal as e:
@@ -2306,7 +2344,7 @@ def _organisation_after_publish(repo, *, skip):
     api.create_repo(ORGANISATION_CARD, repo_type="space", space_sdk="static", exist_ok=True)
     api.upload_file(path_or_fileobj=text.encode(), path_in_repo="README.md", repo_id=ORGANISATION_CARD,
                     repo_type="space",
-                    commit_message="SubstrateCommons: the organisation page, rendered from the families' records")
+                    commit_message="SubstrateCommons: the organisation page, rendered from the publications' records")
     out["pushed"] = True
     out["sha256"] = _sha256_bytes(text.encode())
     return out

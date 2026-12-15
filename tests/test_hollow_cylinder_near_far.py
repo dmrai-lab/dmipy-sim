@@ -486,6 +486,63 @@ def test_hybrid_sketch_is_bitwise_exact_in_walk():
     assert_same_bits(hybrid_walk.raw_positions, exact_walk.raw_positions, "walker paths")
 
 
+@pytest.mark.parametrize(("read", "offset_unit_series"), [
+    pytest.param("near_far", False, id="near_far"),
+    pytest.param("exact", False, id="exact"),
+    pytest.param("near_far", True, id="near_far-offset-unit-series"),
+])
+def test_only_unit_fixed_column_uses_ordinary_projection(read, offset_unit_series, monkeypatch):
+    """The stored fixed-column modes preserve the ordinary bits for unit weights and retain radius weighting for P1."""
+    from dmipy_sim.compartments import Compartments, Pool
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.fields.weighted import FLOAT_RTOL
+    from dmipy_sim.geometry import PackedMyelinatedCylinders
+    from tests.replay.test_weighted_field import assert_same_bits
+
+    D = 2e-9
+    outer = 1e-6 * np.array([0.8, 1.0, 1.2])
+    centers = 1e-6 * np.array([[-6.0, 0.0], [0.0, 0.0], [6.0, 0.0]])
+    compartments = Compartments(intra=Pool(D=D), myelin=Pool(D=0.0), extra=Pool(D=D))
+    geometry = PackedMyelinatedCylinders(0.7 * outer, 0.7, centers, 24e-6, N_max=len(outer),
+                                         compartments=compartments, seed_pools=("extra",))
+    field = HollowCylinderField.of(geometry, read=read)
+    radii = field.outer_radii
+    # P1 is the outer radius mapped to [-1, 1] in field-source order.
+    p1 = 2 * (radii - radii.min()) / np.ptp(radii) - 1
+    weights = np.column_stack((np.ones_like(p1), p1))
+
+    if offset_unit_series:
+        build_tables = field.weighted_near_far
+
+        def offset_tables(weights, *, sketch=()):
+            tables = build_tables(weights, sketch=sketch)
+            coefficients = tables["coefficients"].copy()
+            # Offset the unit column's constant term so its own projection has different bits.
+            coefficients[:, tables["columns"].index(0), 0] += 0.125
+            return dict(tables, coefficients=coefficients)
+
+        monkeypatch.setattr(field, "weighted_near_far", offset_tables)
+
+    # Start just outside the smallest sheath, whose contribution is weighted by -1 in P1.
+    smallest = radii.argmin()
+    xy = field.centers[smallest] + (1.15 * radii[smallest] / np.sqrt(2.0))
+    block = 1e-6
+    walk = _walk_geometry(1, D, geometry, 4 * block, block, r0=[[xy[0], xy[1], 0.0]], seed=3,
+                          K=3, K_c3=4, field_read_interval=block, window_T=4 * block,
+                          field_basis=field, field_weights=weights,
+                          field_selections=[dict(columns=[0, 1], selector="all")], require_gpu=False)
+
+    total = walk.field_coeffs
+    ordinary = np.stack((-2 * total[..., 1], 2 * total[..., 3]), axis=-2)
+    unit, weighted_p1 = np.moveaxis(walk.weighted_field_coeffs, 2, 0)
+    assert_same_bits(unit, ordinary, "all-ones fixed column")
+
+    # Use the field-mode comparison's peak-relative tolerance for this walker and window.
+    peak = max(np.abs(weighted_p1).max(), np.abs(ordinary).max())
+    gap = np.abs(weighted_p1 - ordinary).max()
+    assert gap > FLOAT_RTOL * peak, f"P1 fixed column matches the ordinary projection ({gap=}, {peak=})"
+
+
 # ---------------------------------------------------------------------------------------------------------- Cache
 
 @pytest.fixture

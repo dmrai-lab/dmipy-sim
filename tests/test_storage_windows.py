@@ -100,6 +100,15 @@ def test_the_layout_and_the_table(packs):
     f = two.fidelity
     assert f["certified"] == "measured" and len(f["windows"]) == 2 and f["within_2x_floor"]
     assert all(w["measured_by"] == "raw_subset" and "err_surface" in w and "err_susc_path" in w for w in f["windows"])
+    row = f["terms"]["field_roundoff"]["per_voxel"]["0"]
+    total = w2.field_roundoff[:, :, 0].sum(axis=1)
+    assert row["n_walkers"] == w2.n_walkers
+    assert row["iso_mean"] == pytest.approx(total.mean(), rel=1e-12, abs=0)
+    assert row["iso_max"] == pytest.approx(total.max(), rel=1e-12, abs=0)
+    assert row["aniso_max"] == 0.0
+    for i, window in enumerate(f["windows"]):
+        bounds = window["terms"]["field_roundoff"]["per_voxel"]["0"]
+        assert bounds["iso_max"] == w2.field_roundoff[:, i, 0].max()
 
 
 def test_a_window_is_the_pack_a_fresh_walk_of_it_would_be(packs):
