@@ -101,6 +101,26 @@ def test_merge_replaces_both_existing_entries(merge_checkout, entry):
         assert list(table) == list(before[name])
 
 
+def test_merge_keeps_the_recorders_walk_and_array_order(merge_checkout, entry):
+    from tests.geometry.test_mixed_myelinated_plain_cell import FIELD_ARRAYS, NO_FIELD_ARRAYS, RECORDED_WALKS
+
+    _, target, _ = merge_checkout
+    entry["canary"] = "1" * 64
+    family = entry["FAMILIES"]
+    # Seed the canary with the same digests in the old writer's order.
+    result = run_merge(merge_checkout, json.dumps(entry, sort_keys=True))
+    assert result.returncode == 0, result.stderr
+    assert read_tables(target)["FAMILIES"][entry["canary"]] == family
+
+    result = run_merge(merge_checkout, json.dumps(entry))
+
+    assert result.returncode == 0, result.stderr
+    written = read_tables(target)["FAMILIES"][entry["canary"]]
+    assert tuple(written) == RECORDED_WALKS
+    assert tuple(written["field"]) == FIELD_ARRAYS
+    assert tuple(written["no_field"]) == NO_FIELD_ARRAYS
+
+
 @pytest.fixture
 def weighted_entry(entry):
     baseline = json.loads((ROOT / "tests" / WEIGHTED_BASELINE).read_bytes())

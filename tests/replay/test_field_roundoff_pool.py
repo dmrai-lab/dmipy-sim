@@ -3,7 +3,7 @@
 Synthetic version 2 records, so every value is known: the shards differ in their walkers (counts, bounds), in their read
 cadence (the count of the block-moment stage and ``n_terms``) and, in the refusal tests, in one model constant at a
 time. The pooled per-voxel mean is recomputed here independently as the count-weighted (or weight-sum-weighted) mean
-of the shards' means, the pooled stage count as the largest, and every model constant is held equal-or-refuse."""
+of the shards' means. The stage counts and mode norms take maxima, and every model constant must agree."""
 from copy import deepcopy
 
 import numpy as np
@@ -72,13 +72,16 @@ def test_shards_with_different_accumulation_values_pool_to_the_count_weighted_me
 
 
 def test_the_pooled_model_states_the_coarsest_read_and_the_largest_stage_count():
-    pooled = combine_roundoff(_shards(), windows=False)
+    shards = _shards()
+    shards[2]["l1_M"]["0"][0] = 0.6
+    pooled = combine_roundoff(shards, windows=False)
     acc = pooled["components"]["accumulation"]
     assert acc["n_terms"] == 9                                       # the coarsest read's, as the read term is charged at it
     assert [s["n"] for s in acc["stages"]] == [4, 64, 1]            # the longest block-moment chain bounds every shard's
     assert acc["stages"][0]["c_j"] == [3, 4, 5, 6] and acc["u_a"] == 2.0 ** -24
+    assert pooled["l1_M"] == {"0": [0.6, 0.25]}
     # the order of the shards does not change the record
-    assert combine_roundoff(_shards()[::-1], windows=False) == pooled
+    assert combine_roundoff(shards[::-1], windows=False) == pooled
 
 
 def test_spin_weights_pool_by_their_sums_not_by_counts():
@@ -98,9 +101,12 @@ def test_windows_pool_per_window_and_then_add():
     per_window = []
     for w in range(2):
         scale = 1.0 if w == 0 else 7.0
-        per_window.append(combine_roundoff([_record(_model(n, 8 * n + 1), {"0": _row(c, scale * i, scale * a)})
+        l1 = (0.5, 0.25) if w == 0 else (0.4, 0.3)
+        per_window.append(combine_roundoff([_record(_model(n, 8 * n + 1, l1), {"0": _row(c, scale * i, scale * a)})
                                             for c, i, a, n in zip(COUNTS, ISO, ANISO, CADENCE)], windows=False))
-    total = combine_roundoff(per_window, windows=True)["per_voxel"]["0"]
+    pooled = combine_roundoff(per_window, windows=True)
+    assert pooled["l1_M"] == {"0": [0.5, 0.3], "1": [0.5, 0.3]}
+    total = pooled["per_voxel"]["0"]
     expected = sum(scale * _count_weighted(ISO, COUNTS) for scale in (1.0, 7.0))
     assert expected * (1 - 1e-12) <= total["iso_mean"] <= expected * (1 + 1e-9)
     assert total["iso_max"] >= 1.5 * (max(ISO) + 7.0 * max(ISO)) * (1 - 1e-12)
@@ -176,7 +182,7 @@ def _mutations():
 
 @pytest.mark.parametrize("name", sorted(_mutations()))
 def test_a_model_constant_that_differs_is_refused_not_composed(name):
-    """Equal-or-refuse for every constant of the model: only the walkers' values and the read cadence's counts pool."""
+    """Pool walker bounds, mode norms and cadence counts only when the model constants agree."""
     shards = _shards()
     _mutations()[name](shards[2])
     with pytest.raises(ValueError, match="field_roundoff_model_incomplete"):
@@ -188,9 +194,18 @@ def test_the_shards_at_one_cadence_and_the_unmutated_records_pool():
     assert combine_roundoff(_shards(), windows=False)["components"]["accumulation"]["stages"][0]["n"] == 4
 
 
-def test_l1_that_disagrees_at_the_coarsest_read_is_refused():
+def test_shards_pool_l1_by_mode_at_equal_read_counts():
     shards = _shards()
     other = deepcopy(shards[0])
-    other["l1_M"] = {"0": [0.5, 0.26]}
-    with pytest.raises(ValueError, match="l1_M disagree at the coarsest read"):
+    other["l1_M"] = {"0": [0.4, 0.26]}
+    pooled = combine_roundoff([shards[0], other], windows=False)
+    assert pooled["l1_M"] == {"0": [0.5, 0.26]}
+    assert combine_roundoff([other, shards[0]], windows=False) == pooled
+
+
+def test_shards_with_incompatible_l1_mode_counts_are_refused():
+    shards = _shards()
+    other = deepcopy(shards[0])
+    other["l1_M"] = {"0": [0.5]}
+    with pytest.raises(ValueError, match="field_roundoff_model_incomplete: l1_M mode counts disagree"):
         combine_roundoff([shards[0], other], windows=False)

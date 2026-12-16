@@ -280,8 +280,7 @@ def _pool_accumulation(accs, coarsest):
     legitimately differs between shards in the model is how many read intervals a block's moment chain sums (a shard's
     read snaps to a whole number of its own rounds): the count of each :data:`CADENCE_STAGES` stage. The pooled record
     states the LARGEST count over the shards: the accumulation bound ``gamma(N + 4) sqrt(N Q)`` is increasing in the
-    count, so the longest chain's bounds every shard's. ``n_terms`` stays the coarsest read's, as the read term and
-    ``l1_M`` the merged pack states are charged at it."""
+    count, so the longest chain bounds every shard's. ``n_terms`` stays the coarsest read's."""
     pooled = dict(coarsest)
     if coarsest.get("stages") is not None:
         pooled["stages"] = [
@@ -290,7 +289,15 @@ def _pool_accumulation(accs, coarsest):
     return pooled
 
 
-def _pool_model(records):
+def _max_l1_by_mode(vectors):
+    """The upper envelope of corresponding mode norms, in seconds."""
+    try:
+        return [max(values) for values in zip(*vectors, strict=True)]
+    except ValueError as error:
+        raise ValueError("field_roundoff_model_incomplete: l1_M mode counts disagree") from error
+
+
+def _pool_model(records, *, windows):
     """The version 2 pack-level part of pooled records.
 
     ``version``, ``backend`` and every model constant (the ``read`` and ``projection`` components, the accumulator's
@@ -298,10 +305,8 @@ def _pool_model(records):
     name: a per-voxel row computed under one model is not comparable with one computed under another, and none of
     these is relaxed. The read cadence is not an identity key (a shard's read snaps to a whole number of its own
     rounds per block): ``accumulation.n_terms``, the counts of the cadence-following stages (:data:`CADENCE_STAGES`)
-    and ``l1_M`` may differ, and the pooled record carries the COARSEST read's ``n_terms`` and ``l1_M`` -- the fewest
-    terms per window, the largest read interval the pack states -- and the largest stage count
-    (:func:`_pool_accumulation`). What depends on the walkers (their bounds) is not in this record but in the
-    per-voxel rows (:func:`_pool_rows`)."""
+    and ``l1_M`` may differ. The pooled record carries the coarsest read's ``n_terms`` (fewest terms per window),
+    the largest cadence-following stage counts, and upper bounds on ``l1_M`` for each mode and window."""
     models = [r for r in records if any(k in r for k in ("version", "backend", "components", "l1_M"))]
     if not models:
         return {}
@@ -318,12 +323,20 @@ def _pool_model(records):
         raise ValueError("field_roundoff_model_incomplete: the records' accumulation component disagrees across "
                          "shards or windows beyond the read cadence; it is per pack")
     coarsest = min(models, key=lambda r: r["components"]["accumulation"]["n_terms"])
-    l1s = {tuple(tuple(m) for m in r["l1_M"].values()) for r in models
-           if r["components"]["accumulation"]["n_terms"] == coarsest["components"]["accumulation"]["n_terms"]}
-    if len(l1s) != 1:
-        raise ValueError("field_roundoff_model_incomplete: the records' l1_M disagree at the coarsest read; the "
-                         "version 2 record is per pack")
-    pooled = {k: coarsest[k] for k in ("version", "backend", "components", "l1_M")}
+    l1s = [r["l1_M"] for r in models]
+    # Each mode's read + projection bound is (rho + c_P * (F + rho)) * l1_M, with a nonnegative multiplier.
+    # The per-mode maximum therefore dominates this part of every input's bound. The per-voxel rows still
+    # compose the bounds calculated at each input's own cadence, including accumulation and wall-band terms.
+    if windows:
+        # A window's record can carry its parent walk's full map of mode norms.
+        upper = _max_l1_by_mode([modes for table in l1s for modes in table.values()])
+        l1 = {str(w): upper.copy() for w in range(len(records))}
+    else:
+        if any(table.keys() != l1s[0].keys() for table in l1s[1:]):
+            raise ValueError("field_roundoff_model_incomplete: l1_M window keys disagree across shards")
+        l1 = {w: _max_l1_by_mode([table[w] for table in l1s]) for w in l1s[0]}
+    pooled = {k: coarsest[k] for k in ("version", "backend", "components")}
+    pooled["l1_M"] = l1
     pooled["components"] = dict(pooled["components"],
                                 accumulation=_pool_accumulation(accs, coarsest["components"]["accumulation"]))
     return pooled
@@ -338,9 +351,8 @@ def combine_roundoff(records, *, windows, renormalised=False):
     weight-sum-weighted mean of the shards' means, exact for the union, with a required census on every row). The
     windows' pooled bounds add because a walker's error over the walk is at most the sum of its windows' bounds, and
     a mean of sums is the sum of the means under the same weights (the
-    maximum of the sums is at most the sum of the maxima). The pack-level model is not composed but compared
-    (:func:`_pool_model`): every model constant must agree across the records, and only the read cadence's counts
-    differ legitimately.
+    maximum of the sums is at most the sum of the maxima). The pack-level model compares model constants and
+    encloses the inputs' mode norms (:func:`_pool_model`).
 
     ``renormalised`` states that the merge replaced the shards' weights by the union's: the pooled mean is then
     the maximum (``weights = "union_renormalised"``), a bound under any weights. The version 2 pack-level part
@@ -355,7 +367,7 @@ def combine_roundoff(records, *, windows, renormalised=False):
             grouped.setdefault(voxel, []).append(row)
     if not records or any(record is None for record in records):
         return None
-    model = _pool_model(records)
+    model = _pool_model(records, windows=windows)
     result = {}
     for voxel, rows in grouped.items():
         if windows:

@@ -128,10 +128,12 @@ def render_weighted_field_baseline(baseline):
 
 
 def replace_entry(lines, mapping, canary, values):
-    """Replace one canary or insert it in key order, preserving other source lines."""
+    """Replace one canary or insert it in key order, preserving the recorder's member order."""
+    serialized = json.dumps(values, indent=4)
     for key, value in zip(mapping.keys, mapping.values):
         existing = ast.literal_eval(key)
-        if existing == canary and ast.literal_eval(value) == values:
+        # The reference checks walk and array order. An order-only repair must be written too.
+        if existing == canary and json.dumps(ast.literal_eval(value), indent=4) == serialized:
             return
         if existing >= canary:
             start = key.lineno - 1
@@ -140,7 +142,7 @@ def replace_entry(lines, mapping, canary, values):
     else:
         start = stop = mapping.end_lineno - 1
 
-    rendered = json.dumps(values, indent=4, sort_keys=True).splitlines()
+    rendered = serialized.splitlines()
     rendered[0] = f'"{canary}": {{'
     rendered[-1] += ","
     lines[start:stop] = [f"    {line}\n" for line in rendered]
