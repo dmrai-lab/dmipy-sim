@@ -643,17 +643,17 @@ class PreparedBlock:
 
 
 def shard_identity(pk, grid=None):
-    """What every shard of one layout shares: its walk (block and window table), codec, substrate, envelope, the
+    """What every shard of one layout shares: its walk (backend, block and window table), codec, substrate, envelope, the
     grid it is certified on (its own per-voxel certificate's, else the recipe's ``grid``; None when neither) and the
     names of its tensors."""
-    from .bank import _codec_signature, _spec_identity, _walk_identity, _envelope_identity, spatial_voxel_summary
+    from .bank import _codec_signature, _spec_identity, _walk_identity, _envelope_identity, spatial_voxel_summary, walk_backend
     meta = pk.meta
     comp = _codec_signature(meta["compression"])
     coded = _origin_of(meta) is not None
     if coded and _field_descriptor(meta) is not None:
         pm = comp["channels"]["susc_field_basis"]
         comp["channels"]["susc_field_basis"] = {k: pm[k] for k in ("K", "T", "sampling") if k in pm}
-    ident = dict(walk_params=_walk_identity(meta["walk_params"]), compression=comp,
+    ident = dict(walk_backend=walk_backend(meta), walk_params=_walk_identity(meta["walk_params"]), compression=comp,
                  substrate=_spec_identity(meta.get("substrate")), replay_envelope=_envelope_identity(meta.get("replay_envelope")),
                  grid=(spatial_voxel_summary(meta) or {}).get("grid") or (None if grid is None else grid.to_meta()),
                  names=sorted(k for k in _source_tensors(pk) if k not in ("band_block", "voxel_ijk", "voxel_certificate")
@@ -811,16 +811,19 @@ class Consolidator:
         """Shard ``pk`` appended: prepared on the layout's grid (:func:`prepare_block`) and appended (:meth:`append`)."""
         if self.done:
             _check_origins([*self.origins, _origin_of(pk.meta)], name)
-        self._refuse_other(name, shard_identity(pk, self.recipe_grid))
+        self._refuse_other(name, pk.meta, shard_identity(pk, self.recipe_grid))
         self.append(prepare_block(name, pk, self.recipe_grid, None if self.ident0 is None else self.ident0["grid"]))
 
-    def _refuse_other(self, name, ident):
+    def _refuse_other(self, name, meta, ident):
         """Refused when shard ``name``'s :func:`shard_identity` differs from the layout's first, naming the key."""
-        from .bank import _agree
+        from .bank import _agree, refuse_mixed_walk_backend, walk_backend
         if self.meta0 is None:
             return
+        refuse_mixed_walk_backend(walk_backend(self.meta0), walk_backend(meta), first=self.done[0], shard=name)
         check_identity(self.ident0.get("weighted_field"), ident.get("weighted_field"), where=f"shard {name}")
         for k, v in ident.items():
+            if k == "walk_backend":
+                continue  # verified on the held headers, including when resuming older state
             if not _agree(v, self.ident0[k]):
                 where = k
                 if isinstance(v, dict) and isinstance(self.ident0[k], dict):      # name the key that differs
@@ -842,7 +845,7 @@ class Consolidator:
         # the walk first (its block and window table name the refusal), then the codec, the substrate, the grid (the
         # shard's own, else the recipe's)
         if self.meta0 is not None:
-            self._refuse_other(name, ident)
+            self._refuse_other(name, block.meta, ident)
             if _canonical(block.layout_grid) != _canonical(self.ident0["grid"]):
                 raise ValueError(f"shard {name} was prepared on the grid {block.layout_grid!r}, the layout's is {self.ident0['grid']!r}")
             if (tuple(block.band_groups), tuple(block.path_groups)) != (tuple(self.band_groups), tuple(self.path_groups)):
@@ -1596,9 +1599,16 @@ class _State:
 def _pass1(state, place, path, grid, sub, moved, *, read_container):
     """Shard ``place`` (file ``path``) read for the plan: its file's sha256, its identity, its tensors' kinds, dtypes and
     shapes, the cell of every start, the events counts of every stream."""
+    from .bank import walk_backend
+
     rec_json = state.path("pass1", f"s{place:05d}.json")
     if os.path.exists(rec_json):
-        return json.load(open(rec_json))
+        rec = json.load(open(rec_json))
+        ident = json.loads(rec["identity"])
+        if "walk_backend" not in ident:
+            ident["walk_backend"] = walk_backend(_read_shard(path, read_container=read_container).meta)
+            rec["identity"] = _canonical(ident)
+        return rec
     sha = _file_sha(path)
     pk = _read_shard(path, read_container=read_container)
     origin = _origin_of(pk.meta)
@@ -1636,6 +1646,8 @@ def _pass1(state, place, path, grid, sub, moved, *, read_container):
 def _layout_of(recs, grid, sub, state):
     """The plan and the column table of the set from pass 1's records: refused unless every shard is the first's walk
     (identity), holds the first's tensors with the first's kinds, dtypes and row shapes, and starts in a voxel."""
+    from .bank import refuse_mixed_walk_backend
+
     def layout_kinds(record):
         kinds = record["kinds"]
         voxel_tables = {"voxel_ijk", "voxel_certificate"} if "voxel_certificate" in kinds else set()
@@ -1646,6 +1658,7 @@ def _layout_of(recs, grid, sub, state):
     for r in recs[1:]:
         if r["identity"] != r0["identity"]:
             a, b = json.loads(r0["identity"]), json.loads(r["identity"])
+            refuse_mixed_walk_backend(a["walk_backend"], b["walk_backend"], first=r0["file"], shard=r["file"])
             where = ", ".join(k for k in a if _canonical(a.get(k)) != _canonical(b.get(k))) or "identity"
             raise ValueError(f"shard {r['place']} ({r['file']}) differs from shard 0 in {where}: the shards of one set are one walk's")
         kinds = layout_kinds(r)

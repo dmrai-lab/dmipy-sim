@@ -792,7 +792,8 @@ def join_walks(walks):
 def merge_work(works):
     """The work record of a walk assembled from several (a bundle's pools, a fill's shards): the counts summed,
     an entry None when any part has it None, ``bounce_budget`` the common value or, when the parts differ, the
-    largest, ``step_rule`` the one rule when the parts share it and the list of the parts' rules otherwise.
+    largest, ``step_rule`` the one rule when the parts share it and the list of the parts' rules otherwise,
+    and ``backend`` when every part states the same backend.
     ``None`` when no part carries a record."""
     works = [w for w in works if w]
     if not works:
@@ -805,6 +806,9 @@ def merge_work(works):
     out["bounce_budget"] = None if not budgets else int(max(budgets))
     rules = [w.get("step_rule") for w in works if w.get("step_rule") is not None]
     out["step_rule"] = None if not rules else (rules[0] if all(r == rules[0] for r in rules) else rules)
+    backends = {w.get("backend") for w in works}
+    if len(backends) == 1 and None not in backends:
+        out["backend"], = backends
     starts = [w.get("start") for w in works]
     if all(s is not None for s in starts):
         out["start"] = merge_starts(starts)

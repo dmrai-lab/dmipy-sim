@@ -384,7 +384,7 @@ def test_cpu_closed_form_read_bounds_small_source_coordinate_roundoff(x64, read,
     offsets = np.linalg.norm(points[:, :2].astype(np.float64) - centers[1], axis=1)
     in_sheath = offsets < field.outer_radii[1]
     assert np.all(offsets > field.inner_radii[1]) and in_sheath.any() and (~in_sheath).any()
-    actual = field.channels(points, dtype=np.float32)
+    actual = _cpu_cylinder_channels(field, points)
     reference = field.channels(points, dtype=np.float64)
     F = field_supremum(field, field.channel_names)
     rho, _ = read_roundoff_rho(field, F, field.channel_names)
@@ -392,6 +392,63 @@ def test_cpu_closed_form_read_bounds_small_source_coordinate_roundoff(x64, read,
     ratio = float(np.max(errors / rho))
     record_property("closed_form_worst_ratio", ratio)
     assert ratio <= 1, ratio
+
+
+def _cpu_cylinder_channels(field, points, labels=None):
+    import jax
+
+    arrays, read, _ = field.cpu_walk_read()
+    if labels is None:
+        return np.asarray(jax.jit(jax.vmap(lambda p: read(arrays, p)))(points))
+    return np.asarray(jax.jit(jax.vmap(lambda p, label: read(arrays, p, label)))(points, labels))
+
+
+@pytest.mark.parametrize("n", [150, 7_000, 10_000])
+def test_cpu_source_sum_roundoff_bounds_sequential_cancellation(n, record_property):
+    """Two strong orthogonal sources cancel after a run of individually lost weak terms."""
+    import jax
+    import jax.numpy as jnp
+    from dmipy_sim.engine.field_roundoff import U32, source_sum_roundoff
+    from dmipy_sim.fields.hollow_cylinder import cylinder_local_basis
+
+    b = 2.0**-20
+    centers = np.empty((n, 2))
+    weak = np.arange(n - 2)
+    centers[1:-1] = b * np.column_stack((3 * (weak % 100), 2**14 + 3 * (weak // 100)))
+    centers[0] = [0., 2 * b]
+    centers[-1] = [2 * b, 0.]
+    displacements = jnp.asarray(-centers, jnp.float32)
+    inner, outer = jnp.full((n,), b / 2, jnp.float32), jnp.full((n,), b, jnp.float32)
+    terms = np.asarray(jax.jit(cylinder_local_basis)(displacements, inner, outer, jnp.arange(n), None))[:, 1]
+    actual = np.add.accumulate(terms, dtype=np.float32)[-1]
+    reference = math.fsum(terms)
+    absolute = math.fsum(np.abs(terms))
+    assert 0 < abs(reference) < absolute / 10_000
+    error = abs(float(actual) - reference)
+    assert 0 < error  # the construction must actually lose terms
+    bound = source_sum_roundoff(absolute, 0.0, additions=n - 1, unit_roundoff=U32)
+    record_property("actual_sum_error", error)
+    record_property("sequential_sum_bound", bound)
+    assert error <= bound
+
+
+def test_cpu_cylinder_roundoff_fits_large_cell_phase_cap(x64, record_property):
+    """Check a 7,000-source periodic read and the read-to-phase chain for a 135 ms window."""
+    from dmipy_sim.engine.field_roundoff import field_roundoff_model, field_roundoff_v2
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+
+    centers = (np.indices((100, 70)).reshape(2, -1).T + 0.5) * 2e-6 - 1e-4
+    field = HollowCylinderField(centers, np.full(len(centers), 0.4e-6), np.full(len(centers), 0.6e-6),
+                                L=200e-6, read="exact")
+    values = _cpu_cylinder_channels(field, np.array([[0, 0, 0]], dtype=np.float32))
+    assert values.dtype == np.float64 and np.isfinite(values).all()
+    model = field_roundoff_model(field, T_win=0.135, n_blocks=128, K_c3=16, m=3, sub_steps=8,
+                                 n_read=4, read_count=256, n_windows=1, acc_dtype=np.float64, fixed_step=True)
+    # Keep the read and projection contributions with a zero-QV sampled sequence.
+    iso, aniso = field_roundoff_v2(np.zeros((1, 1, len(field.channel_names))), 256, field.channel_names, model)[0, 0]
+    phase = 468.14775 * max(6 * iso, 3 * aniso)
+    record_property("large_cell_phase_rad", phase)
+    assert phase <= 0.01
 
 
 def _closed_form_wall_ratios(field, xy):
@@ -407,7 +464,7 @@ def _closed_form_wall_ratios(field, xy):
     inside = distance < field.outer_radii
     assert np.all(inside.sum(axis=1) <= 1)
     labels = np.where(inside, np.where(distance < field.inner_radii, ids, -ids), 0).sum(axis=1)
-    actual = field.channels(points, dtype=np.float32, labels=labels)
+    actual = _cpu_cylinder_channels(field, points, labels.astype(np.int32))
     # The independent positional reference classifies the exact float32 points in float64.
     reference = field.channels(points, dtype=np.float64)
     F = field_supremum(field, field.channel_names)
@@ -522,7 +579,7 @@ def test_walk_closed_form_reads_use_carried_compartment(x64, read, rule):
 
 
 @pytest.mark.parametrize("read", ["exact", "near_far"])
-def test_unlabelled_walk_measures_band_charge_per_window(x64, read):
+def test_unlabelled_walk_measures_band_charge_per_window(read):
     from dmipy_sim.engine.core import _walk_geometry
     from dmipy_sim.engine.field_roundoff import window_read_weights
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField

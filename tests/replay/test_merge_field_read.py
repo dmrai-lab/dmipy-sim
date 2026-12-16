@@ -82,6 +82,20 @@ def test_a_different_block_is_still_refused(read_spec, shards):
         merge_packs([shards[1], pk], id="t/refused")
 
 
+def test_merge_refuses_mixed_walk_backends(shards):
+    from copy import deepcopy
+
+    cpu, _ = shards
+    meta = deepcopy(cpu.meta)
+    assert cpu.meta["provenance"]["walk"]["backend"] == "jax"
+    meta["id"] = "t/read-card"
+    meta["walk_params"]["first_walker"] += cpu.n_walkers
+    meta["provenance"]["walk"]["backend"] = "cuda"
+    card = type(cpu)(cpu.arrays, meta)
+    with pytest.raises(ValueError, match=r"merge_mixed_walk_backend:.*read-fine.*jax.*read-card.*cuda"):
+        merge_packs([cpu, card], id="t/refused", overlap="recertify")
+
+
 def test_shards_that_do_not_all_read_the_field_are_refused(shards):
     from dmipy_sim.replay.bank import charge_field_read, field_read_record
     rec = field_read_record(shards[0].meta)

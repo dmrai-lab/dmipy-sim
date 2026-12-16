@@ -85,6 +85,9 @@ NEAR_FAR_EDGE = 1e-7
 #: The read names a :class:`HollowCylinderField` takes (``read=``) and the ``summation`` each records.
 READS = {"exact": "lattice", "near_far": "lattice_near_far"}
 
+CPU_TERM_DTYPE = np.dtype(np.float64)
+CPU_SOURCE_SUM_DTYPE = np.dtype(np.float64)
+
 
 _NEAR_FAR_CACHE_SIZE = 4
 _near_far_cache = OrderedDict()
@@ -551,6 +554,16 @@ class HollowCylinderField:
             return _near_far_read(self, dtype, walk=walk)
         return _exact_read(self, dtype, walk=walk)
 
+    def cpu_walk_read(self):
+        """Device arrays, reader and compilation key for the CPU walk's float64 closed-form read.
+
+        The reader accepts positions in metres and the same optional signed label as
+        :meth:`device_read`. Array creation and compilation require a local JAX x64 context.
+        """
+        if self.read == "near_far":
+            return _near_far_read(self, CPU_TERM_DTYPE, walk=True, sum_dtype=CPU_SOURCE_SUM_DTYPE)
+        return _exact_read(self, CPU_TERM_DTYPE, walk=True, sum_dtype=CPU_SOURCE_SUM_DTYPE)
+
     def walk_labels(self, geometry):
         """Map the geometry's carried compartment IDs to signed field source labels, or None without a match."""
         from ..geometry.myelin import MyelinatedCylinder, PackedMyelinatedCylinders
@@ -657,11 +670,11 @@ class HollowCylinderField:
         return np.asarray(jax.jit(jax.vmap(lambda r: read(arrays, r)))(P.astype(dtype)), np.float64)
 
 
-def periodic_coordinate_offset(centers, L):
-    """Float64 displacement allowance in metres for each source's float32 periodic coordinates."""
+def periodic_coordinate_offset(centers, L, *, dtype=np.float32):
+    """Float64 displacement allowance in metres for periodic coordinates evaluated in `dtype`."""
     # Two casts, one cell translation, subtraction, add half a period,
     # signed remainder and its correction, subtract half a period.
-    u = 2.0**-24
+    u = float(np.finfo(dtype).eps) / 2
     return (8 * u / (1 - 8 * u)) * np.linalg.norm(2 * L + np.abs(centers), axis=-1)
 
 
@@ -704,7 +717,7 @@ def cylinder_local_basis(d, a, b, ids, label):
                       ax + aniso * sxx, ax - aniso * sxx, az, aniso * sxy, z, z), axis=-1)
 
 
-def _exact_read(field, dtype, *, walk=False):
+def _exact_read(field, dtype, *, walk=False, sum_dtype=None):
     """:meth:`HollowCylinderField.device_read` of the exact read: every cylinder at its nearest image, plus every
     other image's tail through :func:`lattice_regular_part` in a cell."""
     import jax
@@ -722,19 +735,29 @@ def _exact_read(field, dtype, *, walk=False):
         d = xy[None, :] - c
         if periodic:
             d = ((d + 0.5 * L) % L) - 0.5 * L                              # (N, 2): each source's nearest image
-        F = jnp.sum(cylinder_local_basis(d, a, b, jnp.arange(c.shape[0]), label), axis=0)
+        F = jnp.sum(cylinder_local_basis(d, a, b, jnp.arange(c.shape[0]), label), axis=0, dtype=sum_dtype)
         if not periodic:
             return F
         W = lattice_regular_part(jax.lax.complex(d[:, 0], d[:, 1]), L)
-        pr, pi_ = jnp.sum(tP * W.real), jnp.sum(tP * W.imag)
-        ar, ai = jnp.sum(tA * W.real), jnp.sum(tA * W.imag)
+        pr, pi_ = jnp.sum(tP * W.real, axis=0, dtype=sum_dtype), jnp.sum(tP * W.imag, axis=0, dtype=sum_dtype)
+        ar, ai = jnp.sum(tA * W.real, axis=0, dtype=sum_dtype), jnp.sum(tA * W.imag, axis=0, dtype=sum_dtype)
         z0 = jnp.zeros((), c.dtype)
         return F + jnp.stack([z0, pr, -pr, -pi_, z0, z0, ar, -ar, z0, -ai, z0, z0])
     key = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name)
+    if sum_dtype is not None:
+        key += (sum_dtype.name,)
     return arrays, read, key + (("walk",) if walk else ())
 
 
-def _near_far_read(field, dtype, weighted=None, *, walk=False):
+def near_far_series(co, zeta):
+    """Evaluate the complex far-field polynomial at the dimensionless cell offset `zeta`."""
+    value = co[..., -1]
+    for n in range(co.shape[-1] - 2, -1, -1):
+        value = value * zeta + co[..., n]
+    return value
+
+
+def _near_far_read(field, dtype, weighted=None, *, walk=False, sum_dtype=None):
     """:meth:`HollowCylinderField.device_read` of the near / far read: the position wrapped into the cell, its grid
     cell found (:func:`~dmipy_sim.geometry._grid.cell_index`), the cell's near cylinders gathered
     (:func:`~dmipy_sim.geometry._grid.gather` with the cell itself as the one offset) and summed in closed form at
@@ -771,15 +794,13 @@ def _near_far_read(field, dtype, weighted=None, *, walk=False):
         d = (p if walk else xy)[None, :] - c[ids]
         d = ((d + 0.5 * L) % L) - 0.5 * L                                  # (M, 2): each near source's nearest image
         local = jnp.where(valid[:, None], cylinder_local_basis(d, a[ids], b[ids], ids, label), 0.0)
-        F = jnp.sum(local, axis=0)
+        F = jnp.sum(local, axis=0, dtype=sum_dtype)
         ctr = g0 + (cell[:2].astype(c.dtype) + 0.5) * cs
         zeta = jax.lax.complex((p[0] - ctr[0]) * inv, (p[1] - ctr[1]) * inv)
         row = cell[0] * G + cell[1]
 
         def tail(co):
-            S = co[..., order]
-            for n in range(order - 1, -1, -1):
-                S = S * zeta + co[..., n]
+            S = near_far_series(co, zeta)
             sr, si = S.real, S.imag
             z0 = jnp.zeros_like(sr)
             return jnp.stack([z0, -0.5 * sr, 0.5 * sr, 0.5 * si, z0, z0, sr / 12.0, -sr / 12.0,
@@ -793,6 +814,8 @@ def _near_far_read(field, dtype, weighted=None, *, walk=False):
         return total, fixed + tail(WC[row])
     key = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name, order,
            nf["near_cells"], G, M)
+    if sum_dtype is not None:
+        key += (sum_dtype.name,)
     if with_weights:
         key += (weights.shape[1],)
     return arrays, read, key + (("walk",) if walk else ())

@@ -1867,6 +1867,8 @@ def _walk_geometry(
         _sampling = field_basis is not None
         from ..fields.hollow_cylinder import HollowCylinderField
         cylinder_field = isinstance(field_basis, HollowCylinderField)
+        cpu_cylinder_read = (cylinder_field and jax.default_backend() == "cpu"
+                             and (_backend is None or (_pilot_name == JAX and field_calibration is None)))
         source_labels = field_basis.walk_labels(geometry) if cylinder_field and record else None
         if source_labels is not None:
             source_labels = tuple(map(int, source_labels))
@@ -2006,7 +2008,11 @@ def _walk_geometry(
                                 f"device_read), got {type(field_basis).__name__}; a strand basis is read by "
                                 f"simulate_trajectories_adaptive")
             if cylinder_field:
-                _f_arrays, _f_read, _f_key = field_basis.device_read(walk=True)
+                if cpu_cylinder_read:
+                    with jax.enable_x64(True):
+                        _f_arrays, _f_read, _f_key = field_basis.cpu_walk_read()
+                else:
+                    _f_arrays, _f_read, _f_key = field_basis.device_read(walk=True)
                 _f_key += (source_labels,)
             else:
                 _f_arrays, _f_read, _f_key = field_basis.device_read()
@@ -2064,6 +2070,8 @@ def _walk_geometry(
                 raise ValueError(f"K_c3 is the field's modes per window, 1..{n_bw} (the blocks of a window); got {res.K_c3}")
 
         def _reader(arrays):
+            if cpu_cylinder_read:
+                return lambda arg: _f_read(arrays, *arg).astype(_acc)
             if cylinder_field:
                 return lambda arg: _f_read(arrays, *arg)
             return (lambda r: _f_read(arrays, r)) if _sampling else None
@@ -2763,7 +2771,12 @@ def _walk_geometry(
                 read = _reader(f_arrays)
                 read_weighted = (lambda arg: weighted_read(w_arrays, arg[0], reference, codes, arg[1])) if width else None
                 if combined:
-                    read, read_weighted = read_weighted, None
+                    if cpu_cylinder_read:
+                        ordinary, columns = read, read_weighted
+                        read = lambda arg: (ordinary(arg), columns(arg)[1])
+                    else:
+                        read = read_weighted
+                    read_weighted = None
                 if kind_name == "gen":
                     phys0 = (r0_w, key_w, side_w, jnp.int32(0), _work0())
                     lab0 = jnp.int8(0)
@@ -2921,9 +2934,11 @@ def _walk_geometry(
                 arrays = (_f_arrays, w_arrays)
                 width = _cost_field_channels(0, n_channels, with_unsigned, None, hybrid_field=hybrid_field,
                                              reference=reference)
-            out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(
-                pad(r0_b), keys_b, pad(_side0(r0_b)),
-                pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays, *sketch_args)
+            precision = jax.enable_x64(True) if cpu_cylinder_read else contextlib.nullcontext()
+            with precision:
+                out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(
+                    pad(r0_b), keys_b, pad(_side0(r0_b)),
+                    pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays, *sketch_args)
             return jax.tree_util.tree_map(lambda x: x[:n_b], out)
 
         def _call(a, b, raw, cap, K_c3, rd=None, production=False):
@@ -3010,7 +3025,7 @@ def _walk_geometry(
                 n_ev, steps_ev, labs_ev = (np.asarray(x) for x in ev)
                 got["ev_" + key] = _compact_events(n_ev, steps_ev, labs_ev, dt_sim)
                 got["ev_max_" + key] = int(n_ev.max()) if n_ev.size else 0  # the count reached, buffer or no buffer
-            return got, int(jnp.sum(bad_f)), work_f, int(jnp.sum(n_dev))
+            return got, int(np.asarray(bad_f, np.int64).sum()), work_f, int(np.asarray(n_dev, np.int64).sum())
 
         if _pilot_only is not None:
             return _jax_field_pilot(_call, np.arange(n_walkers), pilot_checks, pilot_request.dt_sim, True)
@@ -3468,7 +3483,8 @@ def _walk_geometry(
             fr_model = field_roundoff_model(field_basis, T_win=T_win, n_blocks=n_bw, K_c3=K_c3_, m=m,
                                             sub_steps=sub_steps, n_read=_n_read, read_count=_read_count,
                                             n_windows=n_win, acc_dtype=_acc, fixed_step=True, backend="jax",
-                                            counted_wall_band=counted_wall_band)
+                                            counted_wall_band=counted_wall_band,
+                                            cpu_cylinder_read=cpu_cylinder_read)
             if counted_wall_band:
                 max_read_weight = float(np.abs(window_read_weights(T_win, n_bw, K_c3_, m, sub_steps, _n_read)).max())
             if weighted and not hybrid_field:

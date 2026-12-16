@@ -21,7 +21,7 @@ FIELD_ROUNDOFF_VERSION = 2
 #: itself (the card's is version 2 as well, by its own job); only the in-process CPU walk records version 2 here
 BACKEND_ROUNDOFF_VERSION = 1
 
-#: the unit roundoff of float32, the walk's own (read and position) precision
+#: the unit roundoff of float32, the walk's position precision
 U32 = 2.0 ** -24
 #: the unit roundoff of float64
 U64 = 2.0 ** -53
@@ -198,20 +198,15 @@ def weighted_column_roundoff(absolute, *, T, n_reads, n_sources, periodic, cast_
 
 # --------------------------------------------------------------------- version 2
 
-#: the stated upper bound on the float32 operations one source of the closed-form read contributes to one channel
-#: (the per-cylinder basis of :func:`dmipy_analytic.jax.fields.hollow_cylinder_basis` -- norm, unit vectors, cross,
-#: the three outer products, the region selects and the channel assembly -- plus the lattice regular part), used by
-#: the read component's float32 evaluation model
-READ_MODEL_OPS_PER_SOURCE = 192
-#: the stated upper bound on the float32 operations of the read's fixed part (the wrap, the reductions and the
-#: channel assembly) beyond the per-source ones
-READ_MODEL_OPS_FIXED = 64
+#: the existing float32 operation allowance for a strand segment
+STRAND_READ_OPS_PER_SEGMENT = 192
 #: the grid allowance in the blended strand read, which uses a separate interpolation path
 READ_MODEL_OPS_GRID = 320
 #: the lattice rings summed in the bound of the Weierstrass regular part's supremum over the cell
 W_SUP_RINGS = 1024
 
 
+@lru_cache(maxsize=32)
 def _lattice_W_sup(L, rings=W_SUP_RINGS):
     """An upper bound of ``|W(z)|`` over the cell ``|Re z|, |Im z| <= L/2``, ``W`` the regular part of the square
     lattice's Weierstrass function (:func:`~dmipy_sim.fields.hollow_cylinder.lattice_regular_part`).
@@ -365,7 +360,7 @@ def _raster_read_roundoff(field, F):
     return rho
 
 
-def closed_form_coordinate_roundoff(field, names):
+def closed_form_coordinate_roundoff(field, names, *, dtype=np.float32):
     """Smooth-phase coordinate error of the hollow-cylinder read, in basis units.
 
     Bound the displacement in the cell before propagating it through the radius
@@ -375,15 +370,17 @@ def closed_form_coordinate_roundoff(field, names):
     """
     from ..fields.hollow_cylinder import periodic_coordinate_offset
 
+    dtype = np.dtype(dtype)
+    u = float(np.finfo(dtype).eps) / 2
     a, b = field.inner_radii, field.outer_radii
     centers = field.centers
-    center_cast = np.linalg.norm(centers.astype(np.float32).astype(np.float64) - centers, axis=-1)
+    center_cast = np.linalg.norm(centers.astype(dtype).astype(np.float64) - centers, axis=-1)
     if field.L is None:
-        t = U32 + (1 + U32) * center_cast / a
+        t = u + (1 + u) * center_cast / a
         offset = None
     else:
         L = field.L
-        offset = periodic_coordinate_offset(centers, L)
+        offset = periodic_coordinate_offset(centers, L, dtype=dtype)
         t = offset / a
     if np.any(t >= 0.5):
         raise ValueError("field_roundoff: coordinate uncertainty is too large for the inner radii")
@@ -407,44 +404,181 @@ def closed_form_coordinate_roundoff(field, names):
     return np.array([iso.sum() if name in iso_xy else aniso.sum() if name in aniso_xy else 0. for name in names])
 
 
-def read_roundoff_rho(field, F, channel_names):
-    """Return the CPU float32 per-channel read allowance and the read source digest.
+def source_sum_roundoff(absolute_sum, term_error, *, additions, unit_roundoff):
+    """Bound a source reduction given bounds on the exact absolute sum and total term error."""
+    if additions * unit_roundoff >= 0.5:
+        raise ValueError("field_roundoff: too many additions for the source sum precision")
+    return term_error + _gamma(additions, unit_roundoff) * (absolute_sum + term_error)
 
-    ``F`` is the channel magnitude envelope in basis units. A raster combines
-    traced interpolation roundoff with the coordinate error propagated through
-    adjacent node differences. Each hollow-cylinder read adds a smooth
-    coordinate allowance to its per-source evaluation model. Near/far also
-    allows for a change of series at a grid edge.
+
+def _traced_roundings(graph):
+    """Count scalar rounding sites, including the row reduction inside one lattice evaluation."""
+    exact = {"bitcast_convert_type", "broadcast_in_dim", "concatenate", "complex", "conj",
+             "convert_element_type", "gather", "imag", "iota", "max", "min", "neg", "real",
+             "reshape", "rev", "select_n", "slice", "squeeze", "stack", "transpose"}
+    real_cost = {"abs": 1, "add": 1, "sub": 1, "mul": 1, "div": 1, "integer_pow": 1, "sqrt": 1, "log": 4}
+    complex_cost = {"add": 2, "sub": 2, "mul": 6, "div": 16, "sin": 16}
+    count = 0
+    for eq in graph.jaxpr.eqns:
+        op = eq.primitive.name
+        for out in eq.outvars:
+            dtype = out.aval.dtype
+            if op in exact or dtype.kind not in "fc":
+                continue
+            cost = complex_cost if dtype.kind == "c" else real_cost
+            if op == "reduce_sum":
+                count += (1 + (dtype.kind == "c")) * (math.prod(eq.invars[0].aval.shape) - math.prod(out.aval.shape))
+            elif op == "abs" and eq.invars[0].aval.dtype.kind == "c":
+                count += 8 * math.prod(out.aval.shape)
+            elif op in cost:
+                count += cost[op] * math.prod(out.aval.shape)
+            else:
+                raise ValueError(f"field_roundoff: unclassified cylinder operation {op} in {dtype}")
+    return count
+
+
+@lru_cache(maxsize=16)
+def _cylinder_read_counts(dtype, series_order, periodic):
+    """Trace one source of the local basis and lattice tail, or the near/far cell polynomial."""
+    import jax
+    import jax.numpy as jnp
+    from ..fields.hollow_cylinder import cylinder_local_basis, lattice_regular_part, near_far_series
+
+    shape = jax.ShapeDtypeStruct
+    d, radius = shape((1, 2), dtype), shape((1,), dtype)
+    label = shape((), np.int32)
+    with jax.enable_x64(True), jax.disable_jit():
+        positional = jax.make_jaxpr(lambda d, a, b: cylinder_local_basis(d, a, b, jnp.arange(1), None))
+        carried = jax.make_jaxpr(lambda d, a, b, l: cylinder_local_basis(d, a, b, jnp.arange(1), l))
+        local = max(_traced_roundings(positional(d, radius, radius)), _traced_roundings(carried(d, radius, radius, label)))
+        if not periodic:
+            return local, 0
+        if series_order is not None:
+            coeff_dtype = np.complex128 if dtype == np.dtype(np.float64) else np.complex64
+            return local, _traced_roundings(jax.make_jaxpr(near_far_series)(
+                shape((series_order + 1,), coeff_dtype), shape((), coeff_dtype)))
+
+        def weighted_tail(d, a, b, L):
+            w = b**2 - a**2
+            value = lattice_regular_part(jax.lax.complex(d[:, 0], d[:, 1]), L)
+            return (-0.5 * w * value.real, -0.5 * w * value.imag, w / 12 * value.real, w / 12 * value.imag)
+
+        return local, _traced_roundings(jax.make_jaxpr(weighted_tail)(d, radius, radius, shape((), dtype)))
+
+
+def _lattice_evaluation_envelope(field, dtype):
+    """Absolute expression envelope of the lattice read before cancellation, scaled by the source strengths."""
+    from ..fields.hollow_cylinder import LATTICE_ROWS, SERIES, SERIES_SWITCH
+
+    a, b = field.inner_radii, field.outer_radii
+    switch = SERIES_SWITCH[dtype.name]
+    # |sin(x)| >= 2|x|/pi for Re(x) in [-pi/2, pi/2]. For the shifted rows
+    # use |sin(x ± i*pi*j)| >= sinh(pi*(j-1/2)).
+    difference = (1 + (math.pi / 2)**2) / switch**2
+    polynomial = np.polynomial.polynomial.polyval(switch**2, SERIES)
+    rows = sum(2 / math.sinh(math.pi * (j - 0.5))**2 for j in range(1, LATTICE_ROWS + 1))
+    # Use b²+a² for the error of the source strengths themselves.
+    strength = np.sum((b / field.L)**2 + (a / field.L)**2)
+    return strength * (math.pi**2 * (max(difference, polynomial) + rows) + math.pi)
+
+
+def _cylinder_read_roundoff(field, F, names, term_dtype, sum_dtype, output_dtype):
+    n = len(field.centers)
+    nf = field.near_far() if field.read == "near_far" else None
+    n_local = n if nf is None else nf["list_length"]
+    order = None if nf is None else nf["order"]
+    local_ops, tail_ops = _cylinder_read_counts(term_dtype, order, field.L is not None)
+    u_term = float(np.finfo(term_dtype).eps) / 2
+    u_sum = float(np.finfo(sum_dtype).eps) / 2
+    iso = np.isin(names, ("iso_P_xx", "iso_P_yy", "iso_P_xy"))
+    aniso = np.isin(names, ("aniso_G_xx", "aniso_G_yy", "aniso_G_xy"))
+    tail_scale = iso / 2 + aniso / 12
+    a, b = field.inner_radii, field.outer_radii
+    # The same regional triangle majorants as field_supremum, applied to
+    # the local reduction's lanes. For the near list any source can occupy a lane.
+    local_abs = n_local * np.array([1 / 3 if ch == "iso_local" else 1 if ch.startswith("iso_P_")
+                                   else 0.5 * np.log(b / a).max() + 5/18 + 1/9 + 1/6 for ch in names])
+    local_error = _gamma(local_ops, u_term) * local_abs
+    if sum_dtype.itemsize < term_dtype.itemsize:
+        local_error += u_sum * (local_abs + local_error)
+    rho = source_sum_roundoff(local_abs, local_error, additions=max(0, n_local - 1), unit_roundoff=u_sum)
+    if nf is None and field.L is not None:
+        tail_abs = tail_scale * float(np.sum(b*b - a*a)) * _lattice_W_sup(field.L)
+        # Conditioning of the complex sine reciprocals: |x cot(x)| is at
+        # most (pi/2) cosh(pi/2) in the central row; shifted rows have
+        # |cot(x)| <= coth(pi/2) and |x| <= pi*(j+1). The factor 4 below
+        # covers squaring the reciprocal and the real/imaginary operations.
+        from ..fields.hollow_cylinder import LATTICE_ROWS
+        condition = 4 * max(math.pi / 2 * math.cosh(math.pi / 2),
+                            math.pi * (LATTICE_ROWS + 1) / math.tanh(math.pi / 2))
+        tail_error = _gamma(tail_ops, u_term) * condition * _lattice_evaluation_envelope(field, term_dtype) * tail_scale
+        if sum_dtype.itemsize < term_dtype.itemsize:
+            tail_error += u_sum * (tail_abs + tail_error)
+        rho += source_sum_roundoff(tail_abs, tail_error, additions=n - 1, unit_roundoff=u_sum)
+        rho += u_term * (iso | aniso) * (local_abs + tail_abs + rho)
+    elif nf is not None:
+        # Horner's absolute polynomial and its derivative at the largest
+        # possible rounded argument, including computing and scaling the cell offset.
+        dz = _gamma(12, u_term) * (4 * field.L / nf["cell_size"] + 1)
+        radius = math.sqrt(0.5) + dz
+        coefficients = np.abs(nf["coefficients"])
+        powers = np.arange(order + 1)
+        majorant = (coefficients @ radius**powers).max()
+        slope = (coefficients[:, 1:] @ (powers[1:] * radius**(powers[1:] - 1))).max()
+        rho += tail_scale * (_gamma(tail_ops + 2, u_term) * majorant + dz * slope + 2 * nf["bound"].max())
+        rho += u_term * (iso | aniso) * (local_abs + tail_scale * majorant + rho)
+    rho += closed_form_coordinate_roundoff(field, names, dtype=term_dtype)
+    if output_dtype.itemsize < term_dtype.itemsize:
+        rho += (float(np.finfo(output_dtype).eps) / 2) * (F + rho)
+    return rho
+
+
+def read_roundoff_rho(field, F, channel_names, *, cpu_cylinder_read=True, output_dtype=None):
+    """Return the per-channel read allowance in basis units and the source digest.
+
+    For each reduction (the local cylinder basis and each periodic lattice
+    component), let A bound the sum of the absolute exact source terms. If
+    source k has evaluation error e_k, E = sum_k e_k bounds the difference
+    before the reduction and A+E bounds the sum of the magnitudes entering
+    it. Therefore the read error is E + gamma_s(A+E), including the cross
+    term. Each e_k uses gamma_c in the term's precision on an absolute
+    expression envelope, with c traced on the production scalar-source
+    program. In particular, cancellation inside the lattice formula uses
+    the magnitudes before subtraction. Casting into a narrower reduction
+    or accumulator is also charged.
+
+    The CPU walk uses binary64 for both evaluation and reduction. The traced
+    CPU layouts split large axis-0 reductions into 32-wide reduce-window
+    stages and a final add reduction. The order and longest path of the
+    machine adds depend on layout and CPU lowering, so s is N-1, the longest
+    possible path. Padding in the near list is included in N. Its separate
+    far polynomial is charged using its Horner trace, coefficient magnitudes,
+    argument error and the existing cell-edge allowance.
+
+    The accumulator also charges the smooth position error here and counts
+    uncertain wall reads separately. Rasters retain their traced interpolation
+    and coordinate error. F bounds each exact complete channel in basis units.
     """
     names = list(channel_names)
-    from ..fields.hollow_cylinder import HollowCylinderField
+    from ..fields.hollow_cylinder import CPU_SOURCE_SUM_DTYPE, CPU_TERM_DTYPE, HollowCylinderField
     from ..fields.strand_field import StrandFieldBasis
     from ..fields.susceptibility_field import FieldGrid
 
     F = np.asarray(F, np.float64)
     if isinstance(field, FieldGrid):
         rho = _raster_read_roundoff(field, F)
-    else:
-        if isinstance(field, HollowCylinderField):
-            n_op = READ_MODEL_OPS_PER_SOURCE * len(field.centers) + READ_MODEL_OPS_FIXED
-        elif isinstance(field, StrandFieldBasis):
-            n_op = READ_MODEL_OPS_PER_SOURCE * int(field.n_segments) + READ_MODEL_OPS_GRID
-        else:
-            raise ValueError(f"field_roundoff: no read model for a field of type {type(field).__name__}")
+    elif isinstance(field, HollowCylinderField):
+        term_dtype = CPU_TERM_DTYPE if cpu_cylinder_read else np.dtype(np.float32)
+        sum_dtype = CPU_SOURCE_SUM_DTYPE if cpu_cylinder_read else term_dtype
+        output_dtype = term_dtype if output_dtype is None else np.dtype(output_dtype)
+        rho = _cylinder_read_roundoff(field, F, names, term_dtype, sum_dtype, output_dtype)
+    elif isinstance(field, StrandFieldBasis):
+        n_op = STRAND_READ_OPS_PER_SEGMENT * int(field.n_segments) + READ_MODEL_OPS_GRID
         if n_op * U32 >= 0.5:
             raise ValueError("field_roundoff: the read model's operation count is too large for float32")
         rho = _gamma(n_op, U32) * F
-        if isinstance(field, HollowCylinderField):
-            rho += closed_form_coordinate_roundoff(field, names)
-            if field.read == "near_far":
-                # The two precisions can select different cells at an edge.
-                # Compare each local series to the common lattice value.
-                edge = 2 * field.near_far()["bound"].max()
-                for i, name in enumerate(names):
-                    if name in ("iso_P_xx", "iso_P_yy", "iso_P_xy"):
-                        rho[i] += edge / 2
-                    elif name in ("aniso_G_xx", "aniso_G_yy", "aniso_G_xy"):
-                        rho[i] += edge / 12
+    else:
+        raise ValueError(f"field_roundoff: no read model for a field of type {type(field).__name__}")
     module = inspect.getsourcefile(type(field))
     with open(module, "rb") as fh:
         source = f"{type(field).__module__}@{hashlib.sha256(fh.read()).hexdigest()}"
@@ -517,7 +651,7 @@ def window_read_weights(T_win, n_blocks, K_c3, m, sub_steps, n_read):
 
 
 def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, read_count, n_windows,
-                         acc_dtype, fixed_step, backend="jax", counted_wall_band=False):
+                         acc_dtype, fixed_step, backend="jax", counted_wall_band=False, cpu_cylinder_read=True):
     """The version 2 record's pack-level part: ``version``, ``backend``, the three ``components`` and ``l1_M``.
 
     ``read``: :func:`read_roundoff_rho` (a supremum, with an endpoint tally for positional wall reads).
@@ -532,7 +666,7 @@ def field_roundoff_model(field, *, T_win, n_blocks, K_c3, m, sub_steps, n_read, 
     term of order j, starting with the computed midpoint tau and including the rounding of the half interval."""
     names = list(field.channel_names)
     F = field_supremum(field, names)
-    rho, source = read_roundoff_rho(field, F, names)
+    rho, source = read_roundoff_rho(field, F, names, cpu_cylinder_read=cpu_cylinder_read, output_dtype=acc_dtype)
     delta_M, u_p, c_P = projection_constants(acc_dtype, m)
     l1 = window_l1_M(T_win, n_blocks, K_c3, m, sub_steps, n_read)
     u_a = float(np.finfo(np.dtype(acc_dtype)).eps) / 2

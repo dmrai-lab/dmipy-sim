@@ -1736,9 +1736,24 @@ def _agree(a, b, rtol=1e-9, atol=1e-12):
     return a == b
 
 
+def walk_backend(meta):
+    """The measured walk's backend from its own record, or None when unstated."""
+    walk = (meta.get("provenance") or {}).get("walk") or {}
+    stepping = walk.get("stepping") or {}
+    terms = (meta.get("fidelity") or {}).get("terms") or {}
+    return walk.get("backend") or stepping.get("backend") or (terms.get("field_roundoff") or {}).get("backend")
+
+
+def refuse_mixed_walk_backend(first_backend, backend, *, first, shard):
+    """Refuse two shards with different walk backends, naming the records compared."""
+    if first_backend != backend:
+        raise ValueError(f"merge_mixed_walk_backend: shard {first!r} walked on {first_backend!r}, "
+                         f"shard {shard!r} walked on {backend!r} (None means unstated)")
+
+
 def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, device="auto"):
     """One pack from the shards of one walk: the packs of voxel blocks of the same substrate, walked with the
-    same parameters and codec (a distributed fill: each device seeds and walks its block and packs it with
+    same backend, parameters and codec (a distributed fill: each device seeds and walks its block and packs it with
     ``voxel_grid=``). Every walker-indexed array is concatenated shard after shard. The per-voxel certificate:
     with ``overlap="refuse"`` the shards hold disjoint voxels and the certificate is the union of their rows
     (two shards holding the same voxel are refused); with ``overlap="recertify"`` shards may share voxels -- the
@@ -1784,6 +1799,10 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         if overlap not in ("refuse", "recertify"):
             raise ValueError("overlap is 'refuse' (disjoint voxel blocks) or 'recertify' (shards may share voxels; the floors are re-read)")
         pks = [pk if isinstance(pk, ReplayPack) else read_rpk(pk) for pk in packs]
+        first_backend = walk_backend(pks[0].meta) if pks else None
+        for i, pk in enumerate(pks[1:], 1):
+            refuse_mixed_walk_backend(first_backend, walk_backend(pk.meta),
+                                      first=f"0 ({pks[0].meta.get('id')})", shard=f"{i} ({pk.meta.get('id')})")
         for pk in pks:
             pk.susceptibility_field                                      # every shard holds the equivalence
             validate_field_roundoff(pk.meta)
@@ -4194,7 +4213,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             # the permeability per object and over time the walk read (physics.membrane_kappa), the rule its walkers'
             # pools followed (spec.walk: PERMEABLE_POOL_RULE, IMPERMEABLE_POOL_RULE, DROP_POOL_CHANGE_RULE) and whether
             # they started at spatial equilibrium (physics.start_record), when it states them
-            **{k: cw.work[k] for k in ("permeability", "pool_rule", "local_time_rule", "start")
+            **{k: cw.work[k] for k in ("backend", "permeability", "pool_rule", "local_time_rule", "start")
                if cw.work is not None and cw.work.get(k) is not None})),
         license=license, citation=citation, substrate=sub)
     if pack_license:

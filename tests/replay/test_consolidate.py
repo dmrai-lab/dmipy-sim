@@ -70,6 +70,37 @@ def test_the_layout_holds_the_merged_pack_bit_for_bit(layout):
     np.testing.assert_array_equal(keys_m, keys_c); np.testing.assert_allclose(S_c, S_m, rtol=1e-9)
 
 
+def test_consolidation_refuses_prepared_shard_from_another_backend(layout, tmp_path):
+    from copy import deepcopy
+    from dmipy_sim.replay.consolidate import Consolidator, prepare_block
+
+    _, _, _, (cpu, other), _, grid, _, _ = layout
+    meta = deepcopy(other.meta)
+    assert cpu.meta["provenance"]["walk"]["backend"] == "jax"
+    meta["provenance"]["walk"]["backend"] = "cuda"
+    card = type(other)(other.arrays, meta)
+    assembly = Consolidator(str(tmp_path / "layout"), grid=grid)
+    assembly.append(prepare_block("cpu-shard", cpu, grid))
+    prepared = prepare_block("card-shard", card, grid)
+    with pytest.raises(ValueError, match=r"merge_mixed_walk_backend:.*cpu-shard.*jax.*card-shard.*cuda"):
+        assembly.append(prepared)
+
+
+def test_shard_set_refuses_file_walked_on_another_backend(layout, tmp_path):
+    from copy import deepcopy
+    from dmipy_sim.replay.consolidate import consolidate_shard_set
+    from dmipy_sim.replay.container import write_rpk
+
+    _, _, _, (cpu, other), _, grid, _, _ = layout
+    meta = deepcopy(other.meta)
+    meta["provenance"]["walk"]["backend"] = "cuda"
+    paths = [tmp_path / "cpu.rpk", tmp_path / "card.rpk"]
+    write_rpk(paths[0], cpu.arrays, cpu.meta)
+    write_rpk(paths[1], other.arrays, meta)
+    with pytest.raises(ValueError, match=r"merge_mixed_walk_backend:.*cpu\.rpk.*jax.*card\.rpk.*cuda"):
+        consolidate_shard_set(paths, tmp_path / "layout", id="refused", grid=grid)
+
+
 def test_a_view_reads_its_voxels_rows_and_nothing_else(layout):
     out, manifest, index, (a, b), merged, grid, spec, tmp = layout
     pack = ReplayPack.open(out); seq = _seq(merged.n_t)
