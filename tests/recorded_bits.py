@@ -16,6 +16,15 @@ In the pinned ``recorded-bits`` CI job (which sets :data:`RECORDED_BITS_ENV` to 
 canary of no recorded :data:`FAMILIES` entry is a failure that prints the canary. For a missing fixed-step baseline
 the job supplies one computed by the pinned reference revision on the same runner. Local runs skip affected tests
 when the build or reference is missing. ``tools/record_recorded_bits.py`` prints a host's entries for both mappings.
+
+To record a runner, dispatch the Tests workflow on your branch with ``record=true``. A failed recorded-bits
+test run also supplies the artifact. Download it and merge ``entry.json`` from the repository root::
+
+    gh run download RUN_ID -n recorded-bits-CANARY
+    python tools/merge_recorded_bits.py entry.json
+
+Use the canary from the job summary in the artifact name. Check the printed SHA-256 against the job summary
+and include it in the commit message for the updated entries.
 """
 import hashlib
 import os

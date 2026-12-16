@@ -54,6 +54,11 @@ def coefficient_batch(request, r0, *, precision="fake64", bands=None, blt_bands=
         if saves is not None:
             fs = np.repeat(np.asarray(grid.channels(r0), np.float32)[:, None, :], int(request.n_blocks) + 1, axis=1)
             saves = saves._replace(field_samples=fs)
+    geometry = request.geometry
+    loop = geometry.bounce_loop
+    if rec and (geometry._is_packed_myelinated or geometry._is_myelinated):
+        from dmipy_sim.engine.physics import make_myelin_substep
+        loop = make_myelin_substep(geometry, request.dt_sim).bounce_loop
     return backends.CoefficientBatch(
         C, np.zeros((n, W)) if rec else None, np.zeros((n, W)) if rec else None,
         (np.zeros((n, W, K)) if blt_bands is None else np.asarray(blt_bands, np.float64)) if rec else None,
@@ -61,7 +66,8 @@ def coefficient_batch(request, r0, *, precision="fake64", bands=None, blt_bands=
         qv_positions=(np.zeros((n, W, 3)) if qv is None else qv), qv_boundary=(np.zeros((n, W)) if rec else None),
         events=(events if rec else None), k0_residual=k0_residual, field_bands=field_bands, field_qv=field_qv,
         field_qv_increments=field_qv_increments, projection_precision=projection_precision,
-        dt_f=(float(request.field_read_interval) if request.field is not None else None), n_windows=W)
+        dt_f=(float(request.field_read_interval) if request.field is not None else None), n_windows=W,
+        bounce_budget=0 if loop is None else int(loop.budget))
 
 
 class _Still(backends.Backend):
@@ -111,6 +117,61 @@ def test_jax_is_the_default_and_the_same_walk_by_name():
     a, b = _walk(d.Sphere(R)), _walk(d.Sphere(R), backend="jax")
     np.testing.assert_array_equal(a.position_coeffs, b.position_coeffs)
     assert a.work["backend"] == b.work["backend"] == "jax"
+
+
+class _BudgetBackend(_Still):
+    capabilities = frozenset({backends.PACKED_MYELINATED})
+
+    def __init__(self, budget, exhausted=0):
+        super().__init__()
+        self.budget = budget
+        self.exhausted = exhausted
+
+    def walk_batch(self, request, r0, keys, **kw):
+        batch = super().walk_batch(request, r0, keys, **kw)
+        hits, crossings, exhausted = batch.work
+        exhausted[0] = self.exhausted
+        return batch._replace(bounce_budget=self.budget, work=(hits, crossings, exhausted))
+
+
+def test_walk_refuses_a_mismatched_device_bounce_budget():
+    geometry = d.Sphere(R)
+    budget = geometry.bounce_loop.budget
+    with pytest.raises(ValueError, match=rf"bounce_budget_mismatch: facade {budget}, device {budget + 1}"):
+        _walk(geometry, backend=_BudgetBackend(budget + 1), K=8)
+
+
+def test_walk_refuses_a_missing_device_bounce_budget():
+    with pytest.raises(ValueError, match="bounce_budget_missing: backend 'still'"):
+        _walk(d.Sphere(R), backend=_BudgetBackend(None), K=8)
+
+
+def test_routed_myelinated_walk_records_device_budget_without_a_facade_loop(monkeypatch):
+    from types import SimpleNamespace
+    from dmipy_sim.engine import core
+
+    # The routed launch can report its budget even when there is no JAX trajectory loop to consult.
+    monkeypatch.setattr(core, "make_packed_myelin_traj_step_fn", lambda *a, **kw: SimpleNamespace(bounce_loop=None))
+    geometry = d.PackedMyelinatedCylinders(
+        [0.7e-6, 1e-6], [0.7, 1.0], [[-1.5e-6, 0], [1.5e-6, 0]], 8e-6, N_max=2,
+        compartments=Compartments(intra=Pool(D=D), myelin=Pool(D=0.0), extra=Pool(D=D)),
+        seed_pools=("extra", "intra"),
+    )
+    assert geometry.bounce_loop is None
+    walk = _walk(geometry, backend=_BudgetBackend(11), K=8)
+    assert walk.work["bounce_budget"] == 11
+
+
+def test_pack_builder_refuses_a_device_walk_that_exhausted_its_budget():
+    from dmipy_sim.replay.bank import build_replay_pack
+
+    geometry = d.Sphere(R)
+    budget = geometry.bounce_loop.budget
+    with pytest.warns(RuntimeWarning, match=rf"1 walker-steps exhausted the bounce budget of {budget}"):
+        walk = _walk(geometry, backend=_BudgetBackend(budget, exhausted=1), K=8)
+    assert walk.work["exhausted_steps"] == 1
+    with pytest.raises(ValueError, match=rf"1 walker-steps of this walk exhausted its bounce budget of {budget}"):
+        build_replay_pack(walk, id="test/exhausted", license="CC0-1.0", citation="test")
 
 
 def test_an_unknown_backend_is_refused_naming_what_is_installed():

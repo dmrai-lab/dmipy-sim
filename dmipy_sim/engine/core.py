@@ -2637,6 +2637,13 @@ def _walk_geometry(
                                   f"equilibrium {_criterion.p_eq}); the saved walk may be under-equilibrated.",
                                   stacklevel=2)
 
+        # A recorded myelinated trajectory builds its loop for this walk's step size.
+        facade_loop = geometry.bounce_loop
+        if facade_loop is None and step_fn_traj_pm is not None:
+            facade_loop = step_fn_traj_pm.bounce_loop
+        facade_budget = None if facade_loop is None else int(facade_loop.budget)
+        device_budget = None
+
         def _work_record():
             """The refused-step count and the work record of the walk, with their warnings."""
             # ── Refused-step report ─────────────────────────────────────────────────
@@ -2654,22 +2661,14 @@ def _walk_geometry(
                     RuntimeWarning, stacklevel=3)
 
             # ── The work record: what the walk cost in wall encounters, for a cost model per substrate class
-            # and for sizing the bounce budget -- a budget no lane exhausted gives the same
-            # trajectories as any larger one, by the loop's own rule. A myelinated geometry has no `bounce_loop`
-            # of its own (its loop is sized per walk, from the step's `step_max`, inside the kernel build
-            # -- physics.make_myelin_substep / geometry.myelin.concentric_wall_kernel -- and carried on the
-            # trajectory step function instead); read THAT loop when the geometry has none, so the record names
-            # the budget that actually ran rather than reporting None for a walk that did use one.
-            _loop = geometry.bounce_loop
-            if _loop is None and step_fn_traj_pm is not None:
-                _loop = step_fn_traj_pm.bounce_loop
+            # and for sizing the bounce budget.
             _counted = _counting and _work[3]
             work = dict(walker_steps=int(n_walkers) * int(n_blocks) * int(sub_steps),
                         backend=_backend_name,
                         permeability=_perm_record,
                         local_time_rule=LOCAL_TIME_RULE,
                         step_rule=dict(step_rule, dt_p=float(dt_sim), sub_steps=int(sub_steps)),
-                        bounce_budget=(None if _loop is None else int(_loop.budget)),
+                        bounce_budget=(facade_budget if _backend is None else device_budget),
                         start=dict(_start_rec),
                         n_hits=(int(_work[0]) if _counted else None),
                         n_crossings=(int(_work[1]) if _counted else None),
@@ -3119,6 +3118,7 @@ def _walk_geometry(
             """One batch through the backend (#747): its :class:`~dmipy_sim.engine.backends.CoefficientBatch` laid out
             under the names of the JAX batch, the walk converting nothing -- a backend that hands back a walk of saves
             is refused by name."""
+            nonlocal device_budget
             from .backends import CoefficientBatch
             sel = slice(a, b) if b is not None else np.asarray(a)          # a range of walkers, or a pilot's indices
             n_b = int(r0_all[sel].shape[0])
@@ -3150,6 +3150,19 @@ def _walk_geometry(
                 raise ValueError(f"backend {_backend_name!r} returned a {type(batch).__name__} for the coefficient walk; the "
                                  f"producer takes a CoefficientBatch (the bands accumulated in the walk) and converts "
                                  f"nothing: a walk of saves is refused (dmipy-sim#747)")
+            echo = batch.bounce_budget
+            if echo is None:
+                raise ValueError(f"bounce_budget_missing: backend {_backend_name!r} did not echo its enforced budget")
+            if isinstance(echo, (bool, np.bool_)) or not isinstance(echo, (int, np.integer)) or echo < 0:
+                raise ValueError(f"bounce_budget_invalid: backend {_backend_name!r} echoed {echo!r}")
+            if facade_budget is not None and echo != facade_budget:
+                raise ValueError(f"bounce_budget_mismatch: facade {facade_budget}, device {echo}")
+            if uses_myelin_traj and echo == 0:
+                raise ValueError(f"bounce_budget_invalid: backend {_backend_name!r} echoed zero for a myelinated walk")
+            if production:
+                if device_budget is not None and echo != device_budget:
+                    raise ValueError(f"bounce_budget_mismatch: prior device batch {device_budget}, device {echo}")
+                device_budget = int(echo)
             if field_calibration is not None and batch.precision != calibration_scope["backend"]["precision"]:
                 raise ValueError(f"field_calibration: backend {_backend_name!r} returned precision {batch.precision!r} "
                                  f"after declaring {calibration_scope['backend']['precision']!r}")

@@ -102,8 +102,9 @@ def test_the_backend_capabilities_are_names_the_jax_kernels_declare():
     assert (backends.PACKED_MYELINATED, backends.FIELD_IN_WALK, backends.TRIAL_RECORD) == (
         "packed_myelinated", "field_in_walk", "trial_record")
     assert {backends.PACKED_MYELINATED, backends.FIELD_IN_WALK, backends.TRIAL_RECORD} <= backends.JAX_CAPABILITIES
-    assert backends.CoefficientBatch._fields[-1] == "trial_record"
+    assert backends.CoefficientBatch._fields[-2:] == ("trial_record", "bounce_budget")
     assert backends.CoefficientBatch._field_defaults["trial_record"] is None
+    assert backends.CoefficientBatch._field_defaults["bounce_budget"] is None
     assert all(backends.WalkRequest._field_defaults[f] is None
                for f in ("trial_record", "trial_steps", "trial_radii", "trial_u_max", "trial_slots"))
 
