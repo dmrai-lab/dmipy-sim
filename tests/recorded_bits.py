@@ -52,33 +52,35 @@ FIXED_STEP_BASELINE_ENV = "DMIPY_SIM_FIXED_STEP_BASELINE"
 FAMILIES = {
     "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
         "field": {
-            "position_coeffs": "3886a6f2918f49d9db8150cab5b0db35708e2004a6c523a077c02f522c99d22b",
-            "boundary_endpoint": "a6468cc76b61593a891a20cdbb8a4122f4b8a7fb72cb56dcab8d481c255515d9",
-            "boundary_bands": "483a79705963fd16b2e5bd44a523670193fc2c57c1de8b06e21d3c2beebf8635",
-            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
-            "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
-            "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
             "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
-            "field_coeffs": "1beb936570ff01c11937da75d0c4a8480b58a25adca5d4d22d3af1ab2bf608f7",
-            "qv_positions": "01dc9bd13aa70c2848fa2f52d99302059f79419abfbc41c943fe86c26f3b53f0",
-            "qv_boundary": "2a10f33414d66a537f794a962c6cd4eaa352d75ff9a7938c8bb0a7137e8333b9",
-            "qv_field": "30991c51169ef8c4003a3b542f65e19fd90e62d7965845206d8597dc52fb2cdb",
-            "qv_field_increments": "2fd6ce950e00452d76b6d009dfa2a22a53f5dd3c7cdae30e35f09e643837ebb1",
-        },
-        "no_field": {
-            "position_coeffs": "2e5fca48f9c1f003775cf741a47b3a37b89cb2382fdb834ea4c9d466bba2c3a9",
-            "boundary_endpoint": "44bef2ce5439f01e63b5716e10c4f9b2c89cc5c4b928c9e26f21975166d0dc8b",
-            "boundary_bands": "15d7ff33823cbea0ad3e5382e51c343b9573546695856daabad520f8e00054e6",
+            "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
+            "boundary_bands": "483a79705963fd16b2e5bd44a523670193fc2c57c1de8b06e21d3c2beebf8635",
+            "boundary_endpoint": "a6468cc76b61593a891a20cdbb8a4122f4b8a7fb72cb56dcab8d481c255515d9",
+            "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
-            "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
-            "qv_positions": "081ed72cdf2fae25c262654a2c9b172e9f3d5d9bb8be4341ed6d2c1d2849836c",
-            "qv_boundary": "25802701c078b6cc96f6366a1101e6313d60c927bbff9af86ca01d2e3b002281",
+            "field_coeffs": "f4780a0a34e1ecb8edddacb47c576517fbd8f54cfb7d390fa993bda64907e0a0",
+            "position_coeffs": "3886a6f2918f49d9db8150cab5b0db35708e2004a6c523a077c02f522c99d22b",
+            "qv_boundary": "2a10f33414d66a537f794a962c6cd4eaa352d75ff9a7938c8bb0a7137e8333b9",
+            "qv_field": "d740800d9fa9baa7de0e9defc633f115e73d3771c25fd4a45e79a70f4d4c09be",
+            "qv_field_increments": "d0499d60cfb2419ba43e68a577ca8bdfef3ec4b7a95e27e2f33150f5c2b940e6",
+            "qv_positions": "01dc9bd13aa70c2848fa2f52d99302059f79419abfbc41c943fe86c26f3b53f0"
         },
-        "forward": ["bd76a93f00d43a0d0427a92dd1462aeafa0cf503abace23519d05dd7842777a9",
-                    "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
-                    "45d80fd89aaa416b48aa75c31b5a677af425783f6a89df7ee9c24892ea3195f3",
-                    "8eb40ffebb5d9d2c85cef70c3df5b61a2e4e1f22d9661bb99419e958518bacc8",
-                    "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"],
+        "forward": [
+            "bd76a93f00d43a0d0427a92dd1462aeafa0cf503abace23519d05dd7842777a9",
+            "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
+            "45d80fd89aaa416b48aa75c31b5a677af425783f6a89df7ee9c24892ea3195f3",
+            "8eb40ffebb5d9d2c85cef70c3df5b61a2e4e1f22d9661bb99419e958518bacc8",
+            "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"
+        ],
+        "no_field": {
+            "boundary_bands": "15d7ff33823cbea0ad3e5382e51c343b9573546695856daabad520f8e00054e6",
+            "boundary_endpoint": "44bef2ce5439f01e63b5716e10c4f9b2c89cc5c4b928c9e26f21975166d0dc8b",
+            "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
+            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
+            "position_coeffs": "2e5fca48f9c1f003775cf741a47b3a37b89cb2382fdb834ea4c9d466bba2c3a9",
+            "qv_boundary": "25802701c078b6cc96f6366a1101e6313d60c927bbff9af86ca01d2e3b002281",
+            "qv_positions": "081ed72cdf2fae25c262654a2c9b172e9f3d5d9bb8be4341ed6d2c1d2849836c"
+        }
     },
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "field": {
@@ -117,6 +119,18 @@ FAMILIES = {
 #: Record these hashes from FIXED_STEP_BASE_REF in the recorded-bits workflow.
 FIXED_STEP_DEFAULT = {
     # From the default walk at b5bf18f8 with time.time fixed at 1000 s.
+    "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
+        "block": "b93d29e00c4488da3fa7357986f891da06b62e00b171b1aed4e500b96777a2dc",
+        "boundary_bands": "9f1c92854a752cc5eb1d6ade32c6803d2fc55f25e8f5976ac8f2c36f4c0faea4",
+        "boundary_endpoint": "8d51f2d21bf64e2570f49e4054ce2a85bd364c1322911018760e77209617e977",
+        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
+        "field_coeffs": "37c23ba330de53aafbf69184425114561548707a5d9c81c87afc2d9be1e75004",
+        "position_coeffs": "62606d281bfcb340685045c709f8cb0ef946ae3bfb1b6dba2a880dffaf4e8b56",
+        "qv_boundary": "1ba01222b70e95d2e715d2f194142e8ab382602a3bd4e14eb4dee71a203939f9",
+        "qv_field": "cd01b23ac4eda9fe8cd9552564cd792482ff7b9d3b628339d53cb281092861ea",
+        "qv_field_increments": "69f92d6f666433c77333e0e37b2f6b7ac404f549177a16152ad45c68c8537644",
+        "qv_positions": "da81205fa387adb6a2930d72cf763eda4bbb21e9ac2085dd2ec6536e9bd80989"
+    },
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "boundary_bands": "c2b4e7f01cdad7545689f0327b9db2f20d0371a42e42b71f014ea13023f0bb5b",
         "boundary_endpoint": "4d964515c4cafd4572b3707244d4766651c80a071c4838260a195bec4cdeaef7",

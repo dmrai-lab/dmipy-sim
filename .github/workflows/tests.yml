@@ -273,7 +273,10 @@ jobs:
     timeout-minutes: 15
     env:
       JAX_PLATFORMS: cpu
-      # Freeze the default walk at the introduction of carried labels in the closed-form field read.
+      # The CPU closed-form field read now evaluates its per-source terms and its source sum in float64
+      # (CPU_TERM_DTYPE, CPU_SOURCE_SUM_DTYPE; commit 3303fd9c5), so the v2 read-roundoff bound is non-vacuous.
+      # field_coeffs, block, qv_field and qv_field_increments change by design; reverting the two dtypes restores
+      # b5bf18f8's hashes exactly.
       FIXED_STEP_BASE_REF: b5bf18f802a12d4701701e2aa3699785fbf7c598
     steps:
       - uses: actions/checkout@v4
