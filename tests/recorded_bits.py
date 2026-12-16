@@ -25,6 +25,7 @@ test run also supplies the artifact. Download it and merge ``entry.json`` from t
 
 Use the canary from the job summary in the artifact name. Check the printed SHA-256 against the job summary
 and include it in the commit message for the updated entries.
+The ``record=true`` artifact also updates ``tests/data/weighted_field_baseline.json`` through the same merge.
 """
 import hashlib
 import os

@@ -1,4 +1,4 @@
-"""Merge a recorded-bits entry.json into tests/recorded_bits.py using only the standard library."""
+"""Merge a recorded-bits entry.json into the test references using only the standard library."""
 
 import argparse
 import ast
@@ -48,8 +48,11 @@ def require_hash(value, name):
 
 
 def validate_entry(entry, recorded_with):
-    """Validate metadata and both reference entries against the recorded-bits schema."""
-    require_keys(entry, {"canary", "jax", "jaxlib", "cpu_model", "FAMILIES", "FIXED_STEP_DEFAULT"}, "entry")
+    """Validate the metadata and reference tables, including the dispatch-only field name."""
+    fields = {"canary", "jax", "jaxlib", "cpu_model", "FAMILIES", "FIXED_STEP_DEFAULT"}
+    if isinstance(entry, dict) and "weighted_field_baseline" in entry:
+        fields.add("weighted_field_baseline")
+    require_keys(entry, fields, "entry")
     require_hash(entry["canary"], "canary")
     if not isinstance(entry["cpu_model"], str) or not entry["cpu_model"].strip():
         raise ValueError("cpu_model: expected a non-empty string")
@@ -75,6 +78,32 @@ def validate_entry(entry, recorded_with):
         require_hash(digest, f"FAMILIES.forward[{index}]")
 
 
+def validate_weighted_field_baseline(entry, digest_keys):
+    """Require the fixture schema and bind the baseline to the artifact's runner."""
+    name = "weighted_field_baseline"
+    baseline = entry[name]
+    require_keys(baseline, {"canary", "digests", "half_threshold_rows", "jax"}, name)
+    if baseline["canary"] != entry["canary"]:
+        raise ValueError(f"{name}.canary: expected the artifact canary")
+    if baseline["jax"] != [entry["jax"], entry["jaxlib"]]:
+        raise ValueError(f"{name}.jax: expected the artifact's jax / jaxlib versions")
+    digests = baseline["digests"]
+    require_keys(digests, digest_keys, f"{name}.digests")
+    for key, digest in digests.items():
+        require_hash(digest, f"{name}.digests.{key}")
+    rows = baseline["half_threshold_rows"]
+    if (not isinstance(rows, list) or any(type(row) is not int or row < 0 for row in rows)
+            or any(left >= right for left, right in zip(rows, rows[1:]))):
+        raise ValueError(f"{name}.half_threshold_rows: expected strictly increasing non-negative integer indices")
+
+
+def render_weighted_field_baseline(baseline):
+    """Render the fixture as sorted JSON with its row indices on one line."""
+    rows = json.dumps(baseline["half_threshold_rows"])
+    rendered = json.dumps({**baseline, "half_threshold_rows": None}, indent=2, sort_keys=True)
+    return rendered.replace('  "half_threshold_rows": null', f'  "half_threshold_rows": {rows}') + "\n"
+
+
 def replace_entry(lines, mapping, canary, values):
     """Replace one canary or insert it in key order, preserving other source lines."""
     for key, value in zip(mapping.keys, mapping.values):
@@ -94,8 +123,21 @@ def replace_entry(lines, mapping, canary, values):
     lines[start:stop] = [f"    {line}\n" for line in rendered]
 
 
+def replace_text(target, updated):
+    """Replace a reference file atomically, preserving its permissions."""
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as pending:
+        pending_path = Path(pending.name)
+        try:
+            pending.write(updated)
+            pending.close()
+            pending_path.chmod(stat.S_IMODE(target.stat().st_mode))
+            pending_path.replace(target)
+        finally:
+            pending_path.unlink(missing_ok=True)
+
+
 def merge(entry_path, target):
-    """Merge a validated artifact into the source file and return the artifact's SHA-256."""
+    """Merge a validated artifact into the reference files and return the artifact's SHA-256."""
     raw_entry = entry_path.read_bytes()
     try:
         entry = json.loads(raw_entry, object_pairs_hook=unique_object)
@@ -109,6 +151,16 @@ def merge(entry_path, target):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
     }
     validate_entry(entry, ast.literal_eval(assignments["RECORDED_WITH"]))
+    updates = {}
+    if "weighted_field_baseline" in entry:
+        baseline_path = target.parent / "data" / "weighted_field_baseline.json"
+        baseline_source = baseline_path.read_text(encoding="utf-8")
+        digest_keys = json.loads(baseline_source)["digests"].keys()
+        validate_weighted_field_baseline(entry, digest_keys)
+        baseline_updated = render_weighted_field_baseline(entry["weighted_field_baseline"])
+        if baseline_updated != baseline_source:
+            updates[baseline_path] = baseline_updated
+
     names = ("FAMILIES", "FIXED_STEP_DEFAULT")
     lines = source.splitlines(keepends=True)
     for name in sorted(names, key=lambda name: assignments[name].lineno, reverse=True):
@@ -116,15 +168,9 @@ def merge(entry_path, target):
 
     updated = "".join(lines)
     if updated != source:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as pending:
-            pending_path = Path(pending.name)
-            try:
-                pending.write(updated)
-                pending.close()
-                pending_path.chmod(stat.S_IMODE(target.stat().st_mode))
-                pending_path.replace(target)
-            finally:
-                pending_path.unlink(missing_ok=True)
+        updates[target] = updated
+    for path, contents in updates.items():
+        replace_text(path, contents)
     return hashlib.sha256(raw_entry).hexdigest()
 
 

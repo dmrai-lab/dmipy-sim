@@ -13,10 +13,11 @@ from types import SimpleNamespace
 import pytest
 
 from tests import recorded_bits
-from tools import record_recorded_bits
+from tools import record_recorded_bits, record_weighted_field_baseline
 
 ROOT = Path(__file__).resolve().parents[1]
 EXISTING_CANARY = next(iter(recorded_bits.FIXED_STEP_DEFAULT))
+WEIGHTED_BASELINE = Path("data/weighted_field_baseline.json")
 
 
 @pytest.fixture
@@ -40,6 +41,8 @@ def merge_checkout(tmp_path):
     tests.mkdir()
     script = Path(shutil.copyfile(ROOT / "tools/merge_recorded_bits.py", tools / "merge_recorded_bits.py"))
     target = Path(shutil.copyfile(ROOT / "tests/recorded_bits.py", tests / "recorded_bits.py"))
+    (tests / WEIGHTED_BASELINE).parent.mkdir()
+    shutil.copyfile(ROOT / "tests" / WEIGHTED_BASELINE, tests / WEIGHTED_BASELINE)
     return script, target, tmp_path / "entry.json"
 
 
@@ -60,12 +63,15 @@ def test_merge_round_trips_artifact_in_sorted_order(merge_checkout, entry, canar
     entry["canary"] = canary
     _, target, _ = merge_checkout
     before = read_tables(target)
+    baseline_path = target.parent / WEIGHTED_BASELINE
+    weighted_before = baseline_path.read_bytes()
     artifact = json.dumps(entry, indent=2) + "\n"
 
     result = run_merge(merge_checkout, artifact)
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"entry.json SHA-256: {hashlib.sha256(artifact.encode()).hexdigest()}\n"
+    assert baseline_path.read_bytes() == weighted_before
     tables = read_tables(target)
     for name, table in tables.items():
         assert table == {**before[name], canary: entry[name]}
@@ -89,6 +95,60 @@ def test_merge_replaces_both_existing_entries(merge_checkout, entry):
     for name, table in read_tables(target).items():
         assert table == {**before[name], EXISTING_CANARY: entry[name]}
         assert list(table) == list(before[name])
+
+
+@pytest.fixture
+def weighted_entry(entry):
+    baseline = json.loads((ROOT / "tests" / WEIGHTED_BASELINE).read_bytes())
+    baseline["canary"] = entry["canary"]
+    baseline["digests"]["walk.qv_field"] = "1" * 64
+    entry["weighted_field_baseline"] = baseline
+    return entry
+
+
+def test_merge_writes_weighted_field_baseline_idempotently(merge_checkout, weighted_entry):
+    _, target, _ = merge_checkout
+    baseline_path = target.parent / WEIGHTED_BASELINE
+    before = baseline_path.read_text(encoding="utf-8")
+    expected = weighted_entry["weighted_field_baseline"]
+    artifact = json.dumps(weighted_entry)
+
+    result = run_merge(merge_checkout, artifact)
+
+    assert result.returncode == 0, result.stderr
+    merged = baseline_path.read_text(encoding="utf-8")
+    assert merged != before
+    assert json.loads(merged) == expected
+
+    inode = baseline_path.stat().st_ino
+    result = run_merge(merge_checkout, artifact)
+    assert result.returncode == 0, result.stderr
+    assert baseline_path.read_text(encoding="utf-8") == merged
+    assert baseline_path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "refusal"),
+    [
+        ("canary", "a" * 64, ".canary"),
+        ("jax", ["0.0.0", "0.0.0"], ".jax"),
+        ("half_threshold_rows", [True, 1], ".half_threshold_rows"),
+        ("half_threshold_rows", [2, 1], ".half_threshold_rows"),
+        ("digests", {}, ".digests: missing keys"),
+        ("extra", None, ": missing keys [], unexpected keys"),
+    ],
+)
+def test_merge_refuses_malformed_weighted_field_baseline(merge_checkout, weighted_entry, field, value, refusal):
+    _, target, _ = merge_checkout
+    baseline_path = target.parent / WEIGHTED_BASELINE
+    before = target.read_bytes(), baseline_path.read_bytes()
+    weighted_entry["FAMILIES"]["field"]["position_coeffs"] = "2" * 64
+    weighted_entry["weighted_field_baseline"][field] = value
+    result = run_merge(merge_checkout, json.dumps(weighted_entry))
+
+    assert result.returncode == 2, result.stderr
+    assert f"weighted_field_baseline{refusal}" in result.stderr
+    assert (target.read_bytes(), baseline_path.read_bytes()) == before
 
 
 @pytest.mark.parametrize(
@@ -159,3 +219,43 @@ def test_recorder_json_matches_printed_entry(monkeypatch, capsys, entry, fixed_s
     assert name in human.out + human.err
     assert json.loads(machine.out) == ast.literal_eval(human.out) == {entry["canary"]: entry[name]}
     assert machine.err == ""
+
+
+def test_weighted_field_maker_uses_test_observations(monkeypatch, capsys):
+    source = (ROOT / "tests" / WEIGHTED_BASELINE).read_text(encoding="utf-8")
+    baseline = json.loads(source)
+    jax, jaxlib = baseline["jax"]
+    monkeypatch.setitem(sys.modules, "jax", SimpleNamespace(__version__=jax))
+    monkeypatch.setitem(sys.modules, "jaxlib", SimpleNamespace(__version__=jaxlib))
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
+    monkeypatch.setattr(recorded_bits, "canary", lambda: baseline["canary"])
+    certificate_key = "pack.voxel_certificate"
+
+    def rows(keys, voxels):
+        assert (keys, voxels) == ("test keys", "test voxels")
+        return baseline["half_threshold_rows"]
+
+    def make_pack(walk, env):
+        assert (walk, env) == ("test walk", "test envelope")
+        return "test pack"
+
+    def array_digests(walk, pack):
+        assert (walk, pack) == ("test walk", "test pack")
+        return {**baseline["digests"], certificate_key: "f" * 64}
+
+    monkeypatch.setitem(
+        sys.modules, "tests.replay.test_weighted_field",
+        SimpleNamespace(
+            VOXEL_CERTIFICATE_KEYS={certificate_key},
+            ordinary=lambda: ("test walk", "test envelope"),
+            make_pack=make_pack,
+            array_digests=array_digests,
+            half_threshold_rows=rows,
+            threshold_inputs=lambda: ("test keys", "test voxels"),
+        ),
+    )
+    monkeypatch.setattr(sys, "argv", ["record_weighted_field_baseline.py", "--json"])
+
+    record_weighted_field_baseline.main()
+
+    assert capsys.readouterr().out == source

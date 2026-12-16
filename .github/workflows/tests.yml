@@ -262,7 +262,7 @@ jobs:
     # CPU model, its flags, numpy's SIMD dispatch and the canary, and runs test_recorded_bits_* with DMIPY_SIM_RECORDED_BITS=1, which
     # makes a canary of no recorded FAMILIES entry a failure that names it (elsewhere such a host skips).
     # A runner family without a FIXED_STEP_DEFAULT entry is compared against the base revision on that same runner.
-    # A recording dispatch uploads the head's FAMILIES entry and the base's FIXED_STEP_DEFAULT entry.
+    # A recording dispatch uploads the head's FAMILIES and weighted-field entries and the base's FIXED_STEP_DEFAULT entry.
     # A failed recorded-bits test run both logs and uploads the entries.
     needs: select
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.mode != 'light') }}
@@ -377,11 +377,16 @@ jobs:
             echo "# the entry of this host's family in tests/recorded_bits.py FIXED_STEP_DEFAULT"
             cat "$baseline"
           fi
+      - name: Record the runner's weighted-field baseline
+        id: weighted_field
+        if: ${{ !cancelled() && inputs.record && steps.runner.outcome == 'success' }}
+        run: python tools/record_weighted_field_baseline.py --json > "$RUNNER_TEMP/weighted-field-baseline.json"
       - name: Assemble the recorded-bits artifact
         id: entry
-        if: ${{ !cancelled() && steps.family.outcome == 'success' && steps.baseline.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.family.outcome == 'success' && steps.baseline.outcome == 'success' && (!inputs.record || steps.weighted_field.outcome == 'success') }}
         env:
           RUNNER_CANARY: ${{ steps.runner.outputs.canary }}
+          WEIGHTED_FIELD_OUTCOME: ${{ steps.weighted_field.outcome }}
         run: |
           python - <<'PY'
           import json
@@ -404,6 +409,11 @@ jobs:
               "FAMILIES": json.loads((directory / "recorded-family.json").read_bytes())[canary],
               "FIXED_STEP_DEFAULT": json.loads((directory / "fixed-step-default.json").read_bytes())[canary],
           }
+          if os.environ["WEIGHTED_FIELD_OUTCOME"] == "success":
+              weighted = json.loads((directory / "weighted-field-baseline.json").read_bytes())
+              if weighted["canary"] != canary or weighted["jax"] != [entry["jax"], entry["jaxlib"]]:
+                  raise ValueError("weighted_field_baseline: canary or JAX build differs from the runner's entry")
+              entry["weighted_field_baseline"] = weighted
           (directory / "entry.json").write_text(json.dumps(entry, indent=4) + "\n", encoding="utf-8")
           PY
       - name: Upload the recorded-bits artifact
