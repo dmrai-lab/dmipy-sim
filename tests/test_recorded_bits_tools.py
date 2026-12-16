@@ -13,11 +13,12 @@ from types import SimpleNamespace
 import pytest
 
 from tests import recorded_bits
-from tools import record_recorded_bits, record_weighted_field_baseline
+from tools import record_recorded_bits, record_salted_hash_1, record_weighted_field_baseline
 
 ROOT = Path(__file__).resolve().parents[1]
 EXISTING_CANARY = next(iter(recorded_bits.FIXED_STEP_DEFAULT))
 WEIGHTED_BASELINE = Path("data/weighted_field_baseline.json")
+SALTED_BASELINE = Path("data/salted_hash_1_walk_baseline.json")
 
 
 @pytest.fixture
@@ -43,6 +44,7 @@ def merge_checkout(tmp_path):
     target = Path(shutil.copyfile(ROOT / "tests/recorded_bits.py", tests / "recorded_bits.py"))
     (tests / WEIGHTED_BASELINE).parent.mkdir()
     shutil.copyfile(ROOT / "tests" / WEIGHTED_BASELINE, tests / WEIGHTED_BASELINE)
+    shutil.copyfile(ROOT / "tests" / SALTED_BASELINE, tests / SALTED_BASELINE)
     return script, target, tmp_path / "entry.json"
 
 
@@ -65,6 +67,7 @@ def test_merge_round_trips_artifact_in_sorted_order(merge_checkout, entry, canar
     before = read_tables(target)
     baseline_path = target.parent / WEIGHTED_BASELINE
     weighted_before = baseline_path.read_bytes()
+    salted_before = (target.parent / SALTED_BASELINE).read_bytes()
     artifact = json.dumps(entry, indent=2) + "\n"
 
     result = run_merge(merge_checkout, artifact)
@@ -72,6 +75,7 @@ def test_merge_round_trips_artifact_in_sorted_order(merge_checkout, entry, canar
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"entry.json SHA-256: {hashlib.sha256(artifact.encode()).hexdigest()}\n"
     assert baseline_path.read_bytes() == weighted_before
+    assert (target.parent / SALTED_BASELINE).read_bytes() == salted_before
     tables = read_tables(target)
     for name, table in tables.items():
         assert table == {**before[name], canary: entry[name]}
@@ -149,6 +153,114 @@ def test_merge_refuses_malformed_weighted_field_baseline(merge_checkout, weighte
     assert result.returncode == 2, result.stderr
     assert f"weighted_field_baseline{refusal}" in result.stderr
     assert (target.read_bytes(), baseline_path.read_bytes()) == before
+
+
+@pytest.fixture
+def salted_entry(entry):
+    baseline = json.loads((ROOT / "tests" / SALTED_BASELINE).read_bytes())
+    baseline["canary"] = entry["canary"]
+    baseline["digests"]["single.walk.qv_field"] = "1" * 64
+    entry["salted_hash_1_walk_baseline"] = baseline
+    return entry
+
+
+def test_merge_writes_salted_hash_1_baseline_idempotently(merge_checkout, salted_entry):
+    _, target, _ = merge_checkout
+    baseline_path = target.parent / SALTED_BASELINE
+    weighted_path = target.parent / WEIGHTED_BASELINE
+    before, weighted_before = baseline_path.read_text(encoding="utf-8"), weighted_path.read_bytes()
+    expected = salted_entry["salted_hash_1_walk_baseline"]
+    artifact = json.dumps(salted_entry)
+
+    result = run_merge(merge_checkout, artifact)
+
+    assert result.returncode == 0, result.stderr
+    merged = baseline_path.read_text(encoding="utf-8")
+    assert merged != before
+    assert json.loads(merged) == expected
+    assert merged == json.dumps(expected, indent=2, sort_keys=True) + "\n"
+    assert weighted_path.read_bytes() == weighted_before
+
+    inode = baseline_path.stat().st_ino
+    result = run_merge(merge_checkout, artifact)
+    assert result.returncode == 0, result.stderr
+    assert baseline_path.read_text(encoding="utf-8") == merged
+    assert baseline_path.stat().st_ino == inode
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "refusal"),
+    [
+        ("canary", "a" * 64, ".canary"),
+        ("jax", ["0.0.0", "0.0.0"], ".jax"),
+        ("digests", {}, ".digests: missing keys"),
+        ("digests", "not an object", ".digests: expected an object"),
+        ("extra", None, ": missing keys [], unexpected keys"),
+    ],
+)
+def test_merge_refuses_malformed_salted_hash_1_baseline(merge_checkout, salted_entry, field, value, refusal):
+    _, target, _ = merge_checkout
+    baseline_path = target.parent / SALTED_BASELINE
+    before = target.read_bytes(), baseline_path.read_bytes()
+    salted_entry["FAMILIES"]["field"]["position_coeffs"] = "2" * 64
+    salted_entry["salted_hash_1_walk_baseline"][field] = value
+    result = run_merge(merge_checkout, json.dumps(salted_entry))
+
+    assert result.returncode == 2, result.stderr
+    assert f"salted_hash_1_walk_baseline{refusal}" in result.stderr
+    assert (target.read_bytes(), baseline_path.read_bytes()) == before
+
+
+def test_merge_refuses_a_malformed_salted_digest(merge_checkout, salted_entry):
+    _, target, _ = merge_checkout
+    salted_entry["salted_hash_1_walk_baseline"]["digests"]["single.walk.qv_field"] = "XYZ"
+    result = run_merge(merge_checkout, json.dumps(salted_entry))
+    assert result.returncode == 2
+    assert "salted_hash_1_walk_baseline.digests.single.walk.qv_field" in result.stderr
+
+
+def test_salted_hash_1_maker_uses_the_tests_own_function(monkeypatch, capsys):
+    source = (ROOT / "tests" / SALTED_BASELINE).read_text(encoding="utf-8")
+    baseline = json.loads(source)
+    jax, jaxlib = baseline["jax"]
+    monkeypatch.setitem(sys.modules, "jax", SimpleNamespace(__version__=jax))
+    monkeypatch.setitem(sys.modules, "jaxlib", SimpleNamespace(__version__=jaxlib))
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
+    monkeypatch.setattr(recorded_bits, "canary", lambda: baseline["canary"])
+    monkeypatch.setitem(
+        sys.modules, "tests.fields.test_salted_field",
+        SimpleNamespace(salted_hash_1_digests=lambda: baseline["digests"]),
+    )
+    monkeypatch.setattr(sys, "argv", ["record_salted_hash_1.py", "--json"])
+
+    record_salted_hash_1.main()
+
+    assert capsys.readouterr().out == source
+
+
+@pytest.mark.parametrize("env", [{"JAX_PLATFORMS": "gpu"}])
+def test_salted_hash_1_maker_refuses_a_non_cpu_platform(monkeypatch, env):
+    monkeypatch.setenv("JAX_PLATFORMS", env["JAX_PLATFORMS"])
+    monkeypatch.setattr(sys, "argv", ["record_salted_hash_1.py", "--json"])
+    with pytest.raises(SystemExit) as refusal:
+        record_salted_hash_1.main()
+    assert refusal.value.code == 2
+
+
+def test_salted_hash_1_maker_matches_the_tests_computation(monkeypatch, capsys):
+    """On the recorded build and CPU family, the maker prints exactly what the walk test compares."""
+    import jax
+    import jaxlib
+
+    baseline = json.loads((ROOT / "tests" / SALTED_BASELINE).read_text(encoding="utf-8"))
+    if [jax.__version__, jaxlib.__version__] != baseline["jax"] or recorded_bits.canary() != baseline["canary"]:
+        pytest.skip("salted-hash/1 baseline is recorded for one JAX build and CPU arithmetic family")
+    from tests.fields.test_salted_field import salted_hash_1_digests
+
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
+    monkeypatch.setattr(sys, "argv", ["record_salted_hash_1.py", "--json"])
+    record_salted_hash_1.main()
+    assert json.loads(capsys.readouterr().out) == {**baseline, "digests": salted_hash_1_digests()}
 
 
 @pytest.mark.parametrize(

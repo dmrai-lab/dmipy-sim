@@ -18,6 +18,8 @@ FIELD_KEYS = NO_FIELD_KEYS | {
     "bound_start", "bound_events", "field_coeffs", "qv_field", "qv_field_increments",
 }
 FIXED_STEP_KEYS = (FIELD_KEYS - {"bound_start", "bound_events", "comp_events"}) | {"block"}
+#: Optional members of the record=true artifact; each replaces tests/data/<member>.json.
+BASELINE_MEMBERS = ("weighted_field_baseline", "salted_hash_1_walk_baseline")
 # Signal, starting compartments, compartment histories, log weights and phases.
 FORWARD_OUTPUT_COUNT = 5
 
@@ -50,8 +52,9 @@ def require_hash(value, name):
 def validate_entry(entry, recorded_with):
     """Validate the metadata and reference tables, including the dispatch-only field name."""
     fields = {"canary", "jax", "jaxlib", "cpu_model", "FAMILIES", "FIXED_STEP_DEFAULT"}
-    if isinstance(entry, dict) and "weighted_field_baseline" in entry:
-        fields.add("weighted_field_baseline")
+    for member in BASELINE_MEMBERS:
+        if isinstance(entry, dict) and member in entry:
+            fields.add(member)
     require_keys(entry, fields, "entry")
     require_hash(entry["canary"], "canary")
     if not isinstance(entry["cpu_model"], str) or not entry["cpu_model"].strip():
@@ -76,6 +79,26 @@ def validate_entry(entry, recorded_with):
         raise ValueError(f"FAMILIES.forward: expected {FORWARD_OUTPUT_COUNT} output hashes")
     for index, digest in enumerate(forward):
         require_hash(digest, f"FAMILIES.forward[{index}]")
+
+
+def validate_salted_hash_1_baseline(entry, digest_keys):
+    """Require the salted-hash/1 fixture schema ({canary, digests, jax}) and bind it to the artifact's runner."""
+    name = "salted_hash_1_walk_baseline"
+    baseline = entry[name]
+    require_keys(baseline, {"canary", "digests", "jax"}, name)
+    if baseline["canary"] != entry["canary"]:
+        raise ValueError(f"{name}.canary: expected the artifact canary")
+    if baseline["jax"] != [entry["jax"], entry["jaxlib"]]:
+        raise ValueError(f"{name}.jax: expected the artifact's jax / jaxlib versions")
+    digests = baseline["digests"]
+    require_keys(digests, digest_keys, f"{name}.digests")
+    for key, digest in digests.items():
+        require_hash(digest, f"{name}.digests.{key}")
+
+
+def render_salted_hash_1_baseline(baseline):
+    """Render the fixture as sorted, indented JSON."""
+    return json.dumps(baseline, indent=2, sort_keys=True) + "\n"
 
 
 def validate_weighted_field_baseline(entry, digest_keys):
@@ -160,6 +183,14 @@ def merge(entry_path, target):
         baseline_updated = render_weighted_field_baseline(entry["weighted_field_baseline"])
         if baseline_updated != baseline_source:
             updates[baseline_path] = baseline_updated
+
+    if "salted_hash_1_walk_baseline" in entry:
+        salted_path = target.parent / "data" / "salted_hash_1_walk_baseline.json"
+        salted_source = salted_path.read_text(encoding="utf-8")
+        validate_salted_hash_1_baseline(entry, json.loads(salted_source)["digests"].keys())
+        salted_updated = render_salted_hash_1_baseline(entry["salted_hash_1_walk_baseline"])
+        if salted_updated != salted_source:
+            updates[salted_path] = salted_updated
 
     names = ("FAMILIES", "FIXED_STEP_DEFAULT")
     lines = source.splitlines(keepends=True)

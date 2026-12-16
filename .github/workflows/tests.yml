@@ -262,7 +262,7 @@ jobs:
     # CPU model, its flags, numpy's SIMD dispatch and the canary, and runs test_recorded_bits_* with DMIPY_SIM_RECORDED_BITS=1, which
     # makes a canary of no recorded FAMILIES entry a failure that names it (elsewhere such a host skips).
     # A runner family without a FIXED_STEP_DEFAULT entry is compared against the base revision on that same runner.
-    # A recording dispatch uploads the head's FAMILIES and weighted-field entries and the base's FIXED_STEP_DEFAULT entry.
+    # A recording dispatch uploads the head's FAMILIES, weighted-field and salted-hash/1 entries and the base's FIXED_STEP_DEFAULT entry.
     # A failed recorded-bits test run both logs and uploads the entries.
     needs: select
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.mode != 'light') }}
@@ -381,12 +381,17 @@ jobs:
         id: weighted_field
         if: ${{ !cancelled() && inputs.record && steps.runner.outcome == 'success' }}
         run: python tools/record_weighted_field_baseline.py --json > "$RUNNER_TEMP/weighted-field-baseline.json"
+      - name: Record the runner's salted-hash/1 walk baseline
+        id: salted_hash_1
+        if: ${{ !cancelled() && inputs.record && steps.runner.outcome == 'success' }}
+        run: python tools/record_salted_hash_1.py --json > "$RUNNER_TEMP/salted-hash-1-baseline.json"
       - name: Assemble the recorded-bits artifact
         id: entry
-        if: ${{ !cancelled() && steps.family.outcome == 'success' && steps.baseline.outcome == 'success' && (!inputs.record || steps.weighted_field.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.family.outcome == 'success' && steps.baseline.outcome == 'success' && (!inputs.record || (steps.weighted_field.outcome == 'success' && steps.salted_hash_1.outcome == 'success')) }}
         env:
           RUNNER_CANARY: ${{ steps.runner.outputs.canary }}
           WEIGHTED_FIELD_OUTCOME: ${{ steps.weighted_field.outcome }}
+          SALTED_HASH_1_OUTCOME: ${{ steps.salted_hash_1.outcome }}
         run: |
           python - <<'PY'
           import json
@@ -414,6 +419,11 @@ jobs:
               if weighted["canary"] != canary or weighted["jax"] != [entry["jax"], entry["jaxlib"]]:
                   raise ValueError("weighted_field_baseline: canary or JAX build differs from the runner's entry")
               entry["weighted_field_baseline"] = weighted
+          if os.environ["SALTED_HASH_1_OUTCOME"] == "success":
+              salted = json.loads((directory / "salted-hash-1-baseline.json").read_bytes())
+              if salted["canary"] != canary or salted["jax"] != [entry["jax"], entry["jaxlib"]]:
+                  raise ValueError("salted_hash_1_walk_baseline: canary or JAX build differs from the runner's entry")
+              entry["salted_hash_1_walk_baseline"] = salted
           (directory / "entry.json").write_text(json.dumps(entry, indent=4) + "\n", encoding="utf-8")
           PY
       - name: Upload the recorded-bits artifact
