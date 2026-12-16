@@ -740,7 +740,7 @@ def moment_scan(kind, carry, length, m, *, dtype, read=None, n_ch=0, n_read=1, d
         # Both trapezoids integrate a constant sample series exactly in real arithmetic.
         ec = ec.at[0].set(jnp.where(varies, ec[0], 0.0))
     carry = (phys, b_prev, ev_c, ev_b)
-    moments = (mp, mb, qp, qb, mf, qf, qd, ec, reads)
+    moments: tuple = (mp, mb, qp, qb, mf, qf, qd, ec, reads)
     if weighted:
         carry += (bg_prev,)
         moments += (mfg,)

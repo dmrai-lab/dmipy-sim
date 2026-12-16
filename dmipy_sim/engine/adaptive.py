@@ -772,6 +772,8 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
         if sampling and _backend is None:
             # the version 2 record's pack-level part (the sup form): one model for the whole adaptive walk, from the
             # strand field, the block table's mode basis and the read cadence in rounds
+            if field_read is None or K_f is None:
+                raise ValueError("field_roundoff: the sampled adaptive walk's read cadence and field band are missing")
             _n_read = int(field_read["n_read"])
             _read_count = n_bw * len(read_intervals(n_rounds, _n_read))
             fr_model = field_roundoff_model(field_basis, T_win=T_win, n_blocks=n_bw, K_c3=int(K_f), m=m,

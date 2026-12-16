@@ -743,7 +743,7 @@ def _exact_read(field, dtype, *, walk=False, sum_dtype=None):
         ar, ai = jnp.sum(tA * W.real, axis=0, dtype=sum_dtype), jnp.sum(tA * W.imag, axis=0, dtype=sum_dtype)
         z0 = jnp.zeros((), c.dtype)
         return F + jnp.stack([z0, pr, -pr, -pi_, z0, z0, ar, -ar, z0, -ai, z0, z0])
-    key = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name)
+    key: tuple = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name)
     if sum_dtype is not None:
         key += (sum_dtype.name,)
     return arrays, read, key + (("walk",) if walk else ())
@@ -812,8 +812,8 @@ def _near_far_read(field, dtype, weighted=None, *, walk=False, sum_dtype=None):
         W, WC = arrays[9:]
         fixed = jnp.sum(W[:, ids, None] * local[None, :, :], axis=1)
         return total, fixed + tail(WC[row])
-    key = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name, order,
-           nf["near_cells"], G, M)
+    key: tuple = ("hollow_cylinder", field.centers.shape[0], field.summation, jnp.dtype(dtype).name, order,
+                  nf["near_cells"], G, M)
     if sum_dtype is not None:
         key += (sum_dtype.name,)
     if with_weights:

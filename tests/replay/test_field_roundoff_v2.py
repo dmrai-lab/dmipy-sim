@@ -224,7 +224,6 @@ def test_T2_cpu_harness_walk_and_per_voxel_level(walks, x64, tmp_path):
     """T2: the same CPU harness at the walk's and the pack's per-voxel level: each walker's family error is within
     the stored bound, and the per_voxel mean and max enclose the walkers' errors."""
     w32, w64 = walks
-    E = _E_per_mode(w32, w32.field_roundoff_model)                                  # (walkers, windows, modes, n_ch)
     scale = np.asarray(cosine_mode_scale(int(w32.K_c3) - 1, w32.T_window), np.float64)
     u32 = 2.0 ** -24
     fc32 = np.asarray(w32.field_coeffs, np.float64)
@@ -355,8 +354,8 @@ def test_cpu_raster_read_bounds_high_index_coordinate_roundoff(x64, record_prope
                                       np.full(i.size, 1.3e-6))).astype(np.float32)
             actual = np.asarray(jax.jit(jax.vmap(read, in_axes=(None, 0)))(arrays, points))
             reference = np.asarray(jax.jit(jax.vmap(
-                lambda p: grid_channels_at(jnp.asarray(field.grids()), jnp.asarray(origin), jnp.asarray(h),
-                                           periodic, p)))(points.astype(np.float64)))
+                lambda p, field=field, periodic=periodic: grid_channels_at(jnp.asarray(field.grids()), jnp.asarray(origin), jnp.asarray(h),
+                                                            periodic, p)))(points.astype(np.float64)))
             F = field_supremum(field, field.channel_names)
             rho, _ = read_roundoff_rho(field, F, field.channel_names)
             errors = np.abs(actual - reference)
@@ -664,9 +663,7 @@ def test_walk_refuses_a_read_position_outside_the_cell_during_the_walk(x64, read
     points = np.array([[center[0] + b, center[1], 0], [0, 0, 0]], dtype=np.float32)
     assert np.all(np.abs(points[:, :2]) < 1.5 * L)          # the starts are inside the cell
 
-    Kind = accumulate.Kind
-
-    class DriftingKind(Kind):
+    class DriftingKind(accumulate.Kind):
         """A kind whose field read position drifts one full period out of the cell mid-walk."""
 
         def __new__(cls, *args, **kwargs):

@@ -535,7 +535,7 @@ def _cylinder_read_roundoff(field, F, names, term_dtype, sum_dtype, output_dtype
         dz = _gamma(12, u_term) * (4 * field.L / nf["cell_size"] + 1)
         radius = math.sqrt(0.5) + dz
         coefficients = np.abs(nf["coefficients"])
-        powers = np.arange(order + 1)
+        powers = np.arange(nf["order"] + 1)
         majorant = (coefficients @ radius**powers).max()
         slope = (coefficients[:, 1:] @ (powers[1:] * radius**(powers[1:] - 1))).max()
         rho += tail_scale * (_gamma(tail_ops + 2, u_term) * majorant + dz * slope + 2 * nf["bound"].max())
@@ -593,6 +593,8 @@ def read_roundoff_rho(field, F, channel_names, *, cpu_cylinder_read=True, output
     else:
         raise ValueError(f"field_roundoff: no read model for a field of type {type(field).__name__}")
     module = inspect.getsourcefile(type(field))
+    if module is None:
+        raise ValueError(f"field_roundoff: no source file for a field of type {type(field).__name__}")
     with open(module, "rb") as fh:
         source = f"{type(field).__module__}@{hashlib.sha256(fh.read()).hexdigest()}"
     return rho, source
