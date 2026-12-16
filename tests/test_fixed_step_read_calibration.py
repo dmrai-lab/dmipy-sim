@@ -39,11 +39,6 @@ def test_recorded_bits_fixed_step_default(tmp_path):
         FIXED_STEP_BASELINE_ENV, FIXED_STEP_DEFAULT, fixed_step_default_hashes, in_recorded_bits_job, recorded_canary,
     )
 
-    if not in_recorded_bits_job():
-        # A generic test runner can share the recording family's canary and still run another build (BLAS / JAX), so its
-        # block hash can differ: a matching canary is not evidence. Only the pinned recorded-bits job asserts these bits.
-        pytest.skip("fixed_step_default is asserted by the recorded-bits job only (a matching canary on a generic runner "
-                    "does not pin the build)")
     canary = recorded_canary()
     if canary in FIXED_STEP_DEFAULT:
         expected = FIXED_STEP_DEFAULT[canary]
