@@ -403,6 +403,38 @@ def _cpu_cylinder_channels(field, points, labels=None):
     return np.asarray(jax.jit(jax.vmap(lambda p, label: read(arrays, p, label)))(points, labels))
 
 
+def test_cpu_source_sum_depth_is_guarded_by_sequential_loss(record_property):
+    """One unit term then N - 1 terms of u/2: every small term is lost by a sequential float32 sum.
+
+    The sequential loop's error is (N - 1) u / 2, far above what a balanced tree's depth ceil(log2 N) could charge,
+    so the model must charge the portable depth N - 1 (XLA may re-tree the reduction)."""
+    import jax
+    import jax.numpy as jnp
+    from dmipy_sim.engine.field_roundoff import U32, source_sum_additions, source_sum_roundoff
+
+    n = 7_000
+    u = 2.0**-24
+    terms = np.full((n, 2), u / 2, np.float32)
+    terms[0] = 1.0
+    reference = math.fsum(terms[:, 0].astype(np.float64))
+    absolute = math.fsum(np.abs(terms[:, 0]).astype(np.float64))
+    loop = np.float32(0)
+    for t in terms[:, 0]:
+        loop = np.float32(loop + t)
+    loop_error = abs(float(loop) - reference)
+    jnp_sum = np.asarray(jax.jit(lambda x: jnp.sum(x, axis=0))(jnp.asarray(terms)))
+    jnp_error = float(np.abs(jnp_sum.astype(np.float64) - reference).max())
+    assert loop_error == pytest.approx((n - 1) * u / 2, rel=1e-3)  # the construction loses every small term
+    bound = source_sum_roundoff(absolute, 0.0, additions=source_sum_additions(n), unit_roundoff=U32)
+    tree_bound = source_sum_roundoff(absolute, 0.0, additions=math.ceil(math.log2(n)), unit_roundoff=U32)
+    for name, value in (("sequential_loop_error", loop_error), ("jnp_sum_error", jnp_error), ("charged_bound", bound),
+                        ("log2_depth_bound", tree_bound)):
+        record_property(name, value)
+    assert tree_bound < loop_error  # the construction separates the two charges
+    assert loop_error <= bound
+    assert jnp_error <= bound
+
+
 @pytest.mark.parametrize("n", [150, 7_000, 10_000])
 def test_cpu_source_sum_roundoff_bounds_sequential_cancellation(n, record_property):
     """Two strong orthogonal sources cancel after a run of individually lost weak terms."""
