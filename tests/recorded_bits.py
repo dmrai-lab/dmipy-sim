@@ -84,33 +84,35 @@ FAMILIES = {
     },
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "field": {
-            "position_coeffs": "50414eae62de40d03fb55fa05f74c7afce290f7ffaec55234701f2376300f330",
-            "boundary_endpoint": "a22f9c158be02a6e4ec7063f7637c052cfccee718de77cd3e950a22de0a83d49",
-            "boundary_bands": "098c6c8e905a3a0b619897f98f923364273f9f823a7784116e10b99a5d71d523",
-            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
-            "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
-            "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
             "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
-            "field_coeffs": "3658af53409bfb2070b79a8e2ac3114e0857eea523b28bd6e9d2d350574205fa",
-            "qv_positions": "de399f6e9c861c167f17dab32dbf632fecd8bc964cfc4c2286ff121cd3fa55df",
-            "qv_boundary": "0b5973718144555252a88ae97325eb9cbf3323b8455295366ef56147b023c434",
-            "qv_field": "45293dbfc31614b171d3a43c7a659d1787072b3386904f4f199bc831214d5b74",
-            "qv_field_increments": "8977580cf5eae675f83f9933bcef020f9187f61ee529ba352157341be7af70ea",
-        },
-        "no_field": {
-            "position_coeffs": "95df9377574fccd72ab08f03a1aafdb982058727d31d8e84bd3bfb6f38afff18",
-            "boundary_endpoint": "e30075c774f5cdfc00c7026a1e1dde5e56d0621caf6e428b65c7b4de29266571",
-            "boundary_bands": "355bb44d16026b0a5a8f447b343af9ddf358926fdabf00f3e550fcf8319c6257",
+            "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
+            "boundary_bands": "098c6c8e905a3a0b619897f98f923364273f9f823a7784116e10b99a5d71d523",
+            "boundary_endpoint": "a22f9c158be02a6e4ec7063f7637c052cfccee718de77cd3e950a22de0a83d49",
+            "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
-            "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
-            "qv_positions": "82f56ba77355742f2bb68b0a092f1ee1762fcc87f3b100327903053b20f08587",
-            "qv_boundary": "4caf516cb3c64fb27cc5de493cb757f2eb4d89c43ac7eaf6aa7de44d3bf74be6",
+            "field_coeffs": "6ea138f39be1b9d53a6e9bb1067b08aed4441a1234bd84f5c9960a504ed8ba47",
+            "position_coeffs": "50414eae62de40d03fb55fa05f74c7afce290f7ffaec55234701f2376300f330",
+            "qv_boundary": "0b5973718144555252a88ae97325eb9cbf3323b8455295366ef56147b023c434",
+            "qv_field": "04eaa68d7e8b0e586999bdb0e9f64a8c4f1095df25969f9a68e0a3a413d621aa",
+            "qv_field_increments": "27ec8fcca6b13b75c587a12d68887b8ea71049faa3abe28ad1f9d247361708d2",
+            "qv_positions": "de399f6e9c861c167f17dab32dbf632fecd8bc964cfc4c2286ff121cd3fa55df"
         },
-        "forward": ["4d4424174b850381ba58cfd4c2cc13430c3eb66d97b48d0dfea1aca5f1e6611f",
-                    "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
-                    "dbc2ededdf5901ec41ad255a99e309c84b034c7128ba778065ca43a302cdbb30",
-                    "2fc0fd100afb026caaaadfcf399535365c56914cc96bf882993c749005908a97",
-                    "7d943647b442068342534466ce4c5526b6ef1081908dc93df2908e3386503a1d"],
+        "forward": [
+            "4d4424174b850381ba58cfd4c2cc13430c3eb66d97b48d0dfea1aca5f1e6611f",
+            "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
+            "dbc2ededdf5901ec41ad255a99e309c84b034c7128ba778065ca43a302cdbb30",
+            "2fc0fd100afb026caaaadfcf399535365c56914cc96bf882993c749005908a97",
+            "7d943647b442068342534466ce4c5526b6ef1081908dc93df2908e3386503a1d"
+        ],
+        "no_field": {
+            "boundary_bands": "355bb44d16026b0a5a8f447b343af9ddf358926fdabf00f3e550fcf8319c6257",
+            "boundary_endpoint": "e30075c774f5cdfc00c7026a1e1dde5e56d0621caf6e428b65c7b4de29266571",
+            "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
+            "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
+            "position_coeffs": "95df9377574fccd72ab08f03a1aafdb982058727d31d8e84bd3bfb6f38afff18",
+            "qv_boundary": "4caf516cb3c64fb27cc5de493cb757f2eb4d89c43ac7eaf6aa7de44d3bf74be6",
+            "qv_positions": "82f56ba77355742f2bb68b0a092f1ee1762fcc87f3b100327903053b20f08587"
+        }
     },
 }
 
@@ -132,16 +134,16 @@ FIXED_STEP_DEFAULT = {
         "qv_positions": "da81205fa387adb6a2930d72cf763eda4bbb21e9ac2085dd2ec6536e9bd80989"
     },
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
+        "block": "7d0b151ddce9b240c8a976057ac5f8c5ae5d33431e6372d93a94d0be12ca474c",
         "boundary_bands": "c2b4e7f01cdad7545689f0327b9db2f20d0371a42e42b71f014ea13023f0bb5b",
         "boundary_endpoint": "4d964515c4cafd4572b3707244d4766651c80a071c4838260a195bec4cdeaef7",
-        "field_coeffs": "9ec549bb80e36fb3277f98c8f166175f8191cdf23384907b31f98027a694f2b0",
+        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
+        "field_coeffs": "07a604da4a8b21be11aab8416ace43ccc7c39a0da98214e31aec5694a75bb908",
         "position_coeffs": "d21a361471fd25ff07a33fca8c9be65361f122835d642f7989c569398d1fdce1",
         "qv_boundary": "aaabb75945ca9f3206caefd7225c05e1e901bb27b609b7b8f1e6744ecc24852b",
-        "qv_field": "0110d55bdc993acd53416be0dae7d498994829f7af47284f98766948f55eb4ce",
-        "qv_field_increments": "e85039d34e8d11deddaa61f2272d341b4621ca649a0473e446ed552bcfdd05e6",
-        "qv_positions": "266cdebff7a95b7fe0adcc84ba9ff13c2d564614ba2c560015112d8aa7942b57",
-        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
-        "block": "8db0d2d06ad5bb779e639c4040eef5c819c876d92b61c38b0e62a5df292a933b",
+        "qv_field": "89d4178e08da50f40c1703de759bbfa734966c00b3a6432326a9e86c8bb35028",
+        "qv_field_increments": "746227ed7cb1a59b68f54f12ee5076684fde152707354fc0e8eaaaaa2f27a7f2",
+        "qv_positions": "266cdebff7a95b7fe0adcc84ba9ff13c2d564614ba2c560015112d8aa7942b57"
     },
 }
 
