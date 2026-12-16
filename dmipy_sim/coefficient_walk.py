@@ -140,6 +140,9 @@ class CoefficientWalk:
     field_basis: object = field(default=None, compare=False, repr=False)
     field_coeffs: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+    field_roundoff_model: Optional[dict] = None
+    #: the version 2 pack-level part of ``fidelity.terms.field_roundoff`` (``version``, ``backend``, the three
+    #: ``components`` and ``l1_M``); None when the walk recorded no field roundoff
     field_roundoff_columns: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff_active: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
     field_roundoff_absent: Optional[str] = None
@@ -428,7 +431,8 @@ class CoefficientWalk:
                     "weighted_field_coeffs", "weighted_field_rows", "weighted_field_indices", "weighted_field_sample",
                     "weighted_field_reference", "weighted_field_keys", "weighted_ordinary_indices")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
-                     "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping", "field_roundoff_absent")
+                     "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping", "field_roundoff_absent",
+                     "field_roundoff_model")
 
     def save(self, path):
         """The walk as one safetensors file: its arrays as tensors (an event list as ``<column>_events_offsets`` /
@@ -788,7 +792,8 @@ def join_walks(walks):
 def merge_work(works):
     """The work record of a walk assembled from several (a bundle's pools, a fill's shards): the counts summed,
     an entry None when any part has it None, ``bounce_budget`` the common value or, when the parts differ, the
-    largest, ``step_rule`` the one rule when the parts share it and the list of the parts' rules otherwise.
+    largest, ``step_rule`` the one rule when the parts share it and the list of the parts' rules otherwise,
+    and ``backend`` when every part states the same backend.
     ``None`` when no part carries a record."""
     works = [w for w in works if w]
     if not works:
@@ -801,6 +806,9 @@ def merge_work(works):
     out["bounce_budget"] = None if not budgets else int(max(budgets))
     rules = [w.get("step_rule") for w in works if w.get("step_rule") is not None]
     out["step_rule"] = None if not rules else (rules[0] if all(r == rules[0] for r in rules) else rules)
+    backends = {w.get("backend") for w in works}
+    if len(backends) == 1 and None not in backends:
+        out["backend"], = backends
     starts = [w.get("start") for w in works]
     if all(s is not None for s in starts):
         out["start"] = merge_starts(starts)

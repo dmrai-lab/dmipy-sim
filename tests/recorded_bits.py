@@ -4,7 +4,7 @@ A compiled walk's float32 bits depend on the JAX build (:data:`RECORDED_WITH`) a
 emits for the host, which differs between families of CPUs (an instruction-set cap does not remove the difference).
 The recorded values are therefore kept per family in :data:`FAMILIES`, keyed by the family's canary: the hash of a
 small fixed walk (:func:`canary`) through the same concentric wall kernel. The ``recorded_bits`` fixture
-(:func:`recorded_values`) selects the reference walks. The independent default fixed-step baseline uses
+(:func:`recorded_values`) selects the reference walks. The frozen default fixed-step baseline uses
 :data:`FIXED_STEP_DEFAULT` with the same canary.
 
 The canary only SELECTS the family. A matching canary is not evidence that the recorded bits match: a compile setting
@@ -14,7 +14,7 @@ evidence.
 Where the recorded tests run: wherever jax / jaxlib are :data:`RECORDED_WITH` and the canary names a recorded family.
 In the pinned ``recorded-bits`` CI job (which sets :data:`RECORDED_BITS_ENV` to ``1``) another build is an error and a
 canary of no recorded :data:`FAMILIES` entry is a failure that prints the canary. For a missing fixed-step baseline
-the job supplies one computed by the pre-calibration revision on the same runner. Local runs skip affected tests
+the job supplies one computed by the pinned reference revision on the same runner. Local runs skip affected tests
 when the build or reference is missing. ``tools/record_recorded_bits.py`` prints a host's entries for both mappings.
 
 To record a runner, dispatch the Tests workflow on your branch with ``record=true``. A failed recorded-bits
@@ -24,7 +24,10 @@ test run also supplies the artifact. Download it and merge ``entry.json`` from t
     python tools/merge_recorded_bits.py entry.json
 
 Use the canary from the job summary in the artifact name. Check the printed SHA-256 against the job summary
-and include it in the commit message for the updated entries.
+and include it in the commit message for the updated entries. The artifact's ``recorded_at`` maps each member to
+its full commit SHA. The merge writes that SHA, the artifact's ``cpu_model`` and its ``run_id`` beside each entry.
+The ``record=true`` artifact also updates ``tests/data/weighted_field_baseline.json`` through the same merge, and the ``salted_hash_1_walk_baseline`` member (``tools/record_salted_hash_1.py``) likewise
+updates ``tests/data/salted_hash_1_walk_baseline.json``.
 """
 import hashlib
 import os
@@ -39,7 +42,7 @@ RECORDED_WITH = ("0.10.2", "0.10.2")
 #: The variable the pinned ``recorded-bits`` CI job sets to ``1``: there a build other than :data:`RECORDED_WITH` is an
 #: error and a canary of no recorded family a failure; elsewhere both are skips.
 RECORDED_BITS_ENV = "DMIPY_SIM_RECORDED_BITS"
-#: JSON reference generated on the runner by the pre-calibration simulator for an unrecorded fixed-step walk.
+#: JSON reference generated on the runner by the pinned simulator for an unrecorded fixed-step walk.
 FIXED_STEP_BASELINE_ENV = "DMIPY_SIM_FIXED_STEP_BASELINE"
 
 #: The recorded values per family, keyed by the family's canary (:func:`canary`): for each, the hashes of the
@@ -48,6 +51,7 @@ FIXED_STEP_BASELINE_ENV = "DMIPY_SIM_FIXED_STEP_BASELINE"
 #: carry the field (``field_coeffs``, ``qv_field``, ``qv_field_increments``) are the walk's with the cell's exactly
 #: periodic field (:class:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField`).
 FAMILIES = {
+    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on Intel(R) Xeon(R) 6975P-C (Tests run 49812733485)
     "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
         "field": {
             "position_coeffs": "3886a6f2918f49d9db8150cab5b0db35708e2004a6c523a077c02f522c99d22b",
@@ -57,11 +61,11 @@ FAMILIES = {
             "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
             "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
-            "field_coeffs": "0885d62d5a6173f22669523cdd92fe3c501039ae9864283b589993db9bcd2316",
+            "field_coeffs": "f4780a0a34e1ecb8edddacb47c576517fbd8f54cfb7d390fa993bda64907e0a0",
             "qv_positions": "01dc9bd13aa70c2848fa2f52d99302059f79419abfbc41c943fe86c26f3b53f0",
             "qv_boundary": "2a10f33414d66a537f794a962c6cd4eaa352d75ff9a7938c8bb0a7137e8333b9",
-            "qv_field": "4c685966cc3d7f4046fe27b4ed59cc46047fa35850ed95bb95a2f9439ea5c15f",
-            "qv_field_increments": "af21ef398b73a5b1748f3bdd6bc419cba9d538515b59e2475eaf44582d665ec0",
+            "qv_field": "d740800d9fa9baa7de0e9defc633f115e73d3771c25fd4a45e79a70f4d4c09be",
+            "qv_field_increments": "d0499d60cfb2419ba43e68a577ca8bdfef3ec4b7a95e27e2f33150f5c2b940e6"
         },
         "no_field": {
             "position_coeffs": "2e5fca48f9c1f003775cf741a47b3a37b89cb2382fdb834ea4c9d466bba2c3a9",
@@ -70,14 +74,17 @@ FAMILIES = {
             "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
             "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
             "qv_positions": "081ed72cdf2fae25c262654a2c9b172e9f3d5d9bb8be4341ed6d2c1d2849836c",
-            "qv_boundary": "25802701c078b6cc96f6366a1101e6313d60c927bbff9af86ca01d2e3b002281",
+            "qv_boundary": "25802701c078b6cc96f6366a1101e6313d60c927bbff9af86ca01d2e3b002281"
         },
-        "forward": ["bd76a93f00d43a0d0427a92dd1462aeafa0cf503abace23519d05dd7842777a9",
-                    "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
-                    "45d80fd89aaa416b48aa75c31b5a677af425783f6a89df7ee9c24892ea3195f3",
-                    "8eb40ffebb5d9d2c85cef70c3df5b61a2e4e1f22d9661bb99419e958518bacc8",
-                    "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"],
+        "forward": [
+            "bd76a93f00d43a0d0427a92dd1462aeafa0cf503abace23519d05dd7842777a9",
+            "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
+            "45d80fd89aaa416b48aa75c31b5a677af425783f6a89df7ee9c24892ea3195f3",
+            "8eb40ffebb5d9d2c85cef70c3df5b61a2e4e1f22d9661bb99419e958518bacc8",
+            "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"
+        ]
     },
+    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "field": {
             "position_coeffs": "50414eae62de40d03fb55fa05f74c7afce290f7ffaec55234701f2376300f330",
@@ -87,11 +94,11 @@ FAMILIES = {
             "comp_events": "c80c27f359a2e1e78d9cc18697d56de853dbe5b236a4e097b891fd7319a5bb61",
             "bound_start": "d13d4a8b3b8add19b5970157f09d00c12cbda4fed4d74d8493156523f7069b66",
             "bound_events": "d85e665e87915a0547074574123091b10559d70c45a417a9d658aab4736c0b1f",
-            "field_coeffs": "f7c85c60296503b29d3fc80373a23b31b172b6e7ccf01b31f57d364b5fdf79ec",
+            "field_coeffs": "6ea138f39be1b9d53a6e9bb1067b08aed4441a1234bd84f5c9960a504ed8ba47",
             "qv_positions": "de399f6e9c861c167f17dab32dbf632fecd8bc964cfc4c2286ff121cd3fa55df",
             "qv_boundary": "0b5973718144555252a88ae97325eb9cbf3323b8455295366ef56147b023c434",
-            "qv_field": "99b50df513aa4b2cf6558fc3164fe3a94592b821d0962fcc75c8e0b694fc4251",
-            "qv_field_increments": "ec76d65574b0e5a9ae586234c7289b088d7034511271e8cb18bbc9595f38c359",
+            "qv_field": "04eaa68d7e8b0e586999bdb0e9f64a8c4f1095df25969f9a68e0a3a413d621aa",
+            "qv_field_increments": "27ec8fcca6b13b75c587a12d68887b8ea71049faa3abe28ad1f9d247361708d2"
         },
         "no_field": {
             "position_coeffs": "95df9377574fccd72ab08f03a1aafdb982058727d31d8e84bd3bfb6f38afff18",
@@ -100,40 +107,56 @@ FAMILIES = {
             "compartment": "94a6c8a51255a63f755262119e0751907ee258b1a45d5f6fd60bce2bf896cfef",
             "comp_events": "7ea15196b67da26fe05a79d221cec25db800801ea85e4a9d577af14cec143e6f",
             "qv_positions": "82f56ba77355742f2bb68b0a092f1ee1762fcc87f3b100327903053b20f08587",
-            "qv_boundary": "4caf516cb3c64fb27cc5de493cb757f2eb4d89c43ac7eaf6aa7de44d3bf74be6",
+            "qv_boundary": "4caf516cb3c64fb27cc5de493cb757f2eb4d89c43ac7eaf6aa7de44d3bf74be6"
         },
-        "forward": ["4d4424174b850381ba58cfd4c2cc13430c3eb66d97b48d0dfea1aca5f1e6611f",
-                    "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
-                    "dbc2ededdf5901ec41ad255a99e309c84b034c7128ba778065ca43a302cdbb30",
-                    "2fc0fd100afb026caaaadfcf399535365c56914cc96bf882993c749005908a97",
-                    "7d943647b442068342534466ce4c5526b6ef1081908dc93df2908e3386503a1d"],
+        "forward": [
+            "4d4424174b850381ba58cfd4c2cc13430c3eb66d97b48d0dfea1aca5f1e6611f",
+            "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
+            "dbc2ededdf5901ec41ad255a99e309c84b034c7128ba778065ca43a302cdbb30",
+            "2fc0fd100afb026caaaadfcf399535365c56914cc96bf882993c749005908a97",
+            "7d943647b442068342534466ce4c5526b6ef1081908dc93df2908e3386503a1d"
+        ]
     },
 }
 
 
 #: Full block and saved-array hashes of the default fixed-step field walk, keyed by canary.
-#: From the pre-calibration simulator at d2867a9 with time.time fixed at 1000 s.
+#: Record these hashes from FIXED_STEP_BASE_REF in the recorded-bits workflow.
 FIXED_STEP_DEFAULT = {
+    # recorded at 2a9e4e2531e8cb9386b4d169067634d1206d9bf8 on Intel(R) Xeon(R) 6975P-C (Tests run 49812733485)
+    "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
+        "boundary_bands": "9f1c92854a752cc5eb1d6ade32c6803d2fc55f25e8f5976ac8f2c36f4c0faea4",
+        "boundary_endpoint": "8d51f2d21bf64e2570f49e4054ce2a85bd364c1322911018760e77209617e977",
+        "field_coeffs": "2c0edd0fe846495e860e4020cc7e75a5d0ad3738a5ed7dad242063ab8a8708a6",
+        "position_coeffs": "62606d281bfcb340685045c709f8cb0ef946ae3bfb1b6dba2a880dffaf4e8b56",
+        "qv_boundary": "1ba01222b70e95d2e715d2f194142e8ab382602a3bd4e14eb4dee71a203939f9",
+        "qv_field": "f37099f84bb2fe1e1c28f98aa95c4290fec1df17471322e1aa8dd7001da81a30",
+        "qv_field_increments": "e1e60e4ff3aa8a773783c77c165fc701901294d6582d7e98d832549ef913dceb",
+        "qv_positions": "da81205fa387adb6a2930d72cf763eda4bbb21e9ac2085dd2ec6536e9bd80989",
+        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
+        "block": "72241914f7c3a180d5be39c3d8e53878c85b18ad496ddeb4de137312eed08e67"
+    },
+    # recorded at 2a9e4e2531e8cb9386b4d169067634d1206d9bf8 on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "boundary_bands": "c2b4e7f01cdad7545689f0327b9db2f20d0371a42e42b71f014ea13023f0bb5b",
         "boundary_endpoint": "4d964515c4cafd4572b3707244d4766651c80a071c4838260a195bec4cdeaef7",
-        "field_coeffs": "c9595d30efbc1885c15f5e82fbbe33777a5f1428e7ff2f3cc993d9c84611df13",
+        "field_coeffs": "07a604da4a8b21be11aab8416ace43ccc7c39a0da98214e31aec5694a75bb908",
         "position_coeffs": "d21a361471fd25ff07a33fca8c9be65361f122835d642f7989c569398d1fdce1",
         "qv_boundary": "aaabb75945ca9f3206caefd7225c05e1e901bb27b609b7b8f1e6744ecc24852b",
-        "qv_field": "f72fdd3a50cb92f6d46f608db6216303049808821eb25da37bf0b517023b45ed",
-        "qv_field_increments": "67ed3b30aa8bb3087e8381e73104f284ad2890bf45fcb248c84ec28f967035b7",
+        "qv_field": "89d4178e08da50f40c1703de759bbfa734966c00b3a6432326a9e86c8bb35028",
+        "qv_field_increments": "746227ed7cb1a59b68f54f12ee5076684fde152707354fc0e8eaaaaa2f27a7f2",
         "qv_positions": "266cdebff7a95b7fe0adcc84ba9ff13c2d564614ba2c560015112d8aa7942b57",
         "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
-        "block": "ce1443b33ae6e40e0fce297b8b6187891ca6b19a8ebfc0cf3a8fa87a20cf69fa",
+        "block": "7d0b151ddce9b240c8a976057ac5f8c5ae5d33431e6372d93a94d0be12ca474c"
     },
 }
 
 
 def fixed_step_default_hashes(path, *, require_field_roundoff):
-    """Hash the fixed-step walk's original block and tensors with a pinned clock.
+    """Hash the fixed-step walk's block and tensors with a pinned clock.
 
-    The historical baseline predates field roundoff evidence. The current walk
-    must carry versioned evidence, which is checked separately from these hashes.
+    Check versioned roundoff evidence separately from the numerical baseline.
+    Historical walks that predate roundoff evidence can also supply hashes.
     """
     from safetensors.numpy import load_file
     from dmipy_sim import walk
@@ -154,7 +177,7 @@ def fixed_step_default_hashes(path, *, require_field_roundoff):
         field_roundoff = arrays.pop("field_roundoff")
         assert field_roundoff.dtype == np.float64 and field_roundoff.shape == (24, 1, 2)
         assert np.isfinite(field_roundoff).all() and (field_roundoff > 0).any()
-        assert block.pop("field_roundoff_version") == 1
+        assert block.pop("field_roundoff_version") == 2
     else:
         assert "field_roundoff" not in arrays
     hashes = {name: hashlib.sha256(array.tobytes()).hexdigest() for name, array in arrays.items()}

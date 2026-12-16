@@ -25,8 +25,10 @@ def test_versioned_field_roundoff_is_written_and_required(x64_walk, tmp_path):
     pack = read_rpk(str(path))
     block = pack.meta["walk_params"]["block"]
     assert block["precision"] == "float64"
-    assert block["field_roundoff_version"] == 1
+    assert block["field_roundoff_version"] == 2
     term = pack.fidelity["terms"]["field_roundoff"]
+    assert term["version"] == 2 and term["backend"] == "jax"
+    assert set(term["components"]) == {"read", "projection", "accumulation"}
     assert term["n_walkers"] == pack.n_walkers
     row = term["per_voxel"]["0"]
     assert row["n_walkers"] == pack.n_walkers
@@ -49,15 +51,19 @@ def test_versioned_field_roundoff_is_written_and_required(x64_walk, tmp_path):
 
 
 def test_x64_roundoff_uses_the_walks_squared_increments(x64_walk, tmp_path):
+    from dmipy_sim.engine.field_roundoff import _accumulation_bound_channels, field_roundoff_v2
     walked = x64_walk
     n = walked.n_blocks * walked.reads_per_block
     u = np.finfo(np.float64).eps / 2
     gamma = lambda k: k * u / (1 - k * u)
     per_channel = gamma(n + 4) * np.sqrt(n * walked.qv_field / (1 - gamma(n + 11)))
     names = walked.field_basis.channel_names
-    expected = np.stack([per_channel[..., [name.startswith(prefix) for name in names]].max(axis=-1)
-                         for prefix in ("iso_", "aniso_")], axis=-1)
-    np.testing.assert_allclose(walked.field_roundoff, expected, rtol=2e-7, atol=0)
+    acc = np.stack([per_channel[..., [name.startswith(prefix) for name in names]].max(axis=-1)
+                    for prefix in ("iso_", "aniso_")], axis=-1)
+    # version 2: the stored bound is the accumulation component plus the read and projection components
+    expected = field_roundoff_v2(walked.qv_field, n, names, walked.field_roundoff_model, counted_wall_band=False)
+    np.testing.assert_array_equal(walked.field_roundoff, expected)
+    assert np.all(walked.field_roundoff > acc)          # read and projection add to version 1's bound
     path = tmp_path / "field.walk"
     walked.save(path)
     restored = CoefficientWalk.load(path)
@@ -76,8 +82,11 @@ def test_reader_opens_writer_made_field_roundoff_fixture():
     expected, _ = path.with_suffix(".sha256").read_text().split()
     assert sha256(path.read_bytes()).hexdigest() == expected
     pack = read_rpk(str(path))
-    assert pack.meta["walk_params"]["block"]["field_roundoff_version"] == 1
-    row = pack.fidelity["terms"]["field_roundoff"]["per_voxel"]["0"]
+    assert pack.meta["walk_params"]["block"]["field_roundoff_version"] == 2
+    term = pack.fidelity["terms"]["field_roundoff"]
+    assert term["version"] == 2 and set(term["components"]) == {"read", "projection", "accumulation"}
+    assert len(term["l1_M"]["0"]) == pack.meta["compression"]["channels"]["susc_field_basis"]["K"]
+    row = term["per_voxel"]["0"]
     assert 0 < row["iso_mean"] < row["iso_max"]
     assert 0 < row["aniso_mean"] < row["aniso_max"]
 

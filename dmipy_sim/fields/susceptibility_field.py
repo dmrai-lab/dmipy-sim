@@ -247,8 +247,18 @@ def grid_channels_at(grids, origin, voxel_size, periodic, r):
     (a static tuple of three) wraps, any other clamps at its edge -- :func:`sample_grid`'s rule at ``order=1``, on
     the device. Elementwise arithmetic and gathers only: a position is never contracted by a matmul, which a GPU
     may run at TF32."""
-    import jax.numpy as jnp
+    import jax
+
     shape = grids.shape[1:]
+    with jax.named_scope("grid_coordinates"):
+        lo, hi, fr = _grid_coordinates(shape, origin, voxel_size, periodic, r)
+    return _trilinear_channels(grids, lo, hi, fr)
+
+
+def _grid_coordinates(shape, origin, voxel_size, periodic, r):
+    """Return the lower and upper node indices and fractional index of each axis."""
+    import jax.numpy as jnp
+
     idx = (r - origin) / voxel_size - 0.5
     lo, hi, fr = [], [], []
     for a in range(3):
@@ -261,6 +271,13 @@ def grid_channels_at(grids, origin, voxel_size, periodic, r):
             lo.append(jnp.mod(i0, n)); hi.append(jnp.mod(i0 + 1, n))
         else:
             lo.append(jnp.clip(i0, 0, n - 1)); hi.append(jnp.clip(i0 + 1, 0, n - 1))
+    return lo, hi, fr
+
+
+def _trilinear_channels(grids, lo, hi, fr):
+    """Interpolate all channels from the eight corners of one voxel."""
+    import jax.numpy as jnp
+
     out = jnp.zeros(grids.shape[0], grids.dtype)
     for cx in (0, 1):
         wx = fr[0] if cx else 1.0 - fr[0]

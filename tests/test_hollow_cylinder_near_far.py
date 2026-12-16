@@ -631,7 +631,10 @@ def test_cached_tables_preserve_walk_bits(x64, build_counts, monkeypatch):
     assert build_counts == dict(build=1, rms=1)
     monkeypatch.setattr(HollowCylinderField, "near_far", HollowCylinderField._near_far_uncached)
     bypassed = _short_field_walk(geo, D)
-    assert build_counts == dict(build=2, rms=2)
+    # the bypassed walk consults the tables twice -- the walk's device read (cpu_walk_read) and the field-roundoff
+    # model's read bound (_cylinder_read_roundoff) -- so it builds twice; with the real cache the warm walk above
+    # built nothing (build stayed 1), so the second consultation is a cache hit, not a rebuild
+    assert build_counts == dict(build=3, rms=3)
     names = ("field_coeffs", "position_coeffs", "qv_field", "qv_field_increments", "raw_field", "raw_positions")
     rows = []
     for walk in (warm, bypassed):

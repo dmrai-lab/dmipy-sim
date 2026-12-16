@@ -840,12 +840,16 @@ def test_a_walk_of_a_cell_reads_the_periodic_field(tmp_path):
 
 def test_a_walk_of_an_isolated_cylinder_reads_the_closed_form_at_its_recorded_position():
     """An isolated myelinated cylinder's walk reads the field at the position it records: every raw walker's read at
-    every block end is the float32 read at its recorded position, bit for bit."""
+    every block end is the closed-form read at its recorded position, bit for bit. The CPU walk's read is the float64
+    closed form (its source sum composes in float64 and its roundoff is bounded by source), recorded as the walk's
+    float32, so the reference is the float64 read at the recorded positions cast to float32 -- not the float32 read,
+    which rounds each source term itself."""
     import dmipy_sim as d
     g = d.MyelinatedCylinder(0.7e-6, 1e-6, (0, 0, 1), compartments=Compartments(intra=Pool(D=2e-9), extra=Pool(D=2e-9),
                                                                                 myelin=Pool(D=0.0)))
     f = HollowCylinderField.of(g)
     w = _walk(g, f)
     F = _block_reads(w)
-    direct = f.channels(w.raw_positions.reshape(-1, 3), np.float32).reshape(F.shape).astype(np.float32)
+    flat = w.raw_positions.reshape(-1, 3)
+    direct = _read(f, flat[:, :2], np.float64).reshape(F.shape).astype(np.float32)
     np.testing.assert_array_equal(F, direct)

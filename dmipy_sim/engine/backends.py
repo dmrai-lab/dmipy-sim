@@ -198,6 +198,9 @@ class WalkRequest(NamedTuple):
                                           #: walker index the node hash reads; None without object nodes
     dwell0: object = None                 #: In field_pilot, ``(n,)`` float32 remaining bound dwell in physics steps
                                           #: for these MT walkers (0 free); None for a pilot without binding.
+    #: Map the geometry's carried compartment IDs to signed, one-based field source labels
+    #: (positive lumen, negative sheath, zero exterior to the field sources). None when no map exists.
+    field_source_labels: Optional[tuple[int, ...]] = None
 
     @property
     def T(self):
@@ -425,6 +428,8 @@ class Backend:
         (cell, salt group, sketch column, power), in the same grid and power order as
         ``near_far_tables``. The producer checks dtype, shape and contiguity. The backend must
         verify the stated SHA-256 against the supplied complex128 bytes before device conversion.
+        When ``request.field_source_labels`` is present, use the walker's carried compartment at
+        every read to select the local basis, including the near sources paired with ``salt_table``.
 
         A backend with a native weighted request wraps ``request`` with these inputs and returns
         its ``WeightedResult`` alongside the ordinary batch. The result exposes ``digest``, ``shape``

@@ -29,9 +29,11 @@ log = logging.getLogger(__name__)
 
 from dmipy_replay.acquisition.waveforms import band_hz
 from .accumulate import default_K
-from .field_roundoff import (FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,
-                             backend_roundoff_columns, backend_roundoff_kwargs, float32_cast_error,
-                             weighted_column_roundoff, WEIGHTED_COLUMN_ABSENT_NEAR_FAR)
+from .field_roundoff import (BACKEND_ROUNDOFF_VERSION, FIELD_ROUNDOFF_VERSION, backend_roundoff,
+                             backend_roundoff_columns, backend_roundoff_kwargs, closed_form_coordinate_roundoff,
+                             field_roundoff_model, window_read_weights,
+                             field_roundoff_v2, float32_cast_error, weighted_column_roundoff,
+                             WEIGHTED_COLUMN_ABSENT_NEAR_FAR)
 from .physics import (make_myelin_traj_step_fn, make_packed_myelin_traj_step_fn,
                       seed_walkers, pair_step, start_record as _start_record, transient_error as _transient_error)
 from ..geometry._boundary import LOCAL_TIME_RULE
@@ -1863,6 +1865,20 @@ def _walk_geometry(
         # ── In-walk field read: the basis read at the kernel's position (a grid, or the closed form), its arrays passed
         # to the walk as arguments
         _sampling = field_basis is not None
+        from ..fields.hollow_cylinder import HollowCylinderField
+        cylinder_field = isinstance(field_basis, HollowCylinderField)
+        cpu_cylinder_read = (cylinder_field and jax.default_backend() == "cpu"
+                             and (_backend is None or (_pilot_name == JAX and field_calibration is None)))
+        source_labels = field_basis.walk_labels(geometry) if cylinder_field and record else None
+        if source_labels is not None:
+            source_labels = tuple(map(int, source_labels))
+        counted_wall_band = cylinder_field and source_labels is None
+        if cylinder_field:
+            if r0 is not None:
+                field_basis.check_walk_positions(r0)
+            if n_blocks * sub_steps >= np.iinfo(np.int32).max:
+                raise ValueError("field_read_count_overflow: the closed-form walk needs fewer steps")
+            cylinder_diagnostics = field_basis.walk_read_diagnostics(counted=counted_wall_band)
         if field_target_floor is not None:
             if not _sampling or K_c3 is not None:
                 raise ValueError("field_target_floor is the numerical budget of a field band the walk derives: it goes with field_basis= "
@@ -1882,7 +1898,6 @@ def _walk_geometry(
         far_table_sha256 = None
         if weighted:
             from functools import lru_cache
-            from ..fields.hollow_cylinder import HollowCylinderField
             from ..fields.salted import (RULE_GROUPED, SALT_GROUP_RULE, salt_groups, signed_buckets,
                                          sketch_record, validate_sketch)
             from ..fields.selections import SUBSET, bind_group_rows, check_group_rows, selection_groups, selections_digest
@@ -1968,7 +1983,7 @@ def _walk_geometry(
                 if hybrid_field:
                     arrays, read, key = hybrid_device_read(field_basis, matrix, hybrid_tables, columns, with_unsigned,
                                                            sketch=active_sketch, sketch_rule=sketch_rule, sketch_G=sketch_G,
-                                                           sketch_S=sketch_S)
+                                                           sketch_S=sketch_S, walk=True)
                     return arrays, read, key, active_partition, with_unsigned, active_sketch
                 # Keep the legacy read and projection layout even when only one column is active. Zero weights
                 # make the inactive channels accumulate zero and leave the active ones in their original lanes.
@@ -1979,7 +1994,7 @@ def _walk_geometry(
                 arrays, read, key = weighted_device_read(field_basis, active_weights,
                                                         unsigned if with_unsigned else None, sketch=active_sketch,
                                                         sketch_rule=sketch_rule, sketch_G=sketch_G, sketch_S=sketch_S,
-                                                        absolute=True)
+                                                        absolute=True, walk=True)
                 return arrays, read, key, active_partition, with_unsigned, active_sketch
 
             # Validate the source even if no walker is selected.
@@ -1992,7 +2007,15 @@ def _walk_geometry(
                 raise TypeError(f"field_basis must be read on the device in the walk (a FieldGrid or a HollowCylinderField, "
                                 f"device_read), got {type(field_basis).__name__}; a strand basis is read by "
                                 f"simulate_trajectories_adaptive")
-            _f_arrays, _f_read, _f_key = field_basis.device_read()
+            if cylinder_field:
+                if cpu_cylinder_read:
+                    with jax.enable_x64(True):
+                        _f_arrays, _f_read, _f_key = field_basis.cpu_walk_read()
+                else:
+                    _f_arrays, _f_read, _f_key = field_basis.device_read(walk=True)
+                _f_key += (source_labels,)
+            else:
+                _f_arrays, _f_read, _f_key = field_basis.device_read()
             _n_ch = len(field_basis.channel_names)
         else:
             if K_c3 is not None or field_read_interval is not None:
@@ -2047,6 +2070,10 @@ def _walk_geometry(
                 raise ValueError(f"K_c3 is the field's modes per window, 1..{n_bw} (the blocks of a window); got {res.K_c3}")
 
         def _reader(arrays):
+            if cpu_cylinder_read:
+                return lambda arg: _f_read(arrays, *arg).astype(_acc)
+            if cylinder_field:
+                return lambda arg: _f_read(arrays, *arg)
             return (lambda r: _f_read(arrays, r)) if _sampling else None
 
         # the cost: what this walk costs and which rule sized it, in the run's record before the walk starts
@@ -2471,6 +2498,7 @@ def _walk_geometry(
             # resolved trial record (a backend that declares TRIAL_RECORD)
             res = res._replace(request=res.request._replace(
                 field=field_basis,
+                field_source_labels=source_labels,
                 **({} if _nodes is None else dict(
                     object_nodes=_nodes.echo,
                     object_node_index=np.int64(first_walker) + np.arange(int(n_walkers), dtype=np.int64))),
@@ -2692,6 +2720,15 @@ def _walk_geometry(
         else:
             kind_name = "gen"
             kind = Kind(inner=inner_step, pos_of=(lambda c: c[0]), read_pos_of=(lambda c: c[0]))
+        read_diagnostics = None
+        if cylinder_field:
+            read_position = kind.read_pos_of
+            if source_labels is None:
+                kind = kind._replace(read_pos_of=lambda c: (read_position(c), None))
+            else:
+                signed_labels = jnp.asarray(source_labels, dtype=jnp.int32)
+                kind = kind._replace(read_pos_of=lambda c: (read_position(c), signed_labels[c[4]]))
+            read_diagnostics = lambda arg: cylinder_diagnostics(arg[0])
         has_blt = kind.blt_of is not None
         has_lab = kind.label_of is not None
         ev_comp_on = has_lab and crossing
@@ -2731,9 +2768,14 @@ def _walk_geometry(
                 else:
                     kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w, node_w)))
                 read = _reader(f_arrays)
-                read_weighted = (lambda r: weighted_read(w_arrays, r, reference, codes)) if width else None
+                read_weighted = (lambda arg: weighted_read(w_arrays, arg[0], reference, codes, arg[1])) if width else None
                 if combined:
-                    read, read_weighted = read_weighted, None
+                    if cpu_cylinder_read:
+                        ordinary, columns = read, read_weighted
+                        read = lambda arg: (ordinary(arg), columns(arg)[1])
+                    else:
+                        read = read_weighted
+                    read_weighted = None
                 if kind_name == "gen":
                     phys0 = (r0_w, key_w, side_w, jnp.int32(0), _work0())
                     lab0 = jnp.int8(0)
@@ -2768,6 +2810,8 @@ def _walk_geometry(
                 carry0 = (phys0, b_prev0, ev_c0, ev_b0)
                 if width:
                     carry0 = carry0 + (bg_prev0,)
+                if read_diagnostics is not None:
+                    carry0 += (jnp.zeros(2, jnp.int32),)
 
                 def interval(c, b):
                     phys_a = c[0]
@@ -2775,7 +2819,7 @@ def _walk_geometry(
                     c, mom = _moment_scan(kind_w, c, sub_steps, m, dtype=_acc, read=read, n_ch=_n_ch, n_read=_n_read, dt_f=_dt_f,
                                           step0=b * sub_steps, checks=_checks, keep_reads=(raw and _keep_reads),
                                           exact_constant_checks=exact_constant_checks, weighted_read=read_weighted,
-                                          combined_read=combined)
+                                          combined_read=combined, read_diagnostics=read_diagnostics)
                     phys = c[0]
                     ys = (kind.pos_of(phys), (kind.blt_of(phys) - blt_a) if has_blt else None,
                           kind.label_of(phys) if has_lab else None, kind.bound_of(phys) if kind.bound_of is not None else None,
@@ -2787,6 +2831,9 @@ def _walk_geometry(
 
                 def window(c, w):
                     r_start = kind.pos_of(c[0])
+                    if read_diagnostics is not None:
+                        # The shared endpoint belongs to both adjacent trapezoid windows.
+                        c = c[:-1] + (read_diagnostics(kind.read_pos_of(c[0])).astype(jnp.int32),)
                     rs = ring_scan(interval, c, n_bw, K, m, has_blt=has_blt, dtype=_acc, K_c3=K_c3,
                                    n_ch=_n_ch, emit=emit, count=count, offset=w * n_bw,
                                    n_checks=len(_checks), segments=_seg, weighted_width=width)
@@ -2796,7 +2843,8 @@ def _walk_geometry(
                     fc = jnp.zeros((0, 0), _acc) if af is None else field_mode_form(af, T_win)
                     out_w = (C, resid, blt, qp, (jnp.zeros((), _acc) if qb is None else qb), fc,
                              (jnp.zeros((0,), _acc) if qf is None else qf), (jnp.zeros((0,), _acc) if qd is None else qd),
-                             (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg)
+                             (jnp.zeros((2, 0, 0), _acc) if ec is None else ec), (jnp.int32(0) if n is None else n), e, asg,
+                             c[-1] if read_diagnostics is not None else None)
                     if width:
                         modes = field_mode_form(rs[8], T_win)
                         compact = modes[:, :2 * n_channels].reshape(K_c3, n_channels, 2)
@@ -2809,7 +2857,7 @@ def _walk_geometry(
                     return c, out_w
 
                 c, outs = jax.lax.scan(window, carry0, jnp.arange(n_win, dtype=jnp.int32))
-                (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg), grp_out = outs[:12], outs[12:]
+                (C, resid, blt, qp, qb, fc, qf, qd, ec, n, e, asg, read_counts), grp_out = outs[:13], outs[13:]
                 seg_out = ()
                 if _seg is not None:                       # the windows' rows in window order, then the block length
                     acc_s = asg[0]
@@ -2834,7 +2882,8 @@ def _walk_geometry(
                 trial = ()
                 if _trial is not None:                                         # the record leaves the work as its own arrays
                     trial, work_f = tuple(jax.tree_util.tree_leaves(work_f[3])), work_f[:3]
-                return (C, resid, blt[1], blt[0], lab0, bnd0, fc, qf, qd, ec, occ, bnd, fs, pos, dlog, qp, qb, *seg_out, *trial,
+                read_out = () if read_counts is None else (read_counts,)
+                return (C, resid, blt[1], blt[0], lab0, bnd0, fc, qf, qd, ec, occ, bnd, fs, pos, dlog, qp, qb, *seg_out, *trial, *read_out,
                         *grp_out, ev_c_out, ev_b_out, n.sum(), bad, work_f)
             return one
 
@@ -2856,6 +2905,8 @@ def _walk_geometry(
 
         names = ("C", "resid", "blt_end", "blt_bands", "lab", "bnd", "fc", "qv_f", "qv_d", "chk", "occ", "bound", "fs", "pos", "dlog",
                  "qv_pos", "qv_blt") + (() if _seg is None else ("seg",)) + (() if _trial is None else _trial_names)
+        if cylinder_field:
+            names += ("field_read_counts",)
         dev = [0]
         _rd = [(1, float(dt_sim), (), True)]                # the read the batches take: the step's, then the walk's
 
@@ -2882,9 +2933,11 @@ def _walk_geometry(
                 arrays = (_f_arrays, w_arrays)
                 width = _cost_field_channels(0, n_channels, with_unsigned, None, hybrid_field=hybrid_field,
                                              reference=reference)
-            out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(
-                pad(r0_b), keys_b, pad(_side0(r0_b)),
-                pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays, *sketch_args)
+            precision = jax.enable_x64(True) if cpu_cylinder_read else contextlib.nullcontext()
+            with precision:
+                out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(
+                    pad(r0_b), keys_b, pad(_side0(r0_b)),
+                    pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays, *sketch_args)
             return jax.tree_util.tree_map(lambda x: x[:n_b], out)
 
         def _call(a, b, raw, cap, K_c3, rd=None, production=False):
@@ -2964,12 +3017,14 @@ def _walk_geometry(
                 out = _device_batch(sel, raw, cap, K_c3, rd)
             *arrs, ev_c, ev_b, n_dev, bad_f, work_f = out
             got = {k: np.asarray(v) for k, v in zip(names, arrs)}
+            if cylinder_field and np.any(got["field_read_counts"][..., 1]):
+                raise ValueError("field_read_outside_cell: expected finite positions within one cell translation")
             got.update(extra)
             for key, ev in (("c", ev_c), ("b", ev_b)):                      # the events compacted per batch: (counts, t, label)
                 n_ev, steps_ev, labs_ev = (np.asarray(x) for x in ev)
                 got["ev_" + key] = _compact_events(n_ev, steps_ev, labs_ev, dt_sim)
                 got["ev_max_" + key] = int(n_ev.max()) if n_ev.size else 0  # the count reached, buffer or no buffer
-            return got, int(jnp.sum(bad_f)), work_f, int(jnp.sum(n_dev))
+            return got, int(np.asarray(bad_f, np.int64).sum()), work_f, int(np.asarray(n_dev, np.int64).sum())
 
         if _pilot_only is not None:
             return _jax_field_pilot(_call, np.arange(n_walkers), pilot_checks, pilot_request.dt_sim, True)
@@ -3432,6 +3487,25 @@ def _walk_geometry(
                 return got, lo[1] + hi[1], None, lo[3] + hi[3]
 
         run.phase("walk")
+        fr_model = None
+        if _sampling and _backend is None:
+            # the version 2 record's pack-level part: one model for the whole walk, computed on the host from the
+            # field basis, the block table's mode basis and the read cadence (the sup form: the walk accumulates no
+            # per-walker sum_t |M_t| |r_t|)
+            _read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
+            fr_model = field_roundoff_model(field_basis, T_win=T_win, n_blocks=n_bw, K_c3=K_c3_, m=m,
+                                            sub_steps=sub_steps, n_read=_n_read, read_count=_read_count,
+                                            n_windows=n_win, acc_dtype=_acc, fixed_step=True, backend="jax",
+                                            counted_wall_band=counted_wall_band,
+                                            cpu_cylinder_read=cpu_cylinder_read)
+            if counted_wall_band:
+                max_read_weight = float(np.abs(window_read_weights(T_win, n_bw, K_c3_, m, sub_steps, _n_read)).max())
+            if weighted and not hybrid_field:
+                column_weight = np.abs(matrix).max(axis=0)
+                if sketch_cols and not sketch_grouped:
+                    column_weight[list(sketch_cols)] = 1.0
+                coord = closed_form_coordinate_roundoff(field_basis, ("iso_P_xx",))[0]
+                column_coord = 2 * column_weight * coord * max(map(max, fr_model["l1_M"].values()))
         for start, end in run.batches(n_walkers, walker_batch_size):
             pieces = ([(start, min(end, n_raw), True)] if start < n_raw else []) + \
                      ([(max(start, n_raw), end, False)] if end > n_raw else [])
@@ -3449,19 +3523,26 @@ def _walk_geometry(
                 for k in names:
                     if k in ("pos", "dlog", "occ", "bound", "fs"):
                         continue
-                    if k == "chk" or (k in ("fc", "qv_f", "qv_d") and not _sampling):
+                    if k in ("chk", "field_read_counts") or (k in ("fc", "qv_f", "qv_d") and not _sampling):
                         continue
                     rows[k].append(got[k])
                 if _sampling and _backend is None:
                     read_count = n_bw * ((sub_steps + _n_read - 1) // _n_read)
-                    ordinary_bound = accumulation_roundoff(got["qv_f"], read_count, field_basis.channel_names)
+                    band = (dict(wall_band_counts=got["field_read_counts"][..., 0], max_read_weight=max_read_weight)
+                            if counted_wall_band else {})
+                    ordinary_bound = field_roundoff_v2(got["qv_f"], read_count, field_basis.channel_names, fr_model,
+                                                       counted_wall_band=counted_wall_band, **band)
                     roundoff_rows.append(ordinary_bound)
                     if weighted and not hybrid_field:
                         absolute = got.get("weighted_absolute", np.zeros((b - a, n_win, 2 * n_channels)))
+                        column_extra = column_coord[None, None, :]
+                        if counted_wall_band:
+                            F = fr_model["components"]["projection"]["F"]["iso_P_xx"]
+                            column_extra = column_extra + band["wall_band_counts"][..., None] * (4 * F * max_read_weight * column_weight)
                         column_bound = weighted_column_roundoff(
                             absolute, T=T_win, n_reads=read_count, n_sources=int(matrix.shape[0]),
                             periodic=field_basis.L is not None, cast_error=column_cast, acc_dtype=_acc,
-                            served_by_ordinary=column_ordinary, ordinary=ordinary_bound)
+                            served_by_ordinary=column_ordinary, ordinary=ordinary_bound, read_error=column_extra)
                         roundoff_column_rows.append(np.where(active_columns[a:b, :, None], column_bound, 0.0))
                         roundoff_active_rows.append(active_columns[a:b])
                 elif "field_roundoff" in got:
@@ -3614,7 +3695,9 @@ def _walk_geometry(
             if groups_digest is not None:
                 work["weighted_field"]["selections_digest"] = groups_digest
         if _sampling:
-            block["field_roundoff_version"] = FIELD_ROUNDOFF_VERSION
+            # the in-process CPU walk records version 2 (the complete three-component record, fr_model above); an
+            # external backend's own evidence is recorded at its own version, which its producer states
+            block["field_roundoff_version"] = (FIELD_ROUNDOFF_VERSION if _backend is None else BACKEND_ROUNDOFF_VERSION)
         cw = CoefficientWalk(
             position_coeffs=pos_c, T=float(T_max), K=K, m=m, block=block,
             n_windows=n_win, dt_sim=float(dt_sim), sub_steps=int(sub_steps),
@@ -3624,6 +3707,7 @@ def _walk_geometry(
             field_basis=(field_basis if _sampling else None),
             field_coeffs=(rows["fc"].array() if _sampling else None),
             field_roundoff=(roundoff_rows.array() if roundoff_rows.filled == n_walkers else None),
+            field_roundoff_model=fr_model,
             field_roundoff_columns=(roundoff_column_rows.array() if roundoff_column_rows.filled == n_walkers else None),
             field_roundoff_active=(roundoff_active_rows.array() if roundoff_column_rows.filled == n_walkers
                                    else active_columns if weighted and _sampling and _backend is None else None),

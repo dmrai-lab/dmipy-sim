@@ -1,12 +1,12 @@
 """Print the canary and hashes of the reference walks as an entry of ``FAMILIES`` in ``tests/recorded_bits.py``.
 With ``--json``, print the same entry as JSON. With ``--fixed-step-default CANARY``, print a JSON entry of
 ``FIXED_STEP_DEFAULT`` keyed by the head's canary.
-Run that mode on the pre-calibration simulator revision (d2867a9) on the same CPU to record the baseline.
-That revision predates field roundoff evidence.
+Run that mode on the workflow's pinned ``FIXED_STEP_BASE_REF`` on the same CPU to record the baseline.
 
 The values are those of jax / jaxlib ``RECORDED_WITH`` on the CPU (``JAX_PLATFORMS=cpu``); the script refuses any
-other build or platform (exit 2). The canary only selects
-the family: the recorded tests, run afterwards on a host of the family, are what show its bits match.
+other build or platform (exit 2). Copy the entries from the recorder output or apply the recorded artifact with
+``tools/merge_recorded_bits.py``. The canary only selects the family. The recorded tests, run afterwards on a host
+of the family, show whether its bits match.
 
 Run from the repository root, with the recorded build installed::
 

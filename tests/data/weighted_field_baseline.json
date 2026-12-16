@@ -30,26 +30,27 @@
     "pack.s1/pos_z_b0u12": "3116ec11d3303e84eac0c9e1aa14b236404413dbbe4eaa74c412f9f60cac3836",
     "pack.s1/pos_z_ends": "a9b84f5e8e81cfe41132af3835f0a70e678e011325491a7914b90d614e765612",
     "pack.s1/susc_path_dct_b0u10": "390f4a495a151b1bf96647a5c4e4e0d4696493c03e8e2eeadce24344ad57bbbf",
-    "pack.s1/susc_path_dct_b1": "22a80d1d04235ac33099588be7d887a2f049ba30b8b5115cb26d410f347a182e",
-    "pack.s1/susc_path_scale": "aa555b59f0aa67a6dc500644583f9ab3efb7a1238b254b3847c7cf5af7a44966",
+    "pack.s1/susc_path_dct_b1": "80a062579345eb77a459948f234ab1fdfdc21d5ac6b45b9c690f551f90d4ab2c",
+    "pack.s1/susc_path_scale": "03611e552ba362281d337c706f930c4322579e7c75aa1c0312176512b0ce0059",
     "pack.susc_path_dct_b0u10": "a1d5602e899ec887d2cef416996a96b2bb15f483ef1e489a4089fc47c748cbdb",
     "pack.susc_path_dct_b1": "95237961be2460cff2d7f80a83eacdf6ac7fda54873140f366b1343e1aa64ca3",
-    "pack.susc_path_scale": "cd4f2dd7465f0fd94ff55208db9bd8420b00337eccbf19177d41dbaa3f84bd94",
+    "pack.susc_path_scale": "d5cdc3409c2d7092faf88f38e4ab29271526852c7f82db76fcdb502f817ed0e4",
     "walk.boundary_bands": "43465b05dd6f2810e6312a8852d89f7e2abcbc853c5b241ed38bc0c586632559",
     "walk.boundary_endpoint": "6812a8048c1531177e370758093a81e6e8073905cd8c6423071ecc52cd40b63d",
     "walk.compartment": "3db249e133a1d3702cbf4c40898ee08a0bf3421ab984a64de2ea82653e7c15ce",
-    "walk.field_coeffs": "0e140b4db3d700a30600e57144271671ab86db1f9c9a9a7b7f5afa4eebb7704f",
+    "walk.field_coeffs": "0536c2dfc0eb5ec90a6e24237406d48c34d8a6e630bb177803c833feeed74e8b",
     "walk.position_coeffs": "a55d9063172deddee217e8792a27623c8dcd1876a6782294cfd12f29d685a49c",
     "walk.qv_boundary": "4897408324331918f73e06b2f34200c4f1991606f4f48dea865df93601d76b42",
-    "walk.qv_field": "53fc2638b3c22757b59d908472680e8909956207bd270c54b103f3773ff77a9b",
-    "walk.qv_field_increments": "319465a72f8b4e0d1c461ab8b657d0ed5fc89e5001c413d33afeebea37ba7e88",
+    "walk.qv_field": "effcaedf797356f8d6b63b70170194bedf7edff89f8c4fa5dc399231eab01241",
+    "walk.qv_field_increments": "19cc47f288f7444b2d8d8ef32f7690e506073953a81db4efc1bdabb67016ccbd",
     "walk.qv_positions": "c2861836b25fe5bf0773571e5d26242cbd084fc00ae63a783e1482912948a5fc",
-    "walk.raw_field": "587aeff0d2043c3b1ffdd8b5663c8f6c1f66a239319029cba3ffed0ba5e07498",
+    "walk.raw_field": "068f884b351be7e5f48e7260cf43501f327446ebf536b4eea27e4f39a5356a30",
     "walk.raw_positions": "bbaa9955917648288bf5e3da645b38a87d9e524aaa4a0d8a5585c38cc6411a52"
   },
   "half_threshold_rows": [0, 2, 3, 4, 9, 11, 12, 16, 20, 21, 23, 25, 26, 28, 29, 32, 33, 35, 37, 38],
   "jax": [
     "0.10.2",
     "0.10.2"
-  ]
+  ],
+  "provenance": "# recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)"
 }
