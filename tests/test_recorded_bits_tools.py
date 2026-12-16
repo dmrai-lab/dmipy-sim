@@ -29,6 +29,8 @@ def entry():
         "jax": jax,
         "jaxlib": jaxlib,
         "cpu_model": "Test CPU",
+        "run_id": "12345",
+        "recorded_at": {"FAMILIES": "a" * 40, "FIXED_STEP_DEFAULT": "b" * 40},
         "FAMILIES": copy.deepcopy(recorded_bits.FAMILIES[EXISTING_CANARY]),
         "FIXED_STEP_DEFAULT": recorded_bits.FIXED_STEP_DEFAULT[EXISTING_CANARY].copy(),
     }
@@ -82,9 +84,38 @@ def test_merge_round_trips_artifact_in_sorted_order(merge_checkout, entry, canar
         assert list(table) == sorted(table)
 
     merged = target.read_bytes()
+    inode = target.stat().st_ino
     result = run_merge(merge_checkout, artifact)
     assert result.returncode == 0, result.stderr
     assert target.read_bytes() == merged
+    assert target.stat().st_ino == inode
+
+
+def test_merge_updates_provenance_without_digest_changes(merge_checkout, entry):
+    _, target, _ = merge_checkout
+    before = read_tables(target)
+    canary = entry["canary"]
+    other_canary = next(key for key in before["FAMILIES"] if key != canary)
+    old_comment = "    # recorded at abc123 on Earlier CPU (Tests run 12)\n"
+    legacy_comment = "    # From the default walk at abc123 with time.time fixed at 1000 s.\n"
+    other_comment = "    # recorded at def456 on Other CPU (Tests run 34)\n"
+    other_entry = f'    "{other_canary}": {{'
+    key_line = f'    "{canary}": {{'
+    source = target.read_text(encoding="utf-8").replace(key_line, old_comment + legacy_comment + key_line)
+    target.write_text(source.replace(other_entry, other_comment + other_entry), encoding="utf-8")
+
+    result = run_merge(merge_checkout, json.dumps(entry))
+
+    assert result.returncode == 0, result.stderr
+    assert read_tables(target) == before
+    merged = target.read_text(encoding="utf-8")
+    family, fixed_step = merged.split("FIXED_STEP_DEFAULT = {", maxsplit=1)
+    for member, section in (("FAMILIES", family), ("FIXED_STEP_DEFAULT", fixed_step)):
+        sha = entry["recorded_at"][member]
+        assert f"    # recorded at {sha} on Test CPU (Tests run 12345)\n{key_line}" in section
+        assert other_comment + other_entry in section
+        assert old_comment not in section
+        assert legacy_comment not in section
 
 
 def test_merge_replaces_both_existing_entries(merge_checkout, entry):
@@ -124,9 +155,11 @@ def test_merge_keeps_the_recorders_walk_and_array_order(merge_checkout, entry):
 @pytest.fixture
 def weighted_entry(entry):
     baseline = json.loads((ROOT / "tests" / WEIGHTED_BASELINE).read_bytes())
+    baseline.pop("provenance", None)
     baseline["canary"] = entry["canary"]
     baseline["digests"]["walk.qv_field"] = "1" * 64
     entry["weighted_field_baseline"] = baseline
+    entry["recorded_at"]["weighted_field_baseline"] = "c" * 40
     return entry
 
 
@@ -134,7 +167,10 @@ def test_merge_writes_weighted_field_baseline_idempotently(merge_checkout, weigh
     _, target, _ = merge_checkout
     baseline_path = target.parent / WEIGHTED_BASELINE
     before = baseline_path.read_text(encoding="utf-8")
-    expected = weighted_entry["weighted_field_baseline"]
+    expected = {
+        **weighted_entry["weighted_field_baseline"],
+        "provenance": f"# recorded at {'c' * 40} on Test CPU (Tests run 12345)",
+    }
     artifact = json.dumps(weighted_entry)
 
     result = run_merge(merge_checkout, artifact)
@@ -178,9 +214,11 @@ def test_merge_refuses_malformed_weighted_field_baseline(merge_checkout, weighte
 @pytest.fixture
 def salted_entry(entry):
     baseline = json.loads((ROOT / "tests" / SALTED_BASELINE).read_bytes())
+    baseline.pop("provenance", None)
     baseline["canary"] = entry["canary"]
     baseline["digests"]["single.walk.qv_field"] = "1" * 64
     entry["salted_hash_1_walk_baseline"] = baseline
+    entry["recorded_at"]["salted_hash_1_walk_baseline"] = "d" * 40
     return entry
 
 
@@ -189,7 +227,10 @@ def test_merge_writes_salted_hash_1_baseline_idempotently(merge_checkout, salted
     baseline_path = target.parent / SALTED_BASELINE
     weighted_path = target.parent / WEIGHTED_BASELINE
     before, weighted_before = baseline_path.read_text(encoding="utf-8"), weighted_path.read_bytes()
-    expected = salted_entry["salted_hash_1_walk_baseline"]
+    expected = {
+        **salted_entry["salted_hash_1_walk_baseline"],
+        "provenance": f"# recorded at {'d' * 40} on Test CPU (Tests run 12345)",
+    }
     artifact = json.dumps(salted_entry)
 
     result = run_merge(merge_checkout, artifact)
@@ -255,7 +296,8 @@ def test_salted_hash_1_maker_uses_the_tests_own_function(monkeypatch, capsys):
 
     record_salted_hash_1.main()
 
-    assert capsys.readouterr().out == source
+    baseline.pop("provenance", None)
+    assert capsys.readouterr().out == json.dumps(baseline, indent=2, sort_keys=True) + "\n"
 
 
 @pytest.mark.parametrize("env", [{"JAX_PLATFORMS": "gpu"}])
@@ -280,6 +322,7 @@ def test_salted_hash_1_maker_matches_the_tests_computation(monkeypatch, capsys):
     monkeypatch.setenv("JAX_PLATFORMS", "cpu")
     monkeypatch.setattr(sys, "argv", ["record_salted_hash_1.py", "--json"])
     record_salted_hash_1.main()
+    baseline.pop("provenance", None)
     assert json.loads(capsys.readouterr().out) == {**baseline, "digests": salted_hash_1_digests()}
 
 
@@ -290,6 +333,10 @@ def test_salted_hash_1_maker_matches_the_tests_computation(monkeypatch, capsys):
         ("jaxlib", "0.0.0", "RECORDED_WITH"),
         ("canary", "a" * 63, "canary"),
         ("cpu_model", "", "cpu_model"),
+        ("cpu_model", "CPU\nmodel", "cpu_model"),
+        ("run_id", "bogus", "run_id"),
+        ("recorded_at", {"FAMILIES": "a" * 40}, "recorded_at: missing keys ['FIXED_STEP_DEFAULT']"),
+        ("recorded_at", {"FAMILIES": "abc123", "FIXED_STEP_DEFAULT": "b" * 40}, "recorded_at.FAMILIES"),
         ("FIXED_STEP_DEFAULT", {}, "FIXED_STEP_DEFAULT: missing keys"),
     ],
 )
@@ -302,6 +349,18 @@ def test_merge_refuses_bad_entry_without_writing(merge_checkout, entry, field, v
 
     assert result.returncode == 2
     assert refusal in result.stderr
+    assert target.read_bytes() == before
+
+
+def test_merge_refuses_missing_recorded_at_by_name(merge_checkout, entry):
+    _, target, _ = merge_checkout
+    before = target.read_bytes()
+    del entry["recorded_at"]
+
+    result = run_merge(merge_checkout, json.dumps(entry))
+
+    assert result.returncode == 2, result.stderr
+    assert "entry: missing keys ['recorded_at']" in result.stderr
     assert target.read_bytes() == before
 
 
@@ -390,4 +449,7 @@ def test_weighted_field_maker_uses_test_observations(monkeypatch, capsys):
 
     record_weighted_field_baseline.main()
 
-    assert capsys.readouterr().out == source
+    baseline.pop("provenance", None)
+    output = capsys.readouterr().out
+    assert json.loads(output) == baseline
+    assert f'  "half_threshold_rows": {json.dumps(baseline["half_threshold_rows"])},' in output.splitlines()

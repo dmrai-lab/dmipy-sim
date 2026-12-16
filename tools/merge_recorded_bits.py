@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 SHA256 = re.compile(r"[0-9a-f]{64}")
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 NO_FIELD_KEYS = {
     "position_coeffs", "boundary_endpoint", "boundary_bands", "compartment",
     "comp_events", "qv_positions", "qv_boundary",
@@ -20,6 +21,7 @@ FIELD_KEYS = NO_FIELD_KEYS | {
 FIXED_STEP_KEYS = (FIELD_KEYS - {"bound_start", "bound_events", "comp_events"}) | {"block"}
 #: Optional members of the record=true artifact; each replaces tests/data/<member>.json.
 BASELINE_MEMBERS = ("weighted_field_baseline", "salted_hash_1_walk_baseline")
+TABLE_MEMBERS = ("FAMILIES", "FIXED_STEP_DEFAULT")
 # Signal, starting compartments, compartment histories, log weights and phases.
 FORWARD_OUTPUT_COUNT = 5
 
@@ -51,14 +53,23 @@ def require_hash(value, name):
 
 def validate_entry(entry, recorded_with):
     """Validate the metadata and reference tables, including the dispatch-only field name."""
-    fields = {"canary", "jax", "jaxlib", "cpu_model", "FAMILIES", "FIXED_STEP_DEFAULT"}
-    for member in BASELINE_MEMBERS:
-        if isinstance(entry, dict) and member in entry:
-            fields.add(member)
+    members = set(TABLE_MEMBERS)
+    if isinstance(entry, dict):
+        members.update(member for member in BASELINE_MEMBERS if member in entry)
+    fields = members | {"canary", "jax", "jaxlib", "cpu_model", "recorded_at", "run_id"}
     require_keys(entry, fields, "entry")
     require_hash(entry["canary"], "canary")
-    if not isinstance(entry["cpu_model"], str) or not entry["cpu_model"].strip():
-        raise ValueError("cpu_model: expected a non-empty string")
+    cpu_model = entry["cpu_model"]
+    if not isinstance(cpu_model, str) or not cpu_model.strip() or not cpu_model.isprintable():
+        raise ValueError("cpu_model: expected a non-empty single line of printable text")
+    run_id = entry["run_id"]
+    if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]*", run_id):
+        raise ValueError("run_id: expected a positive decimal run ID string")
+    recorded_at = entry["recorded_at"]
+    require_keys(recorded_at, members, "recorded_at")
+    for member, commit in recorded_at.items():
+        if not isinstance(commit, str) or not COMMIT_SHA.fullmatch(commit):
+            raise ValueError(f"recorded_at.{member}: expected a full commit SHA (40 lowercase hex digits)")
     build = (entry["jax"], entry["jaxlib"])
     if build != recorded_with:
         raise ValueError(f"jax / jaxlib {build!r} do not match RECORDED_WITH {recorded_with!r}")
@@ -127,25 +138,31 @@ def render_weighted_field_baseline(baseline):
     return rendered.replace('  "half_threshold_rows": null', f'  "half_threshold_rows": {rows}') + "\n"
 
 
-def replace_entry(lines, mapping, canary, values):
-    """Replace one canary or insert it in key order, preserving the recorder's member order."""
-    serialized = json.dumps(values, indent=4)
+def replace_entry(lines, mapping, canary, values, provenance):
+    """Replace one canary and its provenance or insert both in key order."""
+    comments = []
     for key, value in zip(mapping.keys, mapping.values):
         existing = ast.literal_eval(key)
-        # The reference checks walk and array order. An order-only repair must be written too.
-        if existing == canary and json.dumps(ast.literal_eval(value), indent=4) == serialized:
-            return
         if existing >= canary:
             start = key.lineno - 1
-            stop = value.end_lineno if existing == canary else start
+            while start > mapping.lineno and lines[start - 1].startswith("    #"):
+                start -= 1
+            stop = start
+            if existing == canary:
+                stop = value.end_lineno
+                comments = [
+                    line for line in lines[start:key.lineno - 1]
+                    if not line.lower().startswith(("    # recorded at ", "    # from the default walk at "))
+                ]
             break
     else:
         start = stop = mapping.end_lineno - 1
 
-    rendered = serialized.splitlines()
+    # Keep the recorder's walk and array order.
+    rendered = json.dumps(values, indent=4).splitlines()
     rendered[0] = f'"{canary}": {{'
     rendered[-1] += ","
-    lines[start:stop] = [f"    {line}\n" for line in rendered]
+    lines[start:stop] = comments + [f"    {line}\n" for line in (provenance, *rendered)]
 
 
 def replace_text(target, updated):
@@ -176,13 +193,20 @@ def merge(entry_path, target):
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
     }
     validate_entry(entry, ast.literal_eval(assignments["RECORDED_WITH"]))
+    cpu_model, run_id = entry["cpu_model"], entry["run_id"]
+    provenance = {
+        name: f"# recorded at {commit} on {cpu_model} (Tests run {run_id})"
+        for name, commit in entry["recorded_at"].items()
+    }
     updates = {}
     if "weighted_field_baseline" in entry:
         baseline_path = target.parent / "data" / "weighted_field_baseline.json"
         baseline_source = baseline_path.read_text(encoding="utf-8")
         digest_keys = json.loads(baseline_source)["digests"].keys()
         validate_weighted_field_baseline(entry, digest_keys)
-        baseline_updated = render_weighted_field_baseline(entry["weighted_field_baseline"])
+        baseline_updated = render_weighted_field_baseline(
+            {**entry["weighted_field_baseline"], "provenance": provenance["weighted_field_baseline"]}
+        )
         if baseline_updated != baseline_source:
             updates[baseline_path] = baseline_updated
 
@@ -190,14 +214,15 @@ def merge(entry_path, target):
         salted_path = target.parent / "data" / "salted_hash_1_walk_baseline.json"
         salted_source = salted_path.read_text(encoding="utf-8")
         validate_salted_hash_1_baseline(entry, json.loads(salted_source)["digests"].keys())
-        salted_updated = render_salted_hash_1_baseline(entry["salted_hash_1_walk_baseline"])
+        salted_updated = render_salted_hash_1_baseline(
+            {**entry["salted_hash_1_walk_baseline"], "provenance": provenance["salted_hash_1_walk_baseline"]}
+        )
         if salted_updated != salted_source:
             updates[salted_path] = salted_updated
 
-    names = ("FAMILIES", "FIXED_STEP_DEFAULT")
     lines = source.splitlines(keepends=True)
-    for name in sorted(names, key=lambda name: assignments[name].lineno, reverse=True):
-        replace_entry(lines, assignments[name], entry["canary"], entry[name])
+    for name in sorted(TABLE_MEMBERS, key=lambda name: assignments[name].lineno, reverse=True):
+        replace_entry(lines, assignments[name], entry["canary"], entry[name], provenance[name])
 
     updated = "".join(lines)
     if updated != source:

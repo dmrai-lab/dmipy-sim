@@ -4,7 +4,7 @@ A compiled walk's float32 bits depend on the JAX build (:data:`RECORDED_WITH`) a
 emits for the host, which differs between families of CPUs (an instruction-set cap does not remove the difference).
 The recorded values are therefore kept per family in :data:`FAMILIES`, keyed by the family's canary: the hash of a
 small fixed walk (:func:`canary`) through the same concentric wall kernel. The ``recorded_bits`` fixture
-(:func:`recorded_values`) selects the reference walks. The independent default fixed-step baseline uses
+(:func:`recorded_values`) selects the reference walks. The frozen default fixed-step baseline uses
 :data:`FIXED_STEP_DEFAULT` with the same canary.
 
 The canary only SELECTS the family. A matching canary is not evidence that the recorded bits match: a compile setting
@@ -24,7 +24,8 @@ test run also supplies the artifact. Download it and merge ``entry.json`` from t
     python tools/merge_recorded_bits.py entry.json
 
 Use the canary from the job summary in the artifact name. Check the printed SHA-256 against the job summary
-and include it in the commit message for the updated entries.
+and include it in the commit message for the updated entries. The artifact's ``recorded_at`` maps each member to
+its full commit SHA. The merge writes that SHA, the artifact's ``cpu_model`` and its ``run_id`` beside each entry.
 The ``record=true`` artifact also updates ``tests/data/weighted_field_baseline.json`` through the same merge, and the ``salted_hash_1_walk_baseline`` member (``tools/record_salted_hash_1.py``) likewise
 updates ``tests/data/salted_hash_1_walk_baseline.json``.
 """

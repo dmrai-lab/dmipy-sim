@@ -14,8 +14,6 @@
 .github/workflows/tests.yml	uses: actions/upload-artifact@v4	The action or shared workflow commit must be resolved and reviewed upstream.
 .github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
 .github/workflows/tests.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
-.github/workflows/tests.yml	uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
-.github/workflows/tests.yml	uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
 .github/workflows/tests.yml	- uses: actions/checkout@v4	The action or shared workflow commit must be resolved and reviewed upstream.
 .github/workflows/tests.yml	- uses: actions/setup-python@v5	The action or shared workflow commit must be resolved and reviewed upstream.
 .github/workflows/tests.yml	python -m pip install --upgrade pip	The scheduled drift canary deliberately resolves the current compatible stack and reports its versions.
