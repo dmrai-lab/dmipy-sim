@@ -74,5 +74,6 @@
   "jax": [
     "0.10.2",
     "0.10.2"
-  ]
+  ],
+  "provenance": "# recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)"
 }

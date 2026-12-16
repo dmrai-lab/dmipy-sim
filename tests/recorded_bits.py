@@ -51,6 +51,7 @@ FIXED_STEP_BASELINE_ENV = "DMIPY_SIM_FIXED_STEP_BASELINE"
 #: carry the field (``field_coeffs``, ``qv_field``, ``qv_field_increments``) are the walk's with the cell's exactly
 #: periodic field (:class:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField`).
 FAMILIES = {
+    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on Intel(R) Xeon(R) 6975P-C (Tests run 49812733485)
     "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
         "field": {
             "position_coeffs": "3886a6f2918f49d9db8150cab5b0db35708e2004a6c523a077c02f522c99d22b",
@@ -83,6 +84,7 @@ FAMILIES = {
             "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"
         ]
     },
+    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "field": {
             "position_coeffs": "50414eae62de40d03fb55fa05f74c7afce290f7ffaec55234701f2376300f330",
@@ -121,30 +123,31 @@ FAMILIES = {
 #: Full block and saved-array hashes of the default fixed-step field walk, keyed by canary.
 #: Record these hashes from FIXED_STEP_BASE_REF in the recorded-bits workflow.
 FIXED_STEP_DEFAULT = {
-    # From the default walk at b5bf18f8 with time.time fixed at 1000 s.
+    # recorded at 2a9e4e2531e8cb9386b4d169067634d1206d9bf8 on Intel(R) Xeon(R) 6975P-C (Tests run 49812733485)
     "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
-        "block": "b93d29e00c4488da3fa7357986f891da06b62e00b171b1aed4e500b96777a2dc",
         "boundary_bands": "9f1c92854a752cc5eb1d6ade32c6803d2fc55f25e8f5976ac8f2c36f4c0faea4",
         "boundary_endpoint": "8d51f2d21bf64e2570f49e4054ce2a85bd364c1322911018760e77209617e977",
-        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
-        "field_coeffs": "37c23ba330de53aafbf69184425114561548707a5d9c81c87afc2d9be1e75004",
+        "field_coeffs": "2c0edd0fe846495e860e4020cc7e75a5d0ad3738a5ed7dad242063ab8a8708a6",
         "position_coeffs": "62606d281bfcb340685045c709f8cb0ef946ae3bfb1b6dba2a880dffaf4e8b56",
         "qv_boundary": "1ba01222b70e95d2e715d2f194142e8ab382602a3bd4e14eb4dee71a203939f9",
-        "qv_field": "cd01b23ac4eda9fe8cd9552564cd792482ff7b9d3b628339d53cb281092861ea",
-        "qv_field_increments": "69f92d6f666433c77333e0e37b2f6b7ac404f549177a16152ad45c68c8537644",
-        "qv_positions": "da81205fa387adb6a2930d72cf763eda4bbb21e9ac2085dd2ec6536e9bd80989"
+        "qv_field": "f37099f84bb2fe1e1c28f98aa95c4290fec1df17471322e1aa8dd7001da81a30",
+        "qv_field_increments": "e1e60e4ff3aa8a773783c77c165fc701901294d6582d7e98d832549ef913dceb",
+        "qv_positions": "da81205fa387adb6a2930d72cf763eda4bbb21e9ac2085dd2ec6536e9bd80989",
+        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
+        "block": "72241914f7c3a180d5be39c3d8e53878c85b18ad496ddeb4de137312eed08e67"
     },
+    # recorded at 2a9e4e2531e8cb9386b4d169067634d1206d9bf8 on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
-        "block": "7d0b151ddce9b240c8a976057ac5f8c5ae5d33431e6372d93a94d0be12ca474c",
         "boundary_bands": "c2b4e7f01cdad7545689f0327b9db2f20d0371a42e42b71f014ea13023f0bb5b",
         "boundary_endpoint": "4d964515c4cafd4572b3707244d4766651c80a071c4838260a195bec4cdeaef7",
-        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
         "field_coeffs": "07a604da4a8b21be11aab8416ace43ccc7c39a0da98214e31aec5694a75bb908",
         "position_coeffs": "d21a361471fd25ff07a33fca8c9be65361f122835d642f7989c569398d1fdce1",
         "qv_boundary": "aaabb75945ca9f3206caefd7225c05e1e901bb27b609b7b8f1e6744ecc24852b",
         "qv_field": "89d4178e08da50f40c1703de759bbfa734966c00b3a6432326a9e86c8bb35028",
         "qv_field_increments": "746227ed7cb1a59b68f54f12ee5076684fde152707354fc0e8eaaaaa2f27a7f2",
-        "qv_positions": "266cdebff7a95b7fe0adcc84ba9ff13c2d564614ba2c560015112d8aa7942b57"
+        "qv_positions": "266cdebff7a95b7fe0adcc84ba9ff13c2d564614ba2c560015112d8aa7942b57",
+        "compartment": "4a59c1136395d4124da5604dfd60e7d6739bf17eb1d80a6d40f84fc839f5f00e",
+        "block": "7d0b151ddce9b240c8a976057ac5f8c5ae5d33431e6372d93a94d0be12ca474c"
     },
 }
 
