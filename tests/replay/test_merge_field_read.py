@@ -3,6 +3,8 @@ of its own rounds per block, so the shards of one block carry different ``walk_p
 treats the interval as the producer's pool join does: not an identity key, the merged pack states the COARSEST and the
 term charged at it on the merged read series (the shards' ``walk_params.qv.field_increments``, walker-weighted), and
 each shard's own interval stays in the provenance record."""
+from copy import deepcopy
+
 import numpy as np
 import pytest
 
@@ -83,8 +85,6 @@ def test_a_different_block_is_still_refused(read_spec, shards):
 
 
 def test_merge_refuses_mixed_walk_backends(shards):
-    from copy import deepcopy
-
     cpu, _ = shards
     meta = deepcopy(cpu.meta)
     assert cpu.meta["provenance"]["walk"]["backend"] == "jax"
@@ -94,6 +94,15 @@ def test_merge_refuses_mixed_walk_backends(shards):
     card = type(cpu)(cpu.arrays, meta)
     with pytest.raises(ValueError, match=r"merge_mixed_walk_backend:.*read-fine.*jax.*read-card.*cuda"):
         merge_packs([cpu, card], id="t/refused", overlap="recertify")
+
+
+def test_merge_names_the_pack_and_voxel_with_a_missing_roundoff_census(shards):
+    fine, coarse = shards
+    meta = deepcopy(coarse.meta)
+    del meta["fidelity"]["terms"]["field_roundoff"]["per_voxel"]["0"]["weight_sum"]
+    malformed = type(coarse)(coarse.arrays, meta)
+    with pytest.raises(ValueError, match=r"^merge_roundoff_counts_missing: shard 1 \('t/read-coarse'\) voxel 0 has no weight_sum$"):
+        merge_packs([fine, malformed], id="t/refused", overlap="recertify")
 
 
 def test_shards_that_do_not_all_read_the_field_are_refused(shards):

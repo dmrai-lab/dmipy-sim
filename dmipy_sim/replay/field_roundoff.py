@@ -35,22 +35,26 @@ def _check_v2_term(term, where):
         raise ValueError(f"field_roundoff_model_incomplete: {where} carries no l1_M per window")
 
 
-def validate_field_roundoff(meta):
+def validate_field_roundoff(meta, *, merge_shard=None):
     """Require field roundoff on field-bearing packs of the versioned walk contract, and for a version 2 walk
-    require the complete version 2 record."""
+    require the complete version 2 record. With a ``merge_shard`` label, also require the shard's censuses."""
     block = (meta.get("walk_params") or {}).get("block") or {}
     channels = (meta.get("compression") or {}).get("channels") or {}
     version = block.get("field_roundoff_version")
     if version is None or channels.get("susc_field_basis") is None:
         return
     fidelity = meta.get("fidelity") or {}
-    for record in (fidelity, *fidelity.get("windows", ())):
+    for window, record in enumerate((fidelity, *fidelity.get("windows", ())), start=-1):
         term = (record.get("terms") or {}).get("field_roundoff")
         if term is None:
             raise ValueError("field_roundoff_missing: a versioned field walk requires fidelity.terms.field_roundoff")
         if int(version) >= 2:
             _check_v2_term(term, "fidelity.terms.field_roundoff" if record is fidelity else "a window's record")
-        for voxel, row in term.get("per_voxel", {}).items():
+        rows = term.get("per_voxel", {})
+        if merge_shard is not None:
+            where = f"shard {merge_shard}" if window < 0 else f"shard {merge_shard} window {window}"
+            rows = _merge_voxel_rows(term, where)
+        for voxel, row in rows.items():
             for column, record_ in (row.get("columns") or {}).items():
                 if "absent" in record_:
                     if not isinstance(record_["absent"], str) or not record_["absent"]:
@@ -79,6 +83,26 @@ def weighted_column_term(term, voxel, column):
 
 _U64 = np.finfo(np.float64).eps / 2
 FAMILIES = ("iso", "aniso")
+
+
+def _require_row_census(row, where):
+    """Require both census fields on a bound at the given record location."""
+    for key in ("n_walkers", "weight_sum"):
+        if row.get(key) is None:
+            raise ValueError(f"merge_roundoff_counts_missing: {where} has no {key}")
+
+
+def _merge_voxel_rows(term, where):
+    """Return the voxel rows after requiring the walker count and weight sum of every stated bound."""
+    rows = term.get("per_voxel")
+    if rows is None:
+        raise ValueError(f"merge_roundoff_counts_missing: {where} has no per_voxel census")
+    for voxel, row in rows.items():
+        _require_row_census(row, f"{where} voxel {voxel}")
+        for column, bound in (row.get("columns") or {}).items():
+            if "absent" not in bound:
+                _require_row_census(bound, f"{where} voxel {voxel} column {column}")
+    return rows
 
 
 def spin_weights_f32(weights):
@@ -214,20 +238,15 @@ def _pool_rows(rows, renormalised):
     their sum, the weighting the replay applies, so a count-weighted mean there would be another quantity. The mean is
     enclosed from above, as the shards' own are.
 
-    The mean is the maximum, a bound under every convex weighting, where the shards' weights are not the union's
-    (``renormalised``: the merge replaced them) and where a shard's row states no ``weight_sum`` (a record that does
-    not carry its census cannot be weighted; the voxel's pooled row then states none either, so a later pooling of it
-    takes the same path). The maxima bound any weights and are exact."""
-    row = dict(n_walkers=sum(r["n_walkers"] for r in rows))
-    census = all("weight_sum" in r for r in rows)
-    if census:
-        row["weight_sum"] = _upper_sum(r["weight_sum"] for r in rows)
-    weighted = census and not renormalised
-    wsum_low = math.fsum(r["weight_sum"] for r in rows) * (1 - len(rows) * _U64) if weighted else None
+    Every row carries its walker count and weight sum. The mean is the maximum when ``renormalised`` states
+    that the merge replaced the weights. The maxima bound any weights and are exact."""
+    weight_sum = math.fsum(r["weight_sum"] for r in rows)
+    row = dict(n_walkers=sum(r["n_walkers"] for r in rows), weight_sum=_up(weight_sum))
+    wsum_low = weight_sum * (1 - len(rows) * _U64)
     for family in FAMILIES:
         mean_key, max_key = f"{family}_mean", f"{family}_max"
         row[max_key] = max(r[max_key] for r in rows)
-        if weighted:
+        if not renormalised:
             mean = _upper_sum(_up(r[mean_key] * r["weight_sum"]) for r in rows) / wsum_low
             row[mean_key] = min(_up(mean), row[max_key])
         else:
@@ -316,9 +335,9 @@ def combine_roundoff(records, *, windows, renormalised=False):
     The composition rule of a merge, and why it is sound. A merge pools the shards of ONE window at a time
     (``windows=False``; the merged pack's window records are then summed, ``windows=True``): the shards' windows are
     never summed into one before they are pooled. Per voxel the walkers' bounds are pooled by :func:`_pool_rows` (the
-    weight-sum-weighted mean of the shards' means, exact for the union; the maximum where the union's weights are not
-    the shards', or a shard states no census), and the windows' pooled bounds add, because a walker's error over the
-    walk is at most the sum of its windows' and a mean of sums is the sum of the means under the same weights (the
+    weight-sum-weighted mean of the shards' means, exact for the union, with a required census on every row). The
+    windows' pooled bounds add because a walker's error over the walk is at most the sum of its windows' bounds, and
+    a mean of sums is the sum of the means under the same weights (the
     maximum of the sums is at most the sum of the maxima). The pack-level model is not composed but compared
     (:func:`_pool_model`): every model constant must agree across the records, and only the read cadence's counts
     differ legitimately.
@@ -327,13 +346,16 @@ def combine_roundoff(records, *, windows, renormalised=False):
     the maximum (``weights = "union_renormalised"``), a bound under any weights. The version 2 pack-level part
     (``version``, ``backend``, ``components``, ``l1_M``) is the pooled model of the records (:func:`_pool_model`).
     """
+    grouped = {}
+    for index, record in enumerate(records):
+        if record is None:
+            continue
+        where = f"window {index}" if windows else f"shard {index}"
+        for voxel, row in _merge_voxel_rows(record, where).items():
+            grouped.setdefault(voxel, []).append(row)
     if not records or any(record is None for record in records):
         return None
     model = _pool_model(records)
-    grouped = {}
-    for record in records:
-        for voxel, row in record["per_voxel"].items():
-            grouped.setdefault(voxel, []).append(row)
     result = {}
     for voxel, rows in grouped.items():
         if windows:

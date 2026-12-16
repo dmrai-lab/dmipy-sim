@@ -108,18 +108,37 @@ def test_windows_pool_per_window_and_then_add():
 
 
 def test_a_merge_that_replaces_the_weights_pools_to_the_maximum():
-    row = combine_roundoff(_shards(), windows=False, renormalised=True)["per_voxel"]["0"]
+    pooled = combine_roundoff(_shards(), windows=False, renormalised=True)
+    row = pooled["per_voxel"]["0"]
     assert row["iso_mean"] == row["iso_max"] == 1.5 * max(ISO) and row["aniso_mean"] == row["aniso_max"]
-    assert combine_roundoff(_shards(), windows=False, renormalised=True)["weights"] == "union_renormalised"
+    assert row["weight_sum"] == pytest.approx(sum(COUNTS))
+    assert pooled["weights"] == "union_renormalised"
 
 
-def test_a_shard_that_states_no_census_pools_to_the_maximum_and_states_none():
+@pytest.mark.parametrize("renormalised", [False, True], ids=["weighted", "renormalised"])
+def test_a_shard_that_states_no_census_is_refused_by_name(renormalised):
     shards = _shards()
     del shards[1]["per_voxel"]["0"]["weight_sum"]
-    pooled = combine_roundoff(shards, windows=False)["per_voxel"]
-    assert pooled["0"]["iso_mean"] == pooled["0"]["iso_max"] == 1.5 * max(ISO)
-    assert "weight_sum" not in pooled["0"] and pooled["0"]["n_walkers"] == sum(COUNTS)
-    assert pooled["1"]["iso_mean"] < pooled["1"]["iso_max"]          # a voxel whose shards all state it is still weighted
+    with pytest.raises(ValueError, match=r"^merge_roundoff_counts_missing: shard 1 voxel 0 has no weight_sum$"):
+        combine_roundoff(shards, windows=False, renormalised=renormalised)
+
+
+def test_a_window_that_states_no_walker_count_is_refused_by_name():
+    first = combine_roundoff(_shards(), windows=False)
+    second = deepcopy(first)
+    del second["per_voxel"]["1"]["n_walkers"]
+    with pytest.raises(ValueError, match=r"^merge_roundoff_counts_missing: window 1 voxel 1 has no n_walkers$"):
+        combine_roundoff([first, second], windows=True)
+
+
+def test_a_weighted_column_that_states_no_census_is_refused_by_name():
+    shards = _shards()
+    shards[0]["per_voxel"]["1"]["columns"] = {"2": {"absent": "bound unavailable"}}
+    column = _row(2, 1e-6, 2e-6)
+    column["weight_sum"] = None
+    shards[2]["per_voxel"]["1"]["columns"] = {"2": column}
+    with pytest.raises(ValueError, match=r"^merge_roundoff_counts_missing: shard 2 voxel 1 column 2 has no weight_sum$"):
+        combine_roundoff(shards, windows=False)
 
 
 def _mutations():

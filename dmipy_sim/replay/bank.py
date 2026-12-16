@@ -1803,9 +1803,9 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         for i, pk in enumerate(pks[1:], 1):
             refuse_mixed_walk_backend(first_backend, walk_backend(pk.meta),
                                       first=f"0 ({pks[0].meta.get('id')})", shard=f"{i} ({pk.meta.get('id')})")
-        for pk in pks:
+        for i, pk in enumerate(pks):
             pk.susceptibility_field                                      # every shard holds the equivalence
-            validate_field_roundoff(pk.meta)
+            validate_field_roundoff(pk.meta, merge_shard=f"{i} ({pk.meta.get('id')!r})")
         if not pks:
             raise ValueError("merge_packs takes at least one shard")
         weighted = identity(pks[0].meta)
