@@ -765,5 +765,10 @@ def test_the_start_record_states_whether_the_placement_is_the_stationary_law(com
     assert start["start_law_tv_bound"] is None
     assert start["transient_coefficient"] == physics.TRANSIENT_COEFFICIENT
     read = physics.start_error(start, D, 5e-6, 1e-3)
-    assert read["flag"] == (physics.START_NOT_ESTABLISHED if stationary else physics.START_OUT_OF_EQUILIBRIUM)
-    assert read["relative_error"] == pytest.approx(physics.transient_error(D, 5e-6, 1e-3))
+    if stationary:
+        # reachability only: the read's start term is unchanged from before the start law was named, when this
+        # record stated spatial_equilibrium: true
+        assert read == dict(relative_error=0.0, flag=None)
+    else:
+        assert read["flag"] == physics.START_OUT_OF_EQUILIBRIUM
+        assert read["relative_error"] == pytest.approx(physics.transient_error(D, 5e-6, 1e-3))

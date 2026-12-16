@@ -448,11 +448,7 @@ def has_membrane(geometry) -> bool:
 START_OUT_OF_EQUILIBRIUM = "start_out_of_spatial_equilibrium"
 """The flag of a read whose walk started out of spatial equilibrium (:func:`start_record`)."""
 START_NOT_ESTABLISHED = "start_not_established"
-"""The flag of a read whose start's equilibrium is not established: the walk was handed its starts, or its placement's
-law was checked for reachability only (:func:`start_record`)."""
-START_LAW_TV_BOUND = "start_law_tv_bound"
-"""The flag of a read whose start record carries a caller-stated total-variation bound between the start law and the
-stationary law (``start_law_tv_bound``), charged as the read's start term instead of the transient term."""
+"""The flag of a read whose walk was handed its starts, so it cannot tell whether they are at equilibrium."""
 
 
 def start_record(geometry, r0_given: bool, diffusivity: float, dt_step: float) -> dict:
@@ -470,7 +466,8 @@ def start_record(geometry, r0_given: bool, diffusivity: float, dt_step: float) -
       True: in exact geometry the seeded law is not stationary. False when a permeable wall leads from a pool the
       placement fills to one it leaves empty. None when the walk was handed its starts (``r0``).
     - ``start_law_tv_bound``: the total-variation distance between the start law and the stationary law, when a
-      caller states one. The simulator does not compute it: None, and a caller may fill it in.
+      caller states one. Recorded only: the simulator does not compute it (None, and a caller may fill it in), and
+      :func:`start_error` never charges it as a read's term.
     - ``reason``: why.
     - ``kappa_over_D_max``: the largest permeability over ``diffusivity``, over every object and schedule interval.
     - ``transient_coefficient``: the term a start out of it adds (:data:`TRANSIENT_COEFFICIENT`) when a wall is
@@ -515,13 +512,13 @@ def start_error(start, diffusivity: float, dt: float, t: float, *, per_face_loca
     """The start's term of a read at time ``t`` (s since the walkers were placed) of a walk at the physics step ``dt``
     whose start record is ``start`` (:func:`start_record`): ``{"relative_error", "flag"}``.
 
-    - 0 and no flag when the start is at spatial equilibrium -- which a record states only for a real stationarity
-      check (:func:`start_record`) -- or no wall is permeable. Records written before the start law was named are
-      still read: their ``spatial_equilibrium`` is honoured as it stands.
-    - A caller-stated ``start_law_tv_bound`` (total variation between the start law and the stationary law) is charged
-      as the term, flagged :data:`START_LAW_TV_BOUND`.
-    - Otherwise :func:`transient_error`, flagged :data:`START_OUT_OF_EQUILIBRIUM` or (equilibrium not established --
-      handed starts, or a placement checked for reachability only) :data:`START_NOT_ESTABLISHED`.
+    - 0 and no flag when no wall is permeable (``transient_coefficient`` None), when the record states spatial
+      equilibrium (``spatial_equilibrium`` True -- a real stationarity check, or a record written before the start law
+      was named), or when the walk's seeded pools cover every pool a walker can reach (``reachable_pools_seeded``
+      True): a seeded placement checked for reachability only is read as it was before the start law was named, when
+      its record stated ``spatial_equilibrium: true``. A recorded ``start_law_tv_bound`` is never charged.
+    - Otherwise :func:`transient_error`, flagged :data:`START_OUT_OF_EQUILIBRIUM` (``spatial_equilibrium`` False) or
+      (a walk handed its starts) :data:`START_NOT_ESTABLISHED`.
     - With ``per_face_local_time=True``, a direct read of one face's local time instead carries
       :func:`per_face_local_time_error` and :data:`PER_FACE_LOCAL_TIME_START`. Exchange and bound pools use the default.
     - A per-face read whose record states no ``kappa_over_D_max``: ``relative_error`` None,
@@ -529,12 +526,9 @@ def start_error(start, diffusivity: float, dt: float, t: float, *, per_face_loca
     - A walk with no start record: ``relative_error`` None, flag ``"start_unrecorded"``."""
     if not start:
         return dict(relative_error=None, flag="start_unrecorded")
-    if start.get("transient_coefficient") is None or start.get("spatial_equilibrium") is True:
+    if (start.get("transient_coefficient") is None or start.get("spatial_equilibrium") is True
+            or start.get("reachable_pools_seeded") is True):
         return dict(relative_error=0.0, flag=None)
-    if not per_face_local_time:
-        tv = start.get("start_law_tv_bound")
-        if tv is not None:
-            return dict(relative_error=float(tv), flag=START_LAW_TV_BOUND)
     if per_face_local_time:
         kappa_max = start.get("kappa_over_D_max")
         if kappa_max is None:      # a record from before kappa_max was recorded: the near face's term is unknown
@@ -709,10 +703,10 @@ At an impermeable wall, and at equilibrium, ``g = 0``. Two rules take this term 
 So a read of one face's local time from a start out of equilibrium is not covered by this term.
 
 **The regime.** The step is sized when a walk starts, before any read's time is known, so this term is stated, not
-stepped for. A walk records its start law and what was checked of it (:func:`start_record`, its ``work["start"]``): a
-read of a walk whose start is not at a real spatial equilibrium carries this term and a flag
-(:meth:`~dmipy_sim.coefficient_walk.CoefficientWalk.start_error`). ``t`` is the time since the walkers were placed: a
-binding walk's burn-in precedes its ``t = 0``, so a ``t`` counted from 0 overstates the term."""
+stepped for. A walk records its start law and what was checked of it (:func:`start_record`, its ``work["start"]``):
+a read of a walk that leaves a reachable pool empty across a permeable wall, or was handed its starts, carries this
+term and a flag (:meth:`~dmipy_sim.coefficient_walk.CoefficientWalk.start_error`). ``t`` is the time since the walkers
+were placed: a binding walk's burn-in precedes its ``t = 0``, so a ``t`` counted from 0 overstates the term."""
 
 
 def transient_error(diffusivity: float, dt: float, t: float) -> float:

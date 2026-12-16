@@ -2521,11 +2521,12 @@ def _walk_geometry(
                 from .physics import object_node_key_rows
                 _nodes = _nodes._replace(keys=object_node_key_rows(
                     pilot_request.object_nodes.seed, pilot_request.object_node_index))
-        # whether the walkers start at spatial equilibrium (work["start"]); a start out of it -- or one whose
-        # equilibrium is not established, a seeded placement checked for reachability only -- across a permeable
-        # wall is served with the step law's transient term and a flag, and said so now
+        # whether the walkers start at spatial equilibrium (work["start"]); a start out of it across a permeable
+        # wall is served with the step law's transient term and a flag, and said so now (a seeded placement checked
+        # for reachability only is read as at equilibrium, as before the start law was named)
         _start_rec = _start_record(geometry, r0 is not None, diffusivity, dt_sim)
-        if _start_rec["transient_coefficient"] is not None and _start_rec["spatial_equilibrium"] is not True:
+        if (_start_rec["transient_coefficient"] is not None and _start_rec["spatial_equilibrium"] is not True
+                and _start_rec.get("reachable_pools_seeded") is not True):
             import warnings
             _tail = [(f, _transient_error(diffusivity, dt_sim, f * float(T_max))) for f in (0.1, 1.0)]
             warnings.warn(f"the walkers do not start at spatial equilibrium across the permeable walls "

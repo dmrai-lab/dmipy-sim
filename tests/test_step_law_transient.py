@@ -171,26 +171,38 @@ def test_a_per_face_read_without_a_recorded_kappa_max_is_unknown_not_zero():
 def test_a_seeded_placement_start_record_names_its_law_and_never_claims_equilibrium():
     """A seeded placement's start record says what was checked: ``start_law="seeded"`` with the reachability result under
     its own name (``reachable_pools_seeded``), and never ``spatial_equilibrium: true`` where only reachability was
-    checked -- in exact geometry the seeded law is not stationary. A read of such a walk charges the start term (flagged)
-    instead of zero; a caller-stated ``start_law_tv_bound`` is charged as the term."""
+    checked -- in exact geometry the seeded law is not stationary. A read's start term is the same as before the start
+    law was named: the zero term for a reachability-only seeded record (whose record then stated
+    ``spatial_equilibrium: true``), and the same for an exact-stationary placement, an old record with
+    ``equilibrium: true`` and a sealed geometry. A recorded ``start_law_tv_bound`` is never charged."""
     from dmipy_sim.compartments import Compartments, Pool
     from dmipy_sim.geometry import PackedMyelinatedCylinders
+    from dmipy_sim.geometry.analytic import Cylinder
+    from dmipy_sim.geometry.packed import PackedCylinders
+    D, dt, t = 2e-9, 5e-6, 1e-3
     comps = Compartments(intra=Pool(D=2e-9), myelin=Pool(D=0.0), extra=Pool(D=2e-9))
     geo = PackedMyelinatedCylinders([2e-6, 1.6e-6], [0.7, 1.0], np.array([[0.0, 0.0], [5e-6, 0.0]]), 10e-6,
                                     N_max=2, compartments=comps, seed_pools=("extra", "intra"),
                                     kappa_outer=[0.0, 4e-5])
-    start = physics.start_record(geo, False, 2e-9, 5e-6)
-    assert start["start_law"] == "seeded"
-    assert start["reachable_pools_seeded"] is True          # the unseeded sheaths are sealed: reachability only
-    assert start["spatial_equilibrium"] is None and start["spatial_equilibrium"] is not True
-    assert start["start_law_tv_bound"] is None
-    assert start["transient_coefficient"] == physics.TRANSIENT_COEFFICIENT
-    read = physics.start_error(start, 2e-9, 5e-6, 1e-3)
-    assert read["flag"] == physics.START_NOT_ESTABLISHED
-    assert read["relative_error"] == pytest.approx(physics.transient_error(2e-9, 5e-6, 1e-3))
-    assert read["relative_error"] > 0.0
-    charged = physics.start_error(dict(start, start_law_tv_bound=0.01), 2e-9, 5e-6, 1e-3)
-    assert charged == dict(relative_error=0.01, flag=physics.START_LAW_TV_BOUND)
+    reach_only = physics.start_record(geo, False, D, dt)
+    assert reach_only["start_law"] == "seeded" and reach_only["reachable_pools_seeded"] is True
+    assert reach_only["spatial_equilibrium"] is None and reach_only["start_law_tv_bound"] is None
+    assert reach_only["transient_coefficient"] == physics.TRANSIENT_COEFFICIENT
+    before = dict(reach_only, spatial_equilibrium=True)     # the same walk's record before the start law was named
+    assert physics.start_error(reach_only, D, dt, t) == physics.start_error(before, D, dt, t)
+    assert physics.start_error(reach_only, D, dt, t) == dict(relative_error=0.0, flag=None)
+    assert physics.start_error(reach_only, D, dt, t, per_face_local_time=True) == dict(relative_error=0.0, flag=None)
+    assert physics.start_error(dict(reach_only, start_law_tv_bound=0.01), D, dt, t) == dict(relative_error=0.0, flag=None)
+    R = 2e-6
+    centres = np.array([[0.0, 0.0], [2.2 * R, 0.0], [0.0, 2.2 * R], [2.2 * R, 2.2 * R]])
+    exact = physics.start_record(PackedCylinders([R, R, R, R], centres, 4.4 * R, permeability=1e-5), False, D, dt)
+    assert exact["start_law"] == "seeded" and exact["spatial_equilibrium"] is True
+    assert physics.start_error(exact, D, dt, t) == dict(relative_error=0.0, flag=None)
+    old = dict(spatial_equilibrium=True, transient_coefficient=physics.TRANSIENT_COEFFICIENT, kappa_over_D_max=0.0)
+    assert physics.start_error(old, D, 1e-5, t) == dict(relative_error=0.0, flag=None)
+    sealed = physics.start_record(Cylinder(2e-6, (0, 0, 1)), False, D, dt)
+    assert sealed["transient_coefficient"] is None and sealed["spatial_equilibrium"] is True
+    assert physics.start_error(sealed, D, dt, t) == dict(relative_error=0.0, flag=None)
 
 
 def test_an_old_start_record_with_equilibrium_true_still_loads():
