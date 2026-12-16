@@ -118,6 +118,51 @@ def test_cast_and_product_terms_are_needed():
     assert (ordinary_only < float(realised)).all()
 
 
+@pytest.mark.parametrize("periodic", [False, True])
+def test_weighted_column_source_sum_depth_is_guarded_by_sequential_loss(periodic, record_property):
+    """One unit term then every other term u / 2 (u = 2^-24): a sequential float32 sum loses each of the small terms.
+
+    The weights are one and the field values exactly representable, so the cast and the products are exact and the
+    whole error of the read is the sum's. The sequential loop loses ``(terms - 1) u / 2``, far above the charge of a
+    balanced tree's ``ceil(log2 terms)`` additions, and XLA may re-tree the float32 sum, so the column's bound must
+    charge the portable depth, as the ordinary read's reductions do. A periodic cell sums the lattice tail beside its
+    ``n_sources`` terms. PLANT: give ``weighted_column_roundoff`` the ``ceil(log2)`` depth and this test fails.
+    """
+    import jax
+    import jax.numpy as jnp
+    import math
+
+    n_sources = 7_000
+    terms = np.full(n_sources + int(periodic), U32 / 2, np.float32)
+    terms[0] = 1.0
+    reference = math.fsum(terms.astype(np.float64))
+    absolute = reference                                              # every term is positive
+    loop = np.float32(0)
+    for t in terms:
+        loop = np.float32(loop + t)
+    loop_error = abs(float(loop) - reference)
+    jnp_error = abs(float(jax.jit(lambda x: jnp.sum(x))(jnp.asarray(terms))) - reference)
+    assert loop_error == pytest.approx((len(terms) - 1) * U32 / 2, rel=1e-3)   # the construction loses every small term
+    T = 0.5
+    a = (absolute / np.sqrt(T)) * np.ones((1, 1, 2))                  # mode 0 of the absolute block, both components
+    kwargs = dict(T=T, n_reads=1, n_sources=n_sources, periodic=periodic, cast_error=0.0, acc_dtype=np.float64)
+    bound = float(weighted_column_roundoff(a, **kwargs).max())
+    tree = absolute * (_tree_gamma(n_sources + int(periodic)) + U32)  # the log-depth charge with the product's u_32
+    for name, value in (("sequential_loop_error", loop_error), ("jnp_sum_error", jnp_error), ("charged_bound", bound),
+                        ("log2_depth_bound", tree)):
+        record_property(name, value)
+    assert tree < loop_error                                          # the construction separates the two charges
+    assert loop_error <= bound
+    assert jnp_error <= bound
+
+
+def _tree_gamma(n_terms):
+    """``gamma_32`` at the depth ``ceil(log2 n_terms)`` of a balanced tree."""
+    import math
+    k = math.ceil(math.log2(n_terms))
+    return k * U32 / (1 - k * U32)
+
+
 # --------------------------------------------------------------------------------------------- the record
 def test_pack_records_every_active_weighted_column_and_a_dropped_term_is_seen(x64):
     """The pack of a weighted x64 walk states every column its walkers read, with the bound the walk computed."""

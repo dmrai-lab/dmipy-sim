@@ -155,8 +155,9 @@ def weighted_column_roundoff(absolute, *, T, n_reads, n_sources, periodic, cast_
     column; ``absolute`` is its mode 0, so ``A = absolute sqrt(T)``). The two extra terms a weighted column is charged
     are the float32 cast of its weights, ``r_c / (1 - r_c)`` of ``A`` with ``r_c`` the largest relative cast error
     of the column's weights (:func:`float32_cast_error`), and the one rounding of each weight times field product,
-    ``u_32`` of ``A``; the float32 sum over the sources adds ``gamma_32(adds)`` of ``A`` (``adds`` the sources less
-    one, plus the lattice tail's when the cell is periodic). Each is a bound on the read; the ordinary column's read
+    ``u_32`` of ``A``; the float32 sum over the sources adds ``gamma_32(adds)`` of ``A`` (``adds =
+    source_sum_additions(terms)``, the sequential depth of the ``terms`` summed: the sources, plus the lattice tail's
+    one when the cell is periodic). Each is a bound on the read; the ordinary column's read
     is an input of its sampled domain, a weighted column's read is built from the weights and so is charged.
 
     ``absolute`` is float64 (walkers, windows, 2 * columns); the result is float64 (walkers, columns, 2) summed over
@@ -176,7 +177,11 @@ def weighted_column_roundoff(absolute, *, T, n_reads, n_sources, periodic, cast_
     # A's own rounding: a sum of nonnegative terms in the accumulation dtype and a read in float32
     exact_up = 1 / ((1 - _gamma(n_reads + 8, u)) * (1 - _gamma(n_sources + 4, u32)))
     A = absolute.reshape(n_walkers, n_win, n_columns, 2) * scale0 * exact_up
-    adds = n_sources if periodic else max(n_sources - 1, 0)
+    # The same summation depth as the ordinary read's source reductions (:func:`source_sum_additions`: the sequential
+    # worst case, never a tree's log2, since XLA may re-tree a float32 sum). A periodic cell adds the lattice tail to
+    # the n_sources compact terms, a reduction of n_sources + 1 terms and so n_sources additions; an aperiodic one
+    # reduces n_sources terms in n_sources - 1.
+    adds = source_sum_additions(n_sources + 1 if periodic else n_sources)
     cast = np.broadcast_to(np.asarray(cast_error, np.float64), (n_columns,))
     read = np.full(n_columns, _gamma(adds, u32))
     if include_extra_terms:

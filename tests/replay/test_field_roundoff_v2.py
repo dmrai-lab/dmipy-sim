@@ -477,7 +477,8 @@ def test_cpu_cylinder_roundoff_fits_large_cell_phase_cap(x64, record_property):
     model = field_roundoff_model(field, T_win=0.135, n_blocks=128, K_c3=16, m=3, sub_steps=8,
                                  n_read=4, read_count=256, n_windows=1, acc_dtype=np.float64, fixed_step=True)
     # Keep the read and projection contributions with a zero-QV sampled sequence.
-    iso, aniso = field_roundoff_v2(np.zeros((1, 1, len(field.channel_names))), 256, field.channel_names, model)[0, 0]
+    iso, aniso = field_roundoff_v2(np.zeros((1, 1, len(field.channel_names))), 256, field.channel_names, model,
+                                counted_wall_band=False)[0, 0]
     phase = 468.14775 * max(6 * iso, 3 * aniso)
     record_property("large_cell_phase_rad", phase)
     assert phase <= 0.01

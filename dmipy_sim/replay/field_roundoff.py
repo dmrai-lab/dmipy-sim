@@ -202,28 +202,87 @@ def _pool_columns(held, renormalised):
 
 
 def _pool_rows(rows, renormalised):
-    """Pool one voxel's rows of several shards: the means weighted by their weight sums, the maxima by maximum."""
-    row = dict(n_walkers=sum(r["n_walkers"] for r in rows), weight_sum=_upper_sum(r["weight_sum"] for r in rows))
-    wsum_low = math.fsum(r["weight_sum"] for r in rows) * (1 - len(rows) * _U64)
+    """Pool one voxel's rows of several shards: the means weighted by their weight sums, the maxima by maximum.
+
+    Why the weight-sum-weighted mean is exact for the union: a walker ``i`` of the voxel has a phase bound ``b_i``
+    (computed by its own shard, at that shard's own read cadence and accumulation arithmetic) and a spin weight
+    ``w_i``. The replay's signal is the modulus of the weighted ensemble mean, so its error is at most
+    ``sum_i w_i b_i / sum_i w_i`` (triangle inequality and ``|exp(i x) - 1| <= |x|``). Grouping the sum by shard,
+    ``sum_i w_i b_i = sum_s W_s m_s`` with ``W_s`` the shard's weight sum and ``m_s`` its stored mean, and
+    ``sum_i w_i = sum_s W_s``: the union's mean is exactly the ``W_s``-weighted mean of the shards' means, with no
+    loss. Under uniform weights ``W_s`` is the shard's walker count (the count-weighted mean); under spin weights it is
+    their sum, the weighting the replay applies, so a count-weighted mean there would be another quantity. The mean is
+    enclosed from above, as the shards' own are.
+
+    The mean is the maximum, a bound under every convex weighting, where the shards' weights are not the union's
+    (``renormalised``: the merge replaced them) and where a shard's row states no ``weight_sum`` (a record that does
+    not carry its census cannot be weighted; the voxel's pooled row then states none either, so a later pooling of it
+    takes the same path). The maxima bound any weights and are exact."""
+    row = dict(n_walkers=sum(r["n_walkers"] for r in rows))
+    census = all("weight_sum" in r for r in rows)
+    if census:
+        row["weight_sum"] = _upper_sum(r["weight_sum"] for r in rows)
+    weighted = census and not renormalised
+    wsum_low = math.fsum(r["weight_sum"] for r in rows) * (1 - len(rows) * _U64) if weighted else None
     for family in FAMILIES:
         mean_key, max_key = f"{family}_mean", f"{family}_max"
         row[max_key] = max(r[max_key] for r in rows)
-        if renormalised:
-            # The merge reweights the walkers to the union's census: a mean under weights that are not
-            # recoverable from the shards is bounded by the maximum, which bounds any convex weighting.
-            row[mean_key] = row[max_key]
-        else:
+        if weighted:
             mean = _upper_sum(_up(r[mean_key] * r["weight_sum"]) for r in rows) / wsum_low
             row[mean_key] = min(_up(mean), row[max_key])
+        else:
+            row[mean_key] = row[max_key]
     return row
 
 
+#: The accumulation stages whose count ``n`` follows the read cadence (the read intervals one block sums), by name.
+#: Every other stage, and every other field of every stage, is the walk's own structure (block, ring, window,
+#: arithmetic) and is a model constant.
+CADENCE_STAGES = ("block_moments",)
+
+
+def _accumulation_constants(acc):
+    """The accumulation component without what follows the read cadence: ``n_terms`` and the counts of the
+    :data:`CADENCE_STAGES`. What is left is the model, and must agree across shards."""
+    rest = {k: v for k, v in acc.items() if k not in ("n_terms", "stages")}
+    stages = acc.get("stages")
+    if stages is not None:
+        stages = [{k: v for k, v in stage.items() if not (k == "n" and stage.get("name") in CADENCE_STAGES)}
+                  for stage in stages]
+    return rest, stages
+
+
+def _pool_accumulation(accs, coarsest):
+    """The pooled accumulation component of the shards' (``accs``), once their model constants agree.
+
+    The component is a model of the arithmetic (``u_a``, the form, the stages' precision, definitions and counts); the
+    walkers' own values are not in it but in the per-voxel rows, each walker's accumulation bound computed by its
+    shard at its own cadence from its own quadratic variation and pooled by :func:`_pool_rows`. The one thing that
+    legitimately differs between shards in the model is how many read intervals a block's moment chain sums (a shard's
+    read snaps to a whole number of its own rounds): the count of each :data:`CADENCE_STAGES` stage. The pooled record
+    states the LARGEST count over the shards: the accumulation bound ``gamma(N + 4) sqrt(N Q)`` is increasing in the
+    count, so the longest chain's bounds every shard's. ``n_terms`` stays the coarsest read's, as the read term and
+    ``l1_M`` the merged pack states are charged at it."""
+    pooled = dict(coarsest)
+    if coarsest.get("stages") is not None:
+        pooled["stages"] = [
+            dict(stage, n=max(a["stages"][i]["n"] for a in accs)) if stage.get("name") in CADENCE_STAGES else dict(stage)
+            for i, stage in enumerate(coarsest["stages"])]
+    return pooled
+
+
 def _pool_model(records):
-    """The version 2 pack-level part of pooled records. ``version``, ``backend`` and the cadence-free components
-    (``read``, ``projection``, the accumulator's precision and form) are E-class: the same across shards or windows,
-    or the merge is refused by name. The read cadence is not an identity key (a shard's read snaps to a whole number
-    of its own rounds per block): ``accumulation.n_terms`` and ``l1_M`` may differ, and the pooled record carries
-    the COARSEST read's -- the fewest terms per window, the largest read interval the pack states."""
+    """The version 2 pack-level part of pooled records.
+
+    ``version``, ``backend`` and every model constant (the ``read`` and ``projection`` components, the accumulator's
+    precision and form, the stages' definitions) are the same across shards or windows, or the merge is refused by
+    name: a per-voxel row computed under one model is not comparable with one computed under another, and none of
+    these is relaxed. The read cadence is not an identity key (a shard's read snaps to a whole number of its own
+    rounds per block): ``accumulation.n_terms``, the counts of the cadence-following stages (:data:`CADENCE_STAGES`)
+    and ``l1_M`` may differ, and the pooled record carries the COARSEST read's ``n_terms`` and ``l1_M`` -- the fewest
+    terms per window, the largest read interval the pack states -- and the largest stage count
+    (:func:`_pool_accumulation`). What depends on the walkers (their bounds) is not in this record but in the
+    per-voxel rows (:func:`_pool_rows`)."""
     models = [r for r in records if any(k in r for k in ("version", "backend", "components", "l1_M"))]
     if not models:
         return {}
@@ -236,26 +295,37 @@ def _pool_model(records):
             raise ValueError(f"field_roundoff_model_incomplete: the records' {key} component disagrees across shards "
                              "or windows; the version 2 components are per pack")
     accs = [r["components"]["accumulation"] for r in models]
-    for r in models[1:]:
-        if {k: v for k, v in accs[0].items() if k != "n_terms"} != {k: v for k, v in r["components"]["accumulation"].items() if k != "n_terms"}:
-            raise ValueError("field_roundoff_model_incomplete: the records' accumulation component disagrees across "
-                             "shards or windows beyond the read cadence; it is per pack")
+    if any(_accumulation_constants(acc) != _accumulation_constants(accs[0]) for acc in accs[1:]):
+        raise ValueError("field_roundoff_model_incomplete: the records' accumulation component disagrees across "
+                         "shards or windows beyond the read cadence; it is per pack")
     coarsest = min(models, key=lambda r: r["components"]["accumulation"]["n_terms"])
     l1s = {tuple(tuple(m) for m in r["l1_M"].values()) for r in models
            if r["components"]["accumulation"]["n_terms"] == coarsest["components"]["accumulation"]["n_terms"]}
     if len(l1s) != 1:
         raise ValueError("field_roundoff_model_incomplete: the records' l1_M disagree at the coarsest read; the "
                          "version 2 record is per pack")
-    return {k: coarsest[k] for k in ("version", "backend", "components", "l1_M")}
+    pooled = {k: coarsest[k] for k in ("version", "backend", "components", "l1_M")}
+    pooled["components"] = dict(pooled["components"],
+                                accumulation=_pool_accumulation(accs, coarsest["components"]["accumulation"]))
+    return pooled
 
 
 def combine_roundoff(records, *, windows, renormalised=False):
     """Sum window bounds or pool shard bounds by voxel, weighted by their spin-weight sums.
 
+    The composition rule of a merge, and why it is sound. A merge pools the shards of ONE window at a time
+    (``windows=False``; the merged pack's window records are then summed, ``windows=True``): the shards' windows are
+    never summed into one before they are pooled. Per voxel the walkers' bounds are pooled by :func:`_pool_rows` (the
+    weight-sum-weighted mean of the shards' means, exact for the union; the maximum where the union's weights are not
+    the shards', or a shard states no census), and the windows' pooled bounds add, because a walker's error over the
+    walk is at most the sum of its windows' and a mean of sums is the sum of the means under the same weights (the
+    maximum of the sums is at most the sum of the maxima). The pack-level model is not composed but compared
+    (:func:`_pool_model`): every model constant must agree across the records, and only the read cadence's counts
+    differ legitimately.
+
     ``renormalised`` states that the merge replaced the shards' weights by the union's: the pooled mean is then
     the maximum (``weights = "union_renormalised"``), a bound under any weights. The version 2 pack-level part
-    (``version``, ``backend``, ``components``, ``l1_M``) is carried through unchanged and must agree across the
-    records (:func:`_pool_model`).
+    (``version``, ``backend``, ``components``, ``l1_M``) is the pooled model of the records (:func:`_pool_model`).
     """
     if not records or any(record is None for record in records):
         return None
