@@ -3570,7 +3570,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                       diffusivity=None, substrate_frame=None, out_path=None, verbose=False, fidelity=None, device="auto",
                       window_T=None, pack_license=None, pack_license_url=None, codec=None, chunk_walkers=None,
                       expected_field_weights=None, sealed_lumen_field=None, weighted_field_plan=None, host_dither=False,
-                      link_field=False, field_misread_times_s=None):
+                      link_field=False, field_misread_times_s=None, position_dither=None):
     """Assemble a self-certifying replay pack from a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`: the bands
     stored as the walk accumulated them, at its ``K`` or a stated smaller band, window by window (RPK.md 4.3), in
     the builder's containers; the contact (C2) in the same form; the occupancy (C1) as the static label or the
@@ -3585,6 +3585,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     ``host_dither=True`` stores the position bands and the field modes with SUBTRACTIVE dither at the same
     containers and bits (:mod:`~dmipy_sim.replay.host_dither`: the ``host_pos`` and ``host_field`` streams of the
     walk's seed, recorded in ``compression.dither`` and ``compression.channels.susc_field_basis.dither``).
+    Set ``position_dither=False`` with ``host_dither=True`` to dither only the field. An omitted position flag
+    follows ``host_dither`` for callers of the original combined switch.
     ``link_field=True`` links the field's ``aniso_G_{xx,yy,xy}`` to ``iso_P_{xx,yy,xy}`` at ``-1/6`` where the float
     check holds (``susc_field_basis.linked``; :func:`susc_path_encode_modes`). Both are off by default, and the pack
     is then the one this builder wrote before they existed, byte for byte. For a structurally empty magnetic
@@ -3731,7 +3733,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
               sigma_star=sigma_star, planned_floor=planned_floor, provenance=provenance, blt_dtype=blt_dtype, position_container=position_container,
               blt_container=blt_container, diffusivity=diffusivity, substrate_frame=substrate_frame, verbose=verbose,
               fidelity=fidelity, device=device, pack_license=pack_license, pack_license_url=pack_license_url,
-              host_dither=bool(host_dither), link_field=bool(link_field))
+              field_dither=bool(host_dither),
+              position_dither=bool(host_dither if position_dither is None else position_dither), link_field=bool(link_field))
     n = int(cw.n_windows)
     roundoff_labels = None
     if cw.has_field and cw.field_roundoff is not None:
@@ -3880,7 +3883,7 @@ def _target_statements(fid, sigma_star, planned_floor):
 def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, battery, K, temporal_bandwidth_hz,
                               sigma_star, planned_floor, provenance, blt_temporal_K, blt_dtype, susc_path_K, field_container, voxel_grid, cell_wide,
                               position_container, blt_container, diffusivity, substrate_frame, verbose, fidelity, device,
-                              pack_license, pack_license_url, run, voxel_reference=None, host_dither=False, link_field=False,
+                              pack_license, pack_license_url, run, position_dither, field_dither, voxel_reference=None, link_field=False,
                               misread_time_s=None, roundoff_labels=None):
     """One window of :func:`build_replay_pack` as a pack of its own (``cw`` a one-window walk; its block record names
     the window's start on the walk's clock when it is a later window). With ``voxel_reference``, use its positions
@@ -3929,21 +3932,20 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
         pc = pc.bound(floor=floor_t, dt=h, env=env)
     pos_meta = dict(method=_r_compression.POSITION_METHOD, K=K, T=T)
     window = int((cw.block.get("window") or {}).get("index", 0))          # lab: fallback-ok a one-window walk is window 0
-    dither_of = None
-    if host_dither:
+    if position_dither or field_dither:
         from . import host_dither as _hd
+    if position_dither:
         if pc is None:
             raise ValueError("host_dither stores the position bands with subtractive dither at their integer container; "
                              "position_container=None is the float container, which has no quantisation to dither")
-        dither_of = dict(seed=cw.seed, first_walker=int(cw.first_walker), window=window)
-        _hd.stream_seed(cw.seed, _hd.POSITION_LABEL)                        # a walk of no single seed is refused here
+        position_seed = _hd.stream_seed(cw.seed, _hd.POSITION_LABEL, window)
     if pc is None:
         pos_arrays = _cx.pack_position_arrays(C, np.float32)
     else:
         pc = _cx.resolve_container(pc, C[:, 2:, :], n_t)
         u_pos = None
-        if dither_of is not None:
-            u_pos = np.transpose(_hd.stream(_hd.stream_seed(cw.seed, _hd.POSITION_LABEL, window),
+        if position_dither:
+            u_pos = np.transpose(_hd.stream(position_seed,
                                             np.arange(int(cw.first_walker), int(cw.first_walker) + C.shape[0]), C.shape[2], K),
                                  (0, 2, 1))                                     # (n_w, K, n_axes)
             pos_meta["dither"] = _hd.record(_hd.POSITION_LABEL, cw.seed, int(cw.first_walker), C.shape[0])
@@ -3974,6 +3976,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             fc = fc.bound(floor=floor_t, B0=B0_r, chi_iso=chi_scale[0], chi_aniso=chi_scale[1])
         run.phase("field channel")
         names = list(cw.field_basis.channel_names)
+        dither_of = dict(seed=cw.seed, first_walker=int(cw.first_walker), window=window) if field_dither else None
         _a, _pm = susc_path_encode_modes(np.asarray(cw.field_coeffs, np.float64)[:, 0, :K_f, :], names, T=T, container=fc,
                                          trace_residual=getattr(cw.field_basis, "trace_residual", None),
                                          max_refocus_pulses=env.get("max_refocus_pulses"), read_interval=cw.field_read_interval,

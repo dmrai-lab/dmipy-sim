@@ -545,6 +545,35 @@ def test_requires_a_dithered_pack_lists_host_dither(tmp_path):
     assert written_header(pack, tmp_path / "d.rpk")["requires"] == ["host_dither/1"]
 
 
+def test_field_dither_keeps_the_nearest_rounded_position_bands(tmp_path):
+    from dmipy_replay import read_rpk
+    from dmipy_replay.replay.host_dither import decode_field
+
+    walk = walk_of("cell_walk")
+    path = tmp_path / "field-only.rpk"
+    both_path = tmp_path / "both.rpk"
+    build(walk, host_dither=True, position_dither=False, out_path=str(path))
+    build(walk, host_dither=True, out_path=str(both_path))
+    encoded = read_rpk(str(path))
+    off = build(walk)
+    both = read_rpk(str(both_path))
+    assert encoded.meta["requires"] == ["host_dither/1"]
+    assert encoded.n_windows == off.n_windows == 2
+    for i in range(encoded.n_windows):
+        window, plain, dithered_window = encoded.window(i), off.window(i), both.window(i)
+        assert "dither" not in window.meta["compression"]
+        assert field_pm(window)["dither"] == field_pm(dithered_window)["dither"]
+        assert "linked" not in field_pm(window)
+        pos = [name for name in plain.arrays if name.startswith("pos_")]
+        assert "pos_band_scale" in pos
+        for name in pos:
+            np.testing.assert_array_equal(window.arrays[name], plain.arrays[name])
+        seen, names = decode_field(window)
+        expected, expected_names = decode_field(dithered_window)
+        assert names == expected_names
+        np.testing.assert_array_equal(seen, expected)
+
+
 def test_requires_a_linked_pack_lists_linked_channels(tmp_path):
     pack = build(walk_of("cell_walk"), "derived", link_field=True)
     assert "dither" not in field_pm(pack) and "dither" not in pack.meta["compression"]
