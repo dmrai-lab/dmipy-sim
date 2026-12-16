@@ -16,6 +16,15 @@ In the pinned ``recorded-bits`` CI job (which sets :data:`RECORDED_BITS_ENV` to 
 canary of no recorded :data:`FAMILIES` entry is a failure that prints the canary. For a missing fixed-step baseline
 the job supplies one computed by the pre-calibration revision on the same runner. Local runs skip affected tests
 when the build or reference is missing. ``tools/record_recorded_bits.py`` prints a host's entries for both mappings.
+
+To record a runner, dispatch the Tests workflow on your branch with ``record=true``. A failed recorded-bits
+test run also supplies the artifact. Download it and merge ``entry.json`` from the repository root::
+
+    gh run download RUN_ID -n recorded-bits-CANARY
+    python tools/merge_recorded_bits.py entry.json
+
+Use the canary from the job summary in the artifact name. Check the printed SHA-256 against the job summary
+and include it in the commit message for the updated entries.
 """
 import hashlib
 import os
@@ -103,9 +112,8 @@ FAMILIES = {
 
 
 #: Full block and saved-array hashes of the default fixed-step field walk, keyed by canary.
-#: Record these hashes from the pre-calibration simulator.
+#: From the pre-calibration simulator at d2867a9 with time.time fixed at 1000 s.
 FIXED_STEP_DEFAULT = {
-    # From the default walk at d2867a9 with time.time fixed at 1000 s.
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "boundary_bands": "c2b4e7f01cdad7545689f0327b9db2f20d0371a42e42b71f014ea13023f0bb5b",
         "boundary_endpoint": "4d964515c4cafd4572b3707244d4766651c80a071c4838260a195bec4cdeaef7",
