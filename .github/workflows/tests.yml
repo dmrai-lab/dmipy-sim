@@ -19,7 +19,12 @@ on:
     branches: [ 'gate/**' ]
   pull_request:
     branches: [ main ]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      record:
+        description: Record the runner's reference bits as an artifact
+        type: boolean
+        default: false
   schedule:
     # 05:07 UTC: the quietest hour of this repository's workflow runs over its last 1000 (four weeks, by creation hour:
     # 19 at 05, against 23-61 at every other; 02 and 23 follow) and off the :00 spike where scheduled runs are delayed.
@@ -257,7 +262,8 @@ jobs:
     # CPU model, its flags, numpy's SIMD dispatch and the canary, and runs test_recorded_bits_* with DMIPY_SIM_RECORDED_BITS=1, which
     # makes a canary of no recorded FAMILIES entry a failure that names it (elsewhere such a host skips).
     # A runner family without a FIXED_STEP_DEFAULT entry is compared against the base revision on that same runner.
-    # On a failure the job prints the head's FAMILIES entry and the base's FIXED_STEP_DEFAULT entry for recording.
+    # A recording dispatch uploads the head's FAMILIES entry and the base's FIXED_STEP_DEFAULT entry.
+    # A failed recorded-bits test run both logs and uploads the entries.
     needs: select
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.mode != 'light') }}
     runs-on: ubuntu-latest
@@ -318,6 +324,7 @@ jobs:
           python tools/record_recorded_bits.py --fixed-step-default "$RUNNER_CANARY" > "$RUNNER_TEMP/fixed-step-default.json"
       - name: Run the recorded-bits tests
         id: recorded
+        if: ${{ !inputs.record }}
         shell: bash
         run: |
           set -o pipefail
@@ -328,29 +335,92 @@ jobs:
           DMIPY_SIM_RECORDED_BITS=1 pytest tests/geometry/test_mixed_myelinated_plain_cell.py tests/test_trial_record.py tests/test_fixed_step_read_calibration.py -k "test_recorded_bits" -rs --tb=short -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true | tee out.txt || status=$?
           if [ "$status" -eq 0 ] && grep -qw "6 passed" out.txt && ! grep -q "skipped" out.txt; then exit 0; fi
           exit 1
-      - name: Print the runner's recorded family entry
-        if: failure() && steps.recorded.outcome == 'failure'
-        run: python tools/record_recorded_bits.py
-      - name: Check out the independent fixed-step baseline for the failure report
-        if: failure() && steps.recorded.outcome == 'failure' && steps.runner.outputs.needs_fixed_step_baseline == 'false'
+      - name: Record the runner's family entry
+        id: family
+        if: ${{ !cancelled() && steps.runner.outcome == 'success' && (inputs.record || steps.recorded.outcome == 'failure') }}
+        env:
+          RECORDED_OUTCOME: ${{ steps.recorded.outcome }}
+        run: |
+          python tools/record_recorded_bits.py --json > "$RUNNER_TEMP/recorded-family.json"
+          if [ "$RECORDED_OUTCOME" = failure ]; then
+            python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from tools.record_recorded_bits import print_family
+
+          print_family(json.loads((Path(os.environ["RUNNER_TEMP"]) / "recorded-family.json").read_bytes()))
+          PY
+          fi
+      - name: Check out the independent fixed-step baseline for recording
+        id: recording_base
+        if: ${{ !cancelled() && (inputs.record || steps.recorded.outcome == 'failure') && steps.runner.outputs.needs_fixed_step_baseline == 'false' }}
         uses: actions/checkout@v4
         with:
           ref: ${{ env.FIXED_STEP_BASE_REF }}
           path: recorded-bits-base
-      - name: Print the runner's fixed-step baseline entry
-        if: failure() && steps.recorded.outcome == 'failure'
+      - name: Record the runner's fixed-step baseline entry
+        id: baseline
+        if: ${{ !cancelled() && (inputs.record || steps.recorded.outcome == 'failure') && (steps.runner.outputs.needs_fixed_step_baseline == 'true' || steps.recording_base.outcome == 'success') }}
+        env:
+          RUNNER_CANARY: ${{ steps.runner.outputs.canary }}
+          RECORDED_OUTCOME: ${{ steps.recorded.outcome }}
+        run: |
+          baseline="$RUNNER_TEMP/fixed-step-default.json"
+          if [ ! -s "$baseline" ]; then
+            cp tools/record_recorded_bits.py recorded-bits-base/tools/
+            cp tests/recorded_bits.py recorded-bits-base/tests/
+            cd recorded-bits-base
+            python tools/record_recorded_bits.py --json --fixed-step-default "$RUNNER_CANARY" > "$baseline"
+          fi
+          if [ "$RECORDED_OUTCOME" = failure ]; then
+            echo "# the entry of this host's family in tests/recorded_bits.py FIXED_STEP_DEFAULT"
+            cat "$baseline"
+          fi
+      - name: Assemble the recorded-bits artifact
+        id: entry
+        if: ${{ !cancelled() && steps.family.outcome == 'success' && steps.baseline.outcome == 'success' }}
         env:
           RUNNER_CANARY: ${{ steps.runner.outputs.canary }}
         run: |
-          if [ -s "$RUNNER_TEMP/fixed-step-default.json" ]; then
-            echo "# the entry of this host's family in tests/recorded_bits.py FIXED_STEP_DEFAULT"
-            cat "$RUNNER_TEMP/fixed-step-default.json"
-            exit 0
-          fi
-          cp tools/record_recorded_bits.py recorded-bits-base/tools/
-          cp tests/recorded_bits.py recorded-bits-base/tests/
-          cd recorded-bits-base
-          python tools/record_recorded_bits.py --fixed-step-default "$RUNNER_CANARY"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          import jax
+          import jaxlib
+
+          directory = Path(os.environ["RUNNER_TEMP"])
+          canary = os.environ["RUNNER_CANARY"]
+          cpu_model = next(line.split(":", 1)[1].strip()
+                           for line in Path("/proc/cpuinfo").read_text().splitlines()
+                           if line.startswith("model name"))
+          entry = {
+              "canary": canary,
+              "jax": jax.__version__,
+              "jaxlib": jaxlib.__version__,
+              "cpu_model": cpu_model,
+              "FAMILIES": json.loads((directory / "recorded-family.json").read_bytes())[canary],
+              "FIXED_STEP_DEFAULT": json.loads((directory / "fixed-step-default.json").read_bytes())[canary],
+          }
+          (directory / "entry.json").write_text(json.dumps(entry, indent=4) + "\n", encoding="utf-8")
+          PY
+      - name: Upload the recorded-bits artifact
+        id: upload
+        if: ${{ !cancelled() && steps.entry.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: recorded-bits-${{ steps.runner.outputs.canary }}
+          path: ${{ runner.temp }}/entry.json
+          if-no-files-found: error
+      - name: Summarize the recording
+        if: ${{ !cancelled() && steps.upload.outcome == 'success' }}
+        env:
+          RUNNER_CANARY: ${{ steps.runner.outputs.canary }}
+        run: |
+          read -r digest _ < <(sha256sum "$RUNNER_TEMP/entry.json")
+          printf 'Recorded bits canary `%s`, entry.json SHA-256 `%s`\n' "$RUNNER_CANARY" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   tests-passed:
     # The one job that states the tests this change needs passed: on a pull request the selected tests (`light`) or the
