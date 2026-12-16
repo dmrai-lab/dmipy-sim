@@ -404,6 +404,14 @@ def closed_form_coordinate_roundoff(field, names, *, dtype=np.float32):
     return np.array([iso.sum() if name in iso_xy else aniso.sum() if name in aniso_xy else 0. for name in names])
 
 
+def source_sum_additions(n_terms):
+    """The summation depth charged for a reduction of ``n_terms`` sources: ``n_terms - 1``, the portable bound.
+
+    XLA emits ``fadd reassoc`` and may re-tree the sum, so the charge is that of the worst (sequential) order, never
+    the ``ceil(log2(n))`` of a balanced tree."""
+    return max(0, n_terms - 1)
+
+
 def source_sum_roundoff(absolute_sum, term_error, *, additions, unit_roundoff):
     """Bound a source reduction given bounds on the exact absolute sum and total term error."""
     if additions * unit_roundoff >= 0.5:
@@ -501,7 +509,7 @@ def _cylinder_read_roundoff(field, F, names, term_dtype, sum_dtype, output_dtype
     local_error = _gamma(local_ops, u_term) * local_abs
     if sum_dtype.itemsize < term_dtype.itemsize:
         local_error += u_sum * (local_abs + local_error)
-    rho = source_sum_roundoff(local_abs, local_error, additions=max(0, n_local - 1), unit_roundoff=u_sum)
+    rho = source_sum_roundoff(local_abs, local_error, additions=source_sum_additions(n_local), unit_roundoff=u_sum)
     if nf is None and field.L is not None:
         tail_abs = tail_scale * float(np.sum(b*b - a*a)) * _lattice_W_sup(field.L)
         # Conditioning of the complex sine reciprocals: |x cot(x)| is at
@@ -514,7 +522,7 @@ def _cylinder_read_roundoff(field, F, names, term_dtype, sum_dtype, output_dtype
         tail_error = _gamma(tail_ops, u_term) * condition * _lattice_evaluation_envelope(field, term_dtype) * tail_scale
         if sum_dtype.itemsize < term_dtype.itemsize:
             tail_error += u_sum * (tail_abs + tail_error)
-        rho += source_sum_roundoff(tail_abs, tail_error, additions=n - 1, unit_roundoff=u_sum)
+        rho += source_sum_roundoff(tail_abs, tail_error, additions=source_sum_additions(n), unit_roundoff=u_sum)
         rho += u_term * (iso | aniso) * (local_abs + tail_abs + rho)
     elif nf is not None:
         # Horner's absolute polynomial and its derivative at the largest
