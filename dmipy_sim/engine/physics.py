@@ -448,18 +448,29 @@ def has_membrane(geometry) -> bool:
 START_OUT_OF_EQUILIBRIUM = "start_out_of_spatial_equilibrium"
 """The flag of a read whose walk started out of spatial equilibrium (:func:`start_record`)."""
 START_NOT_ESTABLISHED = "start_not_established"
-"""The flag of a read whose walk was handed its starts, so it cannot tell whether they are at equilibrium."""
+"""The flag of a read whose start's equilibrium is not established: the walk was handed its starts, or its placement's
+law was checked for reachability only (:func:`start_record`)."""
+START_LAW_TV_BOUND = "start_law_tv_bound"
+"""The flag of a read whose start record carries a caller-stated total-variation bound between the start law and the
+stationary law (``start_law_tv_bound``), charged as the read's start term instead of the transient term."""
 
 
 def start_record(geometry, r0_given: bool, diffusivity: float, dt_step: float) -> dict:
     """What a walk records of its start (``work["start"]``).
 
-    - ``spatial_equilibrium``:
-      - True when the walkers start at the walk's stationary density, uniform over every pool they can reach. That
-        holds for a placement on a geometry with no permeable wall (each pool it seeds is uniform and keeps
-        its walkers), and on one whose placement's law is the stationary law (``Geometry.placement_is_stationary``).
-      - False when a permeable wall leads from a pool the placement fills to one it leaves empty.
-      - None when the walk was handed its starts (``r0``) and cannot tell.
+    - ``start_law``: the law the walkers were started on -- ``"seeded"`` (the geometry's own placement) or
+      ``"given"`` (the walk was handed its starts, ``r0``).
+    - ``reachable_pools_seeded``: the reachability check's result, under its own name -- whether every pool a walker
+      can reach from the seeded pools is itself seeded. None when the starts were handed or no wall is permeable
+      (nothing is reachable beyond the seeded pools). This is a support check, NOT an equilibrium check.
+    - ``spatial_equilibrium``: True ONLY where a real stationarity check holds -- no permeable wall (each pool the
+      placement seeds is uniform and keeps its walkers), or a placement whose law is exactly the stationary law
+      (``Geometry.placement_is_stationary`` with ``Geometry.placement_stationarity_check == "exact"``, e.g. uniform
+      over the whole cell). A seeded placement checked for reachability only gets None (not established), never
+      True: in exact geometry the seeded law is not stationary. False when a permeable wall leads from a pool the
+      placement fills to one it leaves empty. None when the walk was handed its starts (``r0``).
+    - ``start_law_tv_bound``: the total-variation distance between the start law and the stationary law, when a
+      caller states one. The simulator does not compute it: None, and a caller may fill it in.
     - ``reason``: why.
     - ``kappa_over_D_max``: the largest permeability over ``diffusivity``, over every object and schedule interval.
     - ``transient_coefficient``: the term a start out of it adds (:data:`TRANSIENT_COEFFICIENT`) when a wall is
@@ -468,13 +479,19 @@ def start_record(geometry, r0_given: bool, diffusivity: float, dt_step: float) -
     The walk supplies ``dt_step`` for the permeability schedule record from :func:`membrane_kappa`."""
     membrane = has_membrane(geometry)
     if r0_given:
-        eq, why = None, "the walk was handed its starts (r0), whose density it cannot tell"
+        law, reach, eq, why = "given", None, None, "the walk was handed its starts (r0), whose density it cannot tell"
     elif not membrane:
-        eq, why = True, "no wall is permeable: each pool the placement seeds is uniform and keeps its walkers"
-    elif bool(geometry.placement_is_stationary):
-        eq, why = True, "the placement is uniform over every pool a walker can reach"
+        law, reach, eq, why = "seeded", None, True, "no wall is permeable: each pool the placement seeds is uniform and keeps its walkers"
     else:
-        eq, why = False, "the placement leaves a pool empty that a walker reaches across a permeable wall"
+        law = "seeded"
+        reach = bool(geometry.placement_is_stationary)
+        if reach and getattr(geometry, "placement_stationarity_check", None) == "exact":
+            eq, why = True, "the placement is uniform over every pool a walker can reach"
+        elif reach:
+            eq, why = None, ("the seeded pools cover every pool a walker can reach, which is a reachability check, "
+                             "not an equilibrium check: the seeded law's density is not verified stationary")
+        else:
+            eq, why = False, "the placement leaves a pool empty that a walker reaches across a permeable wall"
     kappa_at, permeability_record = membrane_kappa(geometry, diffusivity, dt_step)
     if kappa_at is None:
         kappa_over_D_max = 0.0
@@ -482,7 +499,8 @@ def start_record(geometry, r0_given: bool, diffusivity: float, dt_step: float) -
         kappa_over_D_max = float(np.max(np.asarray(kappa_at(None))))
     else:
         kappa_over_D_max = float(np.max(permeability_record["values_m_per_s"])) / float(diffusivity)
-    return dict(spatial_equilibrium=eq, reason=why, kappa_over_D_max=kappa_over_D_max,
+    return dict(start_law=law, reachable_pools_seeded=reach, spatial_equilibrium=eq, start_law_tv_bound=None,
+                reason=why, kappa_over_D_max=kappa_over_D_max,
                 transient_coefficient=(TRANSIENT_COEFFICIENT if membrane else None))
 
 
@@ -497,9 +515,13 @@ def start_error(start, diffusivity: float, dt: float, t: float, *, per_face_loca
     """The start's term of a read at time ``t`` (s since the walkers were placed) of a walk at the physics step ``dt``
     whose start record is ``start`` (:func:`start_record`): ``{"relative_error", "flag"}``.
 
-    - 0 and no flag when the start is at spatial equilibrium, or no wall is permeable.
-    - Otherwise :func:`transient_error`, flagged :data:`START_OUT_OF_EQUILIBRIUM` or (a walk handed its starts)
-      :data:`START_NOT_ESTABLISHED`.
+    - 0 and no flag when the start is at spatial equilibrium -- which a record states only for a real stationarity
+      check (:func:`start_record`) -- or no wall is permeable. Records written before the start law was named are
+      still read: their ``spatial_equilibrium`` is honoured as it stands.
+    - A caller-stated ``start_law_tv_bound`` (total variation between the start law and the stationary law) is charged
+      as the term, flagged :data:`START_LAW_TV_BOUND`.
+    - Otherwise :func:`transient_error`, flagged :data:`START_OUT_OF_EQUILIBRIUM` or (equilibrium not established --
+      handed starts, or a placement checked for reachability only) :data:`START_NOT_ESTABLISHED`.
     - With ``per_face_local_time=True``, a direct read of one face's local time instead carries
       :func:`per_face_local_time_error` and :data:`PER_FACE_LOCAL_TIME_START`. Exchange and bound pools use the default.
     - A per-face read whose record states no ``kappa_over_D_max``: ``relative_error`` None,
@@ -509,6 +531,10 @@ def start_error(start, diffusivity: float, dt: float, t: float, *, per_face_loca
         return dict(relative_error=None, flag="start_unrecorded")
     if start.get("transient_coefficient") is None or start.get("spatial_equilibrium") is True:
         return dict(relative_error=0.0, flag=None)
+    if not per_face_local_time:
+        tv = start.get("start_law_tv_bound")
+        if tv is not None:
+            return dict(relative_error=float(tv), flag=START_LAW_TV_BOUND)
     if per_face_local_time:
         kappa_max = start.get("kappa_over_D_max")
         if kappa_max is None:      # a record from before kappa_max was recorded: the near face's term is unknown
@@ -683,8 +709,8 @@ At an impermeable wall, and at equilibrium, ``g = 0``. Two rules take this term 
 So a read of one face's local time from a start out of equilibrium is not covered by this term.
 
 **The regime.** The step is sized when a walk starts, before any read's time is known, so this term is stated, not
-stepped for. A walk records whether its start is at spatial equilibrium (:func:`start_record`, its ``work["start"]``).
-A read of a walk whose start is not carries this term and a flag
+stepped for. A walk records its start law and what was checked of it (:func:`start_record`, its ``work["start"]``): a
+read of a walk whose start is not at a real spatial equilibrium carries this term and a flag
 (:meth:`~dmipy_sim.coefficient_walk.CoefficientWalk.start_error`). ``t`` is the time since the walkers were placed: a
 binding walk's burn-in precedes its ``t = 0``, so a ``t`` counted from 0 overstates the term."""
 

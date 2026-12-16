@@ -363,6 +363,14 @@ class Geometry(ABC):
     #: (`engine.physics.start_record`); a placement that leaves a reachable pool empty is a start out of it.
     placement_is_stationary = False
 
+    #: What kind of check backs :attr:`placement_is_stationary`: ``"exact"`` -- a real stationarity check on the
+    #: placement's law (uniform over the whole cell, or every pool sealed) -- or ``"reachability"`` -- only that the
+    #: seeded pools cover every pool a walker can reach, which says the support matches and nothing about the
+    #: density, so it is not an equilibrium check. ``None`` when the geometry states no placement of its own.
+    #: `engine.physics.start_record` records the reachability result under its own name and grants the equilibrium
+    #: label only for an ``"exact"`` check.
+    placement_stationarity_check: Optional[str] = None
+
     #: Does `_wall` accept a carried `side` (the walker's own compartment)? Only the
     #: geometries where a position alone cannot decide sidedness need it -- see #86.
     carries_side = False

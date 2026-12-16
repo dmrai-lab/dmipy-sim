@@ -1114,14 +1114,23 @@ class PackedMyelinatedCylinders(Geometry):
         seeded pool. Without one, every sheath is unseeded and sealed from every seeded pool."""
         return bool("myelin" in self.reachable_pools and np.any(self.sheathed))
 
+    #: the seeded placement's check is reachability only (the seeded pools cover every reachable pool), never an
+    #: exact equilibrium check: in exact geometry the seeded law is not the stationary law (the seeding's pin of the
+    #: tie annulus to the nudge ring leaves a ring of seed mass that reflection keeps over-filled)
+    placement_stationarity_check = "reachability"
+
     @property
     def placement_is_stationary(self):
-        """Whether the placement's law is the walk's stationary law. The placement is the uniform law over the union of
-        the seeded pools (:attr:`seeded_pools`, by area among them), so every pair of seeded pools that exchange is
-        seeded in proportion to its area; the law is stationary exactly when no pool of positive area outside the
-        seeded pools is among the :attr:`reachable_pools`. A pool that holds no water is no exception: a walker
-        crosses into it as into any pool (the crossing reads the diffusivity of the side it leaves), so an unseeded
-        dry pool behind an open face fills during the walk."""
+        """Whether the seeded pools cover every pool a walker can reach -- a REACHABILITY check on the placement's
+        support, not an equilibrium check: the placement is the uniform law over the union of the seeded pools
+        (:attr:`seeded_pools`, by area among them), so every pair of seeded pools that exchange is seeded in proportion
+        to its area, and no pool of positive area outside the seeded pools is among the :attr:`reachable_pools`. A
+        pool that holds no water is no exception: a walker crosses into it as into any pool (the crossing reads the
+        diffusivity of the side it leaves), so an unseeded dry pool behind an open face fills during the walk.
+
+        In exact geometry the seeded law is still not the stationary law (the placement's pin of the tie annulus to
+        the nudge ring), so :func:`~dmipy_sim.engine.physics.start_record` records this under its own name and grants
+        no equilibrium label from it."""
         return not any(self.volume_fraction(n) > 0.0 for n in set(self.reachable_pools) - set(self.seeded_pools))
 
     def check_connected_field_starts(self, encoded):

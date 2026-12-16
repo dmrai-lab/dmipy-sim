@@ -166,3 +166,40 @@ def test_a_per_face_read_without_a_recorded_kappa_max_is_unknown_not_zero():
     start = dict(spatial_equilibrium=False, transient_coefficient=physics.TRANSIENT_COEFFICIENT)
     read = physics.start_error(start, 2e-9, 1e-5, 1e-3, per_face_local_time=True)
     assert read == dict(relative_error=None, flag=physics.PER_FACE_LOCAL_TIME_UNKNOWN)
+
+
+def test_a_seeded_placement_start_record_names_its_law_and_never_claims_equilibrium():
+    """A seeded placement's start record says what was checked: ``start_law="seeded"`` with the reachability result under
+    its own name (``reachable_pools_seeded``), and never ``spatial_equilibrium: true`` where only reachability was
+    checked -- in exact geometry the seeded law is not stationary. A read of such a walk charges the start term (flagged)
+    instead of zero; a caller-stated ``start_law_tv_bound`` is charged as the term."""
+    from dmipy_sim.compartments import Compartments, Pool
+    from dmipy_sim.geometry import PackedMyelinatedCylinders
+    comps = Compartments(intra=Pool(D=2e-9), myelin=Pool(D=0.0), extra=Pool(D=2e-9))
+    geo = PackedMyelinatedCylinders([2e-6, 1.6e-6], [0.7, 1.0], np.array([[0.0, 0.0], [5e-6, 0.0]]), 10e-6,
+                                    N_max=2, compartments=comps, seed_pools=("extra", "intra"),
+                                    kappa_outer=[0.0, 4e-5])
+    start = physics.start_record(geo, False, 2e-9, 5e-6)
+    assert start["start_law"] == "seeded"
+    assert start["reachable_pools_seeded"] is True          # the unseeded sheaths are sealed: reachability only
+    assert start["spatial_equilibrium"] is None and start["spatial_equilibrium"] is not True
+    assert start["start_law_tv_bound"] is None
+    assert start["transient_coefficient"] == physics.TRANSIENT_COEFFICIENT
+    read = physics.start_error(start, 2e-9, 5e-6, 1e-3)
+    assert read["flag"] == physics.START_NOT_ESTABLISHED
+    assert read["relative_error"] == pytest.approx(physics.transient_error(2e-9, 5e-6, 1e-3))
+    assert read["relative_error"] > 0.0
+    charged = physics.start_error(dict(start, start_law_tv_bound=0.01), 2e-9, 5e-6, 1e-3)
+    assert charged == dict(relative_error=0.01, flag=physics.START_LAW_TV_BOUND)
+
+
+def test_an_old_start_record_with_equilibrium_true_still_loads():
+    """A record written before the start law was named, carrying ``spatial_equilibrium: true``, still reads: its read
+    is the zero term, and it merges with a newer record on the same field."""
+    from dmipy_sim.coefficient_walk import merge_starts
+    old = dict(spatial_equilibrium=True, transient_coefficient=physics.TRANSIENT_COEFFICIENT, kappa_over_D_max=0.0)
+    assert physics.start_error(old, 2e-9, 1e-5, 1e-3) == dict(relative_error=0.0, flag=None)
+    out = dict(spatial_equilibrium=False, transient_coefficient=physics.TRANSIENT_COEFFICIENT, kappa_over_D_max=0.0)
+    merged = merge_starts([old, out])
+    assert merged["spatial_equilibrium"] is False
+    assert physics.start_error(merged, 2e-9, 1e-5, 1e-3)["flag"] == physics.START_OUT_OF_EQUILIBRIUM

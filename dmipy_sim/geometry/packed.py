@@ -402,6 +402,9 @@ class PackedCylinders(Geometry):
     supports_permeability = True   #: has a membrane a walker can cross
     carries_side = True            #: `permeate` accepts the walker's own side
 
+    #: the placement's law is uniform over the whole cell when it names no pool: a real stationarity check
+    placement_stationarity_check = "exact"
+
     @property
     def placement_is_stationary(self):
         """Whether the placement's law is the walk's stationary law: the placement is uniform over the whole cell when
@@ -636,6 +639,9 @@ class PackedSpheres(Geometry):
     replay_parity = True
 
     supports_permeability = True   #: has a membrane a walker can cross
+
+    #: the placement's law is uniform over the whole cell when it names no pool: a real stationarity check
+    placement_stationarity_check = "exact"
 
     @property
     def placement_is_stationary(self):

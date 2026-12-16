@@ -583,7 +583,8 @@ def test_no_walker_starts_in_a_sheath_when_the_sheath_is_not_seeded():
     np.testing.assert_array_equal(np.asarray(geo.pool_of(geo.classify_positions_exact(r0))), pools)
     w = _walk_geometry(500, D, geo, 4e-3, 5e-5, seed=3, K=8, require_gpu=False, raw_subset=500)
     assert (np.asarray(w.raw_compartment) != 2).all()
-    assert w.work["start"]["spatial_equilibrium"] is True                # the unseeded sheaths are sealed
+    assert w.work["start"]["start_law"] == "seeded" and w.work["start"]["reachable_pools_seeded"] is True
+    assert w.work["start"]["spatial_equilibrium"] is None                # the unseeded sheaths are sealed: reachability only
     assert (np.asarray(w.raw_compartment) != np.asarray(w.raw_compartment)[:, :1]).any(), "the plain walls exchange"
     wf = pgse([[1, 0, 0]], 2e-3, 8e-3, bvalues=[1e9], n_t=50, slew_rate=np.inf)
     out = simulate_fused(500, waveform=wf, geometry=geo, seed=3, require_gpu=False, return_compartments="full")
@@ -749,11 +750,20 @@ KIN = [4e-5, 0.0, 4e-5, 0.0]                                             # the a
 ])
 def test_the_start_record_states_whether_the_placement_is_the_stationary_law(comps, seed_pools, kappa_inner,
                                                                              kappa_outer, stationary):
-    """The placement is uniform over the seeded pools; it is the walk's stationary law exactly when every pool that is
-    not seeded is sealed from every seeded pool (each face read per cylinder; a dry pool behind an open face fills like
-    any other), and the walk records that."""
+    """The placement is uniform over the seeded pools. The start record names its law (``start_law="seeded"``) and
+    records the reachability check under its own name: every pool that is not seeded is sealed from every seeded pool
+    (each face read per cylinder; a dry pool behind an open face fills like any other) exactly when ``stationary``.
+    It never claims ``spatial_equilibrium: true`` from reachability alone -- in exact geometry the seeded law is not
+    stationary -- so a reachable-only placement is not established, and a placement that leaves a reachable pool empty
+    is out of equilibrium."""
     from dmipy_sim.engine import physics
     geo = _cell(MIXED, compartments=comps, seed_pools=seed_pools, kappa_inner=kappa_inner, kappa_outer=kappa_outer)
     assert geo.placement_is_stationary is stationary
     start = physics.start_record(geo, False, D, 5e-6)
-    assert start["spatial_equilibrium"] is stationary and start["transient_coefficient"] == physics.TRANSIENT_COEFFICIENT
+    assert start["start_law"] == "seeded" and start["reachable_pools_seeded"] is stationary
+    assert start["spatial_equilibrium"] is (None if stationary else False)
+    assert start["start_law_tv_bound"] is None
+    assert start["transient_coefficient"] == physics.TRANSIENT_COEFFICIENT
+    read = physics.start_error(start, D, 5e-6, 1e-3)
+    assert read["flag"] == (physics.START_NOT_ESTABLISHED if stationary else physics.START_OUT_OF_EQUILIBRIUM)
+    assert read["relative_error"] == pytest.approx(physics.transient_error(D, 5e-6, 1e-3))
