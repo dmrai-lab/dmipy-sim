@@ -24,6 +24,9 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **The closed-form cylinder field read takes a walker's compartment from its carried source label.** Earlier versions
+  classified it from the float32 radius, so a read could flicker between regions for walkers within rounding distance
+  of a wall.
 - **A light check on pull requests; the full matrix once, on the merge commit.** `tools/select_tests.py` reads a pull
   request's change and selects either the test files the import graph reaches (one Python, job `light`) or, for anything
   it cannot place (a `conftest.py`, data or a fixture, configuration, a workflow, a deleted module, an unresolvable
