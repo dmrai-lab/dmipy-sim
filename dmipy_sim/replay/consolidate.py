@@ -78,7 +78,7 @@ import numpy as np
 from ..math.portable import ordered_sum
 from . import host_dither
 from .weighted_field import (
-    check_identity, counter_rows, counter_runs, descriptor, identity, is_weighted_rows,
+    check_identity, code_records, counter_rows, counter_runs, descriptor, escape_code_name, identity, is_weighted_rows,
     join_counter_runs, ordinary_tensors, sparse_axes, weighted_tensors,
 )
 
@@ -580,7 +580,7 @@ class PreparedBlock:
                 v = self.tensors[k]
                 axis = self.sparse_axes.get(k)
                 order = self.order if axis is None else self.sparse_orders[axis]
-                if is_weighted_rows(k):
+                if is_weighted_rows(k) or escape_code_name(k) is not None:
                     for a in range(0, len(v), rows):
                         yield k, v[a:a + rows]
                     continue
@@ -595,6 +595,9 @@ class PreparedBlock:
 
     def column_rows(self, name):
         """The number of entries on the column's walker or selected row axis."""
+        escape_counts = getattr(self, "escape_counts", {})
+        if name in escape_counts:
+            return escape_counts[name]
         axis = self.sparse_axes.get(name)
         return self.n if axis is None else self.sparse_counts[axis]
 
@@ -695,13 +698,27 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
     channel = descriptor(meta)
     axes = sparse_axes(channel)
     sparse_orders = {}
-    if axes:
+    if axes or channel is not None:
         inverse = np.empty(n, np.int64)
         inverse[order] = np.arange(n)
         for axis in set(axes.values()):
             selected = inverse[np.asarray(weighted[axis])]
             sparse_orders[axis] = np.argsort(selected)
             weighted[axis] = selected[sparse_orders[axis]]
+    escape_counts = {}
+    if channel is not None:
+        sparse_inverse = {axis: np.argsort(selection) for axis, selection in sparse_orders.items()}
+        for codes, record in code_records(channel):
+            if "escapes" not in record:
+                continue
+            index_name, value_name = f"{codes}_escape_index", f"{codes}_escape_value"
+            keys = np.asarray(weighted[index_name]).copy()
+            axis = axes.get(codes)
+            keys[:, 0] = (inverse if axis is None else sparse_inverse[axis])[keys[:, 0]]
+            escape_order = np.lexsort(keys.T[::-1])
+            weighted[index_name] = keys[escape_order]
+            weighted[value_name] = weighted[value_name][escape_order]
+            escape_counts[index_name] = escape_counts[value_name] = len(keys)
     ordinary_runs = None
     if channel is not None and "ordinary_counter_runs" in channel:
         indices, seeds = counter_rows(channel)
@@ -782,6 +799,7 @@ def prepare_block(name, pk, grid=None, layout_grid=None):
                   **({} if read is None else dict(field_read_interval=read["interval"]))),
         groups=groups, columns=columns, tensors=tensors, order=order, directory=None,
         sparse_axes=axes, sparse_counts={k: len(v) for k, v in sparse_orders.items()}, sparse_orders=sparse_orders,
+        escape_counts=escape_counts,
         ordinary_counter_runs=ordinary_runs, origin=origin,
         origin_runs=None if origin is None else _origin_runs([origin], order), field_tensors=field_tensors)
 
@@ -866,9 +884,10 @@ class Consolidator:
             self.scales.setdefault(k, []).append(t)
         blk = block.band_block + self.n_blocks
         self.n_blocks += block.n_blocks
-        names = sorted(["band_block", *(c for c, _, _ in block.columns)])
-        if self.columns and names != sorted(self.columns):
-            raise ValueError(f"{name}: columns {names} differ from the first shard's {sorted(self.columns)}")
+        names = sorted(["band_block", *(c for c, _, _ in block.columns if escape_code_name(c) is None)])
+        previous_names = sorted(c for c in self.columns if escape_code_name(c) is None)
+        if self.columns and names != previous_names:
+            raise ValueError(f"{name}: columns {names} differ from the first shard's {previous_names}")
         if origin is not None:
             place = len(self.done)
             runs = block.origin_runs.copy()
@@ -883,9 +902,15 @@ class Consolidator:
         for c, dt, shape in [("band_block", np.dtype(np.uint16).str, ()), *block.columns]:
             if c not in self.columns:
                 os.makedirs(os.path.join(self.out, "columns", os.path.dirname(c)), exist_ok=True)
-                self.columns[c] = Column(c, np.dtype(dt), shape, self.out, self.cap, lambda p, rec: self.up.put(p, rec["file"]))
+                cap = float("inf") if escape_code_name(c) is not None else self.cap
+                self.columns[c] = Column(c, np.dtype(dt), shape, self.out, cap, lambda p, rec: self.up.put(p, rec["file"]))
+        escape_offsets = {c: self.columns[codes].row for c in getattr(block, "escape_counts", {})
+                          if c.endswith("_escape_index") and (codes := escape_code_name(c)) is not None}
         self.columns["band_block"].append(blk.astype(np.uint16))
         for c, x in block.chunks():
+            if c in escape_offsets:
+                x = x.copy()
+                x[:, 0] += escape_offsets[c]
             self.columns[c].append(x + self.n_rows if is_weighted_rows(c) else x)
         self.index += [(v, p, self.n_rows + s, self.n_rows + e) for v, p, s, e in block.ranges]
         self.n_rows += n
@@ -932,7 +957,8 @@ class Consolidator:
         self.band_groups, self.path_groups = tuple(st["band_groups"]), tuple(st["path_groups"]); self.repaired = st.get("repaired")
         on_hub = set(st["uploaded"]) | self.up.hub_files()
         for k, (dt, shape) in st["column_defs"].items():
-            c = Column(k, dt, shape, self.out, self.cap, lambda p, rec: self.up.put(p, rec["file"])); c.restore(st["columns"][k], on_hub); self.columns[k] = c
+            cap = float("inf") if escape_code_name(k) is not None else self.cap
+            c = Column(k, dt, shape, self.out, cap, lambda p, rec: self.up.put(p, rec["file"])); c.restore(st["columns"][k], on_hub); self.columns[k] = c
             for rec in c.parts:
                 if rec["file"] not in on_hub and os.path.exists(os.path.join(self.out, rec["file"])):
                     self.up.put(os.path.join(self.out, rec["file"]), rec["file"])
@@ -1033,6 +1059,11 @@ class Consolidator:
         channel = descriptor(meta)
         if self.counter_channels:
             channel["ordinary_counter_runs"] = join_counter_runs(self.counter_channels)
+        if channel is not None:
+            for name, record in code_records(channel):
+                index = self.columns.get(f"{name}_escape_index")
+                if index is not None:
+                    record["escapes"] = index.row
         axes = sparse_axes(channel)
         charge_field_read(meta, self.reads)                    # the blocks' rounds read the field at their own intervals: the layout states the coarsest
         meta["columnar"] = {"band_groups": list(self.band_groups), "path_groups": list(self.path_groups), "sorted_by": ["block", "voxel", "pool"],
@@ -1042,6 +1073,14 @@ class Consolidator:
                             "stray_certificate_rows": self.strays,
                             "repair": (None if not rep else dict(voxels=len(rep["voxels"]), shards=len(self.done) - rep["first_shard"]))}
         columns = {k: c_.manifest(c_.row) for k, c_ in self.columns.items() if k not in axes}
+        for name, column in self.columns.items():
+            if escape_code_name(name) is None:
+                continue
+            if column.row:
+                columns[name]["per_row"] = False
+                columns[name]["parts"] = [dict(part, rows=None) for part in column.parts]
+            else:
+                tables[name] = np.empty((0, *column.row_shape), column.dtype)
         for k, v in tables.items():
             rel = f"columns/{k}.safetensors"; f = os.path.join(self.out, rel)
             os.makedirs(os.path.dirname(f), exist_ok=True)
@@ -1558,6 +1597,8 @@ def _channel_kinds(name, tensors, n, moved):
     names = sorted(tensors)
     if any(is_weighted_rows(k) for k in tensors):
         raise ValueError("consolidate_shard_set does not support sparse weighted_field rows")
+    if any(escape_code_name(k) is not None for k in tensors):
+        raise ValueError("consolidate_shard_set does not support weighted field escape tensors")
     take = (lambda k: True) if moved is None else (lambda k: any(fnmatch.fnmatchcase(k, p) for p in moved))
     streams = {c: recs for c, recs in _events_streams(names).items() if take(c + "_events_offsets")}
     in_stream = {f"{c}_events_offsets" for c in streams} | {r for recs in streams.values() for r in recs}

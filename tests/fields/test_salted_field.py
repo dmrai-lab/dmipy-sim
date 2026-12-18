@@ -10,7 +10,7 @@ import pytest
 
 from dmipy_sim.fields.salted import bucket_sign
 from dmipy_sim.fields.weighted import weight_digest
-from dmipy_sim.replay.weighted_field import CODES, SEEDS, decode_weighted_field, descriptor
+from dmipy_sim.replay.weighted_field import decode_weighted_field, descriptor
 from tests.replay.test_weighted_field import ARRAYS, H, K, K_POSITION, L, MASK, N, assert_same_bits, cell, make_pack, run_walk
 
 
@@ -124,8 +124,7 @@ def test_salted_pack_roundtrip(salted_walk, vectors, tmp_path):
         assert meta["weights"]["sketch"] == record
         assert meta["weights"]["sketch_columns"] == list(BUCKET_COLUMNS)
         assert meta["weights"]["sha256"] == walk.work["weighted_field"]["sha256"]
-        prefix = "" if window == 0 else f"s{window}/"
-        decoded = decode_weighted_field({CODES: pack.arrays[prefix + CODES], SEEDS: pack.arrays[SEEDS]}, channel,
+        decoded = decode_weighted_field(pack.arrays, channel,
                                         walker_index=walk.weighted_field_indices, expected_weights=matrix, window=window)
         assert np.all(np.abs(decoded - walk.weighted_field_coeffs[:, window]) <= .5 * np.asarray(channel["steps"]))
     wrong = matrix.copy()
