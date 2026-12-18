@@ -2673,6 +2673,8 @@ def _walk_geometry(
                         n_hits=(int(_work[0]) if _counted else None),
                         n_crossings=(int(_work[1]) if _counted else None),
                         exhausted_steps=(int(_work[2]) if _work[3] else None))
+            if _backend is None:
+                work["platform"] = jax.default_backend()
             if _fac_record is not None:           # the walkers' own permeability: the rule (the values are a walker array)
                 work["permeability_factor"] = _fac_record
             if _nodes is not None:                # the object nodes: the rule, the seed and the counts
