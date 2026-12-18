@@ -135,6 +135,7 @@ def test_the_allocation_is_proportional_exact_and_within_each_pool():
 
 def test_the_joined_raw_subset_measures_a_pack(bundle):
     pk = build_replay_pack(bundle, id="t/bundle-raw", license="x", citation="x", K=K, fidelity="measured", **stated(of=bundle))
+    assert pk.meta["provenance"]["walk"]["platform"] == "cpu"
     assert pk.fidelity["certified"] == "measured" and pk.fidelity["measured_by"] == "raw_subset" and pk.fidelity["measured_on"] == N_RAW
 
 

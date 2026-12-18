@@ -22,6 +22,7 @@ def test_the_finest_class_alone_is_the_fused_walk():
     adaptive = simulate_trajectories_adaptive(300, D, g, 1e-3, 2.5e-4, seed=3, require_gpu=False, sub_steps=64,
                                               steps_per_round=64, n_classes=1, safety_sigma=1e9, walker_batch_size=300,
                                               raw_subset=300, K=8)
+    assert adaptive.work["platform"] == fixed.work["platform"] == "cpu"
     assert adaptive.sub_steps == fixed.sub_steps == 64
     assert adaptive.block["round_s"] == pytest.approx(adaptive.block["h"])      # one round per block: the finest class's
     assert adaptive.block["projection_precision"] == "float32" == adaptive.block["precision"]

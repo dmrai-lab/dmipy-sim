@@ -19,7 +19,7 @@ from dmipy_sim.spec import disco_spec, StratifiedByVoxel
 from dmipy_sim import walk
 from dmipy_replay.spec.tissue import Tissue
 from tests.conftest import spec_without_source
-from tests._envelope import TEST_BAND_HZ, TEST_G_MAX, shard_containers, walk_envelope
+from tests._envelope import TEST_BAND_HZ, TEST_G_MAX, shard_containers, stated, walk_envelope
 
 
 def _shard(spec, grid, tmp, name, block, per, seed):
@@ -99,6 +99,39 @@ def test_shard_set_refuses_file_walked_on_another_backend(layout, tmp_path):
     write_rpk(paths[1], other.arrays, meta)
     with pytest.raises(ValueError, match=r"merge_mixed_walk_backend:.*cpu\.rpk.*jax.*card\.rpk.*cuda"):
         consolidate_shard_set(paths, tmp_path / "layout", id="refused", grid=grid)
+
+
+def test_fresh_cpu_pack_records_walk_platform(tmp_path):
+    from dmipy_sim.engine.core import _walk_geometry
+    from dmipy_sim.geometry import FreeDiffusion
+
+    cw = _walk_geometry(12, 2e-9, FreeDiffusion(), 8e-4, 2e-4, seed=7, require_gpu=False, K=3)
+    path = tmp_path / "source.rpk"
+    build_replay_pack(cw, id="t/platform", license="x", citation="x", out_path=str(path), **stated(of=cw))
+    pack = ReplayPack.load(str(path))
+    walk = pack.meta["provenance"]["walk"]
+    assert "platform" in walk
+    assert walk["platform"] == "cpu"
+
+
+def test_shard_custody_refuses_changed_walk_platform(layout, tmp_path):
+    from copy import deepcopy
+    from dmipy_sim.replay.consolidate import consolidate_shard_set, verify_shard_set
+    from dmipy_sim.replay.container import write_rpk
+
+    _, _, _, (pack, _), _, grid, _, _ = layout
+    path = tmp_path / "source.rpk"
+    out = tmp_path / "layout"
+    write_rpk(path, pack.arrays, pack.meta)
+    consolidate_shard_set([path], out, id="t/custody", grid=grid)
+    assert verify_shard_set(out, shard_dir=tmp_path)["shards"] == 1
+
+    meta = deepcopy(pack.meta)
+    assert meta["provenance"]["walk"]["platform"] == "cpu"
+    meta["provenance"]["walk"]["platform"] = "gpu"
+    write_rpk(path, pack.arrays, meta)
+    with pytest.raises(ValueError, match=r"rpk_meta_source_not_the_shard:.*source\.rpk.*sha256"):
+        verify_shard_set(out, shard_dir=tmp_path)
 
 
 def test_a_view_reads_its_voxels_rows_and_nothing_else(layout):

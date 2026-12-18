@@ -19,6 +19,7 @@ per-walker susceptibility-basis channel and its ``Q(H)`` contraction (a separate
 assembled here yet.
 """
 from __future__ import annotations
+from copy import deepcopy
 import dmipy_replay.replay.compression as _r_compression
 import functools
 import json
@@ -1561,9 +1562,9 @@ def _codec_signature(comp):
         if CHANNEL in sig["channels"]:
             windows = sig["channels"][CHANNEL]["windows"]
             sig["channels"][CHANNEL] = dict(windows=[
-                ({**win, "groups": [{k: v for k, v in group.items() if k != "map_check"}
+                ({**win, "groups": [{k: v for k, v in group.items() if k not in ("map_check", "escapes")}
                                     for group in win["groups"]]} if "groups" in win else
-                 {k: v for k, v in win.items() if k not in ("weights", "map_check")})
+                 {k: v for k, v in win.items() if k not in ("weights", "map_check", "escapes")})
                 for win in windows])
     return sig
 
@@ -1794,8 +1795,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     with Run("merge_packs", params=dict(id=id, n_packs=len(packs), overlap=overlap, out_path=out_path)) as run:
         from dmipy_replay.phantom.grid import Grid
         from dmipy_replay.replay.container import read_safetensors
-        from .weighted_field import (CHANNEL, check_identity, descriptor, identity, is_weighted_rows,
-                                     is_weighted_tensor, join_counter_runs, weighted_tensors)
+        from .weighted_field import (CHANNEL, check_identity, descriptor, identity, is_weighted_tensor,
+                                     join_counter_runs, merge_weighted_tensors, weighted_tensors)
         if overlap not in ("refuse", "recertify"):
             raise ValueError("overlap is 'refuse' (disjoint voxel blocks) or 'recertify' (shards may share voxels; the floors are re-read)")
         pks = [pk if isinstance(pk, ReplayPack) else read_rpk(pk) for pk in packs]
@@ -1831,7 +1832,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
 
         def walker_keys(pk):
             """Stored arrays other than the shared voxel rows and certificate table."""
-            keys = set(pk.arrays)
+            keys = {k for k in pk.arrays if not is_weighted_tensor(k)}
             if "voxel_certificate" in keys or spatial_voxel_summary(pk.meta) is not None:
                 keys.difference_update(("voxel_ijk", "voxel_certificate"))
             return sorted(keys)
@@ -1841,15 +1842,9 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         reads = [field_read_record(pk.meta) for pk in pks]
         arrays = {}
         weighted_parts = [weighted_tensors(pk.arrays, pk.meta, m) for pk, m in zip(pks, n)]
-        if weighted is not None:
-            offsets = np.cumsum([0, *n[:-1]])
-            for name in weighted_parts[0]:
-                parts = [piece[name] for piece in weighted_parts]
-                shapes = {(np.shape(p)[1:], p.dtype) for p in parts}
-                if len(shapes) != 1:
-                    raise ValueError(f"the shards differ in weighted tensor {name!r} shape or dtype")
-                arrays[name] = ([np.asarray(p, np.int64) + off for p, off in zip(parts, offsets)]
-                                if is_weighted_rows(name) else parts)
+        weighted_channel = deepcopy(descriptor(pks[0].meta))
+        if weighted_channel is not None:
+            arrays.update(merge_weighted_tensors(weighted_parts, weighted_channel, n))
         scale_keys = [k for k in pks[0].arrays if k.endswith("_band_scale") or k.split("/")[-1] == "susc_path_scale"]   # every window's
         # a scale table with a block axis: the band scales carry one from the start ((n_blocks, ...)); the path channel's
         # (n_ch, K) gains one here
@@ -1864,7 +1859,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             for k in scale_keys:
                 arrays[k] = np.concatenate([table(pk, k) for pk in pks])
         for k in names:
-            if k == "band_block" or k in scale_keys or is_weighted_tensor(k):
+            if k == "band_block" or k in scale_keys:
                 continue
             if k.startswith("susc_grid_"):                                    # the substrate's field grid: one table, every shard's
                 for pk in pks[1:]:
@@ -2010,8 +2005,10 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                         vals = [((pk.meta["compression"].get("channels") or {}).get(c) or {}).get(k) for pk in pks]
                         if all(v is not None for v in vals):
                             m[k] = float(max(vals)) if not isinstance(vals[0], dict) else vals[0]
-            if weighted is not None and "ordinary_counter_runs" in chans[CHANNEL]:
-                chans[CHANNEL]["ordinary_counter_runs"] = join_counter_runs(descriptor(pk.meta) for pk in pks)
+            if weighted_channel is not None:
+                if "ordinary_counter_runs" in weighted_channel:
+                    weighted_channel["ordinary_counter_runs"] = join_counter_runs(descriptor(pk.meta) for pk in pks)
+                chans[CHANNEL] = weighted_channel
             if isinstance(chans.get("susc_field_basis"), dict):
                 _merge_host_field(chans["susc_field_basis"], [pk.meta["compression"]["channels"]["susc_field_basis"] for pk in pks], n)
             comp_meta["channels"] = chans
@@ -2249,11 +2246,14 @@ def _precision_tiers(arrays, n_walkers, floor_max, walkers_shuffled):
     still reported but flagged unusable, rather than quietly offering a biased read. A certificate that states
     no floor (``floor_max`` None) has no tiers.
     """
+    from .weighted_field import escape_code_name
+
     per_walker, fixed, whole = 0, 0, []
     for k, v in arrays.items():
         ps = [np.asarray(x) for x in v] if isinstance(v, list) else [np.asarray(v)]   # a merge's tensor: its shards' pieces
         nbytes = sum(int(x.nbytes) for x in ps)
-        if all(x.ndim >= 1 for x in ps) and sum(int(x.shape[0]) for x in ps) == n_walkers:
+        if (escape_code_name(k) is None and all(x.ndim >= 1 for x in ps)
+                and sum(int(x.shape[0]) for x in ps) == n_walkers):
             per_walker += int(nbytes // max(n_walkers, 1))
         else:
             # Not walker-leading -- e.g. a run-length channel whose runs vary per walker. Row n of such
@@ -4213,7 +4213,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
             # the permeability per object and over time the walk read (physics.membrane_kappa), the rule its walkers'
             # pools followed (spec.walk: PERMEABLE_POOL_RULE, IMPERMEABLE_POOL_RULE, DROP_POOL_CHANGE_RULE) and whether
             # they started at spatial equilibrium (physics.start_record), when it states them
-            **{k: cw.work[k] for k in ("backend", "permeability", "pool_rule", "local_time_rule", "start")
+            **{k: cw.work[k] for k in ("backend", "platform", "permeability", "pool_rule", "local_time_rule", "start")
                if cw.work is not None and cw.work.get(k) is not None})),
         license=license, citation=citation, substrate=sub)
     if pack_license:
