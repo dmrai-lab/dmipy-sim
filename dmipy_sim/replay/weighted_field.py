@@ -1,7 +1,7 @@
 """Native weighted-field encoding for coefficient walks.
 
 A grouped channel binds the weight rule, ordered selection groups and full step table once.
-Each window holds one packed code tensor per group. Dense codes follow ordinary row order
+Each window holds one packed code tensor and an escape list per group. Dense codes follow ordinary row order
 and use the shared ordinary counter runs. Sparse groups share their selected row identities
 across windows. A single selection uses the original weighted field tensor names and record.
 """
@@ -24,6 +24,8 @@ KEYS = f"{CHANNEL}_keys"
 SEEDS = f"{CHANNEL}_seeds"
 SHARED = (ROWS, INDICES, KEYS, SEEDS)
 CODES = f"{CHANNEL}_codes"
+ESCAPE_INDEX = f"{CODES}_escape_index"
+ESCAPE_VALUE = f"{CODES}_escape_value"
 _M64 = np.uint64(0xFFFFFFFFFFFFFFFF)
 
 
@@ -216,7 +218,7 @@ def encode_weighted_field(coeffs, host, plan, *, seed, walker_index, window, sam
     """Encode selected (walkers, C, 2, modes) with the pilot's steps and subtractive dither.
 
     Check up to four selected walkers' compact modes against independent host-shape accumulation.
-    Return the code tensor and the descriptor specific to this window.
+    Return packed codes, exact float64 escapes and the descriptor specific to this window.
     """
     if sample.shape[0] == 0 and len(coeffs):
         raise ValueError("weighted_field requires a sample for the write-time map check")
@@ -250,6 +252,7 @@ def _encode_modes(coeffs, host, plan, *, seed, walker_index, window, generation)
     if not np.isfinite(admitted).all():
         raise ValueError("weighted_field.pilot requires finite coefficient magnitudes including headroom")
     payload = np.zeros((n, _code_bytes(plan, C)), dtype=np.uint8)
+    escape_indices, escape_values = [], []
     # Packing expands each code's bits in a uint32 temporary.
     chunk = max(1, SLICE_BYTES // (4 * max(r["bits"] for r in plan["bits"]) * C * 2 * K))
     counter_seed = _dither_seed(seed, generation)
@@ -269,19 +272,26 @@ def _encode_modes(coeffs, host, plan, *, seed, walker_index, window, generation)
                 q = np.rint(values / step + u[..., modes])
             overflow = (np.abs(q) > lim) | (np.abs(values) > maximum)
             if np.any(overflow):
-                row, column, component, k = np.unravel_index(overflow.argmax(), overflow.shape)
-                mode = modes.start + k
-                peak = a_max[column, component, mode]
-                factor = abs(float(values[row, column, component, k])) / float(peak) if peak else np.inf
-                raise ValueError(f"weighted_field_overflow: walker {walker_index[a + row]}, column {column}, "
-                                 f"component {component}, mode {mode} in mode range [{modes.start}, {modes.stop}), "
-                                 f"|coefficient| / pilot a_max = {factor:.9g}. A new plan is required")
-            codes = q.reshape(len(x), -1).astype(np.int32) + 2 ** (bits - 1)
-            _insert_codes(payload[rows], pack_bits(codes, bits), offset)
+                keys = np.argwhere(overflow).astype(np.int64, copy=False)
+                keys[:, 0] += a
+                keys[:, 3] += modes.start
+                escape_indices.append(keys)
+                escape_values.append(values[overflow])
+                q[overflow] = -2 ** (bits - 1)
+            codes = q.astype(np.int32) + 2 ** (bits - 1)
+            _insert_codes(payload[rows], pack_bits(codes.reshape(len(x), -1), bits), offset)
+    indices = np.empty((0, 4), np.int64)
+    exact = np.empty(0, np.float64)
+    if escape_indices:
+        indices = np.concatenate(escape_indices)
+        order = np.lexsort(indices.T[::-1])
+        indices = indices[order]
+        exact = np.concatenate(escape_values)[order]
     counter = dict(kind="subtractive_rpdf", window=int(window), hash="splitmix64", generation=int(generation))
     if np.ndim(seed) == 0:
         counter["seed"] = int(seed)
-    return {CODES: payload}, dict(C=C, K=K, T=host["T"], components=["real", "imag"], dither=counter)
+    return {CODES: payload, ESCAPE_INDEX: indices, ESCAPE_VALUE: exact}, dict(
+        C=C, K=K, T=host["T"], components=["real", "imag"], dither=counter, escapes=len(exact))
 
 
 def encode_walk_field(walk, host, plan, *, window):
@@ -425,7 +435,7 @@ def encode_walk_groups(walk, host, plan, *, expected_weights=None, sealed_lumens
             except ValueError as exc:
                 raise ValueError(f"weighted_field group {i}: {exc}") from exc
             record["dither"].pop("seed", None)
-            arrays[_window_prefix(window) + _group_name(i, CODES)] = tensors[CODES]
+            arrays.update({_window_prefix(window) + _group_name(i, name): value for name, value in tensors.items()})
             records.append(record)
     channel["windows"] = [dict(C=C, K=K, T=host["T"], groups=records) for records in windows]
     return arrays, channel
@@ -501,6 +511,7 @@ def decode_weighted_field(arrays, channel, *, walker_index=None, expected_weight
     Grouped packs supply the counters from their ordinary row runs or sparse tensors. A legacy
     pack accepts its selected walker indices explicitly or reads them from the stored tensor.
     Supply ``expected_selections`` to verify the digest against an independently supplied layout.
+    Zero codes decode to the exact float64 escape values.
     """
     meta = channel["windows"][window]
     grouped = "groups" in channel
@@ -510,8 +521,7 @@ def decode_weighted_field(arrays, channel, *, walker_index=None, expected_weight
     if not grouped:
         if group != 0:
             raise IndexError("weighted_field: legacy packs have only group 0")
-        name = _window_prefix(window) + CODES
-        tensors = {CODES: arrays[name if name in arrays else CODES]}
+        tensors = _window_codes(arrays, window, CODES)
         if "seed" not in meta["dither"]:
             tensors[SEEDS] = arrays[SEEDS]
         return _decode_modes(tensors, channel, meta, arrays[INDICES] if walker_index is None else walker_index)
@@ -522,20 +532,47 @@ def decode_weighted_field(arrays, channel, *, walker_index=None, expected_weight
     return _decode_group(arrays, channel, window, group, walker_index)[0]
 
 
+def _window_codes(arrays, window, name):
+    window_name = _window_prefix(window) + name
+    stored = window_name if window_name in arrays else name
+    tensors = {CODES: arrays[stored]}
+    tensors.update({key: arrays[stored + suffix] for key, suffix in
+                    ((ESCAPE_INDEX, "_escape_index"), (ESCAPE_VALUE, "_escape_value"))
+                    if stored + suffix in arrays})
+    return tensors
+
+
 def _decode_group(arrays, channel, window, group, walker_index=None):
     layout = channel["groups"][group]
     meta = channel["windows"][window]["groups"][group]
-    name = _group_name(group, CODES)
-    window_name = _window_prefix(window) + name
     if layout["dense"]:
         indices, seeds = counter_rows(channel)
     else:
         indices, seeds = (np.asarray(arrays[_group_name(group, field)]) for field in (INDICES, SEEDS))
     if walker_index is not None and not np.array_equal(walker_index, indices):
         raise ValueError(f"weighted_field: group {group} walker indices differ from the stored counters")
-    tensors = {CODES: arrays[window_name if window_name in arrays else name], SEEDS: seeds}
+    tensors = _window_codes(arrays, window, _group_name(group, CODES))
+    tensors[SEEDS] = seeds
     modes = _decode_modes(tensors, _group_plan(channel, layout["columns"]), meta, indices)
     return modes, indices, seeds
+
+
+def _escape_list(arrays, name, meta, shape):
+    index_name, value_name = f"{name}_escape_index", f"{name}_escape_value"
+    if "escapes" not in meta and index_name not in arrays and value_name not in arrays:
+        return np.empty((0, 4), np.int64), np.empty(0, np.float64)
+    count = meta.get("escapes")
+    indices, values = (np.asarray(arrays.get(key)) for key in (index_name, value_name))
+    if (type(count) is not int or count < 0 or indices.shape != (count, 4) or values.shape != (count,)
+            or indices.dtype != np.int64 or values.dtype != np.float64):
+        raise ValueError("weighted_field_escape_count_mismatch: expected int64 (E, 4) and float64 (E,) tensors")
+    if len(indices):
+        order = np.lexsort(indices.T[::-1])
+        if np.any(order != np.arange(len(indices))) or np.any(np.all(indices[1:] == indices[:-1], axis=1)):
+            raise ValueError("weighted_field_escape_order: keys must be strictly increasing")
+        if np.any((indices < 0) | (indices >= shape)):
+            raise ValueError("weighted_field_escape_unused: a key is outside the code tensor")
+    return indices, values
 
 
 def _decode_modes(arrays, plan, meta, walker_index):
@@ -550,21 +587,36 @@ def _decode_modes(arrays, plan, meta, walker_index):
     payload = np.asarray(arrays[CODES])
     if payload.shape != (n, _code_bytes(plan, C)) or payload.dtype != np.uint8:
         raise ValueError(f"{CODES} does not match the fixed table and selected row count")
+    keys, values = _escape_list(arrays, CODES, meta, (n, C, 2, K))
     out = np.empty((n, C, 2, K), np.float64)
     chunk = max(1, SLICE_BYTES // (8 * C * 2 * K))
     seed = record["seed"] if "seed" in record else arrays[SEEDS]
     counter_seed = _dither_seed(seed, record["generation"])
     walker_index = np.asarray(walker_index)
+    escape_rows = np.ascontiguousarray(keys[:, 0])
     for a in range(0, n, chunk):
         rows = slice(a, a + chunk)
+        decoded = out[rows]
+        sentinels = np.empty(decoded.shape, dtype=bool)
         for modes, bits, offset in _code_ranges(plan, C):
             count = 2 * C * (modes.stop - modes.start)
             packed = _extract_codes(payload[rows], offset, (count * bits + 7) // 8)
-            codes = unpack_bits(packed, bits, count).astype(np.int32) - 2 ** (bits - 1)
-            out[rows, ..., modes] = codes.reshape(-1, C, 2, modes.stop - modes.start)
+            codes = unpack_bits(packed, bits, count).reshape(-1, C, 2, modes.stop - modes.start)
+            sentinels[..., modes] = codes == 0
+            decoded[..., modes] = codes.astype(np.int32) - 2 ** (bits - 1)
+        first, end = np.searchsorted(escape_rows, (a, a + chunk))
+        row, column, component, mode = keys[first:end].T
+        locations = (row - a, column, component, mode)
+        if not sentinels[locations].all():
+            raise ValueError("weighted_field_escape_unused: an escape key has a nonzero code")
+        if np.count_nonzero(sentinels) != end - first:
+            raise ValueError("weighted_field_escape_missing: a zero code has no escape entry")
         u = dither(counter_seed if np.ndim(counter_seed) == 0 else counter_seed[rows],
                    walker_index[rows], record["window"], (C, 2, K))
-        out[rows] = (out[rows] - u) * steps
+        coded = ~sentinels
+        np.subtract(decoded, u, out=decoded, where=coded)
+        np.multiply(decoded, steps, out=decoded, where=coded)
+        decoded[locations] = values[first:end]
     return out
 
 
@@ -581,6 +633,25 @@ def is_weighted_rows(name):
 def is_weighted_shared(name):
     """Whether a tensor holds weighted row identities shared by all windows."""
     return is_weighted_tensor(name) and name.endswith(("_rows", "_indices", "_keys", "_seeds"))
+
+
+def escape_code_name(name):
+    """Return the packed code tensor name for a weighted escape tensor, or None."""
+    for suffix in ("_escape_index", "_escape_value"):
+        if is_weighted_tensor(name) and name.endswith("_codes" + suffix):
+            return name.removesuffix(suffix)
+    return None
+
+
+def code_records(channel):
+    """Yield the packed code tensor name and descriptor for every window and group."""
+    for w, window in enumerate(channel["windows"]):
+        prefix = _window_prefix(w)
+        if "groups" in channel:
+            for i, record in enumerate(window["groups"]):
+                yield prefix + _group_name(i, CODES), record
+        else:
+            yield prefix + CODES, window
 
 
 def sparse_axes(channel):
@@ -706,10 +777,47 @@ def weighted_tensors(arrays, meta, n_walkers):
             value = tensors.get(name)
             if value is None or value.shape != (count, width) or value.dtype != np.uint8:
                 raise ValueError(f"{name} must hold {width} code bytes per row")
+    for name, record in code_records(channel):
+        index_name, value_name = f"{name}_escape_index", f"{name}_escape_value"
+        _escape_list(tensors, name, record, (len(tensors[name]), record["C"], 2, record["K"]))
+        if "escapes" in record:
+            expected.update((index_name, value_name))
     if set(tensors) != expected:
         differing = ", ".join(sorted(set(tensors) ^ expected))
         raise ValueError(f"{CHANNEL} tensors differ from the descriptor: {differing}")
     return tensors
+
+
+def merge_weighted_tensors(parts, channel, sizes):
+    """Join checked shard tensors, rebasing each escape row within its concatenated code tensor."""
+    merged = {}
+    for name in parts[0]:
+        if escape_code_name(name) is not None:
+            continue
+        pieces = [part[name] for part in parts]
+        if len({(piece.shape[1:], piece.dtype) for piece in pieces}) != 1:
+            raise ValueError(f"the shards differ in weighted tensor {name!r} shape or dtype")
+        if is_weighted_rows(name):
+            pieces = [np.asarray(piece, np.int64) + offset for piece, offset in
+                      zip(pieces, np.cumsum([0, *sizes[:-1]]))]
+        merged[name] = pieces
+    for name, record in code_records(channel):
+        index_name, value_name = f"{name}_escape_index", f"{name}_escape_value"
+        if not any(index_name in part for part in parts):
+            continue
+        indices = []
+        values = []
+        offset = 0
+        for part in parts:
+            if index_name in part:
+                keys = np.asarray(part[index_name]).copy()
+                keys[:, 0] += offset
+                indices.append(keys)
+                values.append(part[value_name])
+            offset += len(part[name])
+        record["escapes"] = sum(len(keys) for keys in indices)
+        merged[index_name], merged[value_name] = indices, values
+    return merged
 
 
 def reproject(pack, host, matrix, *, window):
@@ -734,7 +842,7 @@ def reproject(pack, host, matrix, *, window):
             encoded, record = _encode_modes(projected, host, _group_plan(plan, layout["columns"]), seed=seeds,
                                             walker_index=indices, window=window,
                                             generation=int(previous["dither"]["generation"]) + 1)
-            tensors[_group_name(i, CODES)] = encoded[CODES]
+            tensors.update({_group_name(i, name): value for name, value in encoded.items()})
             records.append(dict(record, map_check=previous["map_check"]))
         return tensors, dict(plan, windows=[dict(parent, T=host["T"], groups=records)])
     indices, seeds = np.asarray(arrays[INDICES]), np.asarray(arrays[SEEDS])

@@ -343,30 +343,110 @@ def test_fixed_sparse_codes_are_shard_independent(fixed_field_case, cut):
 
 
 def test_fixed_steps_code_bytes(fixed_field_case):
-    from dmipy_sim.replay.weighted_field import CODES
+    from dmipy_sim.replay.weighted_field import CODES, ESCAPE_INDEX, ESCAPE_VALUE
 
     coeffs, _, host, plan = fixed_field_case
     indices = np.flatnonzero(np.arange(N) % 5 != 2)
-    for window, original in enumerate(coeffs):
-        arrays, _, _ = encode_fixed(original[indices], host, plan, indices, window)
+    baselines = (
+        "db253185d1ad3b2123b4f2efb89168e143ad6f3c7801ec773b026ace70baa358",
+        "1f8451d2c669b6f174f1c235fe3d221c91d7c5ceee1942336c828d19da150800",
+    )
+    for window, (original, digest) in enumerate(zip(coeffs, baselines, strict=True)):
+        arrays, channel, _ = encode_fixed(original[indices], host, plan, indices, window)
         expected_bits = len(indices) * original.shape[1] * 2 * sum(
             (k1 - k0) * r["bits"] for r in plan["bits"] for k0, k1 in [r["modes"]])
-        assert set(arrays) == {CODES}
+        assert set(arrays) == {CODES, ESCAPE_INDEX, ESCAPE_VALUE}
         assert arrays[CODES].dtype == np.uint8
         assert 8 * arrays[CODES].nbytes == expected_bits
+        assert sha256(arrays[CODES].tobytes()).hexdigest() == digest
+        assert channel["windows"][0]["escapes"] == 0
+        assert_same_bits(arrays[ESCAPE_INDEX], np.empty((0, 4), np.int64), ESCAPE_INDEX)
+        assert_same_bits(arrays[ESCAPE_VALUE], np.empty(0, np.float64), ESCAPE_VALUE)
+
+
+@pytest.fixture
+def escape_case(fixed_field_case, monkeypatch):
+    import dmipy_sim.replay.weighted_field as codec
+
+    coeffs, pilot, host, plan = fixed_field_case
+    monkeypatch.setattr(codec, "SLICE_BYTES", 400)
+    x = coeffs[0].copy()
+    keys = np.array([[10, 0, 1, 3], [10, 1, 0, 1], [11, 2, 0, 0]], dtype=np.int64)
+    locations = tuple(keys.T)
+    reach = pilot[0] * plan["pilot"]["headroom"]
+    x[locations] = 10 * reach[tuple(keys[:, 1:].T)]
+    x[10, 0, 1, 3] = np.nextafter(-x[10, 0, 1, 3], -np.inf)
+    walkers = np.arange(100, 100 + N)
+    arrays, channel, weights = encode_fixed(x, host, plan, walkers)
+    return x, keys, arrays, channel, weights, walkers
+
+
+def test_weighted_field_escape_round_trip(escape_case, fixed_field_case):
+    from dmipy_sim.replay.weighted_field import CODES, ESCAPE_INDEX, ESCAPE_VALUE, decode_weighted_field
+
+    x, keys, arrays, channel, weights, walkers = escape_case
+    locations = tuple(keys.T)
+    assert channel["windows"][0]["escapes"] == len(keys)
+    assert_same_bits(arrays[ESCAPE_INDEX], keys, ESCAPE_INDEX)
+    assert_same_bits(arrays[ESCAPE_VALUE], x[locations], ESCAPE_VALUE)
+    decoded = decode_weighted_field(arrays, channel, walker_index=walkers, expected_weights=weights)
+    assert_same_bits(decoded[locations], x[locations], "decoded escapes")
+
+    original, _, host, plan = fixed_field_case
+    plain, legacy, _ = encode_fixed(original[0], host, plan, walkers)
+    del legacy["windows"][0]["escapes"]
+    ordinary = decode_weighted_field({CODES: plain[CODES]}, legacy, walker_index=walkers, expected_weights=weights)
+    keep = np.ones(x.shape, dtype=bool)
+    keep[locations] = False
+    assert_same_bits(decoded[keep], ordinary[keep], "non-escaped coefficients")
+
+
+@pytest.mark.parametrize("reason", ["missing", "unused", "count_mismatch", "order", "duplicate"])
+def test_weighted_field_escape_refusals(escape_case, reason):
+    from dmipy_sim.replay.weighted_field import ESCAPE_INDEX, ESCAPE_VALUE, decode_weighted_field
+
+    _, keys, arrays, channel, weights, walkers = escape_case
+    if reason == "missing":
+        arrays[ESCAPE_INDEX] = keys[1:]
+        arrays[ESCAPE_VALUE] = arrays[ESCAPE_VALUE][1:]
+        channel["windows"][0]["escapes"] -= 1
+    elif reason == "unused":
+        arrays[ESCAPE_INDEX] = keys.copy()
+        arrays[ESCAPE_INDEX][0, 0] -= 1
+    elif reason == "count_mismatch":
+        arrays[ESCAPE_VALUE] = arrays[ESCAPE_VALUE][1:]
+    elif reason == "order":
+        arrays[ESCAPE_INDEX] = keys[::-1]
+    else:
+        arrays[ESCAPE_INDEX] = keys[[0, 0, 2]]
+        reason = "order"
+    with pytest.raises(ValueError, match=f"weighted_field_escape_{reason}"):
+        decode_weighted_field(arrays, channel, walker_index=walkers, expected_weights=weights)
 
 
 @pytest.mark.parametrize("headroom,factor", [(1.25, 1.5 * 1.25), (1.0, 1.001)],
                          ids=["default-headroom", "no-headroom"])
 def test_fixed_steps_refuse_overflow(fixed_field_case, headroom, factor):
-    from dmipy_sim.replay.weighted_field import plan_weighted_field
+    """A decoder refuses an overflow code when its required escape entry was lost."""
+    from dmipy_sim.replay.weighted_field import CODES, ESCAPE_INDEX, decode_weighted_field, plan_weighted_field
 
     coeffs, pilot, host, _ = fixed_field_case
     plan = plan_weighted_field(pilot, host, seed=59, headroom=headroom)
     x = coeffs[0].copy()
     x[10, 1, 0, 1] = factor * pilot[0, 1, 0, 1]
-    with pytest.raises(ValueError, match=rf"weighted_field_overflow: walker 110, column 1, component 0, mode 1 "
-                                         rf"in mode range \[1, 2\), \|coefficient\| / pilot a_max = {factor:g}"):
+    walkers = np.arange(100, 100 + N)
+    arrays, channel, weights = encode_fixed(x, host, plan, walkers)
+    np.testing.assert_array_equal(arrays[ESCAPE_INDEX], [[10, 1, 0, 1]])
+    del channel["windows"][0]["escapes"]
+    with pytest.raises(ValueError, match="weighted_field_escape_missing"):
+        decode_weighted_field({CODES: arrays[CODES]}, channel, walker_index=walkers, expected_weights=weights)
+
+
+def test_weighted_field_refuses_nonfinite_coefficients(fixed_field_case):
+    coeffs, _, host, plan = fixed_field_case
+    x = coeffs[0].copy()
+    x[10, 1, 0, 1] = np.inf
+    with pytest.raises(ValueError, match="weighted_field coefficients must be finite"):
         encode_fixed(x, host, plan, np.arange(100, 100 + N))
 
 
@@ -419,7 +499,8 @@ def test_fixed_steps_refuse_host_bit_limit(fixed_field_case):
 
 
 def test_p1_all_rows_has_only_fixed_codes_per_window():
-    from dmipy_sim.replay.weighted_field import CODES, INDICES, ROWS, SHARED, decode_weighted_field, descriptor, is_weighted_tensor
+    from dmipy_sim.replay.weighted_field import (CODES, ESCAPE_INDEX, ESCAPE_VALUE, INDICES, ROWS, SHARED,
+                                                decode_weighted_field, descriptor, is_weighted_tensor)
 
     weights = np.ones((3, 1))
     walk, env = run_walk(field_weights=weights, field_voxel_thresholds=[2**64],
@@ -429,8 +510,10 @@ def test_p1_all_rows_has_only_fixed_codes_per_window():
     np.testing.assert_array_equal(pack.arrays[ROWS], np.arange(N))
     assert channel["windows"][0]["weights"]["selector"]["thresholds"] == [2**64]
     names = {name for name in pack.arrays if is_weighted_tensor(name)}
-    assert names == {*SHARED, CODES, f"s1/{CODES}"}
+    assert names == {*SHARED, *(prefix + name for prefix in ("", "s1/")
+                                for name in (CODES, ESCAPE_INDEX, ESCAPE_VALUE))}
     for i, original in enumerate(walk.weighted_field_coeffs.swapaxes(0, 1)):
+        assert channel["windows"][i]["escapes"] == 0
         arrays = pack.window(i).arrays
         decoded = decode_weighted_field(arrays, channel, walker_index=pack.arrays[INDICES], expected_weights=weights, window=i)
         assert np.all(np.abs(decoded - original) <= .5 * np.asarray(channel["steps"]))
@@ -638,12 +721,26 @@ def grouped_fixture(window_T=4 * H):
     return walk, env, matrix, plan, settings
 
 
+def grouped_escape_fixture():
+    """A two-window grouped walk with one coefficient at ten times its planned reach."""
+    from dataclasses import replace
+
+    walk, env, matrix, plan, settings = grouped_fixture()
+    key = (5, 0, 1, 3)
+    dense, sparse = walk.weighted_groups
+    planted = np.asarray(sparse["coeffs"]).copy()
+    planted[(key[0], 1, *key[1:])] = 10 * plan["pilot"]["headroom"] * np.asarray(
+        plan["pilot"]["a_max"])[sparse["columns"][key[1]], key[2], key[3]]
+    walk = replace(walk, weighted_groups=[dense, dict(sparse, coeffs=planted)])
+    return walk, env, matrix, plan, settings, key
+
+
 def test_grouped_roundtrip_and_dense_bytes(tmp_path, record_property):
     from dmipy_replay import read_rpk
     from dmipy_sim.coefficient_walk import CoefficientWalk
     from dmipy_sim.replay.weighted_field import decode_weighted_field, descriptor, group_columns, is_weighted_tensor
 
-    walk, env, matrix, plan, settings = grouped_fixture()
+    walk, env, matrix, plan, settings, key = grouped_escape_fixture()
     walk_path = tmp_path / "walk.safetensors"
     walk.save(walk_path)
     path = tmp_path / "grouped.rpk"
@@ -655,11 +752,10 @@ def test_grouped_roundtrip_and_dense_bytes(tmp_path, record_property):
     assert channel["weights"]["sha256"] == walk.work["weighted_field"]["sha256"]
     assert group_columns(pack.meta) == {c: (int(c != 4), c == 4) for c in range(11)}
     assert len(walk.weighted_groups[1]["rows"]) == 17
-    assert {name for name in pack.arrays if is_weighted_tensor(name)} == {
-        "weighted_field_g0_codes", "s1/weighted_field_g0_codes",
-        "weighted_field_g1_codes", "s1/weighted_field_g1_codes", "weighted_field_g1_rows",
-        "weighted_field_g1_indices", "weighted_field_g1_keys", "weighted_field_g1_seeds",
-    }
+    code_names = {f"{prefix}weighted_field_g{g}_codes" for prefix in ("", "s1/") for g in range(2)}
+    assert {name for name in pack.arrays if is_weighted_tensor(name)} == code_names | {
+        f"{name}{suffix}" for name in code_names for suffix in ("_escape_index", "_escape_value")
+    } | {f"weighted_field_g1_{kind}" for kind in ("rows", "indices", "keys", "seeds")}
     for window in range(walk.n_windows):
         arrays = pack.window(window).arrays
         for group, original in enumerate(walk.weighted_groups):
@@ -667,6 +763,13 @@ def test_grouped_roundtrip_and_dense_bytes(tmp_path, record_property):
                                             expected_selections=settings["field_selections"])
             np.testing.assert_array_equal(decoded, decode_weighted_field(
                 arrays, channel, expected_weights=matrix, group=group, window=window))
+            record = channel["windows"][window]
+            assert "escapes" not in record
+            assert record["groups"][group]["escapes"] == int(window == 1 and group == 1)
+            if window == 1 and group == 1:
+                np.testing.assert_array_equal(arrays["weighted_field_g1_codes_escape_index"], [key])
+                expected = np.asarray(original["coeffs"][(key[0], window, *key[1:])], np.float64)
+                assert_same_bits(decoded[key], expected, "grouped escape")
             difference = np.abs(decoded - original["coeffs"][:, window])
             steps = plan["steps"][original["columns"]]
             assert np.all(difference <= 0.5 * steps)
