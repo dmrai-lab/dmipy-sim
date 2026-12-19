@@ -43,6 +43,28 @@ import numpy as np
 JAX = "jax"
 ENTRY_POINT_GROUP = "dmipy_sim.backends"
 
+class BackendOutOfMemory(RuntimeError):
+    """The structured out-of-memory signal of a backend: a batch that did not fit on the device.
+
+    A backend raises this (or any exception carrying the class attribute ``out_of_memory = True``, for a backend that
+    does not import this package) when a batch failed because a device or host allocation was refused. The producer
+    then halves the batch and walks the halves; it reads the type or the attribute and never the message. Any other
+    failure of a backend is an error and stops the walk."""
+    out_of_memory = True
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """Whether ``exc`` (or an exception it was raised from) is a structured out-of-memory signal of a backend:
+    a :class:`BackendOutOfMemory`, or an exception whose ``out_of_memory`` attribute is True."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, BackendOutOfMemory) or getattr(exc, "out_of_memory", False) is True:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 #: A capability a backend declares in :attr:`Backend.capabilities`: it walks a permeability per object or over the
 #: walk's time (the geometry's ``permeability_table``), reading the row of the step and the column of the object met.
 PERMEABILITY_TABLE = "permeability_table"
