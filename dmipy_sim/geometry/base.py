@@ -380,10 +380,14 @@ class Geometry(ABC):
     def __getattr__(self, name):
         deferred = self.__dict__.get("_deferred_device")
         if deferred is not None and name in deferred:
-            host, scalar = deferred.pop(name)
-            value = jnp.float32(host) if scalar else jnp.array(host, dtype=jnp.float32)
-            self.__dict__[name] = value
-            return value
+            with self.__dict__.setdefault("_deferred_lock", threading.RLock()):     # two threads build it once
+                if name in self.__dict__:
+                    return self.__dict__[name]
+                host, scalar = deferred[name]
+                value = jnp.float32(host) if scalar else jnp.array(host, dtype=jnp.float32)
+                self.__dict__[name] = value
+                del deferred[name]
+                return value
         raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     @abstractmethod
