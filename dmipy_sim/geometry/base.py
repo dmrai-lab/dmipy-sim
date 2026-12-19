@@ -10,7 +10,7 @@ from typing import NamedTuple, Optional
 
 from ._boundary import WallHit, no_hit
 from .._random import seed_key
-from .. import _threefry
+from .._threefry import available as _threefry_available, fold_in as _fold_in, permutation as _permutation, randint_int32 as _randint_int32
 from ..compartments import Compartments
 from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
@@ -204,7 +204,7 @@ def pad_rows(a, rows, fill):
 def _is_host_key(key) -> bool:
     """A raw NumPy ``uint32`` key whose JAX derivation :mod:`dmipy_sim._threefry` reproduces: placed and drawn from
     without importing JAX (the walk a native backend takes). Any other key is JAX's."""
-    return isinstance(key, np.ndarray) and key.dtype == np.uint32 and key.shape == (2,) and _threefry.available()
+    return isinstance(key, np.ndarray) and key.dtype == np.uint32 and key.shape == (2,) and _threefry_available()
 
 
 def placement_seed(key) -> int:
@@ -215,7 +215,7 @@ def placement_seed(key) -> int:
     function of the placement's seed, its index and the geometry alone, whatever the process's 64-bit mode.
     """
     if _is_host_key(key):
-        return _threefry.randint_int32(key, 0, 2**30)
+        return _randint_int32(key, 0, 2**30)
     return int(jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32))
 
 
@@ -326,12 +326,12 @@ def _place(geometry, n, key, first, *, host=False):
     b0, b1 = first // P, (first + n - 1) // P
     rows, labels = [], []
     for b in range(b0, b1 + 1):
-        kb = _threefry.fold_in(key, b) if host else jax.random.fold_in(key, b)
+        kb = _fold_in(key, b) if host else jax.random.fold_in(key, b)
         geometry.__dict__.pop("_init_compartments", None)        # the labels of THIS block's seeding, if any
         pos = np.asarray(geometry.init_positions(P, kb), np.float32)
         if pos.shape != (P, 3):
             raise ValueError(f"{type(geometry).__name__}.init_positions returned {pos.shape} for {P} walkers")
-        order = (_threefry.permutation(_threefry.fold_in(kb, 1), P) if host
+        order = (_permutation(_fold_in(kb, 1), P) if host
                  else np.asarray(jax.random.permutation(jax.random.fold_in(kb, 1), P)))
         rows.append(pos[order])
         lab = geometry.__dict__.pop("_init_compartments", None)

@@ -373,7 +373,6 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     outer_np = np.asarray(outer, np.float64); inner_np = np.asarray(inner, np.float64)
     real_np = outer_np > 0
     plain_np = real_np & (inner_np >= outer_np)
-    sheath_np = real_np & ~plain_np
     any_plain = bool(np.any(plain_np))
     R_in_min = float(np.min(inner_np[real_np]))
     derived = concentric_bounce_budget(inner, outer, nudge, min_gap, step_max)

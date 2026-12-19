@@ -111,7 +111,7 @@ class _Record:
 STAGING = set()
 
 
-def test_a_native_walk_calls_no_jax_kernel_nor_stages_nor_probes_the_platform(monkeypatch):
+def test_a_native_walk_calls_no_jax_kernel_nor_probes_the_platform(monkeypatch):
     calls = []
     monkeypatch.setattr(core, "jax", _Record(jax, "jax", calls))
     monkeypatch.setattr(core, "jnp", _Record(jnp, "jnp", calls))

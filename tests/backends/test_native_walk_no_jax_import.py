@@ -77,7 +77,8 @@ def _module_level_jax_imports(path):
 
     def visit(node, in_def):
         for child in ast.iter_child_nodes(node):
-            inside = in_def or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+            inside = (in_def or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+                      or (isinstance(child, ast.If) and getattr(child.test, "id", "") == "TYPE_CHECKING"))   # never run
             if not inside:
                 names = ([a.name for a in child.names] if isinstance(child, ast.Import)
                          else [child.module or ""] if isinstance(child, ast.ImportFrom) and not child.level else [])
@@ -90,7 +91,8 @@ def _module_level_jax_imports(path):
 
 def test_no_module_of_the_package_imports_jax_when_it_is_imported():
     """The static twin of the process test: a module takes ``jax`` / ``jnp`` from ``dmipy_sim._lazy_jax`` (or imports
-    inside the function that needs them), so naming the offender is what a failure of the process test needs."""
+    inside the function that needs them; an ``if TYPE_CHECKING`` block never runs), so naming the offender is what a
+    failure of the process test needs."""
     offenders = {str(p.relative_to(ROOT)): hits for p in sorted((ROOT / "dmipy_sim").rglob("*.py"))
                  if (hits := _module_level_jax_imports(p))}
     assert not offenders, f"modules that import JAX when imported: {offenders}"
