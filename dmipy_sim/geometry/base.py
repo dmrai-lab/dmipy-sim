@@ -384,7 +384,8 @@ class Geometry(ABC):
                 if name in self.__dict__:
                     return self.__dict__[name]
                 host, scalar = deferred[name]
-                value = jnp.float32(host) if scalar else jnp.array(host, dtype=jnp.float32)
+                with jax.ensure_compile_time_eval():            # concrete even when first read inside a trace
+                    value = jnp.float32(host) if scalar else jnp.array(host, dtype=jnp.float32)
                 self.__dict__[name] = value
                 del deferred[name]
                 return value

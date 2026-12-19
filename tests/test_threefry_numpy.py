@@ -135,3 +135,22 @@ def test_the_budget_a_native_walk_records_is_the_budget_of_the_kernel_it_does_no
     for dt in (1e-7, 7e-7, 2.5e-6):
         g = _cell()
         assert g.derived_bounce_budget(dt) == int(make_myelin_substep(g, dt).bounce_loop.budget)
+
+
+def test_a_deferred_device_array_first_read_inside_a_trace_is_a_concrete_array():
+    """A geometry's array is built when first read, and a read can be the first thing a jitted program does: the array
+    kept on the geometry must be a value, never a tracer of that program."""
+    g = _cell()
+    seen = {}
+
+    @jax.jit
+    def program(x):
+        seen["centres"] = g._centers_jax
+        seen["L"] = g._L_jax
+        return x + seen["centres"].sum() + seen["L"]
+
+    program(jnp.float32(0.0))
+    for name in ("_centers_jax", "_L_jax"):
+        assert not isinstance(vars(g)[name], jax.core.Tracer)
+        np.asarray(vars(g)[name])                                   # converts: a concrete array
+    np.testing.assert_array_equal(np.asarray(g._centers_jax), g.device_host("_centers_jax"))
