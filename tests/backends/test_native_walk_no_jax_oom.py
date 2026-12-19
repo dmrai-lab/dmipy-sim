@@ -106,18 +106,19 @@ class _Record:
         return value
 
 
-#: the calls that only stage the walk's starts, keys and zero state as device arrays before a native batch
-STAGING = {"jnp.asarray", "jnp.zeros"}
+#: the calls that stage the walk's starts, keys and zero state as device arrays before a native batch: none (they are
+#: host arrays derived in NumPy, ``tests/backends/test_native_walk_no_jax_import.py``)
+STAGING = set()
 
 
-def test_a_native_walk_calls_no_jax_kernel_nor_probes_the_platform(monkeypatch):
+def test_a_native_walk_calls_no_jax_kernel_nor_stages_nor_probes_the_platform(monkeypatch):
     calls = []
     monkeypatch.setattr(core, "jax", _Record(jax, "jax", calls))
     monkeypatch.setattr(core, "jnp", _Record(jnp, "jnp", calls))
     walked = _walk(_Native(), n=64)
     assert walked.position_coeffs.shape[0] == 64
     assert "jax.default_backend" not in calls and "jnp.sqrt" not in calls
-    assert set(calls) <= STAGING, f"the native path called JAX beyond staging: {sorted(set(calls) - STAGING)}"
+    assert set(calls) <= STAGING, f"the native path called JAX: {sorted(set(calls) - STAGING)}"
 
 
 # --- the out-of-memory halving ----------------------------------------------------------------------------------
