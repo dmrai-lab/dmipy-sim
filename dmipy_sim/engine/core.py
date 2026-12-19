@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 import numpy as np
 
-from .backends import (JAX, WalkRequest, CoefficientBatch, capability_refusal, event_capacity, resolve as resolve_backend,
+from .backends import (JAX, is_out_of_memory, WalkRequest, CoefficientBatch, capability_refusal, event_capacity, resolve as resolve_backend,
                        trial_sum_dtype, PACKED_MYELINATED, FIELD_IN_WALK, TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES,
                        JAX_CAPABILITIES, WEIGHTED_SALT_GROUP, weighted_field_refusal)
 from ..fields.salted import RULE_SALT_GROUP
@@ -1419,6 +1419,54 @@ def _object_nodes(object_nodes, n_walkers, geometry, kappa_MT, backend_name, cap
                           echo, record)
 
 
+def _merge_halves(lo, hi, *, optional=()):
+    """Join the results of the two halves of an out-of-memory batch, every column both produced and in walker order.
+
+    Each result is ``(got, illegal, work, n_dev)``. A column is joined by its kind: an array is concatenated along the
+    walkers, a tuple (the compacted events) member by member, an ``ev_max_*`` count by its maximum. A column one half
+    has and the other lacks is refused by name -- except the ``optional`` keys (a selection group holding no walker of
+    a half has no rows there), which join the halves that hold them. A column of another kind is refused, never
+    dropped."""
+    (got_lo, bad_lo, work_lo, dev_lo), (got_hi, bad_hi, work_hi, dev_hi) = lo, hi
+    optional = set(optional)
+    missing = sorted(map(str, (set(got_lo) ^ set(got_hi)) - optional))
+    if missing:
+        raise ValueError(f"the halves of an out-of-memory batch returned different columns: {missing} "
+                         f"is in only one of them; the merge carries every column both halves produce and drops none")
+    got = {}
+    for key in (*got_lo, *(k for k in got_hi if k not in got_lo)):
+        pieces = [part[key] for part in (got_lo, got_hi) if key in part]
+        if isinstance(key, str) and key.startswith("ev_max_"):
+            got[key] = max(int(x) for x in pieces)
+        elif all(isinstance(x, tuple) for x in pieces):
+            got[key] = tuple(np.concatenate(members, axis=0) for members in zip(*pieces))
+        elif all(isinstance(x, np.ndarray) for x in pieces):
+            got[key] = np.concatenate(pieces, axis=0)
+        else:
+            raise ValueError(f"the halves of an out-of-memory batch returned a column {key!r} of kind "
+                             f"{sorted({type(x).__name__ for x in pieces})} that the merge cannot join")
+    if (work_lo is None) != (work_hi is None):
+        raise ValueError("the halves of an out-of-memory batch returned a work record in only one of them")
+    work = None
+    if work_lo is not None:
+        # the counts the walk sums (hits, crossings, exhausted steps): a half's total is added to the other's
+        counts = []
+        for x, y in zip(work_lo[:3], work_hi[:3]):
+            if (x is None) != (y is None):
+                raise ValueError("the halves of an out-of-memory batch counted a work column in only one of them")
+            counts.append(None if x is None else np.asarray(int(np.asarray(x, np.int64).sum()) + int(np.asarray(y, np.int64).sum())))
+        work = tuple(counts)
+    return got, bad_lo + bad_hi, work, dev_lo + dev_hi
+
+
+def _step_length_float32(diffusivity, dt_sim):
+    """``sqrt(6 D dt)`` as the float32 the walk's step scale is, in host arithmetic (numpy), with no JAX call.
+
+    Bitwise the float32 ``jnp.float32(jnp.sqrt(6.0 * D * dt))`` it replaces: the product is a Python float, which JAX
+    turns into a float32 before the square root (an IEEE correctly rounded operation on both sides)."""
+    return np.float32(np.sqrt(np.float32(6.0 * diffusivity * dt_sim)))
+
+
 def _walk_geometry(
     n_walkers: int,
     diffusivity: float,
@@ -1856,7 +1904,7 @@ def _walk_geometry(
                              f"walker's equilibrium draw, a known S/V) or 'off' (every walker free)")
         record, n_blocks, dt_actual, sub_steps, dt_sim, step_rule = res.record, res.n_blocks, res.block_h, res.sub_steps, res.dt_sim, res.step_rule
         R_geom = res.length_scales.min_feature
-        step_l_sim = jnp.float32(jnp.sqrt(6.0 * diffusivity * dt_sim))
+        step_l_sim = _step_length_float32(diffusivity, dt_sim)
 
         log.info(f"  sub_steps={sub_steps}, dt_sim={dt_sim*1e6:.3f} µs, "
               f"step_l={float(step_l_sim)*1e6:.4f} µm"
@@ -1867,8 +1915,11 @@ def _walk_geometry(
         _sampling = field_basis is not None
         from ..fields.hollow_cylinder import HollowCylinderField
         cylinder_field = isinstance(field_basis, HollowCylinderField)
-        cpu_cylinder_read = (cylinder_field and jax.default_backend() == "cpu"
-                             and (_backend is None or (_pilot_name == JAX and field_calibration is None)))
+        # the JAX platform is asked only by a walk that can take the CPU reference read: a request the native backend
+        # walks (and pilots) itself never reaches the probe
+        cpu_cylinder_read = (cylinder_field
+                             and (_backend is None or (_pilot_name == JAX and field_calibration is None))
+                             and jax.default_backend() == "cpu")
         source_labels = field_basis.walk_labels(geometry) if cylinder_field and record else None
         if source_labels is not None:
             source_labels = tuple(map(int, source_labels))
@@ -3451,29 +3502,13 @@ def _walk_geometry(
                 return _walk_batch(a, b, raw, cap, K_c3_, production=True)
             except Exception as e:
                 msg = str(e)
-                if not ("OOM" in msg or "out of memory" in msg.lower() or "RESOURCE_EXHAUSTED" in msg) or b - a < 2000:
+                structured = is_out_of_memory(e)
+                if not (structured or "OOM" in msg or "out of memory" in msg.lower() or "RESOURCE_EXHAUSTED" in msg) or b - a < 2000:
                     raise
                 mid = (a + b) // 2
                 log.info(f"  OOM: halving the batch to {mid - a}")
                 lo, hi = _run(a, mid, raw), _run(mid, b, raw)
-                got = {k: np.concatenate([lo[0][k], hi[0][k]], axis=0) for k in names}
-                for key in (*group_keys, *reference_keys):
-                    pieces = [part[0][key] for part in (lo, hi) if key in part[0]]
-                    if pieces:
-                        got[key] = np.concatenate(pieces)
-                if "weighted_absolute" in lo[0]:
-                    got["weighted_absolute"] = np.concatenate([lo[0]["weighted_absolute"], hi[0]["weighted_absolute"]])
-                if "field_roundoff" in lo[0]:
-                    got["field_roundoff"] = np.concatenate([lo[0]["field_roundoff"], hi[0]["field_roundoff"]])
-                    for key in ("field_roundoff_columns", "field_roundoff_active"):
-                        if key in lo[0]:
-                            got[key] = np.concatenate([lo[0][key], hi[0][key]])
-                if "pc" in lo[0]:
-                    got["pc"] = np.concatenate([lo[0]["pc"], hi[0]["pc"]])
-                for key in ("ev_c", "ev_b"):
-                    got[key] = tuple(np.concatenate([x, y], axis=0) for x, y in zip(lo[0][key], hi[0][key]))
-                    got["ev_max_" + key[-1]] = max(lo[0]["ev_max_" + key[-1]], hi[0]["ev_max_" + key[-1]])
-                return got, lo[1] + hi[1], None, lo[3] + hi[3]
+                return _merge_halves(lo, hi, optional=(*group_keys, *reference_keys))
 
         run.phase("walk")
         fr_model = None
