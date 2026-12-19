@@ -30,8 +30,7 @@ magnitude cheaper than walking the equivalent triangulated tube.
 """
 from __future__ import annotations
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from ..engine.tables import jit_with_tables
 from ._boundary import vdot, WallHit, keep_side_radial, ray_quadric_t, specular, off_wall, representable_nudge
@@ -41,7 +40,7 @@ import numpy as np
 from .base import Geometry, LengthScales, placement_seed
 
 
-_BIG = jnp.float32(1e30)
+_BIG = np.float32(1e30)
 
 
 def _capsule_spans(r, step, A, AB, AB2, rr, valid):

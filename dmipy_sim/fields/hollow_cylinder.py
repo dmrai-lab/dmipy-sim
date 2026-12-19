@@ -598,20 +598,29 @@ class HollowCylinderField:
 
     def walk_read_diagnostics(self, *, counted):
         """Return a device predicate pair (near either wall, outside the supported position range)."""
-        import jax.numpy as jnp
-
         # Allow eight additional roundings for the wall comparison: norm,
         # radius cast and subtraction, and construction of the band width.
         u = 2.0**-24
         gamma = 8 * u / (1 - 8 * u)
-        c, a, b = (jnp.asarray(v, jnp.float32) for v in (self.centers, self.inner_radii, self.outer_radii))
         center_cast = np.linalg.norm(self.centers.astype(np.float32).astype(np.float64) - self.centers, axis=1)
-        L = None if self.L is None else jnp.float32(self.L)
-        if L is not None:
+        if self.L is not None:
             displacement = periodic_coordinate_offset(self.centers, self.L)
-            offset = jnp.asarray(np.nextafter(displacement.astype(np.float32), np.float32(np.inf)))
+            offset_host = np.nextafter(displacement.astype(np.float32), np.float32(np.inf))
+
+        def arrays():
+            """The predicate's arrays as constants of the program that reads it: built where it is traced (a walk a
+            native backend takes asks for the predicate and never traces it, so builds none and imports no JAX)."""
+            import jax.numpy as jnp
+
+            c, a, b = (jnp.asarray(v, jnp.float32) for v in (self.centers, self.inner_radii, self.outer_radii))
+            L = None if self.L is None else jnp.float32(self.L)
+            offset = None if self.L is None else jnp.asarray(offset_host)
+            return c, a, b, L, offset
 
         def diagnostics(r):
+            import jax.numpy as jnp
+
+            c, a, b, L, offset = arrays()
             xy = r[:2]
             outside = ~jnp.isfinite(r).all()
             if L is not None:

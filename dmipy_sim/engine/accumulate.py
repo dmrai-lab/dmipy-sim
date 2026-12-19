@@ -36,8 +36,7 @@ envelope's certified ``B0 chi``.
 import math
 from typing import NamedTuple
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from dmipy_analytic.constants import GAMMA
@@ -205,6 +204,12 @@ def segment_table(A, B, blocks, *, dtype):
 ACCUMULATION_DTYPES = ("float32", "float64")
 
 
+def check_accumulation_name(name):
+    """Refuse by name an ``accumulation_dtype`` that is not one of :data:`ACCUMULATION_DTYPES` (no JAX is touched)."""
+    if not isinstance(name, str) or name not in ACCUMULATION_DTYPES:
+        raise ValueError(f"accumulation_dtype is one of {ACCUMULATION_DTYPES}; got {name!r}")
+
+
 def accumulation_dtype(name):
     """The JAX dtype of the walk's accumulators for ``name``, one of :data:`ACCUMULATION_DTYPES`.
 
@@ -214,8 +219,7 @@ def accumulation_dtype(name):
     values -- are ``name``. ``"float64"`` needs JAX's x64 mode on in the calling process (JAX holds a float64 array as
     float32 otherwise) and is refused by name when it is off; the walk does not turn it on. Any other value is
     refused by name."""
-    if not isinstance(name, str) or name not in ACCUMULATION_DTYPES:
-        raise ValueError(f"accumulation_dtype is one of {ACCUMULATION_DTYPES}; got {name!r}")
+    check_accumulation_name(name)
     if name == "float64" and not bool(jax.config.read("jax_enable_x64")):
         raise ValueError("accumulation_dtype='float64' needs JAX's x64 mode, which is off in this process: a float64 "
                          "accumulator would be held as float32. Turn it on before the walk with "

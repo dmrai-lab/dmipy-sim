@@ -3,15 +3,16 @@
 Holds the ABC every geometry implements, the two geometries with no curved wall
 (free diffusion, a 1-D box), and the frame helpers shared across the package.
 """
+from __future__ import annotations
 import threading
 from abc import ABC, abstractmethod
 from typing import NamedTuple, Optional
 
 from ._boundary import WallHit, no_hit
 from .._random import seed_key
+from .. import _threefry
 from ..compartments import Compartments
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 
@@ -200,6 +201,12 @@ def pad_rows(a, rows, fill):
     return np.concatenate([a, pad], axis=0)
 
 
+def _is_host_key(key) -> bool:
+    """A raw NumPy ``uint32`` key whose JAX derivation :mod:`dmipy_sim._threefry` reproduces: placed and drawn from
+    without importing JAX (the walk a native backend takes). Any other key is JAX's."""
+    return isinstance(key, np.ndarray) and key.dtype == np.uint32 and key.shape == (2,) and _threefry.available()
+
+
 def placement_seed(key) -> int:
     """The NumPy seed of a placement drawn from the JAX key ``key``: an ``int32`` draw
     ``jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32)``, returned as a Python ``int``.
@@ -207,6 +214,8 @@ def placement_seed(key) -> int:
     The draw is typed ``int32``, so it is the same number with JAX's 64-bit mode off and on. A walker's start is a
     function of the placement's seed, its index and the geometry alone, whatever the process's 64-bit mode.
     """
+    if _is_host_key(key):
+        return _threefry.randint_int32(key, 0, 2**30)
     return int(jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32))
 
 
@@ -229,7 +238,7 @@ def initial_positions(geometry, n_walkers, key, r0=None, *, first_walker=0):
         if labels is not None:
             geometry._init_compartments = labels
         return out
-    out = jnp.asarray(r0, dtype=jnp.float32)
+    out = np.asarray(r0, np.float32) if _is_host_key(key) else jnp.asarray(r0, dtype=jnp.float32)
     if out.shape != (n_walkers, 3):
         raise ValueError(f"r0 must have shape ({n_walkers}, 3), got {tuple(out.shape)}")
     return out
@@ -271,7 +280,8 @@ def placement(geometry, n_walkers, key, first_walker=0):
     n, first = int(n_walkers), int(first_walker)
     if n < 0 or first < 0:
         raise ValueError(f"a walk places n_walkers >= 0 walkers from first_walker >= 0; got {n} from {first}")
-    tag = (tuple(np.asarray(jax.random.key_data(key) if jnp.issubdtype(key.dtype, jax.dtypes.prng_key) else key,
+    host = _is_host_key(key)
+    tag = (tuple(np.asarray(key if host or not jnp.issubdtype(key.dtype, jax.dtypes.prng_key) else jax.random.key_data(key),
                             np.uint32).ravel().tolist()), first, n)
     lock = geometry.__dict__.setdefault("_placement_lock", threading.Lock())
     with lock:
@@ -289,7 +299,7 @@ def placement(geometry, n_walkers, key, first_walker=0):
         return entry.result
     try:
         with geometry.__dict__.setdefault("_placement_compute_lock", threading.Lock()):
-            got = _place(geometry, n, key, first)
+            got = _place(geometry, n, key, first, host=host)
     except BaseException as error:
         entry.error = error
         with lock:
@@ -307,30 +317,33 @@ def placement(geometry, n_walkers, key, first_walker=0):
     return got
 
 
-def _place(geometry, n, key, first):
-    """The placement :func:`placement` caches, computed; the caller holds the geometry's placement compute lock."""
+def _place(geometry, n, key, first, *, host=False):
+    """The placement :func:`placement` caches, computed; the caller holds the geometry's placement compute lock.
+    ``host``: ``key`` is a raw NumPy key and the keys, the permutation and the arrays returned are NumPy's."""
     if n == 0:
-        return jnp.zeros((0, 3), jnp.float32), None
+        return (np.zeros((0, 3), np.float32) if host else jnp.zeros((0, 3), jnp.float32)), None
     P = PLACEMENT_BLOCK
     b0, b1 = first // P, (first + n - 1) // P
     rows, labels = [], []
     for b in range(b0, b1 + 1):
-        kb = jax.random.fold_in(key, b)
+        kb = _threefry.fold_in(key, b) if host else jax.random.fold_in(key, b)
         geometry.__dict__.pop("_init_compartments", None)        # the labels of THIS block's seeding, if any
         pos = np.asarray(geometry.init_positions(P, kb), np.float32)
         if pos.shape != (P, 3):
             raise ValueError(f"{type(geometry).__name__}.init_positions returned {pos.shape} for {P} walkers")
-        order = np.asarray(jax.random.permutation(jax.random.fold_in(kb, 1), P))
+        order = (_threefry.permutation(_threefry.fold_in(kb, 1), P) if host
+                 else np.asarray(jax.random.permutation(jax.random.fold_in(kb, 1), P)))
         rows.append(pos[order])
         lab = geometry.__dict__.pop("_init_compartments", None)
         labels.append(None if lab is None else np.asarray(lab)[order])
     lo = first - b0 * P
-    r0 = jnp.asarray(np.concatenate(rows)[lo:lo + n], jnp.float32)
+    r0 = np.asarray(np.concatenate(rows)[lo:lo + n], np.float32) if host else jnp.asarray(np.concatenate(rows)[lo:lo + n], jnp.float32)
     if all(lab is None for lab in labels):
         return r0, None
     if any(lab is None for lab in labels):
         raise ValueError(f"{type(geometry).__name__}'s seeding labelled some placement blocks and not others")
-    return r0, jnp.asarray(np.concatenate(labels)[lo:lo + n], jnp.int32)
+    labelled = np.concatenate(labels)[lo:lo + n]
+    return r0, (np.asarray(labelled, np.int32) if host else jnp.asarray(labelled, jnp.int32))
 
 
 class Geometry(ABC):
@@ -341,6 +354,37 @@ class Geometry(ABC):
     absent. Subclasses implement :meth:`init_positions`, :meth:`reflect`, :attr:`length_scales`
     and, where they have compartments, :meth:`classify_position`.
     """
+
+    # -- device arrays built on first read ------------------------------------------------------------------------
+    def defer_device(self, name, host, *, scalar=False):
+        """Declare the float32 device array (or scalar) ``name`` of the host value ``host``, built when first read.
+
+        A geometry that only a native backend walks reads none of its device arrays, so JAX is never imported for
+        it; a JAX walk reads them as before (same dtype, same values)."""
+        self.__dict__.setdefault("_deferred_device", {})[name] = (host, scalar)
+        self.__dict__.pop(name, None)
+
+    def device_host(self, name):
+        """The float32 numpy value of the device array ``name`` (built or deferred), without building it: bitwise what
+        the device array holds, for a reader that wants the value and not the array."""
+        deferred = self.__dict__.get("_deferred_device")
+        if deferred is not None and name in deferred:
+            return np.asarray(deferred[name][0], np.float32)
+        return np.asarray(getattr(self, name))
+
+    def materialize_device(self):
+        """Build every deferred device array now (what a JAX program's cache key reads)."""
+        for name in list(self.__dict__.get("_deferred_device", ())):
+            getattr(self, name)
+
+    def __getattr__(self, name):
+        deferred = self.__dict__.get("_deferred_device")
+        if deferred is not None and name in deferred:
+            host, scalar = deferred.pop(name)
+            value = jnp.float32(host) if scalar else jnp.array(host, dtype=jnp.float32)
+            self.__dict__[name] = value
+            return value
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     @abstractmethod
     def init_positions(self, n_walkers: int, key: jax.Array) -> jnp.ndarray:

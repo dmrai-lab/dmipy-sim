@@ -36,6 +36,7 @@ for coarse meshes; membrane *permeability* is more sensitive to the surface
 tessellation (its bias falls ~``O(h^2)``), so accurate permeability needs a fairly
 fine mesh (edge length ``<~ 0.04`` of the local feature radius).
 """
+from __future__ import annotations
 
 from collections.abc import Mapping
 import itertools
@@ -43,8 +44,7 @@ from collections import deque
 import warnings
 from typing import NamedTuple
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp, lazy_program
 from ._grid import bucket_by_bbox, NEIGHBOUR_OFFSETS, gather, wrap_periodic
 from ._boundary import vdot, BounceLoop, wall_hit, specular, transmit_probability, off_wall, wall_push
 import numpy as np
@@ -699,9 +699,9 @@ def _classify_arr(A, r):
 # in_axes=None), so one shared program serves every Mesh; distinct `_A` shapes still retrace, which
 # is correct. jax.jit does no device work until called, so this costs nothing at import, and
 # jax.clear_caches() stays safe: it drops compiled code, not the wrapper (see gpu.py).
-_classify_batch = jax.jit(jax.vmap(_classify_arr, in_axes=(None, 0)))
-_populated_batch = jax.jit(jax.vmap(_gather_is_populated, in_axes=(None, 0)))
-_label_batch = jax.jit(jax.vmap(_label_arr, in_axes=(None, 0)))
+_classify_batch = lazy_program(lambda: jax.jit(jax.vmap(_classify_arr, in_axes=(None, 0))))
+_populated_batch = lazy_program(lambda: jax.jit(jax.vmap(_gather_is_populated, in_axes=(None, 0))))
+_label_batch = lazy_program(lambda: jax.jit(jax.vmap(_label_arr, in_axes=(None, 0))))
 
 
 

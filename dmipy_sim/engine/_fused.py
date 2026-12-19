@@ -7,8 +7,7 @@ coefficient walk cannot serve (:func:`~dmipy_sim.engine.core._replay_gap`). Noth
 :func:`~dmipy_sim.engine.core.simulate` is the public entry.
 """
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from dmipy_replay.acquisition.waveforms import band_hz

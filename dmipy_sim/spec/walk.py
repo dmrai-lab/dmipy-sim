@@ -18,7 +18,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ..run import Run, current
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jnp
 
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
 from .build import file_unit_scale, geometry_from_spec

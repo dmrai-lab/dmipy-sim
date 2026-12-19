@@ -7,8 +7,7 @@ the sine-band projections of its path, accumulated as the walk runs) and contrac
 integrator of the phase along the walk is the oracle (:mod:`dmipy_sim.engine._fused`), not an entry point.
 """
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import contextlib
 import dataclasses
 import gc
@@ -126,9 +125,10 @@ def _geometry_state(geometry):
     or 0-d arrays. Their values are part of the cache key, so changing one after a walk builds a
     new program rather than replaying the old one.
     """
+    geometry.materialize_device()
     items = []
     for k, v in sorted(vars(geometry).items()):
-        if k == _BATCH_CACHE_ATTR:
+        if k == _BATCH_CACHE_ATTR or k == "_deferred_device":
             continue
         if isinstance(v, (bool, int, float, str, type(None))):
             items.append((k, v))
@@ -626,7 +626,7 @@ def _resolve_walk(geometry, diffusivity, T_max, block_h=None, *, tiers="all", su
     # which occupancy the walk keeps: events where a walker can change pool (a permeable wall, a binding walk)
     crossing = bool(record) and (bool(permeability is not None and float(permeability) > 0.0)
                                  or (geometry._is_myelinated or geometry._is_packed_myelinated) and (
-                                     bool(np.any(np.asarray(geometry._kappa_inner_jax) > 0)) or bool(np.any(np.asarray(geometry._kappa_outer_jax) > 0))))
+                                     bool(np.any(geometry.device_host("_kappa_inner_jax") > 0)) or bool(np.any(geometry.device_host("_kappa_outer_jax") > 0))))
     binding_mt = bool(record) and kappa_MT > 0.0
     # a raster (FieldGrid) is the request's own field, which a backend reads or refuses; any other basis is read by the
     # JAX kernels alone
@@ -681,12 +681,14 @@ def _refuse_accumulation_dtype(name, backend, backend_name):
     """The JAX dtype of a walk's accumulators for ``accumulation_dtype=name``
     (:func:`~dmipy_sim.engine.accumulate.accumulation_dtype`), refused by name for a backend other than the JAX
     kernels unless it is ``"float32"``: a backend accumulates in its own precision, which it states."""
-    from .accumulate import accumulation_dtype
-    dtype = accumulation_dtype(name)
-    if backend is not None and dtype.name != "float32":
+    from .accumulate import accumulation_dtype, check_accumulation_name
+    if backend is None:
+        return accumulation_dtype(name)
+    check_accumulation_name(name)           # a backend's walk reads no JAX state: the dtype is numpy's
+    if name != "float32":
         raise ValueError(f"accumulation_dtype={name!r} is accumulated by the JAX kernels; the backend {backend_name!r} "
                          f"accumulates in its own precision. Walk with backend='jax' for a {name} accumulation")
-    return dtype
+    return np.dtype(name)
 
 
 def _trial_record_dtype(record_trials, acc, backend, backend_name):
@@ -1883,8 +1885,10 @@ def _walk_geometry(
                 raise ValueError(f"trial_record: {type(geometry).__name__} has no plain wall whose trials a walk records")
             _flags.enter_context(_trial_logging(geometry))
         # GPU guard — never silently fall back to CPU for a heavy walk (CLAUDE rule).
-        from .gpu import check_gpu
-        check_gpu(n_walkers, require_gpu, what="_walk_geometry")
+        # (a backend other than the JAX kernels runs on its own device: JAX is not asked what it sees, nor imported)
+        if _backend is None:
+            from .gpu import check_gpu
+            check_gpu(n_walkers, require_gpu, what="_walk_geometry")
         if kappa_MT > 0.0 and dwell_time <= 0.0:
             raise ValueError("dwell_time must be > 0 when kappa_MT > 0.")
         res = _resolve_walk(geometry, diffusivity, T_max, block_h, tiers=tiers, sub_steps=sub_steps, kappa_MT=kappa_MT,
@@ -2053,7 +2057,13 @@ def _walk_geometry(
         elif any(value is not None for value in (field_partition, field_mask, field_voxel_thresholds)):
             raise ValueError("field_partition and subset selection require field_weights")
 
-        if _sampling:
+        # A native backend reads the field basis itself (the request carries it): the JAX read is built only for a JAX
+        # pilot and for the calibration's fingerprint of it, which is what a measured or stated calibration keys on.
+        _jax_needed = _backend is None or _measure_read or field_calibration is not None or _pilot_name == JAX
+        if _sampling and not _jax_needed:
+            _f_arrays, _f_read, _f_key = (), None, None
+            _n_ch = len(field_basis.channel_names)
+        elif _sampling:
             if not hasattr(field_basis, "device_read"):
                 raise TypeError(f"field_basis must be read on the device in the walk (a FieldGrid or a HollowCylinderField, "
                                 f"device_read), got {type(field_basis).__name__}; a strand basis is read by "
@@ -2321,6 +2331,7 @@ def _walk_geometry(
         _mt_walls = _mt_on and not is_packed_myelin_geom            # the "mt" kind: binding at a walled geometry's wall
 
         step_fn_traj_pm = None       # set below when the myelin trajectory step runs; read by the work record
+        _pm_budget = None            # the budget of a native backend's myelinated walk, which builds no step function
         if record and uses_myelin_traj:
             # (Packed or isolated) myelinated cylinder: use the stripped trajectory step fn
             # (geometry + permeability only, rho/D=1 at all walls).  comp_id is the encoded id
@@ -2332,13 +2343,17 @@ def _walk_geometry(
             # for every other geometry): the step fn binds free water at the myelin walls.
             # kappa_MT == 0 keeps the pre-MT walk bit-for-bit (RNG stream + positions unchanged).
             _mt_on_pm = kappa_MT > 0.0
-            step_fn_traj_pm = (make_packed_myelin_traj_step_fn(
-                                  geometry, dt_sim, kappa_MT=kappa_MT, dwell_time=dwell_time,
-                                  trial_add=(None if _trial is None else _trial_add))
-                              if is_packed_myelin_geom else make_myelin_traj_step_fn(geometry, dt_sim))
+            if not _jax_needed and is_packed_myelin_geom:
+                _pm_budget = geometry.derived_bounce_budget(dt_sim)     # a native backend walks it: no JAX kernel is built
+            else:
+                step_fn_traj_pm = (make_packed_myelin_traj_step_fn(
+                                       geometry, dt_sim, kappa_MT=kappa_MT, dwell_time=dwell_time,
+                                       trial_add=(None if _trial is None else _trial_add))
+                                   if is_packed_myelin_geom else make_myelin_traj_step_fn(geometry, dt_sim))
 
             def _compress_comp_pm(comp_id):
-                return geometry.pool_of(comp_id).astype(jnp.int8)
+                pool = geometry.pool_of(comp_id)
+                return pool.astype(np.int8 if isinstance(pool, np.ndarray) else jnp.int8)
 
             def _inner_pm(carry, step_index, factor=None, node=None):
                 if factor is None and node is None:
@@ -2563,9 +2578,14 @@ def _walk_geometry(
             if reason:
                 raise ValueError(reason)
 
+        # a backend other than the JAX kernels takes the walk's starts and keys as host arrays (the same words JAX
+        # computes, derived in NumPy): the walk stages nothing on a device and imports no JAX for them
+        _host_stage = _backend is not None
         if _pilot_only is None:
             master_key, r0_all, walker_keys_all, labels0 = seed_walkers(
-                geometry, n_walkers, seed, r0, first_walker=first_walker)
+                geometry, n_walkers, seed, r0, first_walker=first_walker, host=_host_stage)
+        elif _host_stage:
+            r0_all, walker_keys_all, labels0 = np.asarray(r0, np.float32), np.asarray(pilot_keys, np.uint32), None
         else:
             r0_all, walker_keys_all, labels0 = jnp.asarray(r0), jnp.asarray(pilot_keys), None
             if _nodes is not None:
@@ -2590,7 +2610,7 @@ def _walk_geometry(
         # leaves its labels on the geometry, which describe the seeding's positions, not a caller's)
         comp0_all = None
         if record and uses_myelin_traj:
-            comp0_all = (jnp.asarray(labels0) if r0 is None
+            comp0_all = ((np.asarray(labels0, np.int32) if _host_stage else jnp.asarray(labels0)) if r0 is None
                          else jax.vmap(geometry.classify_position)(jnp.asarray(r0_all)).astype(jnp.int32))
 
         if weighted:
@@ -2621,10 +2641,10 @@ def _walk_geometry(
         # An all-free start under-fills the macromolecular pool and biases the transfer;
         # equilibrate the bound occupancy (and spatial state) to f_b BEFORE t=0 and discard
         # the preamble.  kappa_MT == 0 leaves brem0_all at zero and skips this entirely.
-        brem0_all = jnp.zeros((n_walkers,), dtype=jnp.float32)
+        brem0_all = np.zeros((n_walkers,), np.float32) if _host_stage else jnp.zeros((n_walkers,), dtype=jnp.float32)
         _eq_record = None                       # the burn-in's criterion and outcome (work["mt_equilibration"])
         if _mt_on and _pilot_only is not None:
-            brem0_all = jnp.asarray(pilot_request.dwell0)
+            brem0_all = np.asarray(pilot_request.dwell0) if _host_stage else jnp.asarray(pilot_request.dwell0)
         elif _mt_on:
             from . import mt as _mt
             _mode = _mt.resolve_equilibrate_mode(equilibrate_binding, geometry)
@@ -2748,8 +2768,10 @@ def _walk_geometry(
         n_win = int(res.n_windows)
         n_bw = n_blocks // n_win                                  # blocks per window
         T_win = n_bw * float(dt_actual)
-        h_f32 = jnp.float32(dt_actual)
-        scale = jnp.asarray(cosine_band_scale(K, T_win), _acc)
+        # (read only by the JAX program; a native backend's walk holds them as host values)
+        h_f32 = jnp.float32(dt_actual) if _backend is None else np.float32(dt_actual)
+        scale = (jnp.asarray(cosine_band_scale(K, T_win), _acc) if _backend is None
+                 else np.asarray(cosine_band_scale(K, T_win), _acc))
         n_raw = int(min(max(int(raw_subset), 0), n_walkers))
         crossing, binding = bool(res.crossing), bool(res.binding_mt)
         _seg = res.segments                                       # the declared segments' block edges (A, B), or None
@@ -2779,8 +2801,11 @@ def _walk_geometry(
             if source_labels is None:
                 kind = kind._replace(read_pos_of=lambda c: (read_position(c), None))
             else:
-                signed_labels = jnp.asarray(source_labels, dtype=jnp.int32)
-                kind = kind._replace(read_pos_of=lambda c: (read_position(c), signed_labels[c[4]]))
+
+                def _signed_labels():
+                    # the label table as a constant of the program that reads it (built where the JAX program traces)
+                    return jnp.asarray(source_labels, dtype=jnp.int32)
+                kind = kind._replace(read_pos_of=lambda c: (read_position(c), _signed_labels()[c[4]]))
             read_diagnostics = lambda arg: cylinder_diagnostics(arg[0])
         has_blt = kind.blt_of is not None
         has_lab = kind.label_of is not None

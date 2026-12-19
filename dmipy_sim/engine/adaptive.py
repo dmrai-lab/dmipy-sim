@@ -35,8 +35,7 @@ import math
 from typing import NamedTuple
 
 import numpy as np
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from .backends import JAX, WalkRequest, FieldSampling, capability_refusal, resolve as resolve_backend
 from .field_roundoff import (BACKEND_ROUNDOFF_VERSION, FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,

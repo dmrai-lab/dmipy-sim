@@ -25,8 +25,7 @@ Typical values: σ = 0.01 (SNR₀ = 100), σ = 0.05 (SNR₀ = 20).
 """
 
 import numpy as np
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from .._random import seed_key
 

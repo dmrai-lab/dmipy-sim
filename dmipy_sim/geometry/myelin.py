@@ -3,16 +3,16 @@
 These are NOT stepped by `reflect`: their compartment is carried state, so the engine
 routes them to the fused kernels in `physics` (see each class's `reflect`, which raises).
 """
+from __future__ import annotations
 from typing import NamedTuple, Optional
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
-from ._boundary import (vdot, keep_side_radial, specular, off_wall, ray_sphere_t, transmit_probability, trial_granted,
+from ._boundary import (vdot, keep_side_radial, keep_side_radial_host, specular, off_wall, ray_sphere_t, transmit_probability, trial_granted,
                         BounceLoop, TrialLog, wall_push, bounce_budget)
 
-from .base import Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
+from .base import Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows, _is_host_key
 from ..compartments import Compartments, Pool
 
 _TINY = 1e-30
@@ -84,6 +84,22 @@ def pin_to_pool(xy, q, R_in, R_out, pool, nudge):
     xy, _ = keep_side_radial(xy, q, R_out, True, nudge, active=pool == 2)
     xy, _ = keep_side_radial(xy, q, R_out, False, nudge, active=pool == 0)
     return xy
+
+
+def _pin_seeds_host(xy, centers, L, R_in, R_out, pool, nudge):
+    """:func:`_pin_seeds` in NumPy, bit for bit its eager float32 operations (a native backend's walk imports no JAX)."""
+    f32 = np.float32
+    xy, centers, R_in, R_out = (np.asarray(a, f32) for a in (xy, centers, R_in, R_out))
+    pool = np.asarray(pool)
+    nudge = f32(nudge)
+    q = xy - centers
+    if L is not None:
+        q = q - f32(L) * np.floor(q / f32(L) + f32(0.5))
+    out = xy
+    for R, inside, active in ((R_in, True, pool == 1), (R_in, False, pool == 2), (R_out, True, pool == 2),
+                              (R_out, False, pool == 0)):
+        out = keep_side_radial_host(out, q, R, inside, nudge, active=active)
+    return out
 
 
 def _pin_seeds(xy, centers, L, R_in, R_out, pool, nudge):
@@ -236,6 +252,26 @@ def _wall_search(search, centers, outer, L, N, n_cand):
     return "grid", (table, gmin, cs, G), report, reason
 
 
+def concentric_bounce_budget(inner, outer, nudge, min_gap, step_max):
+    """The bounce budget :func:`concentric_wall_kernel` derives for a cell (its ``budget=`` not given): a step
+    ``step_max`` zig-zagging across the narrowest passage, or the plain packing's own for a plain cylinder, the larger
+    of the two for a cell holding both. Host arithmetic: it builds no kernel."""
+    outer_np = np.asarray(outer, np.float64); inner_np = np.asarray(inner, np.float64)
+    real_np = outer_np > 0
+    plain_np = real_np & (inner_np >= outer_np)
+    sheath_np = real_np & ~plain_np
+    R_in_min = float(np.min(inner_np[real_np]))
+    chord_floor = 2.0 * np.sqrt(2.0 * float(nudge) * R_in_min)
+    derived = 0
+    if np.any(sheath_np):
+        thick_min = float(np.min((outer_np - inner_np)[sheath_np]))
+        passage = min(float(min_gap), thick_min, chord_floor)
+        derived = int(max(2.0, np.ceil(float(step_max) / passage) + 1))
+    if np.any(plain_np):
+        derived = max(derived, bounce_budget(float(np.min(outer_np[real_np])), nudge, min_gap, step_max))
+    return derived
+
+
 def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
                            kappa_inner, kappa_outer, rho_weights, eps, nudge, step_max, min_gap, count=False, budget=None,
                            trials=False, search=None, nodes=None):
@@ -340,14 +376,7 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     sheath_np = real_np & ~plain_np
     any_plain = bool(np.any(plain_np))
     R_in_min = float(np.min(inner_np[real_np]))
-    chord_floor = 2.0 * np.sqrt(2.0 * float(nudge) * R_in_min)
-    derived = 0
-    if np.any(sheath_np):
-        thick_min = float(np.min((outer_np - inner_np)[sheath_np]))
-        passage = min(float(min_gap), thick_min, chord_floor)
-        derived = int(max(2.0, np.ceil(float(step_max) / passage) + 1))
-    if any_plain:
-        derived = max(derived, bounce_budget(float(np.min(outer_np[real_np])), nudge, min_gap, step_max))
+    derived = concentric_bounce_budget(inner, outer, nudge, min_gap, step_max)
     if trials and not any_plain:
         raise ValueError("a cell without a plain cylinder has no plain-wall trials to log")
     loop = BounceLoop(budget or derived, count=count, log=trials)
@@ -782,6 +811,9 @@ class MyelinatedCylinder(Geometry):
 
         r_lab = positions                                   # the substrate frame: xy the cross-section, z the axis
 
+        if _is_host_key(key):                       # a native backend's walk: host arrays, no device
+            self._init_compartments = np.array(compartments, dtype=np.int32)
+            return np.array(r_lab, dtype=np.float32)
         self._init_compartments = jnp.array(compartments, dtype=jnp.int32)
         return jnp.array(r_lab, dtype=jnp.float32)
 
@@ -1092,7 +1124,7 @@ class PackedMyelinatedCylinders(Geometry):
         N = self.N_actual
         sheathed = ~np.asarray(self.plain_mask[:N], bool)
         sealed, exchanging = self._lumen_names()
-        k_in = np.asarray(self._kappa_inner_jax)[:N]; k_out = np.asarray(self._kappa_outer_jax)[:N]
+        k_in = self.device_host("_kappa_inner_jax")[:N]; k_out = self.device_host("_kappa_outer_jax")[:N]
         faces = []                                                     # the pairs of pools a walker can cross between
         if np.any(k_in[sheathed] > 0):
             faces.append((sealed, "myelin"))
@@ -1128,7 +1160,7 @@ class PackedMyelinatedCylinders(Geometry):
         """Require starts in extra water or open plain lumens, with closed outer sheath walls."""
         n = self.N_actual
         plain = np.asarray(self.plain_mask[:n], bool)
-        outer = np.asarray(self._kappa_outer_jax)[:n]
+        outer = self.device_host("_kappa_outer_jax")[:n]
         if np.any(outer[~plain] > 0):
             raise ValueError("field_weights requires closed outer sheath walls")
         if encoded is None:
@@ -1173,7 +1205,7 @@ class PackedMyelinatedCylinders(Geometry):
         a = np.asarray(self._inner_radii_np[:N], np.float64)
         b = np.asarray(self._outer_radii_np[:N], np.float64)
         plain = np.asarray(self.plain_mask[:N], bool)
-        open_plain = plain & (np.asarray(self._kappa_outer_jax, np.float64)[:N] > 0.0)
+        open_plain = plain & (np.asarray(self.device_host("_kappa_outer_jax"), np.float64)[:N] > 0.0)
         seeded = self.seeded_pools
         sealed, exchanging = self._lumen_names()
         domains = []
@@ -1353,35 +1385,26 @@ class PackedMyelinatedCylinders(Geometry):
         self._outer_radii_np = outer_p
         self._centers_np     = centers_padded  # (N_max, 2)
 
-        # JAX constants (baked at construction, one JIT per N_max)
-        self._L_jax            = jnp.float32(cell_size)
-        self._L_float          = float(cell_size)
-        self._inner_radii_jax  = jnp.array(inner_p,        dtype=jnp.float32)
-        self._outer_radii_jax  = jnp.array(outer_p,        dtype=jnp.float32)
-        self._centers_jax      = jnp.array(centers_padded, dtype=jnp.float32)
-        self._D_intra_jax      = jnp.array(D_intra_p,      dtype=jnp.float32)
-        self._D_myelin_jax     = jnp.array(D_myelin_p,     dtype=jnp.float32)
-        self._D_extra_jax      = jnp.array(D_extra_p,      dtype=jnp.float32)
-
+        # JAX constants (one JIT per N_max): device arrays built on first read, so a geometry a native backend
+        # walks never imports JAX
         has_t2 = (T2_intra is not None or T2_myelin is not None or
                   T2_extra is not None)
         self._has_t2 = has_t2
+        self._L_float          = float(cell_size)
         _BIG = np.float32(1e6)
+        device = dict(
+            _L_jax=(cell_size, None),
+            _inner_radii_jax=(inner_p, None), _outer_radii_jax=(outer_p, None), _centers_jax=(centers_padded, None),
+            _D_intra_jax=(D_intra_p, None), _D_myelin_jax=(D_myelin_p, None), _D_extra_jax=(D_extra_p, None),
+            _kappa_inner_jax=(kappa_inner_p, None), _kappa_outer_jax=(kappa_outer_p, None),
+            _rho_inner_jax=(rho_inner_p, None), _rho_outer_jax=(rho_outer_p, None))
         if has_t2:
-            self._T2_intra_jax = jnp.array(
-                T2_intra_p  if T2_intra_p  is not None else np.full(N_max, _BIG),
-                dtype=jnp.float32)
-            self._T2_myelin_jax = jnp.array(
-                T2_myelin_p if T2_myelin_p is not None else np.full(N_max, _BIG),
-                dtype=jnp.float32)
-            self._T2_extra_jax = jnp.array(
-                T2_extra_p  if T2_extra_p  is not None else np.full(N_max, _BIG),
-                dtype=jnp.float32)
-
-        self._kappa_inner_jax = jnp.array(kappa_inner_p, dtype=jnp.float32)
-        self._kappa_outer_jax = jnp.array(kappa_outer_p, dtype=jnp.float32)
-        self._rho_inner_jax   = jnp.array(rho_inner_p,   dtype=jnp.float32)
-        self._rho_outer_jax   = jnp.array(rho_outer_p,   dtype=jnp.float32)
+            device.update(
+                _T2_intra_jax=(T2_intra_p if T2_intra_p is not None else np.full(N_max, _BIG), None),
+                _T2_myelin_jax=(T2_myelin_p if T2_myelin_p is not None else np.full(N_max, _BIG), None),
+                _T2_extra_jax=(T2_extra_p if T2_extra_p is not None else np.full(N_max, _BIG), None))
+        for name, (host, _) in device.items():
+            self.defer_device(name, host, scalar=(name == "_L_jax"))
 
         # Rotation matrix (shared cylinder axis)
         orientation = np.asarray(orientation, dtype=np.float64)
@@ -1391,8 +1414,8 @@ class PackedMyelinatedCylinders(Geometry):
         # EPS/NUDGE — scale by smallest non-zero inner radius
         nonzero = inner_p[inner_p > 0]
         ref_r = float(np.min(nonzero)) if len(nonzero) > 0 else 1e-6
-        self._eps   = jnp.float32(1e-7 * ref_r)
-        self._nudge = jnp.float32(1e-4 * ref_r)
+        self.defer_device("_eps", 1e-7 * ref_r, scalar=True)
+        self.defer_device("_nudge", 1e-4 * ref_r, scalar=True)
 
         # Minimum gap (diagnostic, uses outer radii)
         self.min_gap = self._compute_min_gap()
@@ -1412,7 +1435,7 @@ class PackedMyelinatedCylinders(Geometry):
             return ("PackedMyelinatedCylinders: a permeability per walker scales the plain cylinders' walls, and this "
                     "cell has no plain cylinder (g-ratio 1); the sheathed cylinders' walls are walked at their stated "
                     "values")
-        if not np.any(np.asarray(self._kappa_outer_jax, np.float64)[:N][plain] > 0.0):
+        if not np.any(np.asarray(self.device_host("_kappa_outer_jax"), np.float64)[:N][plain] > 0.0):
             return ("PackedMyelinatedCylinders: a permeability per walker scales the plain cylinders' kappa_outer, and "
                     "every plain cylinder of this cell is stated sealed (kappa_outer = 0): there is nothing to scale")
         return None
@@ -1433,8 +1456,20 @@ class PackedMyelinatedCylinders(Geometry):
         if not self.has_plain:
             return None
         N = self.N_actual
-        D = np.maximum(np.asarray(self._D_intra_jax, np.float64)[:N], np.asarray(self._D_extra_jax, np.float64)[:N])
+        D = np.maximum(np.asarray(self.device_host("_D_intra_jax"), np.float64)[:N], np.asarray(self.device_host("_D_extra_jax"), np.float64)[:N])
         return np.asarray(self._outer_radii_np[:N], np.float64).copy(), D
+
+    def derived_bounce_budget(self, dt):
+        """The bounce budget a walk of this cell at the physics step ``dt`` runs at: the geometry's own
+        ``bounce_budget`` where set, else the one :func:`concentric_wall_kernel` derives -- computed on the host,
+        without building the kernel (what a native backend's walk records)."""
+        if self.bounce_budget is not None:
+            return int(self.bounce_budget)
+        h = self.device_host
+        step_max = concentric_step_max(h("_D_intra_jax"), h("_D_myelin_jax"), h("_D_extra_jax"), dt,
+                                       bool(self._is_packed_myelinated and self.has_plain))
+        return int(concentric_bounce_budget(h("_inner_radii_jax"), h("_outer_radii_jax"), h("_nudge"), self.min_gap,
+                                            step_max))
 
     def cell_arrays(self):
         """The cell as a backend walks it: a :class:`MyelinatedCell` of read-only copies of the arrays and constants the
@@ -1444,12 +1479,12 @@ class PackedMyelinatedCylinders(Geometry):
             a.flags.writeable = False
             return a
         return MyelinatedCell(
-            centers=ro(self._centers_jax, np.float32), inner_radii=ro(self._inner_radii_jax, np.float32),
-            outer_radii=ro(self._outer_radii_jax, np.float32), cell_size=float(self._cell_size),
-            D_intra=ro(self._D_intra_jax, np.float32), D_myelin=ro(self._D_myelin_jax, np.float32),
-            D_extra=ro(self._D_extra_jax, np.float32), kappa_inner=ro(self._kappa_inner_jax, np.float32),
-            kappa_outer=ro(self._kappa_outer_jax, np.float32), plain_mask=ro(self.plain_mask, bool),
-            N_actual=int(self.N_actual), N_max=int(self.N_max), eps=float(self._eps), nudge=float(self._nudge),
+            centers=ro(self.device_host("_centers_jax"), np.float32), inner_radii=ro(self.device_host("_inner_radii_jax"), np.float32),
+            outer_radii=ro(self.device_host("_outer_radii_jax"), np.float32), cell_size=float(self._cell_size),
+            D_intra=ro(self.device_host("_D_intra_jax"), np.float32), D_myelin=ro(self.device_host("_D_myelin_jax"), np.float32),
+            D_extra=ro(self.device_host("_D_extra_jax"), np.float32), kappa_inner=ro(self.device_host("_kappa_inner_jax"), np.float32),
+            kappa_outer=ro(self.device_host("_kappa_outer_jax"), np.float32), plain_mask=ro(self.plain_mask, bool),
+            N_actual=int(self.N_actual), N_max=int(self.N_max), eps=float(self.device_host("_eps")), nudge=float(self.device_host("_nudge")),
             min_gap=float(self.min_gap), bounce_budget=(None if self.bounce_budget is None else int(self.bounce_budget)))
 
     def cylinder_sections(self):
@@ -1624,7 +1659,7 @@ class PackedMyelinatedCylinders(Geometry):
         n_extra_actual = n_walkers - idx
         if n_extra_actual > 0:
             from .packed import _seed_periodic
-            xy_ex = _seed_periodic(n_extra_actual, None, L, outer[:N], centers[:N], 2, "extra", rng=rng)
+            xy_ex = _seed_periodic(n_extra_actual, None, L, outer[:N], centers[:N], 2, "extra", rng=rng, host=_is_host_key(key))
             positions[idx:idx + n_extra_actual, 0] = xy_ex[:, 0]
             positions[idx:idx + n_extra_actual, 1] = xy_ex[:, 1]
             compartments[idx:idx + n_extra_actual] = 0
@@ -1634,31 +1669,40 @@ class PackedMyelinatedCylinders(Geometry):
         own = np.concatenate([np.repeat(np.arange(N), n_intra), np.repeat(np.arange(N), n_myelin)]).astype(int)
         m = len(own)
         pool = np.where(compartments[:m] <= N_max, 1, 2)
-        positions[:m, :2] = _pin_seeds(positions[:m, :2], centers[own], L, inner[own], outer[own], pool, self._nudge)
+        pin = _pin_seeds_host if _is_host_key(key) else _pin_seeds
+        positions[:m, :2] = pin(positions[:m, :2], centers[own], L, inner[own], outer[own], pool, self.device_host("_nudge"))
 
         r_lab = positions                                   # the substrate frame: xy the cross-section, z = 0
 
+        if _is_host_key(key):                       # a native backend's walk: host arrays, no device
+            self._init_compartments = np.array(compartments, dtype=np.int32)
+            return np.array(r_lab, dtype=np.float32)
         self._init_compartments = jnp.array(compartments, dtype=jnp.int32)
         return jnp.array(r_lab, dtype=jnp.float32)
 
     def pool_of(self, encoded):
-        """Spec pool id of an encoded compartment id, elementwise."""
+        """Spec pool id of an encoded compartment id, elementwise (NumPy in, NumPy out: a host id array is mapped
+        without JAX; anything else is JAX's)."""
         pool = self.transport_pool_of(encoded)
         if not self.split_lumens:
             return pool
+        xp = np if isinstance(pool, np.ndarray) else jnp
         spec = self.spec
         ids = {p.name: p.id for p in spec.pools if p.name in _SPLIT_LUMENS}
         (myelin,) = {p.id for p in spec.pools} - {0, *ids.values()}
-        k = jnp.clip(jnp.asarray(encoded) - 1, 0, self.N_max - 1)
+        k = xp.clip(xp.asarray(encoded) - 1, 0, self.N_max - 1)
         if len(ids) == 1:
             (lumen,) = ids.values()
         else:
-            lumen = jnp.where(jnp.asarray(self.plain_mask)[k], ids["intra_exchanging"], ids["intra_sealed"])
-        return jnp.where(pool == 0, 0, jnp.where(pool == 1, lumen, myelin)).astype(jnp.int32)
+            lumen = xp.where(xp.asarray(self.plain_mask)[k], ids["intra_exchanging"], ids["intra_sealed"])
+        return xp.where(pool == 0, 0, xp.where(pool == 1, lumen, myelin)).astype(np.int32)
 
     def transport_pool_of(self, encoded):
         """Pool id (0 extra, 1 intra, 2 myelin) of an encoded compartment id
-        (0 extra, ``1..N_max`` lumen of axon k, ``N_max+1..2N_max`` its sheath)."""
+        (0 extra, ``1..N_max`` lumen of axon k, ``N_max+1..2N_max`` its sheath); a host id array gives a NumPy array."""
+        if isinstance(encoded, (np.ndarray, np.generic)):
+            enc = np.asarray(encoded)
+            return np.where(enc == 0, np.int32(0), np.where(enc <= np.int32(self.N_max), np.int32(1), np.int32(2))).astype(np.int32)
         enc = jnp.asarray(encoded)
         return jnp.where(enc == 0, jnp.int32(0),
                          jnp.where(enc <= jnp.int32(self.N_max), jnp.int32(1), jnp.int32(2)))
