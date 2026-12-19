@@ -8,6 +8,7 @@ the native path (a decorator, a default argument or an annotation evaluated at d
 """
 import importlib
 import threading
+from typing import TYPE_CHECKING
 
 
 class _LazyModule:
@@ -37,8 +38,12 @@ class _LazyModule:
         return f"<lazy module {self._lazy_name!r}>"
 
 
-jax = _LazyModule("jax")
-jnp = _LazyModule("jax.numpy")
+if TYPE_CHECKING:           # the type checker reads the real modules; at run time they are the proxies below
+    import jax
+    import jax.numpy as jnp
+else:
+    jax = _LazyModule("jax")
+    jnp = _LazyModule("jax.numpy")
 
 
 class lazy_program:

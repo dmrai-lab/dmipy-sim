@@ -14,7 +14,7 @@ import numpy as np
 
 from dmipy_analytic.constants import GAMMA
 from .._random import seed_key
-from .. import _threefry
+from .._threefry import available as _threefry_available, fold_in_many as _fold_in_many, seed_key as _host_seed_key, split as _host_split
 from ..math.step_law import PAIR_SHORT, PAIR_LONG, PAIR_P_LONG, LONGEST_STEP
 
 
@@ -72,15 +72,15 @@ def seed_walkers(geometry, n_walkers, seed, r0=None, *, first_walker=0, host=Fal
     otherwise or when ``r0`` is given. Every engine entry point draws its state here, which is what makes their walks
     one walk; a driver that needs a further independent stream folds it off the master key."""
     from ..geometry.base import initial_positions, placement
-    if host and _threefry.available():
+    if host and _threefry_available():
         # the same words as below, computed in NumPy (a native backend's walk imports no JAX): NumPy arrays out
         if (not isinstance(seed, (int, np.integer)) or isinstance(seed, (bool, np.bool_, np.timedelta64))
                 or not 0 <= int(seed) < 2**64):
             raise ValueError(f"seed must be an integer in [0, 2^64); got {seed!r}")
-        master_key = _threefry.seed_key(seed)
-        pos_key, walker_key = _threefry.split(master_key)
+        master_key = _host_seed_key(seed)
+        pos_key, walker_key = _host_split(master_key)
         first, n = _walker_index_range(first_walker, n_walkers)
-        keys = _threefry.fold_in_many(walker_key, np.arange(first, first + n, dtype=np.uint32))
+        keys = _fold_in_many(walker_key, np.arange(first, first + n, dtype=np.uint32))
         labels = None
         if r0 is None:
             r0, labels = placement(geometry, n_walkers, pos_key, first_walker)
