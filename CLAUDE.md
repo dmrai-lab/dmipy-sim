@@ -90,6 +90,18 @@ Progress and diagnostics go to the `dmipy_sim.*` loggers (`logging.getLogger("dm
 logging), never `print`. A run that outlives ten seconds also leaves a record on disk (`run.py`, below): where it is, what it uses, how it ended. Warning categories: a physics-regime warning is a `UserWarning`, an environment / GPU / OOM warning a
 `RuntimeWarning`. A second spelling of anything is refused by name (a `TypeError` / `ValueError` that points to the one spelling), never accepted with a warning.
 
+**JAX is imported when a JAX program runs, not when the package is.** `import dmipy_sim` loads no JAX, and the walk a
+native backend takes (`backend=` a native one, a closed-form field, its own pilot) runs in a process that never does:
+every module takes `jax` / `jnp` from `dmipy_sim._lazy_jax` (a proxy that imports on first attribute read; a
+module-level `jax.jit` is a `lazy_program`), a geometry's float32 device arrays are built on first read
+(`Geometry.defer_device` / `device_host` / `materialize_device`), and the walk's keys, starts and placement are derived
+in NumPy (`dmipy_sim._threefry`: JAX's partitionable threefry, bit for bit, held to the installed JAX by
+`tests/test_threefry_numpy.py`; it stands aside when JAX is configured for the original counter layout). The JAX
+reference engine is unchanged. `tests/backends/test_native_walk_no_jax_import.py` runs both in a clean subprocess and
+fails by name on the first eager `import jax`. Still on JAX, by design or not yet ported: the geometries other than
+`PackedMyelinatedCylinders` (their constructors build device arrays), `spec.walk`'s grid seeding of a packed cell
+(`spec.packed_seeding.draw_packed_seeds`) and a frozen pool's field channels (`spec.walk._frozen_channels`).
+
 Install: `pip install -e ".[dev]"` (add `[mesh]` for PLY loading, `[cuda12]` for GPU).
 Large Monte-Carlo runs belong on GPU; use `float32` on GPU. If a CUDA jaxlib is
 installed but `jax.devices()` shows only CPU, the loader path is usually missing —
