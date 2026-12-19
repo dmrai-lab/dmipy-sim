@@ -57,11 +57,12 @@ def is_out_of_memory(exc: BaseException) -> bool:
     """Whether ``exc`` (or an exception it was raised from) is a structured out-of-memory signal of a backend:
     a :class:`BackendOutOfMemory`, or an exception whose ``out_of_memory`` attribute is True."""
     seen = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        if isinstance(exc, BackendOutOfMemory) or getattr(exc, "out_of_memory", False) is True:
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, BackendOutOfMemory) or getattr(current, "out_of_memory", False) is True:
             return True
-        exc = exc.__cause__ or exc.__context__
+        current = current.__cause__ or current.__context__
     return False
 
 

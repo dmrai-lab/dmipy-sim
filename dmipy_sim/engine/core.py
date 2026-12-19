@@ -1433,9 +1433,9 @@ def _merge_halves(lo, hi, *, optional=()):
     if missing:
         raise ValueError(f"the halves of an out-of-memory batch returned different columns: {missing} "
                          f"is in only one of them; the merge carries every column both halves produce and drops none")
-    got = {}
+    got: dict = {}
     for key in (*got_lo, *(k for k in got_hi if k not in got_lo)):
-        pieces = [part[key] for part in (got_lo, got_hi) if key in part]
+        pieces: list = [part[key] for part in (got_lo, got_hi) if key in part]
         if isinstance(key, str) and key.startswith("ev_max_"):
             got[key] = max(int(x) for x in pieces)
         elif all(isinstance(x, tuple) for x in pieces):
