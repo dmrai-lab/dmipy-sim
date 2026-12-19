@@ -60,8 +60,7 @@ from functools import cached_property
 import numpy as np
 
 from ..geometry._grid import NEIGHBOUR_OFFSETS, bucket_by_bbox, gather
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from dmipy_analytic.fields import annulus_mean_log
 from dmipy_analytic.jax.fields import hollow_cylinder_basis, segment_basis

@@ -9,7 +9,7 @@ values: one executable per shape, no copy anywhere, the same arrays handed in at
 """
 from __future__ import annotations
 
-import jax
+from dmipy_sim._lazy_jax import jax
 
 
 def jit_with_tables(obj, names, fn, **jit_kw):
