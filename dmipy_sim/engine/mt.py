@@ -45,6 +45,10 @@ References
 Henkelman RM et al. Magn Reson Med 1993;29:759 (two-pool MT).
 Sled JG, Pike GB. J Magn Reson 2000/2001 (pulsed MT, super-Lorentzian).
 Graham SJ, Henkelman RM. JMRI 1997;7:903 (pulsed MT).
+Morrison C, Stanisz G, Henkelman RM. Modeling magnetization transfer for biological-like systems using a semi-solid pool
+  with a super-Lorentzian lineshape and dipolar reservoir. J Magn Reson B 1995;108:103-113, doi:10.1006/jmrb.1995.1111
+  (super-Lorentzian bound pool).
+Gloor M, Scheffler K, Bieri O. Magn Reson Med 2008;60:691 (cut-off of the super-Lorentzian near resonance).
 Portnoy S, Stanisz GJ. Magn Reson Med 2007;58:144 (MT-in-simulation).
 Stanisz GJ et al. Magn Reson Med 2005;54:507 (qMT tissue parameters).
 Cottaar M et al. Imaging Neuroscience 2026, DOI 10.1162/IMAG.a.1177 (MCMRSimulator).
@@ -57,7 +61,8 @@ import numpy as np
 
 __all__ = ["stick_probability", "refuse_unsupported_permeable_mt", "surface_to_volume", "resolve_equilibrate_mode", "equilibrate_burnin_plateau",
            "equilibrium_bound_fraction", "equilibrium_domains", "EquilibriumDomains", "burnin_criterion",
-           "BurnInCriterion"]
+           "BurnInCriterion", "lorentzian_lineshape", "gaussian_lineshape", "super_lorentzian_lineshape",
+           "saturation_rate", "super_lorentzian_area", "SUPER_LORENTZIAN_CUTOFF_HZ", "SUPER_LORENTZIAN_RAW_MIN_DT"]
 
 
 # ── per-hit binding probability (the binding clock on the local time) ─────────────
@@ -431,6 +436,176 @@ def equilibrate_burnin_plateau(chunk_fn, r0, keys, brem0, criterion):
     if criterion.p_eq_reason is not None:
         record["p_eq_reason"] = criterion.p_eq_reason
     return r, k, brem, record
+
+
+# ---------------------------------------------------------------------------------------------------
+# Bound-pool absorption lineshapes G(Delta) and the saturation rate W = pi omega1^2 G(Delta)
+#
+# Convention (stated once): ``delta`` is the ANGULAR offset from resonance in rad/s, ``G`` is in seconds, and
+# each lineshape is normalised over the two-sided axis, ``integral G d(delta) = 1``.  ``omega1`` is the RF
+# amplitude in rad/s and ``W`` is in 1/s.  (Papers quoting the offset in Hz write G(2 pi Delta).)
+# ---------------------------------------------------------------------------------------------------
+
+SUPER_LORENTZIAN_CUTOFF_HZ = 1000.0
+"""Default offset (Hz) below which the super-Lorentzian is extrapolated, not integrated."""
+
+SUPER_LORENTZIAN_RAW_MIN_DT = 1e-9
+"""Smallest ``|delta| T2b`` (dimensionless) at which the raw orientation integral is supported: there it agrees with an
+independent integration in the logarithmic distance from the magic angle to better than 1e-6 relative (measured 2e-9
+at 1e-10; the fixed panels start closing on the magic angle at 1e-10 and are 3e-4 off at 1e-12, 1.7 % at
+``delta = 1e-8`` rad/s for ``T2b = 12 us``)."""
+
+_SL_NODE_FACTORS = (1.0, 1.5, 2.0, 2.5, 3.0)  # spline nodes, in cutoffs, on each side of resonance
+_GL_X, _GL_W = np.polynomial.legendre.leggauss(24)
+
+
+def _check_T2b(T2b):
+    t = float(T2b)
+    if not (np.isfinite(t) and t > 0.0):
+        raise ValueError(f"T2b must be a finite, positive time in seconds, got {T2b!r}")
+    return t
+
+
+def lorentzian_lineshape(delta, T2b):
+    """Lorentzian ``G(delta) = (T2b / pi) / (1 + (delta T2b)^2)`` (s; ``delta`` in rad/s)."""
+    T = _check_T2b(T2b)
+    d = np.asarray(delta, dtype=np.float64)
+    return (T / np.pi) / (1.0 + (d * T) ** 2)
+
+
+def gaussian_lineshape(delta, T2b):
+    """Gaussian ``G(delta) = T2b / sqrt(2 pi) exp(-(delta T2b)^2 / 2)`` (s; ``delta`` in rad/s)."""
+    T = _check_T2b(T2b)
+    d = np.asarray(delta, dtype=np.float64)
+    return T / np.sqrt(2.0 * np.pi) * np.exp(-0.5 * (d * T) ** 2)
+
+
+def _super_lorentzian_integral(delta, T):
+    """``G(delta) = int_0^1 du sqrt(2/pi) T' exp(-2 (delta T')^2)``, ``T' = T / |3 u^2 - 1|``, ``delta > 0``.
+
+    The integrand is smooth except where ``3 u^2 = 1`` (the magic angle), where it falls to 0 over a width
+    set by ``delta T``; the integral is taken in composite Gauss-Legendre panels whose edges close
+    geometrically on ``u0 = 1/sqrt(3)`` from both sides.
+    """
+    u0 = 1.0 / np.sqrt(3.0)
+    d = np.asarray(delta, dtype=np.float64)[..., None]
+    out = np.zeros(d.shape[:-1])
+    # offsets from the magic angle: 0, then geometric from far below the peak width up to the interval
+    reach = np.concatenate([[0.0], np.geomspace(1e-10, 1.0, 48)])
+    for lo_edge, hi_edge, side in ((0.0, u0, -1.0), (u0, 1.0, 1.0)):
+        span = (u0 - lo_edge) if side < 0 else (hi_edge - u0)
+        r = np.minimum(reach * span, span)
+        r[-1] = span
+        for a, b in zip(r[:-1], r[1:]):
+            if b <= a:
+                continue
+            x = 0.5 * (b - a) * _GL_X + 0.5 * (b + a)  # distance from u0
+            w = 0.5 * (b - a) * _GL_W
+            u = u0 + side * x
+            a3 = np.abs(3.0 * u * u - 1.0)
+            Tp = T / a3
+            f = np.sqrt(2.0 / np.pi) * Tp * np.exp(-2.0 * (d * Tp) ** 2)
+            out = out + f @ w
+    return out
+
+
+def _check_cutoff(cutoff_hz, T):
+    cutoff = float(cutoff_hz)
+    if not (np.isfinite(cutoff) and cutoff >= 0.0):
+        raise ValueError(f"cutoff_hz must be a finite non-negative frequency in Hz, got {cutoff_hz!r}")
+    if cutoff > 0.0 and 2.0 * np.pi * cutoff * T < SUPER_LORENTZIAN_RAW_MIN_DT:
+        raise ValueError(f"cutoff_hz={cutoff_hz!r} Hz puts the spline nodes below the supported range of the raw integral "
+                         f"(2 pi cutoff_hz T2b >= {SUPER_LORENTZIAN_RAW_MIN_DT:g})")
+    return cutoff
+
+
+def _extrapolation_spline(wc, T):
+    from scipy.interpolate import CubicSpline
+
+    nodes = wc * np.asarray(_SL_NODE_FACTORS)
+    vals = _super_lorentzian_integral(nodes, T)
+    return CubicSpline(np.concatenate([-nodes[::-1], nodes]), np.concatenate([vals[::-1], vals]))
+
+
+def super_lorentzian_lineshape(delta, T2b, *, cutoff_hz=SUPER_LORENTZIAN_CUTOFF_HZ):
+    """Super-Lorentzian ``G(delta)``: Gaussians of width ``T2b / |3 cos^2 th - 1|`` averaged over orientation.
+
+    ``G = int_0^{pi/2} sin th d th sqrt(2/pi) T' exp(-2 (delta T')^2)`` with ``T' = T2b / |3 cos^2 th - 1|`` (a
+    time, the Gaussian's ``T2``; Morrison, Stanisz & Henkelman 1995), ``delta`` in rad/s, result in seconds.
+
+    **Two modes, chosen by ``cutoff_hz``.**
+
+    * ``cutoff_hz > 0`` (default 1 kHz, ``SUPER_LORENTZIAN_CUTOFF_HZ``), *extrapolated*: for ``|delta| < 2 pi cutoff_hz``
+      the lineshape is an EVEN cubic spline through the integral's values at ``+-{1, 1.5, 2, 2.5, 3} x`` the cutoff,
+      evaluated across the gap.  The integral diverges logarithmically at ``delta -> 0`` (the magic angle) and the
+      spin system is not in the regime the lineshape describes there, so replacing the core is the practice of the
+      qMT literature (Gloor et al. 2008 extrapolate below 1 kHz; Malik et al. fit a spline across +-1 kHz).  The
+      knot rule here is this module's own choice and is not claimed to match any one toolbox's knots.
+      **The result is NOT unit-normalised**: the replacement core is smaller than the true core and nothing is
+      renormalised, so the total area is below 1 and depends on ``T2b`` and the cutoff through
+      ``2 pi cutoff_hz T2b`` (0.948 at ``T2b = 12 us``, 1 kHz).  ``super_lorentzian_area`` gives it.
+    * ``cutoff_hz == 0``, *raw*: the orientation integral itself, unit area, no extrapolation.  Supported only for
+      ``|delta| T2b >= SUPER_LORENTZIAN_RAW_MIN_DT`` (1e-9; relative accuracy 1e-6 there); below it, and at
+      ``delta = 0`` where it is infinite, it is refused by name.
+    """
+    T = _check_T2b(T2b)
+    cutoff = _check_cutoff(cutoff_hz, T)
+    d = np.abs(np.asarray(delta, dtype=np.float64))
+    wc = 2.0 * np.pi * cutoff
+    if cutoff == 0.0 and np.any(d * T < SUPER_LORENTZIAN_RAW_MIN_DT):
+        raise ValueError(f"the raw super-Lorentzian (cutoff_hz=0) is supported only for |delta| T2b >= "
+                         f"{SUPER_LORENTZIAN_RAW_MIN_DT:g} (diverges at delta = 0); give a positive cutoff_hz to extrapolate "
+                         f"across resonance")
+    inside = d < wc
+    out = np.empty(d.shape)
+    if np.any(~inside):
+        out[~inside] = _super_lorentzian_integral(d[~inside], T)
+    if np.any(inside):
+        out[inside] = _extrapolation_spline(wc, T)(d[inside])
+    return out
+
+
+def super_lorentzian_area(T2b, *, cutoff_hz=SUPER_LORENTZIAN_CUTOFF_HZ):
+    """Total two-sided area ``integral G d(delta)`` of ``super_lorentzian_lineshape(., T2b, cutoff_hz=)``.
+
+    ``1 - C_raw + C_spline``: the raw core is the orientation average of the Gaussian core areas,
+    ``C_raw = int_0^1 du erf(sqrt(2) wc T')`` with ``wc = 2 pi cutoff_hz``, ``T' = T2b / |3 u^2 - 1|``, and
+    ``C_spline`` the integral of the replacement spline over ``[-wc, wc]``.  Exactly 1 for ``cutoff_hz = 0``.
+    """
+    from scipy import integrate
+    from scipy.special import erf
+
+    T = _check_T2b(T2b)
+    cutoff = _check_cutoff(cutoff_hz, T)
+    if cutoff == 0.0:
+        return 1.0
+    wc = 2.0 * np.pi * cutoff
+    u0 = 1.0 / np.sqrt(3.0)
+    raw = sum(integrate.quad(lambda u: erf(np.sqrt(2.0) * wc * T / max(abs(3.0 * u * u - 1.0), 1e-300)), a, b,
+                             limit=400, epsabs=0, epsrel=1e-12)[0] for a, b in ((0.0, u0), (u0, 1.0)))
+    return float(1.0 - raw + _extrapolation_spline(wc, T).integrate(-wc, wc))
+
+
+_LINESHAPES = {"lorentzian": lorentzian_lineshape, "gaussian": gaussian_lineshape,
+               "super_lorentzian": super_lorentzian_lineshape}
+
+
+def saturation_rate(delta, omega1, T2b, *, lineshape, **options):
+    """Bound-pool saturation rate ``W(delta) = pi omega1^2 G(delta)`` in 1/s (Henkelman et al. 1993).
+
+    ``delta`` (offset) and ``omega1`` (RF amplitude, ``gamma B1``) are in rad/s; ``lineshape`` is required and
+    one of ``"lorentzian"``, ``"gaussian"``, ``"super_lorentzian"``.  ``options`` go to the lineshape: for the
+    super-Lorentzian ``cutoff_hz`` (default 1 kHz extrapolated; ``0`` the raw integral, supported range stated at
+    ``super_lorentzian_lineshape``); the other two take none.
+    """
+    if lineshape not in _LINESHAPES:
+        raise ValueError(f"unknown lineshape {lineshape!r}; one of {sorted(_LINESHAPES)}")
+    w1 = np.asarray(omega1, dtype=np.float64)
+    if np.any(w1 < 0) or not np.all(np.isfinite(w1)):
+        raise ValueError(f"omega1 must be finite and non-negative (rad/s), got {omega1!r}")
+    if options and lineshape != "super_lorentzian":
+        raise TypeError(f"lineshape {lineshape!r} takes no options, got {sorted(options)}")
+    return np.pi * w1 ** 2 * _LINESHAPES[lineshape](delta, T2b, **options)
 
 
 def __getattr__(name):
