@@ -458,13 +458,14 @@ class _Rows:
     its concatenation, at the moment the walk is largest (dmrai-lab/dmipy-sim#438).
     """
 
-    def __init__(self, n_rows):
+    def __init__(self, n_rows, dtype=None):
         self.n_rows = int(n_rows); self.array_ = None; self.filled = 0
+        self.dtype = dtype
 
     def append(self, rows):
         rows = np.asarray(rows)
         if self.array_ is None:
-            self.array_ = np.empty((self.n_rows,) + rows.shape[1:], rows.dtype)
+            self.array_ = np.empty((self.n_rows,) + rows.shape[1:], rows.dtype if self.dtype is None else self.dtype)
         self.array_[self.filled:self.filled + rows.shape[0]] = rows
         self.filled += rows.shape[0]
 
@@ -3155,8 +3156,7 @@ def _walk_geometry(
                     # The walk-wide sample takes a prefix of each batch in ordinary row order.
                     start, stop = np.searchsorted(sample_rows[g], [sel.start, sel.stop])
                     count = stop - start
-                    output[reference_keys[g]] = reference[:count].transpose(0, 1, 4, 2, 3).reshape(
-                        count, n_win, req.K_c3, 12 * len(columns))
+                    output[reference_keys[g]] = reference[:count]
                 if len(selected):
                     if partition is not None and partition[0] in columns:
                         lanes = [columns.index(col) for col in partition]
@@ -3164,8 +3164,7 @@ def _walk_geometry(
                         total = field_bands[selected]
                         host_pair = np.stack((-2 * total[:, :, 1], 2 * total[:, :, 3]), axis=-2)
                         check_modes(partition_modes, host_pair, "field_partition")
-                    output[group_keys[g]] = coeffs.transpose(0, 1, 4, 2, 3).reshape(
-                        len(selected), n_win, req.K_c3, 2 * len(columns))
+                    output[group_keys[g]] = coeffs
             return output
 
         def _backend_call(a, b, raw, cap, K_c3, rd=None, production=False):
@@ -3227,14 +3226,16 @@ def _walk_geometry(
                 raise ValueError(f"backend {_backend_name!r} read the field every {batch.dt_f!r} s; the walk reads it every "
                                  f"{req.field_read_interval!r} s")
             zw = np.zeros((n_b, n_win), np.float32)
-            got = {"C": C.astype(np.float32),
+            # Weighted output rows are cast as they are written into the shard's storage.
+            defer_cast = production and weighted
+            got = {"C": C if defer_cast else C.astype(np.float32),
                    "resid": (np.zeros((n_b, n_win, 3), np.float32) if batch.k0_residual is None else np.asarray(batch.k0_residual, np.float32)),
                    "blt_end": (zw if batch.boundary_endpoint is None else np.asarray(batch.boundary_endpoint, np.float32)),
                    "blt_bands": (np.zeros((n_b, n_win, K), np.float32) if batch.boundary_bands is None else np.asarray(batch.boundary_bands, np.float32)),
                    "lab": (np.zeros((n_b,), np.int8) if batch.compartment is None else np.asarray(batch.compartment, np.int8)),
                    "bnd": ((brem_b > 0.0).astype(np.int8) if binding else np.zeros((n_b,), np.int8)),
                    "fc": (np.zeros((n_b, n_win, 0, 0), np.float32) if batch.field_bands is None
-                          else np.transpose(np.asarray(batch.field_bands, np.float32), (0, 1, 3, 2))),
+                          else np.transpose(np.asarray(batch.field_bands, None if defer_cast else np.float32), (0, 1, 3, 2))),
                    "qv_f": (np.zeros((n_b, n_win, 0), np.float32) if batch.field_qv is None else np.asarray(batch.field_qv, np.float32)),
                    "qv_d": (np.zeros((n_b, n_win, 0), np.float32) if batch.field_qv_increments is None
                             else np.asarray(batch.field_qv_increments, np.float32)),
@@ -3476,8 +3477,10 @@ def _walk_geometry(
             K_c3_ = None
 
         rows = {k: _Rows(n_walkers) for k in names}
+        if weighted and _backend is not None:
+            rows.update(C=_Rows(n_walkers, np.float32), fc=_Rows(n_walkers, np.float32))
         column_cast = column_ordinary = None
-        if weighted:
+        if weighted and _backend is None:
             # a column's weights as the device holds them (float32): salted sketch columns carry signs, exact
             column_cast = float32_cast_error(matrix)
             column_ordinary = np.all(matrix == 1, axis=0)
@@ -3661,7 +3664,11 @@ def _walk_geometry(
         weighted_record = {}
         if weighted:
             def weighted_array(store, count, n_columns, components):
-                arr = store.array() if count else np.empty((0,), dtype=_acc.name)
+                if not count:
+                    return np.empty((0, n_win, n_columns, components, K_c3_), dtype=_acc.name)
+                arr = store.array()
+                if _backend is not None:
+                    return arr
                 return arr.reshape(count, n_win, K_c3_, n_columns, components).transpose(0, 1, 3, 4, 2)
 
             keys = np.asarray(walker_keys_all, np.uint32)
