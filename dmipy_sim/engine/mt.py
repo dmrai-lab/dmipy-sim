@@ -46,7 +46,8 @@ Henkelman RM et al. Magn Reson Med 1993;29:759 (two-pool MT).
 Sled JG, Pike GB. J Magn Reson 2000/2001 (pulsed MT, super-Lorentzian).
 Graham SJ, Henkelman RM. JMRI 1997;7:903 (pulsed MT).
 Morrison C, Stanisz G, Henkelman RM. Modeling magnetization transfer for biological-like systems using a semi-solid pool
-  with a super-Lorentzian lineshape and dipolar reservoir. J Magn Reson B 1995;108:103-113 (super-Lorentzian bound pool).
+  with a super-Lorentzian lineshape and dipolar reservoir. J Magn Reson B 1995;108:103-113, doi:10.1006/jmrb.1995.1111
+  (super-Lorentzian bound pool).
 Gloor M, Scheffler K, Bieri O. Magn Reson Med 2008;60:691 (cut-off of the super-Lorentzian near resonance).
 Portnoy S, Stanisz GJ. Magn Reson Med 2007;58:144 (MT-in-simulation).
 Stanisz GJ et al. Magn Reson Med 2005;54:507 (qMT tissue parameters).
