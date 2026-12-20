@@ -67,7 +67,7 @@ class Native(backends.Backend):
             qv_positions=np.zeros((n, W, 3)), qv_boundary=None, events=None, k0_residual=None,
             field_bands=np.zeros((n, W, n_ch, int(request.K_c3))), field_qv=np.zeros((n, W, n_ch)),
             field_qv_increments=np.zeros((n, W, n_ch)), projection_precision=None,
-            dt_f=float(request.field_read_interval), n_windows=W)
+            dt_f=float(request.field_read_interval), n_windows=W, bounce_budget=int(cell().derived_bounce_budget(request.dt_sim)))   # the budget a native walk of the cell enforces
 
 
 def _without_clock(value):
