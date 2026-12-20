@@ -117,7 +117,7 @@ def backend_roundoff_columns(batch):
     Returns ``(bounds, active)``: float64 (walkers, columns, 2) in field units times seconds and the bool
     (walkers, columns) mask of walkers that read each column. The backend charges a column its own weight casts
     and products, so these rows are carried beside the ordinary bound rather than derived from it. Inactive rows
-    are zero and are excluded from every reduction.
+    are zero and are excluded from every reduction. The rows are views of the batch evidence.
     """
     evidence = getattr(batch, "roundoff", None)
     if evidence is None or np.asarray(evidence.walker).shape[1] <= 1:
@@ -126,7 +126,7 @@ def backend_roundoff_columns(batch):
     bounds, mask = walker[:, 1:], active[:, 1:]
     if not np.all(np.isfinite(bounds) & (bounds >= 0)) or np.any(bounds[~mask] != 0):
         raise ValueError("field_roundoff: weighted-column bounds must be finite, nonnegative and zero where inactive")
-    return np.ascontiguousarray(bounds), np.ascontiguousarray(mask)
+    return bounds, mask
 
 
 def _gamma(k, u):

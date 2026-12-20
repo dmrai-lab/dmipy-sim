@@ -1056,16 +1056,15 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
         alpha = np.fft.fft(f, axis=0).T / NEAR_FAR_SAMPLES             # V(Rg t) = sum_p alpha_p t^p
         if sparse:
             return _sketch_coefficients(alpha, Z0, Rg, order, cs, own, poles, pole_w, chunk), bound
-        tau = Z0 / Rg
-        if ordinary is not None:
-            # Keep the fixed-column Taylor shift in the original order of operations.
-            tau = tau[:, None]
-        a = np.broadcast_to(alpha, (G * G,) + alpha.shape).copy()
-        deg = NEAR_FAR_SAMPLES - 1
-        for i in range(order + 1):                                     # Taylor shift to tau (Knuth 4.6.4)
-            for j in range(deg - 1, i - 1, -1):
-                a[..., j] += tau * a[..., j + 1]
-        coef = a[..., :order + 1] * (cs / Rg) ** np.arange(order + 1)
+        if ordinary is None:
+            tau = Z0 / Rg
+            a = np.broadcast_to(alpha, (G * G,) + alpha.shape).copy()
+            for i in range(order + 1):                                 # Taylor shift to tau (Knuth 4.6.4)
+                for j in range(NEAR_FAR_SAMPLES - 2, i - 1, -1):
+                    a[..., j] += tau * a[..., j + 1]
+            coef = a[..., :order + 1] * (cs / Rg) ** np.arange(order + 1)
+        else:
+            coef = _shift_fixed_columns(alpha, Z0 / Rg, order, cs / Rg)
 
         # the explicit poles per cell, but each near cylinder's nearest image
         for s0 in range(0, G * G, chunk):
@@ -1091,6 +1090,32 @@ def _reduce_sparse_complex(weights, values):
     """Apply sparse real weights to both components of complex128 values."""
     interleaved = np.ascontiguousarray(values).view(np.float64)
     return (weights @ interleaved).view(np.complex128)
+
+
+def _shift_fixed_columns(alpha, tau, order, scale):
+    """Translate complex128 series by each cell's offset and rescale their retained powers."""
+    # Each stage depends on the previous stage at this power and the same
+    # stage at the next power. Visit powers first to keep only two adjacent
+    # powers, preserving the multiply and add order of the Taylor shift.
+    tau = tau[:, None]
+    shape = (order + 1, len(tau), len(alpha))
+    higher = np.empty(shape, np.complex128)
+    higher[:] = alpha[:, -1]
+    current = np.empty_like(higher)
+    coeff = np.empty((*shape[1:], order + 1), np.complex128)
+    coeff[..., -1] = alpha[:, -1]  # Also handles order equal to the degree.
+    for power in range(alpha.shape[1] - 2, -1, -1):
+        np.multiply(tau, higher[0], out=current[0])
+        np.add(alpha[:, power], current[0], out=current[0])
+        last = min(power, order)
+        for stage in range(1, last + 1):
+            np.multiply(tau, higher[stage], out=current[stage])
+            np.add(current[stage - 1], current[stage], out=current[stage])
+        if power <= order:
+            coeff[..., power] = current[last]
+        higher, current = current, higher
+    coeff *= scale ** np.arange(order + 1)
+    return coeff
 
 
 def _sketch_coefficients(alpha, centers, Rg, order, cs, own, poles, pole_weights, chunk):
