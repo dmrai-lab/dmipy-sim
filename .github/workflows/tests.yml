@@ -3,7 +3,8 @@ name: Tests
 # What runs where (the merge queue, dmrai-lab's gate, merges a pull request by pushing the exact merge commit to
 # gate/pr-N-BASE and fast-forwarding main to it once its CI is green; main itself takes no push-triggered matrix):
 #
-#   pull_request            the LIGHT check: tools/select_tests.py reads the change and either selects the test files the
+#   pull_request            (into ANY base branch: a pin or release branch gets the same checks as main) the LIGHT check:
+#                           tools/select_tests.py reads the change and either selects the test files the
 #                           import graph reaches (job `light`, one Python) or, for anything it cannot place -- a conftest,
 #                           data or a fixture, configuration, a workflow, a deleted module, an unresolvable import, a
 #                           selector error, a selection beyond its budget -- selects the full matrix. `tests-passed` is the
@@ -18,7 +19,6 @@ on:
   push:
     branches: [ 'gate/**' ]
   pull_request:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
       record:
@@ -65,7 +65,17 @@ jobs:
           fetch-depth: 2
       - name: Select the tests of this change
         id: select
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          # a pull request into any branch but main is judged FULL: its diff against a pin or release branch says nothing of
+          # what the commit it carries has been tested with, and a pin of this repository needs the full suite at its commit
+          if [ "$BASE_REF" != "main" ]; then
+            echo "base branch is '$BASE_REF', not main: the full matrix runs"
+            printf 'mode=full\npaths=\n' >> "$GITHUB_OUTPUT"
+            { echo '### Test selection'; echo "base branch \`$BASE_REF\`, not main: the full matrix runs"; } >> "$GITHUB_STEP_SUMMARY" || true
+            exit 0
+          fi
           python3 tools/select_tests.py --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT" > select.txt || {
             echo "the selector failed: the full matrix runs"
             printf 'mode=full\npaths=\n' >> "$GITHUB_OUTPUT"
