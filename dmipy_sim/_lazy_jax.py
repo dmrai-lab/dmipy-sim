@@ -14,15 +14,16 @@ from typing import TYPE_CHECKING
 class _LazyModule:
     """Stands for a module and imports it on the first attribute read."""
 
-    def __init__(self, name):
+    def __init__(self, name, load):
         object.__setattr__(self, "_lazy_name", name)
+        object.__setattr__(self, "_lazy_load", load)
         object.__setattr__(self, "_lazy_lock", threading.Lock())
 
     def _resolve(self):
         module = self.__dict__.get("_lazy_module")
         if module is None:
             with self._lazy_lock:
-                module = importlib.import_module(self._lazy_name)
+                module = self._lazy_load()
                 object.__setattr__(self, "_lazy_module", module)
         return module
 
@@ -42,8 +43,10 @@ if TYPE_CHECKING:           # the type checker reads the real modules; at run ti
     import jax
     import jax.numpy as jnp
 else:
-    jax = _LazyModule("jax")
-    jnp = _LazyModule("jax.numpy")
+    # Each loader names its module as a literal: the package loads these two third-party modules and nothing else, which
+    # the test selector's import graph reads (a computed name would read as a load of any package module).
+    jax = _LazyModule("jax", lambda: importlib.import_module("jax"))
+    jnp = _LazyModule("jax.numpy", lambda: importlib.import_module("jax.numpy"))
 
 
 class lazy_program:
