@@ -90,19 +90,79 @@ def test_super_lorentzian_cutoff_extrapolation():
     assert float(mt.super_lorentzian_lineshape(wc - eps, T2B)) == pytest.approx(_sl_direct(wc, T2B), rel=1e-4)
 
 
-def test_super_lorentzian_normalisation_and_extrapolation_deficit():
-    # (a) the orientation integral itself is normalised: true core (log-singular, by quad) + outside + tail = 1;
-    # (b) the extrapolated lineshape differs from it only by the stated core: the spline's area is less than
-    #     the true core's, the whole deficit (measured 0.052 of 1 at T2b = 12 us, 1 kHz) being that core.
+def _sl_log_distance(delta, T2):
+    """Independent reference: quad in the logarithm of the distance from the magic angle (handles the singularity)."""
+    u0 = 1 / np.sqrt(3)
+    x0 = np.log(1 / (delta * T2))
+
+    def f(s, side):
+        x = np.exp(s)
+        Tp = T2 / abs(3 * (u0 + side * x) ** 2 - 1)
+        return np.sqrt(2 / np.pi) * Tp * np.exp(-2 * (delta * Tp) ** 2) * x
+    tot = 0.0
+    for side, span in ((-1, u0), (1, 1 - u0)):
+        pts = [x0 + k for k in (-5, 0, 5) if np.log(1e-13) < x0 + k < np.log(span)]
+        tot += integrate.quad(f, np.log(1e-13), np.log(span), args=(side,), limit=800, epsabs=0, epsrel=1e-11,
+                              points=pts or None)[0]
+    return tot
+
+
+def test_super_lorentzian_area_is_the_stated_deficit():
+    # area = 1 - (orientation average of the Gaussian core areas) + (spline core): pinned against direct integration
+    # of the implemented lineshape (core by quad, outside by the independent integral, tail G ~ w^-2 beyond 50 wc).
     wc = 2 * np.pi * 1e3
-    true_core = integrate.quad(lambda x: _sl_direct(x, T2B), 0, wc, limit=400, epsrel=1e-6)[0]
-    outer = integrate.quad(lambda x: _sl_direct(x, T2B), wc, 50 * wc, limit=400, epsrel=1e-9)[0]
-    tail = _sl_direct(50 * wc, T2B) * 50 * wc  # G ~ w^-2 beyond, so int_W^inf = G(W) W
-    assert abs(2 * (true_core + outer + tail) - 1) < 1e-3
-    core = integrate.quad(lambda x: mt.super_lorentzian_lineshape(x, T2B), 0, wc)[0]
-    deficit = 2 * (true_core - core)
-    assert 0 < deficit < 0.08
-    assert abs(2 * (core + outer + tail) - 1) == pytest.approx(deficit, abs=2e-3)
+    area = mt.super_lorentzian_area(T2B)
+    assert area == pytest.approx(0.947963401749, abs=1e-6)  # documented: 0.948 at T2b = 12 us, 1 kHz
+    core = integrate.quad(lambda x: mt.super_lorentzian_lineshape(x, T2B), 0, wc, epsabs=0, epsrel=1e-12)[0]
+    outer = integrate.quad(lambda x: _sl_direct(x, T2B), wc, 50 * wc, limit=400, epsrel=1e-10)[0]
+    tail = _sl_direct(50 * wc, T2B) * 50 * wc
+    # the Gaussian mixture's tail is not delta^-2 exactly, hence the loose tolerance on the direct sum
+    assert 2 * (core + outer + tail) == pytest.approx(area, abs=2e-3)
+    assert mt.super_lorentzian_area(T2B, cutoff_hz=0) == 1.0
+
+
+def test_super_lorentzian_area_varies_with_T2b_and_cutoff():
+    a = [mt.super_lorentzian_area(T2B, cutoff_hz=c) for c in (250.0, 1e3, 4e3)]
+    assert all(0.5 < x < 1 for x in a) and a[0] != a[1] != a[2]
+    assert mt.super_lorentzian_area(2 * T2B) != pytest.approx(mt.super_lorentzian_area(T2B), abs=1e-3)
+
+
+def test_raw_integral_supported_range_accuracy():
+    # relative 1e-6 against the log-distance reference from the stated minimum up
+    for x in (mt.SUPER_LORENTZIAN_RAW_MIN_DT, 1e-6, 1e-3):
+        d = x / T2B
+        got = float(mt.super_lorentzian_lineshape(d, T2B, cutoff_hz=0))
+        assert got == pytest.approx(_sl_log_distance(d, T2B), rel=1e-6)
+
+
+def test_raw_refused_below_supported_range_and_at_zero():
+    d = 0.5 * mt.SUPER_LORENTZIAN_RAW_MIN_DT / T2B
+    with pytest.raises(ValueError, match="supported only"):
+        mt.super_lorentzian_lineshape(d, T2B, cutoff_hz=0)
+    with pytest.raises(ValueError, match="supported only"):
+        mt.super_lorentzian_lineshape(np.array([1e5, 0.0]), T2B, cutoff_hz=0)
+    with pytest.raises(ValueError, match="cutoff_hz"):  # a cutoff whose spline nodes fall below the range
+        mt.super_lorentzian_lineshape(1e5, T2B, cutoff_hz=1e-12)
+
+
+def test_saturation_rate_forwards_cutoff_and_raw():
+    w1, d = 2 * np.pi * 100.0, 2 * np.pi * 400.0  # inside the default 1 kHz core
+    default = float(mt.saturation_rate(d, w1, T2B, lineshape="super_lorentzian"))
+    narrow = float(mt.saturation_rate(d, w1, T2B, lineshape="super_lorentzian", cutoff_hz=200.0))
+    assert default != pytest.approx(narrow, rel=1e-3)
+    assert narrow == pytest.approx(np.pi * w1 ** 2 * float(mt.super_lorentzian_lineshape(d, T2B, cutoff_hz=200.0)), rel=1e-13)
+    raw = float(mt.saturation_rate(d, w1, T2B, lineshape="super_lorentzian", cutoff_hz=0))
+    assert raw == pytest.approx(np.pi * w1 ** 2 * _sl_direct(d, T2B), rel=1e-8)
+    with pytest.raises(ValueError, match="supported only"):
+        mt.saturation_rate(0.0, w1, T2B, lineshape="super_lorentzian", cutoff_hz=0)
+    with pytest.raises(TypeError, match="takes no options"):
+        mt.saturation_rate(d, w1, T2B, lineshape="gaussian", cutoff_hz=0)
+
+
+def test_citation_is_the_three_author_paper():
+    doc = mt.__doc__
+    assert "Morrison C, Stanisz G, Henkelman RM" in doc and "1995;108:103-113" in doc
+    assert "Morrison C, Henkelman RM. J Magn Reson B 1995;108:103" not in doc
 
 
 def test_saturation_rate():
@@ -119,6 +179,7 @@ def test_saturation_rate():
     (lambda: mt.gaussian_lineshape(1e3, -1e-5), "T2b"),
     (lambda: mt.super_lorentzian_lineshape(1e3, np.nan), "T2b"),
     (lambda: mt.super_lorentzian_lineshape(0.0, T2B, cutoff_hz=0.0), "cutoff_hz"),
+    (lambda: mt.super_lorentzian_area(-1.0), "T2b"),
     (lambda: mt.super_lorentzian_lineshape(1e3, T2B, cutoff_hz=-1.0), "cutoff_hz"),
     (lambda: mt.saturation_rate(1e3, 1.0, T2B, lineshape="voigt"), "voigt"),
     (lambda: mt.saturation_rate(1e3, -1.0, T2B, lineshape="gaussian"), "omega1"),
