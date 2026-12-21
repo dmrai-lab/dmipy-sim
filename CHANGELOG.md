@@ -24,6 +24,10 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- Disk densification uses the requested gap and a float32 rounding allowance to set contact distances. The seeded
+  compression path determines jamming for the realised radii and reports the last relaxed stop on failure.
+- `packed_request` takes and records `radius_law["law"]`. The old `family` key is refused. The `gamma` law floors
+  radii, and `gamma_quantile` samples a truncated law or gives equal radii when `cv = 0`.
 - **The closed-form cylinder field read takes a walker's compartment from its carried source label.** Earlier versions
   classified it from the float32 radius, so a read could flicker between regions for walkers within rounding distance
   of a wall.

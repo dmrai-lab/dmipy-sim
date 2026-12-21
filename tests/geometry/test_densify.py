@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 from scipy.special import gammainc, gammaincinv
 
-from dmipy_sim.geometry.densify import DENSIFY_LIMIT, DENSIFY_START, densify_packing, jamming_fraction
+from dmipy_sim.geometry.densify import (
+    DENSIFY_START, DENSIFY_STEP, FLOAT32_GAP, Jammed, contact_fraction, densify_packing, jamming_fraction,
+)
 from dmipy_sim.geometry.packing import periodic_min_gap
 
 R = 1e-6
@@ -82,7 +84,42 @@ def test_every_snapshot_holds_its_gap_in_float64_and_in_the_walks_float32(dim, c
         assert periodic_min_gap(centers, r, L) >= GAP
         c32 = centers.astype(np.float32).astype(np.float64)       # what PackedCylinders / PackedSpheres hold
         r32 = r.astype(np.float32).astype(np.float64)
-        assert periodic_min_gap(c32, r32, float(np.float32(L))) > 0.5 * GAP
+        rounded_gap = periodic_min_gap(c32, r32, float(np.float32(L)))
+        if dim == 2:
+            assert rounded_gap >= GAP
+        else:
+            assert rounded_gap > 0.5 * GAP
+
+
+def test_equal_disks_can_exceed_the_old_contact_cap():
+    r = np.full(316, 5e-6)
+    gap = 1e-9
+    (centers, side), = densify_packing(r, (0.83,), 2, seed=0, min_gap=gap)
+    assert _fraction(r, side, 2) == pytest.approx(0.83, rel=1e-12)
+    assert periodic_min_gap(centers, r, side) >= gap
+
+
+def test_disk_contact_radius_and_upper_bound_follow_the_requested_gap():
+    r = np.full(316, 5e-6)
+    gap = 1e-6
+    start_side = r[0] * np.sqrt(np.pi * r.size / DENSIFY_START)
+    rounding = FLOAT32_GAP * start_side
+    expected_contact = 0.62 * ((r[0] + gap / 2 + rounding) / r[0]) ** 2
+    assert contact_fraction(r, 0.62, 2, gap) == pytest.approx(expected_contact, rel=1e-12)
+    limit = np.pi / np.sqrt(12) * (r[0] / (r[0] + (gap + rounding) / 2)) ** 2
+    with pytest.raises(ValueError, match=f"disk packing upper bound {limit:.6g}"):
+        densify_packing(r, (0.76,), 2, seed=0, min_gap=gap)
+
+
+def test_disk_jamming_reports_the_last_relaxed_stop():
+    r = np.full(2, 5e-6)
+    gap = 1e-8
+    with pytest.raises(Jammed, match="nearest relaxed path stop") as error:
+        densify_packing(r, (0.8,), 2, seed=0, min_gap=gap)
+    jam = error.value
+    assert jam.last_stop == pytest.approx(jam.fraction - DENSIFY_STEP)
+    (centers, side), = densify_packing(r, (jam.last_stop,), 2, seed=0, min_gap=gap)
+    assert periodic_min_gap(centers, r, side) >= gap
 
 
 # ── one path: the same objects ever more compressed ───────────────────────────────────────────────────────────────
@@ -126,10 +163,10 @@ def test_a_path_is_a_deterministic_function_of_its_seed():
 def test_a_fraction_beyond_the_reachable_limit_or_below_the_start_is_refused_by_name():
     r = _quantile_radii(0.25, 5000, 2)
     t0 = time.perf_counter()
-    with pytest.raises(ValueError, match="DENSIFY_LIMIT"):
-        densify_packing(r, (0.5, DENSIFY_LIMIT[2] + 0.005), 2, seed=0, min_gap=GAP)
-    with pytest.raises(ValueError, match="DENSIFY_LIMIT"):         # the gap's contact radii count
-        densify_packing(r, (DENSIFY_LIMIT[2] - 0.01,), 2, seed=0, min_gap=0.05 * R)
+    with pytest.raises(ValueError, match="disk packing upper bound"):
+        densify_packing(r, (0.5, 1.01), 2, seed=0, min_gap=GAP)
+    with pytest.raises(ValueError, match="disk packing upper bound"):
+        densify_packing(r, (0.8,), 2, seed=0, min_gap=0.3 * R)
     with pytest.raises(ValueError, match="DENSIFY_START"):
         densify_packing(r, (DENSIFY_START / 2,), 2, seed=0, min_gap=GAP)
     with pytest.raises(ValueError, match="min_gap must be positive"):

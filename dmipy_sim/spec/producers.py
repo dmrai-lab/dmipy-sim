@@ -803,10 +803,8 @@ def mcdc_axon_spec(ply, *, scale=_UM, D=None, voxel=None, pad=1.0e-6, boundary="
 #: returned as a smaller substrate.
 RSA_LIMIT = {"cylinder": 0.60, "sphere": 0.40}
 
-#: The cap of a ``method="densify"`` request per packed shape: :data:`dmipy_sim.geometry.densify.DENSIFY_LIMIT`
-#: by kind (a cylinder pack is the 2-D packing of its cross-section), bounding the fraction of the contact radii the
-#: compression holds apart.
-DENSIFY_LIMIT = {"cylinder": _densify.DENSIFY_LIMIT[2], "sphere": _densify.DENSIFY_LIMIT[3]}
+#: The sphere path's cap in the contact radii. The disk path determines jamming during compression.
+DENSIFY_LIMIT = {"sphere": _densify.DENSIFY_LIMIT[3]}
 
 #: The placement methods of :func:`packed_request`.
 _METHODS = ("rsa", "densify")
@@ -831,18 +829,19 @@ _RADIUS_LAWS = {"gamma": ("shape", "scale", "r_min"), "gamma_quantile": ("cv", "
 
 
 def _law_record(radius_law):
-    """``radius_law`` as the request records it: its family and every value it states, as floats."""
-    family = radius_law.get("family")
-    if family not in _RADIUS_LAWS:
-        raise ValueError(f"radius_law family {family!r} is not supported; the families are "
-                         f"{{'family': 'gamma', 'shape': ..., 'scale': ..., 'r_min': ...}} (drawn) and "
-                         f"{{'family': 'gamma_quantile', 'cv': ..., 'r_mean': ..., 'water_floor': ...}} (by quantile)")
-    keys = _RADIUS_LAWS[family]
+    """The named radius law and its required values, as recorded in a packing request."""
+    if "family" in radius_law:
+        raise ValueError("radius_law key 'family' is unsupported; use 'law'")
+    if "law" not in radius_law:
+        raise ValueError("radius_law needs the key 'law'")
+    name = radius_law["law"]
+    if not isinstance(name, str) or name not in _RADIUS_LAWS:
+        raise ValueError(f"radius_law law {name!r} is unsupported. Use 'gamma' or 'gamma_quantile'.")
+    keys = _RADIUS_LAWS[name]
     missing = [k for k in keys if k not in radius_law]
     if missing:
-        raise ValueError(f"radius_law states no {missing}: the {family!r} law is {{'family': {family!r}, "
-                         + ", ".join(f"'{k}': ..." for k in keys) + "}, every value stated")
-    return {"family": family, **{k: float(radius_law[k]) for k in keys}}
+        raise ValueError(f"radius_law states no {missing}. The {name!r} law requires {keys}.")
+    return {"law": name, **{k: float(radius_law[k]) for k in keys}}
 
 
 def _gamma_quantile_radii(cv, r_mean, water_floor, n, seed, dim):
@@ -872,15 +871,13 @@ def _gamma_quantile_radii(cv, r_mean, water_floor, n, seed, dim):
     return r_mean * gammaincinv(k, p_floor + u * (1.0 - p_floor)) / k
 
 
-def _radii_from_law(radius_law, n, seed, dim):
-    """``n`` radii (m) of ``radius_law`` with ``seed``, for objects of dimension ``dim`` (2 cylinders, 3 spheres).
+def _radii_from_law(law, n, seed, dim):
+    """Draw ``n`` radii (metres) with ``seed`` in dimension ``dim`` (2 for cylinders, 3 for spheres).
 
-    The same vocabulary as the myelinated ``diameter_law`` (SUBSTRATE.md §3.7) but for a radius, two families:
-    ``{family: "gamma", shape, scale, r_min}`` draws ``rng.gamma(shape, scale, n)`` and floors it at ``r_min`` (0 for
-    no floor); ``{family: "gamma_quantile", cv, r_mean, water_floor}`` is :func:`_gamma_quantile_radii`.
+    ``gamma`` floors draws at ``r_min``. ``gamma_quantile`` samples the truncated distribution by quantile,
+    with ``cv = 0`` giving monodisperse radii all equal to ``r_mean``.
     """
-    law = _law_record(radius_law)
-    if law["family"] == "gamma_quantile":
+    if law["law"] == "gamma_quantile":
         return _gamma_quantile_radii(law["cv"], law["r_mean"], law["water_floor"], n, seed, dim)
     rng = np.random.default_rng(int(seed))
     return np.maximum(rng.gamma(law["shape"], law["scale"], int(n)), law["r_min"])
@@ -888,8 +885,10 @@ def _radii_from_law(radius_law, n, seed, dim):
 
 def _law_transformation(law):
     """What :func:`_radii_from_law` did, as the provenance states it."""
-    if law["family"] == "gamma":
+    if law["law"] == "gamma":
         return "radii drawn from the gamma law and floored at r_min"
+    if law["cv"] == 0.0:
+        return "monodisperse radii equal to r_mean (gamma_quantile with cv = 0)"
     return ("radii by quantile: r_mean times the gamma law's quantile (coefficient of variation cv, truncated below "
             "at its water floor) of one uniform per object, numpy default_rng((seed, 1))")
 
@@ -900,12 +899,14 @@ def packed_request(kind, n_objects, radius_law, target_fraction, *, method="rsa"
     """Realise a periodic packing of ``kind`` (``"sphere"`` or ``"cylinder"``) objects and return its
     :class:`~dmipy_replay.spec.substrate.SubstrateSpec`, the one producer for both (SUBSTRATE.md §5, §7).
 
-    What was asked -- ``n_objects`` radii from ``radius_law`` (``{family: "gamma", shape, scale, r_min}``, the
-    vocabulary of the myelinated ``diameter_law``, or ``{family: "gamma_quantile", cv, r_mean, water_floor}``, radii
-    by quantile: :func:`_radii_from_law`), the periodic cell sized for ``target_fraction``, the placement ``method``,
-    an optional ``min_gap`` -- is recorded in ``spec.request``; what came out (objects placed, fraction, cell side,
-    minimum gap, smallest feature) in ``spec.realisation``. ``orientation`` (the pack axis's pose) applies to
-    cylinders only.
+    ``radius_law`` takes ``{"law": "gamma", "shape": ..., "scale": ..., "r_min": ...}`` for gamma draws floored
+    at ``r_min``, or ``{"law": "gamma_quantile", "cv": ..., "r_mean": ..., "water_floor": ...}`` for radii
+    sampled by quantile from the gamma distribution truncated at its water floor. ``cv = 0`` gives monodisperse
+    radii equal to ``r_mean``. Radius, scale, and gap values use metres.
+
+    The radius law, object count, requested fraction, and gap are recorded in ``spec.request``. The achieved
+    count, fraction, cell side, minimum gap, and smallest feature are recorded in ``spec.realisation``.
+    ``orientation`` (the pack axis's pose) applies to cylinders only.
 
     ``method`` is the placement:
 
@@ -918,9 +919,9 @@ def packed_request(kind, n_objects, radius_law, target_fraction, *, method="rsa"
       fraction, returning one spec, or a sequence of them, returning a tuple of specs in its order: the snapshots of
       ONE path, the same objects (object ``i`` keeps its radius) ever more compressed. A snapshot does not depend on
       which others are asked for, so a single fraction gives that path's snapshot. A fraction below
-      ``DENSIFY_START``, or whose contact radii pack beyond :data:`DENSIFY_LIMIT`, is refused by name before
-      anything is placed. ``id`` is one string for one fraction, one per fraction for a sequence, or None
-      (``substrate/densified-<kind>-<n>-<seed>-phi<fraction>``).
+      ``DENSIFY_START`` or beyond the packing bounds is refused. If the path jams, the error names the failed
+      fraction and the last relaxed trunk stop. ``id`` is one string for one fraction, one per fraction for a
+      sequence, or None (``substrate/densified-<kind>-<n>-<seed>-phi<fraction>``).
 
     A hand-built :class:`~dmipy_sim.geometry.PackedSpheres` / :class:`~dmipy_sim.geometry.PackedCylinders` (radii
     drawn by the caller, not through this producer) still has a spec -- ``geometry.spec`` -- it simply carries no
@@ -933,12 +934,13 @@ def packed_request(kind, n_objects, radius_law, target_fraction, *, method="rsa"
     if method not in _METHODS:
         raise ValueError(f"method must be one of {_METHODS} (random sequential addition, or one compression path), "
                          f"got {method!r}")
+    law = _law_record(radius_law)
     pack_fn, Geom = packers[kind]
     geom_kw = dict(surface_relaxivity_t2=surface_relaxivity_t2, permeability=permeability, pool=pool)
     if kind == "cylinder":
         geom_kw["orientation"] = orientation
     if method == "densify":
-        return _densified_request(kind, Geom, geom_kw, n_objects, radius_law, target_fraction, seed=seed,
+        return _densified_request(kind, Geom, geom_kw, n_objects, law, target_fraction, seed=seed,
                                   min_gap=min_gap, max_attempts=max_attempts, id=id)
     if np.ndim(target_fraction) != 0:
         raise ValueError("a sequence of packing fractions is the snapshots of one compression path: "
@@ -947,9 +949,7 @@ def packed_request(kind, n_objects, radius_law, target_fraction, *, method="rsa"
     f = float(target_fraction)
     if not 0.0 < f <= limit:
         raise ValueError(f"packing_fraction {f:.3f} is above the random-sequential-addition saturation for "
-                         f"packed {kind}s (RSA_LIMIT = {limit}); a denser packing is method='densify' "
-                         f"(up to DENSIFY_LIMIT = {DENSIFY_LIMIT[kind]})")
-    law = _law_record(radius_law)
+                         f"packed {kind}s (RSA_LIMIT = {limit}). For a denser packing use method='densify'.")
     radii = _radii_from_law(law, n_objects, seed, _DIM[kind])
     try:
         centers, L, achieved = pack_fn(radii, target_vf=f, seed=seed, max_attempts=max_attempts)
@@ -978,7 +978,7 @@ def packed_request(kind, n_objects, radius_law, target_fraction, *, method="rsa"
 _DIM = {"cylinder": 2, "sphere": 3}
 
 
-def _densified_request(kind, Geom, geom_kw, n_objects, radius_law, target_fraction, *, seed, min_gap, max_attempts,
+def _densified_request(kind, Geom, geom_kw, n_objects, law, target_fraction, *, seed, min_gap, max_attempts,
                        id):
     """:func:`packed_request` with ``method="densify"``: the snapshots of one compression path, as specs."""
     from .build import spec_of
@@ -1003,7 +1003,6 @@ def _densified_request(kind, Geom, geom_kw, n_objects, radius_law, target_fracti
         if single or len(ids) != len(fractions):
             raise ValueError(f"id names {len(ids)} specs for {len(fractions)} packing fraction(s): one per fraction")
     g = float(min_gap)
-    law = _law_record(radius_law)
     dim = _DIM[kind]
     radii = _radii_from_law(law, n_objects, seed, dim)
     try:
@@ -1011,10 +1010,11 @@ def _densified_request(kind, Geom, geom_kw, n_objects, radius_law, target_fracti
     except RuntimeError as e:
         raise ValueError(f"the densification path of {n_objects} {kind}s did not reach {max(fractions):.4f}: {e}; "
                          f"lower the fraction or min_gap") from e
+    padding, hold = _densify.gap_margins(radii, dim, g)
     path = {"start_fraction": _densify.DENSIFY_START, "step": _densify.DENSIFY_STEP,
             "start": "random sequential addition, largest first",
             "relaxation": "FIRE on the harmonic overlap energy (Xu, Blawzdziewicz & O'Hern 2005; Bitzek et al. 2006)",
-            "fire": dict(_densify.FIRE), "gap_pad": _densify._GAP_PAD, "gap_hold": _densify._GAP_HOLD}
+            "fire": dict(_densify.FIRE), "gap_pad": padding / g, "gap_hold": hold / g}
     specs = []
     for f, (centers, L), sid in zip(fractions, snapshots, ids):
         geom = Geom(radii, centers, L, **geom_kw)
@@ -1022,7 +1022,7 @@ def _densified_request(kind, Geom, geom_kw, n_objects, radius_law, target_fracti
         realised_gap = float(spec.validity.min_gap)
         if realised_gap < g:
             raise AssertionError(f"the densified snapshot at {f:.4f} has a gap {realised_gap:.3e} m below min_gap")
-        achieved = float(_densify._cell_volume_factor(dim) * np.sum(radii ** dim) / L ** dim)
+        achieved = float(_densify.cell_volume_factor(dim) * np.sum(radii ** dim) / L ** dim)
         request = dict(generator={"name": "dmipy_sim.spec.producers.packed_request", "version": _version()},
                        method="densify", seed=int(seed), n_objects=int(n_objects), packing_fraction=f,
                        radius_law=law, min_gap=g, path=path)
