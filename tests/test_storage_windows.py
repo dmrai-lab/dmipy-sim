@@ -307,6 +307,35 @@ def test_a_walk_continues_from_its_end_and_appends_as_windows():
     assert 0.0 < float(longer.replay(long_seq)[0]) < 1.0
 
 
+def test_a_pack_cut_from_the_middle_of_a_walk_is_not_continued():
+    """A pack whose provenance states it was cut from a longer walk at a nonzero instant keeps that walk's event
+    clock, and a continuation's events would be on this pack's own: the continuation is refused by name
+    (``window_clocks_mixed``), the name the reader refuses to read such a mixed clock by. A cut from the start
+    (``t0 = 0``) is one clock and continues."""
+    import copy
+    from dmipy_replay import ReplayPack
+    from dmipy_sim.replay.continuation import append_windows, continue_walk
+    g = d.Cylinder(2e-6, (0, 0, 1))
+    kw = dict(license="x", citation="x", blt_temporal_K=16, window_T=0.01,
+              envelope=walk_envelope(G_max=battery_reach(0.01), band_hz=TEST_BAND_HZ, rho2_max=None, of=g))
+    one = _float_pack(_walk_geometry(200, 2e-9, g, 0.01, 5e-4, seed=0, require_gpu=False, K=16, window_T=0.01),
+                      id="t/cut", **kw)
+
+    def with_cut(t0):
+        meta = copy.deepcopy(one.meta)
+        meta.setdefault("provenance", {})["window"] = dict(t0=t0)
+        return ReplayPack(one.arrays, meta)
+
+    cut_start = with_cut(0.0)                       # cut from the start: one clock
+    cont = continue_walk(cut_start, 0.01, seed=7, require_gpu=False)
+    assert append_windows(cut_start, cont, seed=7).n_windows == 2
+    cut_middle = with_cut(0.005)                     # cut from the middle of a longer walk
+    with pytest.raises(ValueError, match="window_clocks_mixed"):
+        continue_walk(cut_middle, 0.01, seed=7, require_gpu=False)
+    with pytest.raises(ValueError, match="window_clocks_mixed"):
+        append_windows(cut_middle, cont, seed=7)
+
+
 def test_shards_of_a_windowed_walk_merge(packs):
     """Two shards of the same substrate, each stored in two windows with a field path channel, merge into one pack
     of two windows whose every window's scale table carries a block axis and whose replay is the weight-combined shards'."""

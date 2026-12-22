@@ -18,11 +18,23 @@ from .container import write_rpk
 from dmipy_replay import ReplayPack
 
 
+def _refuse_continued_cut(pack, what):
+    """Refuse to continue a pack that states it was cut from the middle of a longer walk: its stored event times
+    are on that walk's clock and a continuation's would be on this pack's own, so the appended windows would mix
+    two clocks. Refused by the reader's own name (``window_clocks_mixed``), which is what the reader raises when
+    it is asked to read such a pack's windows. A cut from the start (``t0 = 0``) is one clock and continues."""
+    cut = (pack.meta.get("provenance") or {}).get("window") or {}
+    if "index" not in cut and "t0" in cut and float(cut["t0"]) != 0.0:
+        raise ValueError(f"window_clocks_mixed: this pack was cut from a longer walk at {float(cut['t0']):g} s and "
+                         f"cannot be continued ({what}): its stored event times are on that walk's clock and the "
+                         f"continuation's would be on this pack's own")
+
+
 def end_state(pack):
     """``(r_end (n_w, 3), pool (n_w,) or None)``: where every walker is at the walk's end, read from the last window's
     exact endpoints (the bands hold both ends of a window exactly), and the pool it is in there, its last occupancy
     label when the pack carries the compartment channel."""
-    from dmipy_replay.replay.compression import read_position_coeffs, occupancy_at
+    from dmipy_replay.replay.compression import read_position_coeffs, occupancy_at, window_event_t0
     seg = pack.window(pack.n_windows - 1)
     C = read_position_coeffs(seg.arrays, dtype=np.float64)
     r_end = np.ascontiguousarray(C[:, 0, :] + C[:, 1, :])
@@ -31,7 +43,13 @@ def end_state(pack):
     if "compartment" in ch:
         col = next(d for d in ch["compartment"]["columns"] if d["name"] == "comp")
         T_end = float(pack.meta["walk_params"]["T_max"])
-        pool = occupancy_at(seg.arrays, col, [T_end])[:, 0].astype(np.int64)      # the label held at the walk's end
+        T_seg = float(pack.windows["T"])
+        n = int(pack.n_windows)
+        # the last window's opening on the pack's own clock, as the reader's window list states it; the stored
+        # events are on the parent walk's event clock, so the read is placed by the window's stated opening
+        t0 = 0.0 if n == 1 else (n - 1) * T_seg
+        pool = occupancy_at(seg.arrays, col, [T_end],
+                            event_clock_offset=window_event_t0(seg.meta, t0, T_seg) - t0)[:, 0].astype(np.int64)
     return r_end, pool
 
 
@@ -63,7 +81,9 @@ def continue_walk(pack, T_add, *, seed, require_gpu=None, adaptive_steps=False, 
     given (:func:`~dmipy_sim.spec.walk.field_source_kind`), its field pilot and read rule taken at the pack's stated
     envelope (its maximum field strength and ``chi_max``). A myelinated cylinder or cell is continued with its closed
     form, and the pack must record that same closed form as its field source: a pack whose field is a raster, or
-    another closed form, is refused (``ValueError``) and is walked again."""
+    another closed form, is refused (``ValueError``) and is walked again. A pack that states it was cut from the
+    middle of a longer walk (``provenance.window.t0`` nonzero) is refused by name (``window_clocks_mixed``): its
+    stored event times are on that walk's clock and the continuation's would be on this pack's own."""
     from ..engine.core import _walk_geometry
     from .compression import certificate_settings
     from ..spec.build import geometry_from_spec
@@ -71,6 +91,7 @@ def continue_walk(pack, T_add, *, seed, require_gpu=None, adaptive_steps=False, 
     from ..spec.seeding import DrawnSeeds
     from dmipy_replay.phantom.grid import Grid
     from ..fields.hollow_cylinder import HollowCylinderField
+    _refuse_continued_cut(pack, "continue_walk")
     spec = pack.substrate
     if spec is None:
         raise ValueError("the pack embeds no substrate spec, so there is no substrate to continue the walk on")
@@ -135,9 +156,12 @@ def append_windows(pack, walk, *, seed, out_path=None, envelope=None, device="au
     and the whole's certificate the bound over every window on the original starting census
     (:func:`~dmipy_sim.replay.bank.combine_window_fidelity`). A pack with a contact channel under an envelope with a
     positive relaxivity is refused by name (``contact_budget_uncertified``): the continuation carries neither the walk's
-    contact layout nor the sums its quantisation is certified from."""
+    contact layout nor the sums its quantisation is certified from. A pack that states it was cut from the middle of
+    a longer walk (``provenance.window.t0`` nonzero) is refused by name (``window_clocks_mixed``): its stored event
+    times are on that walk's clock and the continuation's would be on this pack's own."""
     from .host_dither import refuse_host_coding
     refuse_host_coding(pack.meta, "append_windows (a continuation)")
+    _refuse_continued_cut(pack, "append_windows")
     from .bank import (FieldCodec, build_replay_pack, combine_window_fidelity, recertify_voxel_windows, spatial_voxel_summary,
                        _is_shared_key, _precision_tiers, _MEASURED_CHANNEL_KEYS)
     from ..coefficient_walk import CoefficientWalk

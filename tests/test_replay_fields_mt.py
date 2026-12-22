@@ -142,7 +142,8 @@ def test_mt_replay_zspectrum_matches_oracle():
     for i, off in enumerate(offsets):
         rf = [RFEvent(t_sat / 2, flip, axis_deg=0.0, duration_s=t_sat, offset_hz=float(off))]
         edges = _bloch_timeline(rf, traj.shape[1], dt_tr)[0]
-        _, f_bound = occupancy_pieces(occ, comp_col, edges, 2, bound_column=bound_col)
+        # event_clock_offset=0.0: the walk's events and the Bloch timeline share one clock, from the walk's start
+        _, f_bound = occupancy_pieces(occ, comp_col, edges, 2, bound_column=bound_col, event_clock_offset=0.0)
         Ml, _ = replay_bloch(traj, dt_tr, Z, dt, rf, T2=T2, T1=T1,
                                      bound_frac=f_bound, T2_bound=T2b, T1_bound=T1b,
                                      return_walker_signals=True)
