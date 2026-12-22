@@ -7,6 +7,7 @@ import pytest
 
 from dmipy_sim.math.portable import (
     abs2, complex_abs, complex_mul, ordered_sum, portable_exp, portable_expm1, portable_geomspace, portable_log,
+    portable_log1p,
 )
 
 
@@ -60,6 +61,14 @@ def test_portable_log_is_within_three_ulps_of_numpy():
     ok = ref != 0.0
     assert portable_log(1.0) == 0.0
     assert np.all(np.abs(portable_log(x)[ok] - ref[ok]) <= 3.0 * np.spacing(np.abs(ref[ok])))
+
+
+def test_portable_log1p_keeps_increments_lost_by_adding_one():
+    x = np.array([-0.75, -0.5, -2.0**-54, 0.0, 2.0**-54, 1.0, 31.0, 2.0**53])
+    ref = np.log1p(x)
+    actual = portable_log1p(x)
+    np.testing.assert_array_equal(actual[2:5], x[2:5])
+    assert np.all(np.abs(actual - ref) <= 3 * np.spacing(np.abs(ref)))
 
 
 @pytest.mark.parametrize("bad", [0.0, -1.0, np.inf, np.nan, 1e-310])

@@ -28,7 +28,7 @@ from threading import Lock
 import numpy as np
 from dmipy_replay.replay.field import CHANNEL_NAMES
 
-from ..math.portable import complex_abs
+from ..math.portable import complex_abs, complex_mul, ordered_matmul, ordered_sum
 
 #: The rows ``j = 1 .. LATTICE_ROWS`` either side of the real axis that :func:`lattice_regular_part` sums. A row pair
 #: contributes at most ``8 e^pi e^(-2 pi j)`` times the ``j = 0`` row's scale ``(pi / L)^2`` anywhere in the cell
@@ -967,6 +967,15 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
             T.append(jnp.sum(q, axis=1))
         return jnp.stack(T, 1)                                         # T_m, m = 1 .. max_order + 2
 
+    def weighted_poles(term, weights):
+        # Keep multiplication out of the reduction's first addition on every CPU.
+        def column(weight):
+            real = jax.lax.optimization_barrier(term.real * weight)
+            imag = jax.lax.optimization_barrier(term.imag * weight)
+            return jax.lax.complex(ordered_sum(real, axis=1, xp=jnp), ordered_sum(imag, axis=1, xp=jnp))
+
+        return jax.lax.map(column, weights.T).T
+
     @jax.jit
     def _pole_sums(z0, keep, order_arr):
         dl = z0[:, None] - poles_j[None, :]
@@ -974,10 +983,16 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
         q = (jnp.where(keep, pw_j / (dl * dl), 0.0) if ordinary is None
              else jnp.where(keep, 1.0 / (dl * dl), 0.0))
         r = -cs / dl
+        if ordinary is not None:
+            def power(q, k):
+                return q * r, weighted_poles((k + 1) * q, pw_j)
+
+            _, terms = jax.lax.scan(power, q, jnp.arange(order_arr.shape[0]))
+            return jnp.moveaxis(terms, 0, -1)
         out = []
         for k in range(order_arr.shape[0]):
             term = (k + 1) * q
-            out.append(jnp.sum(term, axis=1) if ordinary is None else term @ pw_j)
+            out.append(jnp.sum(term, axis=1))
             q = q * r
         return jnp.stack(out, axis=-1)
 
@@ -1024,7 +1039,8 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
         absolute = np.abs(w)
         if sparse:
             absolute_sparse = csr_matrix(absolute.T)
-        images = absolute.sum(axis=0) * image_tail_bound(rho, L, order)
+        areas = absolute.sum(axis=0) if sparse else ordered_sum(absolute)
+        images = areas * image_tail_bound(rho, L, order)
         out = []
         for s0 in range(0, G * G, chunk):
             near = table[s0:s0 + chunk]
@@ -1033,8 +1049,16 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
             rows, slots = np.nonzero(near >= 0)
             d[rows, near[rows, slots]] = np.inf
             tails = series_tail(rho / d, order) / d**2
-            reduced = (absolute_sparse @ np.ascontiguousarray(tails.T)).T if sparse else tails @ absolute
-            out.append(reduced + images)
+            if sparse:
+                reduced = (absolute_sparse @ np.ascontiguousarray(tails.T)).T
+                out.append(reduced + images)
+                continue
+            reduced = np.stack([ordered_sum(tails * column, axis=1) for column in absolute.T], axis=1)
+            depth = (n - 1).bit_length()
+            # Each positive term pays for its product, the source sum and the joining addition.
+            nu = (depth + 2) * (np.finfo(np.float64).eps / 2)
+            total = reduced + images
+            out.append(np.nextafter(total / (1 - 2 * nu), np.inf, where=total > 0, out=total))
         return np.concatenate(out)
 
     with _host():
@@ -1068,19 +1092,24 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
                 e = u - (m + 1j * k) * L
                 drop = (pik[None, :, j] >= 0) & (idx != j)
                 val = val - jnp.where(drop, 1.0 / jnp.where(drop, e * e, 1.0), 0.0)
-            if sparse:
+            if ordinary is not None:
                 return val
-            return jnp.sum(wk[None, :] * val, axis=1) if ordinary is None else val @ wk
+            return jnp.sum(wk[None, :] * val, axis=1)
 
         f = np.zeros((NEAR_FAR_SAMPLES,) + w.shape[1:], complex)
         step = max(1, int(2 ** 21 // NEAR_FAR_SAMPLES))
         for s0 in range(0, n, step):
             weights = w[s0:s0 + step]
             values = np.asarray(_global(jnp.asarray(zs), jnp.asarray(cz[s0:s0 + step]),
-                                        None if sparse else jnp.asarray(weights),
+                                        jnp.asarray(weights) if ordinary is None else None,
                                         jnp.asarray(pole_index[s0:s0 + step])))
             if sparse:
                 values = _reduce_sparse_complex(csr_matrix(weights.T), values.T).T
+            elif ordinary is not None:
+                reduced = np.empty((len(values), weights.shape[1]), np.complex128)
+                reduced.real = ordered_matmul(values.real, weights)
+                reduced.imag = ordered_matmul(values.imag, weights)
+                values = reduced
             f += values
         alpha = np.fft.fft(f, axis=0).T / NEAR_FAR_SAMPLES             # V(Rg t) = sum_p alpha_p t^p
         if sparse:
@@ -1134,11 +1163,11 @@ def _shift_fixed_columns(alpha, tau, order, scale):
     coeff = np.empty((*shape[1:], order + 1), np.complex128)
     coeff[..., -1] = alpha[:, -1]  # Also handles order equal to the degree.
     for power in range(alpha.shape[1] - 2, -1, -1):
-        np.multiply(tau, higher[0], out=current[0])
+        current[0] = complex_mul(tau, higher[0])
         np.add(alpha[:, power], current[0], out=current[0])
         last = min(power, order)
         for stage in range(1, last + 1):
-            np.multiply(tau, higher[stage], out=current[stage])
+            current[stage] = complex_mul(tau, higher[stage])
             np.add(current[stage - 1], current[stage], out=current[stage])
         if power <= order:
             coeff[..., power] = current[last]
