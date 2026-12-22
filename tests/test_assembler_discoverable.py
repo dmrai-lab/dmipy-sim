@@ -29,7 +29,9 @@ def assemblers():
 
 def test_there_are_assemblers_to_check():
     found = assemblers()
-    assert {"SpinEcho", "StimulatedEcho", "GradientEcho", "EchoTrain", "PreparedEchoTrain"} <= set(found), found
+    # SpinEchoPairs is the assembler class since the reader's one-pair plan (pgse, dde, tde are 1, 2, 3 pairs);
+    # ``SpinEcho`` is now its one-pair form, a function, not a class implementing the protocol
+    assert {"SpinEchoPairs", "StimulatedEcho", "GradientEcho", "EchoTrain", "PreparedEchoTrain"} <= set(found), found
 
 
 def test_every_assembler_is_exported():
