@@ -94,10 +94,17 @@ _near_far_cache = OrderedDict()
 _near_far_lock = Lock()
 
 
+_WEIGHTED_CACHE_SIZE = 2
+_weighted_cache = OrderedDict()
+_weighted_lock = Lock()
+
+
 def clear_near_far_cache():
     """Discard the process's cached hollow-cylinder near / far host tables."""
     with _near_far_lock:
         _near_far_cache.clear()
+    with _weighted_lock:
+        _weighted_cache.clear()
 
 
 def _near_far_key(field):
@@ -472,6 +479,24 @@ class HollowCylinderField:
         weights = weight_matrix(weights)
         if weights.shape[0] != len(self.centers):
             raise ValueError("field_weights requires one row per field source, in source order")
+        # Keyed by the content of every input: the near / far key (sources, cell side, settings; the grid, order and
+        # near list are determined by it), the weight matrix and the sketch columns. At most two results are kept.
+        digest = sha256(b"weighted_near_far:")
+        digest.update(_near_far_key(self))
+        digest.update(f"{weights.dtype.str}:{weights.shape}:{tuple(int(c) for c in sketch)!r}:".encode("ascii"))
+        digest.update(np.ascontiguousarray(weights).tobytes())
+        key = digest.digest()
+        with _weighted_lock:
+            if key not in _weighted_cache:
+                _weighted_cache[key] = self._weighted_near_far_uncached(weights, sketch)
+                if len(_weighted_cache) > _WEIGHTED_CACHE_SIZE:
+                    _weighted_cache.popitem(last=False)
+            _weighted_cache.move_to_end(key)
+            tables = _weighted_cache[key]
+        return dict(tables)
+
+    def _weighted_near_far_uncached(self, weights, sketch):
+        """Build the weighted tables; the arrays are returned read-only so no caller can edit the kept copy."""
         nf = self.near_far()
         columns = tuple(c for c in range(weights.shape[1]) if c not in sketch)
         if columns:
@@ -481,7 +506,11 @@ class HollowCylinderField:
             cells = len(nf["near"])
             coefficients = np.empty((cells, 0, nf["order"] + 1), np.complex128)
             bound = np.empty((cells, 0), np.float64)
-        return dict(columns=columns, coefficients=np.ascontiguousarray(coefficients), bound=bound)
+        coefficients = np.ascontiguousarray(coefficients)
+        coefficients.flags.writeable = False
+        bound = np.asarray(bound)
+        bound.flags.writeable = False
+        return dict(columns=columns, coefficients=coefficients, bound=bound)
 
     def sketch_near_far(self, signed_weights):
         """Return complex128 far series and float64 remainder bounds for sparse sketch weights.
