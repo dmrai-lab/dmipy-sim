@@ -401,6 +401,39 @@ def test_weighted_field_escape_round_trip(escape_case, fixed_field_case):
     assert_same_bits(decoded[keep], ordinary[keep], "non-escaped coefficients")
 
 
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_weighted_field_refuses_nonfinite_stored_escapes(escape_case, value):
+    from dmipy_sim.replay.weighted_field import ESCAPE_VALUE, decode_weighted_field
+
+    _, _, arrays, channel, weights, walkers = escape_case
+    arrays[ESCAPE_VALUE][0] = value
+    with pytest.raises(ValueError, match="weighted_field_escape_nonfinite"):
+        decode_weighted_field(arrays, channel, walker_index=walkers, expected_weights=weights)
+
+
+@pytest.mark.parametrize("escape_rows", [0, 1])
+def test_pack_writer_states_requirement_from_stored_escape_rows(tmp_path, escape_rows):
+    from dmipy_replay.replay.container import read_safetensors, write_safetensors
+    from dmipy_replay.replay.features import WEIGHTED_FIELD_ESCAPE_CONTRACT, WEIGHTED_FIELD_ESCAPES
+    from dmipy_sim.replay.container import write_rpk
+
+    metadata = {"id": "test", "escape_requested": True,
+                "compression": {"channels": {"weighted_field": {"windows": [{"escapes": 1}]}}}}
+    tensors = {"weighted_field_codes_escape_index": np.zeros((escape_rows, 4), np.int64),
+               "weighted_field_codes_escape_value": np.ones(escape_rows, np.float64)}
+    path = tmp_path / "written.rpk"
+    write_rpk(path, tensors, metadata)
+    if escape_rows:
+        _, header = read_safetensors(path)
+        written = json.loads(header["rpk"])
+        assert written["requires"] == [WEIGHTED_FIELD_ESCAPES]
+        assert written[WEIGHTED_FIELD_ESCAPE_CONTRACT] is True
+    else:
+        previous = tmp_path / "previous.rpk"
+        write_safetensors(previous, tensors, {"rpk": json.dumps(metadata)})
+        assert path.read_bytes() == previous.read_bytes()
+
+
 @pytest.mark.parametrize("reason", ["missing", "unused", "count_mismatch", "order", "duplicate"])
 def test_weighted_field_escape_refusals(escape_case, reason):
     from dmipy_sim.replay.weighted_field import ESCAPE_INDEX, ESCAPE_VALUE, decode_weighted_field
@@ -690,7 +723,7 @@ def test_public_walk_uses_stratified_start_labels():
 
 
 @lru_cache(maxsize=2)
-def grouped_fixture(window_T=4 * H):
+def grouped_fixture(window_T=4 * H, *, dense=False):
     from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
     from dmipy_sim.replay.bank import mode_window_matrix
     from dmipy_sim.replay.weighted_field import plan_weighted_field
@@ -706,7 +739,8 @@ def grouped_fixture(window_T=4 * H):
                     first_walker=17, field_weights=matrix, start_voxel=np.zeros(N, np.int32),
                     field_sketch=dict(rule="salted-hash/1", G=len(buckets), columns=buckets),
                     field_selections=[dict(columns=[moments[0]], selector="all"),
-                                      dict(columns=[*buckets, *moments[1:]], selector={"g-subset/1": [2**63]})])
+                                      dict(columns=[*buckets, *moments[1:]],
+                                           selector="all" if dense else {"g-subset/1": [2**63]})])
     walk, env = run_walk(**settings)
     maxima = np.empty((1, matrix.shape[1], 2, K))
     for group in walk.weighted_groups:
@@ -736,6 +770,7 @@ def grouped_escape_fixture():
 
 
 def test_grouped_roundtrip_and_dense_bytes(tmp_path, record_property):
+    from dmipy_replay.replay.features import WEIGHTED_FIELD_ESCAPES
     from dmipy_replay import read_rpk
     from dmipy_sim.coefficient_walk import CoefficientWalk
     from dmipy_sim.replay.weighted_field import decode_weighted_field, descriptor, group_columns, is_weighted_tensor
@@ -744,8 +779,10 @@ def test_grouped_roundtrip_and_dense_bytes(tmp_path, record_property):
     walk_path = tmp_path / "walk.safetensors"
     walk.save(walk_path)
     path = tmp_path / "grouped.rpk"
-    make_pack(CoefficientWalk.load(walk_path), env, weighted_field_plan=plan, out_path=str(path))
+    built = make_pack(CoefficientWalk.load(walk_path), env, weighted_field_plan=plan, out_path=str(path))
+    assert WEIGHTED_FIELD_ESCAPES in built.meta["requires"]
     pack = read_rpk(path)
+    assert WEIGHTED_FIELD_ESCAPES in pack.meta["requires"]
     channel = descriptor(pack.meta)
     assert channel["steps_sha256"] == plan["steps_sha256"]
     assert channel["weights"]["sketch"] == walk.work["weighted_field"]["sketch"]

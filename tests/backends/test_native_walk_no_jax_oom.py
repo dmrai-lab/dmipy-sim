@@ -150,10 +150,18 @@ def test_an_out_of_memory_batch_of_a_field_reading_walk_halves_to_the_unsplit_wa
         assert a[name].tobytes() == b[name].tobytes(), name
 
 
-def test_a_failure_that_is_not_the_structured_signal_is_not_halved():
-    be = _Native(fail_with=RuntimeError("the CUDA walk (myelinated) failed with error 2"), fail_at=N)
-    with pytest.raises(RuntimeError, match="failed with error 2"):
+@pytest.mark.parametrize("message", [
+    "the CUDA walk (myelinated) failed with error 2",
+    "OOM in fixture name",
+    "field is out of memory bounds",
+    "RESOURCE_EXHAUSTED in diagnostic",
+])
+def test_a_failure_that_is_not_the_structured_signal_is_not_halved(message):
+    error = ValueError(message)
+    be = _Native(fail_with=error, fail_at=N)
+    with pytest.raises(ValueError) as caught:
         _walk(be)
+    assert caught.value is error
     assert N // 2 not in be.sizes
 
 

@@ -3542,9 +3542,7 @@ def _walk_geometry(
             try:
                 return _walk_batch(a, b, raw, cap, K_c3_, production=True)
             except Exception as e:
-                msg = str(e)
-                structured = is_out_of_memory(e)
-                if not (structured or "OOM" in msg or "out of memory" in msg.lower() or "RESOURCE_EXHAUSTED" in msg) or b - a < 2000:
+                if not is_out_of_memory(e) or b - a < 2000:
                     raise
                 mid = (a + b) // 2
                 log.info(f"  OOM: halving the batch to {mid - a}")
