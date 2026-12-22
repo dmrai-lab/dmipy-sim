@@ -37,7 +37,10 @@ fixed padding and completed at close) and the small tables as one file each.
 The optional ``sparse_columns`` table uses the same part format with offsets on each group's selected row axis.
 Each group's rows tensor maps that axis to the ordinary layout rows. The original seed, walker index and
 key follow the selected row order. Every window stores the selected rows' codes using the shared step table in the
-weighted channel descriptor.
+weighted channel descriptor. Shard sets store selected columns in the main column table with
+sparse_axis naming their rows tensor. The schema name is under meta.columnar.sparse_rows.
+Each block gives half-open offsets under index.rows[*].sparse. Its rows tensor stores
+the walker index within that block. Escape keys address the corresponding code axis.
 
 Both layouts name the ``origin_runs`` tensor in ``meta.columnar.origin_runs`` for host-coded layouts. Its uint64
 rows are ``[row_start, shard, shard_row_start, count]``, ordered by and covering all consolidated rows. Each
@@ -78,7 +81,7 @@ import numpy as np
 from ..math.portable import ordered_sum
 from . import host_dither
 from .weighted_field import (
-    check_identity, code_records, counter_rows, counter_runs, descriptor, escape_code_name, identity, is_weighted_rows,
+    check_identity, code_records, counter_rows, counter_runs, descriptor, escape_code_name, identity, is_weighted_rows, is_weighted_tensor,
     join_counter_runs, ordinary_tensors, sparse_axes, state_escape_requirement, weighted_tensors,
 )
 
@@ -1594,15 +1597,15 @@ def _events_streams(names):
     return out
 
 
-def _channel_kinds(name, tensors, n, moved):
+def _channel_kinds(name, tensors, n, moved, *, axes=None):
     """Every tensor of a shard (``{name: (dtype, shape)}``, ``n`` walkers) as what the layout does with it: ``row`` (a
     per-row column), ``scale`` (a scale table, one slab per shard), ``events`` (an events stream: offsets and records),
     ``certificate`` (a shard's measured voxel table), or ``left`` (outside ``moved``). Other tensors are refused by name."""
     import fnmatch
     names = sorted(tensors)
-    if any(is_weighted_rows(k) for k in tensors):
-        raise ValueError("consolidate_shard_set does not support sparse weighted_field rows")
+    axes = {} if axes is None else axes
     take = (lambda k: True) if moved is None else (lambda k: any(fnmatch.fnmatchcase(k, p) for p in moved))
+    take_weighted = any(take(k) for k in names if is_weighted_tensor(k))
     streams = {c: recs for c, recs in _events_streams(names).items() if take(c + "_events_offsets")}
     in_stream = {f"{c}_events_offsets" for c in streams} | {r for recs in streams.values() for r in recs}
     kinds = {}
@@ -1610,8 +1613,10 @@ def _channel_kinds(name, tensors, n, moved):
         dt, shape = tensors[k]
         code = escape_code_name(k)
         if code is not None:
-            kinds[k] = "escape" if take(code) else "left"
-        elif not take(k) and k not in in_stream:
+            kinds[k] = "escape" if take_weighted else "left"
+        elif k in axes:
+            kinds[k] = "sparse" if take_weighted else "left"
+        elif not take(k) and k not in in_stream and not (is_weighted_tensor(k) and take_weighted):
             kinds[k] = "left"
         elif k in in_stream:
             kinds[k] = "events"
@@ -1661,7 +1666,7 @@ def _pass1(state, place, path, grid, sub, moved, *, read_container):
     origin = _origin_of(pk.meta)
     n = int(pk.meta["walk_params"]["n_walkers"])
     tensors = {k: (str(np.asarray(v).dtype), list(np.shape(v))) for k, v in _source_tensors(pk).items()}
-    kinds, streams = _channel_kinds(os.path.basename(path), tensors, n, moved)
+    kinds, streams = _channel_kinds(os.path.basename(path), tensors, n, moved, axes=sparse_axes(descriptor(pk.meta)))
     if origin is not None:
         _check_origin(origin, path)
         for k in kinds:
@@ -1680,6 +1685,8 @@ def _pass1(state, place, path, grid, sub, moved, *, read_container):
                tensors={k: [dt, shape[1:] if kinds[k] == "row" else shape] for k, (dt, shape) in tensors.items()},
                clamped=clamped, fidelity={k: (pk.meta.get("fidelity") or {}).get(k) for k in ("err_max", "floor_max")},
                contact=_contact_record(pk.meta.get("fidelity") or {}))
+    if (channel := descriptor(pk.meta)) is not None:
+        rec["weighted_field"] = channel
     if "certificate" in kinds.values():
         rec["voxel_fidelity"] = pk.fidelity["per_voxel"]
     if origin is not None:
@@ -1713,6 +1720,8 @@ def _layout_of(recs, grid, sub, state):
             diff = sorted(set(kinds.items()) ^ set(first_kinds.items()))
             raise ValueError(f"shard {r['place']} ({r['file']}) holds other tensors than shard 0: {diff[:4]}")
         for k, kind in first_kinds.items():
+            if kind == "sparse" and (r["tensors"][k][0], r["tensors"][k][1][1:]) != (r0["tensors"][k][0], r0["tensors"][k][1][1:]):
+                raise ValueError(f"shard {r['place']}: sparse tensor {k!r} has a different dtype or row shape")
             if kind in ("row", "scale") and r["tensors"][k] != r0["tensors"][k]:
                 raise ValueError(f"shard {r['place']} ({r['file']}): tensor {k!r} is {r['tensors'][k]}, shard 0's {r0['tensors'][k]}")
             if kind == "events" and r["tensors"][k][0] != r0["tensors"][k][0]:
@@ -1821,12 +1830,12 @@ def _pass2(state, rec, path, job, cols, streams, scale_names, out_dir, *, read_c
             slabs[k] = np.asarray(arrays[k]); digests[k] = _sha(arrays[k])
         if kind == "row":
             put(k, arrays[k]); digests[k] = _sha(arrays[k])
-    escapes = shard_escape_tables(pk.meta, arrays, rec["kinds"])
-    digests.update({k: _sha(v) for k, v in escapes.items()})
+    weighted = shard_weighted_tables(pk.meta, arrays, rec["kinds"])
+    digests.update({k: _sha(v) for k, v in weighted.items()})
     sums = _variance_sums({k: v for k, v in arrays.items() if rec["kinds"][k] != "left"}, pk.meta)
     _atomic_npz(state.path("pass2", f"s{s:05d}.npz"), **{"slab/" + k: v for k, v in slabs.items()},
                 **{k: v for k, v in sums.items() if v is not None},
-                **{"escape/" + k: v for k, v in escapes.items()})
+                **{rec["kinds"][k] + "/" + k: v for k, v in weighted.items()})
     for c in list(cols.values()) + list(streams.values()):
         c.fsync()
     out = dict(place=s, tensors=digests, metadata_columns=metadata_columns)
@@ -1978,7 +1987,7 @@ def _variance_sums(arrays, meta):
     from dmipy_replay.replay.compression import walker_rows
     from dmipy_replay.replay.field import has_susc_path
 
-    arrays = {name: value for name, value in arrays.items() if escape_code_name(name) is None}
+    arrays = ordinary_tensors(arrays)
     n = int(meta["walk_params"]["n_walkers"]); step = slice_walkers(arrays)
     band_sq = path_sq = None
     origin = _origin_of(meta)
@@ -2042,15 +2051,112 @@ def _save_table(out_dir, name, arr, columns, *, directory="columns", **extra):
                      "parts": [{"file": rel, "rows": None, "data_offset": 8 + hn, "nbytes": int(arr.nbytes)}]}
 
 
-def shard_escape_tables(meta, arrays, kinds):
-    """Validated original sidecar tensors for dense code columns kept by a shard layout."""
-    if "escape" not in kinds.values():
+SPARSE_ROW_FORM = "block-local/1"
+SPARSE_ROW_FEATURE = "weighted_field_block_local/1"
+
+
+def shard_weighted_tables(meta, arrays, kinds):
+    """Validate the source code axes before retaining sparse rows and exact values."""
+    if not {"sparse", "escape"}.intersection(kinds.values()):
         return {}
     weighted = weighted_tensors(arrays, meta, int(meta["walk_params"]["n_walkers"]))
-    return {name: weighted[name] for name, kind in kinds.items() if kind == "escape"}
+    return {name: weighted[name] for name, kind in kinds.items() if kind in ("sparse", "escape")}
 
 
-def write_layout_escapes(out_dir, meta, columns, pieces):
+def shard_escape_tables(meta, arrays, kinds):
+    """Validated original exact values retained by a shard layout."""
+    return {name: value for name, value in shard_weighted_tables(meta, arrays, kinds).items()
+            if kinds[name] == "escape"}
+
+
+def write_sparse_columns(out_dir, meta, columns, specs, source, final_rows, voxel_start, cap_bytes):
+    """Write block-local selected axes, retaining at most one shard's wide code tensor during each scatter."""
+    axes = sparse_axes(descriptor(meta))
+    offsets, code_rows = {}, {}
+    for axis in sorted(set(axes.values()).intersection(specs)):
+        rows = [final[source(place, axis)] for place, final in enumerate(final_rows)]
+        global_rows = np.concatenate(rows)
+        order = np.argsort(global_rows)
+        inverse = np.argsort(order)
+        cuts = np.r_[0, np.cumsum([len(part) for part in rows])]
+        destinations = [inverse[a:b] for a, b in zip(cuts[:-1], cuts[1:])]
+        code_rows[axis] = destinations
+        global_rows = global_rows[order]
+        edges = np.searchsorted(global_rows, voxel_start)
+        offsets[axis] = edges
+        for name, rows_name in axes.items():
+            if rows_name != axis:
+                continue
+            dtype, shape = specs[name]
+            col = PartedColumn(out_dir, name, dtype, shape[1:], edges, cap_bytes, create=True)
+            try:
+                if name == axis:
+                    local = global_rows - np.repeat(voxel_start[:-1], np.diff(edges))
+                    for part in col.parts:
+                        lo, hi = part["rows"]
+                        if lo < hi:
+                            col.pwrite(lo, local[lo:hi])
+                else:
+                    for place, dest in enumerate(destinations):
+                        if len(dest):
+                            _scatter_selected(col, dest, source(place, name))
+                col.fsync()
+            finally:
+                col.close()
+            columns[name] = dict(col.manifest(len(global_rows)), per_row=False, sparse_axis=axis)
+    if offsets:
+        meta["columnar"]["sparse_rows"] = SPARSE_ROW_FORM
+        meta["requires"] = list(dict.fromkeys([*meta.get("requires", []), SPARSE_ROW_FEATURE]))
+    return offsets, code_rows
+
+
+def _scatter_selected(column, destinations, data):
+    """Write one shard in contiguous runs that stay inside a part."""
+    order = np.argsort(destinations)
+    rows = destinations[order]
+    parts = np.searchsorted(column.starts, rows, side="right")
+    cuts = np.r_[0, np.flatnonzero((np.diff(rows) != 1) | (np.diff(parts) != 0)) + 1, len(rows)]
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        column.pwrite(rows[a], data[order[a:b]])
+
+
+def sparse_sources(columns, index, n_shards, read_column, source_rows, hold, *, hold_selected=None):
+    """Verify sparse columns and recover each selected code row's original shard and ordinal."""
+    sources = {}
+    for axis in sorted({c["sparse_axis"] for c in columns.values() if "sparse_axis" in c}):
+        rows = read_column(axis)
+        global_rows = np.empty(len(rows), dtype=np.int64)
+        end = 0
+        for block in index["rows"]:
+            lo, hi = block["sparse"][axis]
+            local = rows[lo:hi]
+            if (lo != end or not lo <= hi <= len(rows) or np.any(local < 0)
+                    or np.any(local >= block["end"] - block["start"]) or np.any(local[1:] <= local[:-1])):
+                raise ValueError(f"columnar_sparse_offsets: {axis}, block {block['ijk']}")
+            global_rows[lo:hi] = local + block["start"]
+            end = hi
+        if end != len(rows):
+            raise ValueError(f"columnar_sparse_offsets: {axis} does not cover its selected rows")
+        source = source_rows(global_rows)
+        order = np.lexsort((source[:, 1], source[:, 0]))
+        by_place = np.searchsorted(source[order, 0], np.arange(n_shards + 1))
+        ordinal = np.arange(len(rows)) - np.repeat(by_place[:-1], np.diff(by_place))
+        ranked = source.copy()
+        ranked[order, 1] = ordinal
+        sources[axis] = ranked
+        for name, col in columns.items():
+            if col.get("sparse_axis") != axis:
+                continue
+            if name != axis and hold_selected is not None:
+                hold_selected(name, order, by_place[1:])
+                continue
+            data = source[:, 1].astype(rows.dtype) if name == axis else read_column(name)
+            for place, (lo, hi) in enumerate(zip(by_place[:-1], by_place[1:])):
+                hold(name, place, data[order[lo:hi]])
+    return sources
+
+
+def write_layout_escapes(out_dir, meta, columns, pieces, *, sparse_offsets=None):
     """Write sidecars as tables indexed by the layout's final code row.
 
     Each item of pieces is the sidecars in one shard's original code order and
@@ -2062,7 +2168,9 @@ def write_layout_escapes(out_dir, meta, columns, pieces):
             value = data
             if name.endswith("_escape_index"):
                 value = data.copy()
-                value[:, 0] = final_rows[value[:, 0]]
+                code = escape_code_name(name)
+                rows = final_rows[code] if isinstance(final_rows, dict) else final_rows
+                value[:, 0] = rows[value[:, 0]]
             parts.setdefault(name, []).append(value)
     channel = descriptor(meta)
     if channel is None:
@@ -2077,10 +2185,13 @@ def write_layout_escapes(out_dir, meta, columns, pieces):
         _save_table(out_dir, index_name, keys[order], columns)
         _save_table(out_dir, value_name, values[order], columns)
         record["escapes"] = len(keys)
+        axis = columns[codes].get("sparse_axis")
+        if axis is not None and sparse_offsets is not None:
+            sparse_offsets[index_name] = np.searchsorted(keys[order, 0], sparse_offsets[axis])
     state_escape_requirement(meta, columns, shape_of=lambda column: column["shape"], recompute=True)
 
 
-def verify_layout_escapes(columns, shards, read_column, source_rows, hold):
+def verify_layout_escapes(columns, shards, read_column, source_rows, hold, selected_sources=None):
     """Hold each sidecar's bytes against its shard's digest in original code order."""
     tensors = {name for name in columns if escape_code_name(name) is not None}
     expected = {name for shard in shards for name in shard["tensors"] if escape_code_name(name) is not None}
@@ -2093,7 +2204,8 @@ def verify_layout_escapes(columns, shards, read_column, source_rows, hold):
         keys, values = read_column(name), read_column(value_name)
         if np.any(keys[:, 0] < 0):
             raise ValueError("weighted_field_escape_unused: a key is outside the column's rows")
-        sources = source_rows(keys[:, 0])
+        axis = columns[escape_code_name(name)].get("sparse_axis")
+        sources = source_rows(keys[:, 0]) if axis is None else selected_sources[axis][keys[:, 0]]
         order = np.lexsort((keys[:, 3], keys[:, 2], keys[:, 1], sources[:, 1], sources[:, 0]))
         local = keys[order].copy()
         local[:, 0] = sources[order, 1]
@@ -2123,7 +2235,7 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     stream ``<c>_events_offsets`` (with its records ``<c>_events_*``) the per-row ``<c>_events_count`` and its records in
     the final row order. A measured voxel table is retained per shard with its own grid and pool labels, separate from
     the layout's columns and fidelity. A tensor outside ``channels`` is left out and listed (``columnar.left_out``); a moved tensor of
-    no such structure is refused by name. A dense weighted code column retains its exact-value sidecars, with their
+    no such structure is refused by name. A weighted code column retains its exact-value sidecars, with their
     indices mapped to final code rows. Nothing is decoded or requantised.
 
     **Parts.** A per-row column is cut into parts at voxel edges, each within ``cap_bytes`` unless one voxel is larger
@@ -2260,15 +2372,37 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
         origins = [dict(o, field_columns=p["field_columns"]) for o, p in zip(origins, p2)]
         _state_origins(meta, origins)
         _save_table(out_dir, ORIGIN_RUNS, _origin_runs(origins, plan.final_source), columns)
-    def escape_pieces():
-        for place, record in enumerate(recs):
-            if "escape" in record["kinds"].values():
+    channel = descriptor(meta)
+    sparse_offsets = {}
+    if channel is not None and not any(is_weighted_tensor(k) and kind == "left" for k, kind in recs[0]["kinds"].items()):
+        final_rows = [plan.final_row[a:b] for a, b in zip(plan.first[:-1], plan.first[1:])]
+        channels = [record["weighted_field"] if "weighted_field" in record
+                    else descriptor(_read_shard(path, read_container=read_container).meta)
+                    for record, path in zip(recs, shards)]
+        specs = {name: recs[0]["tensors"][name] for name, kind in recs[0]["kinds"].items() if kind == "sparse"}
+
+        def selected_tensor(place, name):
+            with np.load(state.path("pass2", f"s{place:05d}.npz")) as stored:
+                return stored["sparse/" + name]
+
+        def escape_pieces():
+            axes = sparse_axes(channel)
+            for place, record in enumerate(recs):
                 with np.load(state.path("pass2", f"s{place:05d}.npz")) as stored:
                     tables = {name: stored["escape/" + name] for name, kind in record["kinds"].items()
                               if kind == "escape"}
-                yield tables, plan.final_row[plan.first[place]:plan.first[place + 1]]
+                yield tables, {code: selected[axes[code]][place] if code in axes else final_rows[place]
+                               for code, _ in code_records(channel)}
 
-    write_layout_escapes(out_dir, meta, columns, escape_pieces())
+        if "ordinary_counter_runs" in channel:
+            indices, seeds = (np.concatenate(part) for part in zip(*(counter_rows(c) for c in channels)))
+            channel["ordinary_counter_runs"] = counter_runs(indices[plan.final_source], seeds[plan.final_source])
+        sparse_offsets, selected = write_sparse_columns(out_dir, meta, columns, specs, selected_tensor,
+                                                        final_rows, plan.voxel_start, cap_bytes)
+        write_layout_escapes(out_dir, meta, columns, escape_pieces(), sparse_offsets=sparse_offsets)
+    elif channel is not None:
+        meta["compression"]["channels"].pop("weighted_field")
+        state_escape_requirement(meta, columns, shape_of=lambda column: column["shape"], recompute=True)
     shard_rows = [dict(place=r["place"], file=r["file"], sha256=r["sha256"], bytes=r["bytes"], n_walkers=r["n_walkers"], id=r["id"],
                        seed=r["seed"], tensors=_row_tensors(r, p, path)) for r, p, path in zip(recs, p2, shards)]
     for row in shard_rows:
@@ -2282,6 +2416,8 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
              "sub": [a + int(x) for x in plan.sub_start[v]]}
         if events:
             r["events"] = {c: [int(e["final_off"][x]) for x in r["sub"]] for c, e in events.items()}
+        if sparse_offsets:
+            r["sparse"] = {axis: edges[v:v + 2].tolist() for axis, edges in sparse_offsets.items()}
         rows.append(r)
     index = {"format": SHARD_SET_FORMAT, "grid": grid.to_meta(), "n_rows": N, "sub": list(s3), "band_groups": band_groups,
              "path_groups": path_groups, "rows": rows}
@@ -2413,9 +2549,14 @@ def verify_shard_set(out_dir, *, shard_dir=None):
                 raise ValueError(f"shard {place}: origin field columns disagree with the manifest's tensor digests")
             for k, table in tables.items():
                 hold(k, place, _read_column(out_dir, table))
-    verify_layout_escapes(cols, shards, lambda name: _read_column(out_dir, cols[name]), lambda rows: rs[rows], hold)
+    def read_column(name):
+        return _read_column(out_dir, cols[name])
+
+    selected = sparse_sources(cols, json.load(open(os.path.join(out_dir, "index.json"))), len(shards),
+                              read_column, lambda rows: rs[rows], hold)
+    verify_layout_escapes(cols, shards, read_column, lambda rows: rs[rows], hold, selected)
     for k, c in cols.items():
-        if k in _DERIVED or k == columnar.get("origin_runs") or k.endswith(EVENT_COUNT_SUFFIX) or escape_code_name(k) is not None:
+        if k in _DERIVED or k == columnar.get("origin_runs") or k.endswith(EVENT_COUNT_SUFFIX) or escape_code_name(k) is not None or "sparse_axis" in c:
             continue
         if c.get("per_row"):
             data = _read_column(out_dir, c)
