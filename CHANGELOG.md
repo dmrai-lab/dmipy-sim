@@ -3,7 +3,10 @@
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 the project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [3.0.2] - 2026-12-22
+
+One correction, for finite RF pulses with a frequency offset (https://github.com/dmrai-lab/dmipy-sim/issues/1057),
+released together with dmipy-replay 0.3.5.
 
 The sign of `offset_hz` changes: code that compensated for the old sign must stop doing so.
 A positive RF carrier now excites spins at a positive field offset, including in gradient-selected slices and
