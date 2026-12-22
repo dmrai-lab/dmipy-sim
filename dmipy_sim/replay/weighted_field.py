@@ -10,6 +10,7 @@ from copy import deepcopy
 from hashlib import sha256
 
 import numpy as np
+from dmipy_replay.replay.features import REQUIRES, WEIGHTED_FIELD_ESCAPE_CONTRACT, WEIGHTED_FIELD_ESCAPES
 
 from ..fields.salted import RULE_GROUPED, RULE_SALT_GROUP, check_sketch_record, sketch_columns
 from ..fields.selections import check_group_rows, check_selections, selection_groups
@@ -662,8 +663,6 @@ def state_escape_requirement(meta, tensors, *, shape_of=None, recompute=False):
                   if escape_code_name(name) is not None and tensor is not None)
     if not escaped and not recompute:
         return
-    from dmipy_replay.replay.features import REQUIRES, WEIGHTED_FIELD_ESCAPE_CONTRACT, WEIGHTED_FIELD_ESCAPES
-
     requires = meta.get(REQUIRES, [])
     if not isinstance(requires, list) or not all(isinstance(item, str) for item in requires):
         raise ValueError("requires_invalid: expected a list of feature names")
