@@ -10,6 +10,7 @@ import pytest
 
 from dmipy_sim.spec import packed_request, geometry_from_spec, RSA_LIMIT, DENSIFY_LIMIT
 from dmipy_sim.geometry.densify import DENSIFY_START
+from dmipy_sim.geometry.packing import pack_cylinders
 from dmipy_replay.spec.substrate import SubstrateSpec
 from dmipy_sim.geometry import PackedSpheres, PackedCylinders
 
@@ -220,6 +221,25 @@ def test_a_densified_request_states_its_gap_and_its_reach_or_is_refused_by_name(
     assert time.perf_counter() - t0 < 1.0
 
 
+def test_ten_thousand_disks_well_above_sampled_jamming_are_refused_in_five_seconds(monkeypatch):
+    n = 10_000
+    law = dict(LAW, scale=0.25e-6)
+    sample_sizes = []
+
+    def sample_only(radii, *args, **kwargs):
+        assert len(radii) < n, "the full compression path started before the above-jamming refusal"
+        sample_sizes.append(len(radii))
+        return pack_cylinders(radii, *args, **kwargs)
+
+    monkeypatch.setattr("dmipy_sim.geometry.densify.pack_cylinders", sample_only)
+    start = time.perf_counter()
+    with pytest.raises(ValueError, match=r"disk packing fraction 0\.9000 .*sampled jamming fraction 0\.\d+"):
+        packed_request("cylinder", n, law, 0.90, method="densify", seed=0, min_gap=1e-9)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 5.0, elapsed
+    assert len(sample_sizes) == 3
+
+
 def test_316_equal_cylinders_hold_the_micron_gap_at_every_snapshot():
     fractions = (0.25, 0.62, 0.6201)
     law = _quantile_law(0.0, 5e-6)
@@ -230,3 +250,21 @@ def test_316_equal_cylinders_hold_the_micron_gap_at_every_snapshot():
         assert np.all(_radii(spec) == 5e-6)
         assert spec.realisation["packing_fraction"] == pytest.approx(fraction, rel=1e-12)
         assert spec.realisation["min_gap"] >= 1e-6
+
+
+def test_a_dense_equal_disk_spec_records_mean_local_hexagonal_order():
+    radius = 1e-6
+    spec = packed_request("cylinder", 316, _quantile_law(0.0, radius), 0.83,
+                          method="densify", seed=0, min_gap=1e-9)
+    realised = SubstrateSpec.from_dict(spec.to_dict()).realisation
+    side = realised["cell_side"]
+    centers = np.asarray(spec.wall("objects").surface.instances["centers"], dtype=np.float64)[:, :2]
+    bonds = centers[:, None] - centers[None, :]
+    bonds -= side * np.round(bonds / side)
+    distances = np.linalg.norm(bonds, axis=-1)
+    neighbours = (distances > 0) & (distances <= 2.3 * radius)
+    harmonic = np.exp(6j * np.arctan2(bonds[..., 1], bonds[..., 0]))
+    count = neighbours.sum(axis=1)
+    expected = np.divide((neighbours * harmonic).sum(axis=1), count,
+                         out=np.zeros(len(count), dtype=complex), where=count > 0)
+    assert realised["mean_abs_psi6"] == pytest.approx(np.mean(np.abs(expected)), abs=1e-6)

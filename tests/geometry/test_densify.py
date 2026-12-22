@@ -122,6 +122,26 @@ def test_disk_jamming_reports_the_last_relaxed_stop():
     assert periodic_min_gap(centers, r, side) >= gap
 
 
+@pytest.mark.parametrize("law,n,fraction", [
+    ("gamma", 256, 0.852),
+    ("gamma", 512, 0.850),
+    ("gamma_quantile", 256, 0.843),
+    ("gamma_quantile", 512, 0.847),
+    ("equal", 256, 0.859),
+    ("equal", 512, 0.865),
+])
+def test_disk_jamming_screen_preserves_reachable_fractions_near_jamming(law, n, fraction):
+    # Each request is four trunk stops below the measured last relaxed stop for its radii and seed.
+    if law == "gamma":
+        draws = np.random.default_rng(0).gamma(4.0, R / 4.0, n)
+        radii = np.maximum(draws, 0.2 * R)
+    else:
+        radii = _quantile_radii(0.45 if law == "gamma_quantile" else 0.0, n, 2)
+    (centers, side), = densify_packing(radii, (fraction,), 2, seed=0, min_gap=GAP)
+    assert _fraction(radii, side, 2) == pytest.approx(fraction, rel=1e-12)
+    assert periodic_min_gap(centers, radii, side) >= GAP
+
+
 # ── one path: the same objects ever more compressed ───────────────────────────────────────────────────────────────
 def test_a_snapshot_does_not_depend_on_which_others_were_asked_for():
     r = _quantile_radii(0.25, 200, 2)

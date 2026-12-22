@@ -67,10 +67,19 @@ def test_a_calibration_step_without_its_z_is_refused():
 
 def test_a_radius_law_states_its_floor():
     from dmipy_sim.spec.producers import _radii_from_law
-    law = {"family": "gamma", "shape": 4.0, "scale": 0.5e-6}
+    law = {"law": "gamma", "shape": 4.0, "scale": 0.5e-6}
     with pytest.raises(ValueError, match="r_min"):
         _radii_from_law(law, 10, 0, 3)
     assert _radii_from_law(dict(law, r_min=0.2e-6), 10, 0, 3).min() >= 0.2e-6
+
+
+@pytest.mark.parametrize("key", ["family", "unexpected"])
+def test_a_radius_law_refuses_unknown_keys_by_name(key):
+    from dmipy_sim.spec.producers import _radii_from_law
+
+    law = {"law": "gamma", "shape": 4.0, "scale": 0.5e-6, "r_min": 0.2e-6, key: "gamma"}
+    with pytest.raises(ValueError, match=key):
+        _radii_from_law(law, 10, 0, 3)
 
 
 def test_the_white_matter_pools_carry_the_catalogue_T1():

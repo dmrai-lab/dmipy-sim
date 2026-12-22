@@ -25,7 +25,11 @@ the project follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - Disk densification uses the requested gap and a float32 rounding allowance to set contact distances. The seeded
-  compression path determines jamming for the realised radii and reports the last relaxed stop on failure.
+  compression path reports the last relaxed stop on failure. For large inputs, sampling the same radii can
+  refuse requests far above the observed jamming points before starting the full path.
+- Dense equal disks form hexagonally ordered patches from about fraction 0.80. In a seeded packing of 2,000 equal
+  disks, 32.6% had local `|psi6| > 0.9` at 0.80 (mean 0.693) and 61.9% at 0.85 (mean 0.845). Densified equal-disk
+  snapshots at 0.80 and above record the mean local bond order as `realisation.mean_abs_psi6`.
 - `packed_request` takes and records `radius_law["law"]`. The old `family` key is refused. The `gamma` law floors
   radii, and `gamma_quantile` samples a truncated law or gives equal radii when `cv = 0`.
 - **The closed-form cylinder field read takes a walker's compartment from its carried source label.** Earlier versions

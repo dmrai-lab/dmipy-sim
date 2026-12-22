@@ -31,10 +31,17 @@ The former 0.75 multiplier came from adding a half-gap to the pair contact dista
 residual overlap up to 0.45 of the gap, leaving a 0.05 gap margin. The disk path now scales the margin
 with the precision of the cell coordinates.
 
-Disk jamming is determined by relaxing the actual radii at each stop of the seeded path. The historical 0.82
-cap was a runtime margin below 0.838 measured for 1,000 bidisperse disks of diameter ratio 1.4. The published
-0.842 is a large-system peak for that mixture (O'Hern et al., Phys. Rev. Lett. 88, 075507, 2002). Finite
-systems have a distribution of thresholds, dependent on the packing protocol.
+Disk jamming depends on the realised radii and the seeded path. The historical 0.82 cap was a runtime
+margin below 0.838 measured for 1,000 bidisperse disks of diameter ratio 1.4. The published 0.842 is a
+large-system peak for that mixture (O'Hern et al., Phys. Rev. Lett. 88, 075507, 2002). Finite systems
+have a distribution of thresholds, dependent on the packing protocol. For large inputs, coarse FIRE
+paths on small samples of the same radii screen requests far above the sampled jamming points. The
+full seeded path decides requests near those points.
+
+Equal disks form hexagonally ordered patches. For 2,000 disks of radius 1e-6 m with seed 0 and a gap of 1e-9 m,
+order was already visible at fraction 0.80 (32.6% had local `|psi6| > 0.9`, mean 0.693) and stronger at 0.85
+(61.9%, mean 0.845). The local statistic averages the sixth angular harmonic of neighbours within 1.15 disk
+diameters under periodic minimum-image distances.
 
 The neighbour list is a Verlet list (pairs within their contact distance plus ``_SKIN`` mean radii, from
 :class:`scipy.spatial.cKDTree`), rebuilt when the affine compression and the largest displacement since the build
@@ -78,6 +85,15 @@ MAX_RELAX_ITERATIONS = 100_000
 #: A relaxation whose largest net force has fallen below this fraction of its largest overlap is force-balanced
 #: with the overlap still there: jammed.
 _JAM_FORCE = 1e-9
+_DISK_SAMPLE_SIZE = 48
+_DISK_SAMPLE_SEEDS = (0, 1, 2)
+#: Screening uses a coarser compression grid and tolerates residual overlaps up to 1% of the mean radius.
+_DISK_SAMPLE_STEP = 0.02
+_DISK_SAMPLE_TOLERANCE = 0.01
+#: The largest range of sample failures for equal, floored Gamma and truncated Gamma radii at 256 and 512 disks.
+#: The margin is half that range plus five full-path stops.
+_DISK_SAMPLE_SPREAD = 0.04
+_DISK_JAM_MARGIN = _DISK_SAMPLE_SPREAD / 2.0 + 5 * DENSIFY_STEP
 
 
 class Jammed(RuntimeError):
@@ -259,6 +275,52 @@ def _disk_fraction_bound(radii, gap):
     return min(density * area / (np.pi * np.sum(offset ** 2)), area / (2.0 * offset.max()) ** 2)
 
 
+def mean_disk_bond_order(centers, radius, side):
+    """Mean local `|psi6|` for equal disks with centres, radius and square cell side in metres.
+
+    Neighbours have minimum-image distance at most 1.15 disk diameters. Each disk contributes the magnitude
+    of the mean sixth angular harmonic of its bonds, or zero when it has no neighbours.
+    """
+    from scipy.spatial import cKDTree
+
+    centers = np.asarray(centers, np.float64)
+    tree = cKDTree(np.mod(centers + side / 2.0, side), boxsize=side)
+    i, j = tree.query_pairs(1.15 * (2.0 * radius), output_type="ndarray").T
+    bonds = centers[i] - centers[j]
+    bonds -= side * np.round(bonds / side)
+    harmonic = np.exp(6j * np.arctan2(bonds[:, 1], bonds[:, 0]))
+    order = np.zeros(len(centers), np.complex128)
+    # Reversing a bond adds pi to its angle and leaves the sixth harmonic unchanged.
+    np.add.at(order, i, harmonic)
+    np.add.at(order, j, harmonic)
+    counts = np.bincount(i, minlength=len(centers)) + np.bincount(j, minlength=len(centers))
+    np.divide(order, counts, out=order, where=counts > 0)
+    return float(np.mean(np.abs(order)))
+
+
+def _screen_disk_jamming(radii, fraction, min_gap, max_attempts):
+    """Refuse a disk fraction above every sampled path's failed stop by the screening margin."""
+    if len(radii) < 4 * _DISK_SAMPLE_SIZE:
+        return
+    target = fraction - _DISK_JAM_MARGIN
+    if target < DENSIFY_START:
+        return
+    failed_stops = []
+    for sample_seed in _DISK_SAMPLE_SEEDS:
+        rng = np.random.default_rng(sample_seed)
+        sample = radii[rng.choice(len(radii), _DISK_SAMPLE_SIZE, replace=False)]
+        jam = _trunk_jam(sample, 2, sample_seed, min_gap, max_attempts, through=target)
+        if jam is None:
+            return
+        failed_stops.append(jam.fraction)
+    latest = max(failed_stops)
+    if latest - min(failed_stops) > _DISK_SAMPLE_SPREAD + 1e-12:
+        return
+    raise ValueError(f"disk packing fraction {fraction:.4f} exceeds the highest sampled jamming fraction "
+                     f"{latest:.4f} by at least the {_DISK_JAM_MARGIN:.3f} screening margin "
+                     f"({len(failed_stops)} samples of {_DISK_SAMPLE_SIZE} disks); lower the fraction or min_gap")
+
+
 def densify_packing(radii, fractions, dim, *, seed, min_gap, max_attempts=100_000):
     """The snapshots of ONE compression path of ``radii`` (metres) in a periodic cell of dimension ``dim``
     (2: disks, the cross-sections of parallel cylinders; 3: spheres) at each packing fraction of ``fractions``.
@@ -272,6 +334,8 @@ def densify_packing(radii, fractions, dim, *, seed, min_gap, max_attempts=100_00
     Refusals cover fractions below DENSIFY_START, above the disk area and periodic-image bounds,
     or above the sphere contact-fraction cap DENSIFY_LIMIT. For equal disks the area bound uses Thue's
     density pi / sqrt(12). A gap below FLOAT32_GAP times the side of the sparsest snapshot is refused.
+    For large disk packings, a fraction well above all sampled jamming points is refused with the sample
+    maximum and the screening margin. This screen estimates the reach of the compression protocol.
     A relaxation that jams raises Jammed, naming the failed fraction and the last relaxed trunk stop.
     """
     radii = np.asarray(radii, np.float64).ravel()
@@ -307,6 +371,8 @@ def densify_packing(radii, fractions, dim, *, seed, min_gap, max_attempts=100_00
     if g < FLOAT32_GAP * widest:
         raise ValueError(f"min_gap {g:.3e} m is below FLOAT32_GAP x the cell side {widest:.3e} m of the sparsest "
                          f"snapshot ({FLOAT32_GAP * widest:.3e} m): the walk's float32 centres would not hold it")
+    if dim == 2:
+        _screen_disk_jamming(radii, highest, g, max_attempts)
     rbar = float(np.mean(radii))
     rho, x, L0 = _start(radii, dim, rbar, seed, max_attempts)
     vol = cell_volume_factor(dim) * float(np.sum(rho ** dim))
@@ -344,21 +410,44 @@ def jamming_fraction(radii, dim, *, seed, min_gap, max_attempts=100_000):
 
     The next stop, one :data:`DENSIFY_STEP` higher, is the observed failure threshold for this path.
     """
-    radii = np.asarray(radii, np.float64).ravel()
+    jam = _trunk_jam(np.asarray(radii, np.float64).ravel(), int(dim), seed, float(min_gap),
+                     max_attempts, through=None)
+    assert jam is not None
+    return jam.last_stop if jam.last_stop is not None else DENSIFY_START - DENSIFY_STEP
+
+
+def _trunk_jam(radii, dim, seed, min_gap, max_attempts, *, through):
+    """Return the trunk's first failed relaxation, or None when a sample through the given fraction gives no jam.
+
+    An unbounded trunk uses the full grid and gap tolerance. Bounded samples use the screening grid and overlap
+    tolerance in units of mean radius.
+    """
     rbar = float(np.mean(radii))
-    rho, x, L0 = _start(radii, int(dim), rbar, seed, max_attempts)
+    try:
+        rho, x, L0 = _start(radii, dim, rbar, seed, max_attempts)
+    except RuntimeError:
+        if through is None:
+            raise
+        # A sample without a sparse start supplies no jamming observation.
+        return None
     vol = cell_volume_factor(dim) * float(np.sum(rho ** dim))
-    g = float(min_gap)
-    padding, hold = gap_margins(radii, dim, g)
-    path = _Path(rho, x, L0, (g + padding) / rbar, (padding - hold) / rbar)
+    padding, hold = gap_margins(radii, dim, min_gap)
+    tolerance = (padding - hold) / rbar
+    step = DENSIFY_STEP
+    if through is not None:
+        step = _DISK_SAMPLE_STEP
+        tolerance = max(tolerance, _DISK_SAMPLE_TOLERANCE)
+    path = _Path(rho, x, L0, (min_gap + padding) / rbar, tolerance)
     k = 0
     last_stop = None
     while True:
-        phi = DENSIFY_START + k * DENSIFY_STEP
+        phi = DENSIFY_START + k * step
+        if through is not None and phi > through + 1e-12:
+            return None
         path.compress((vol / phi) ** (1.0 / dim))
         try:
             path.relax(phi, last_stop)
             last_stop = phi
-        except Jammed:
-            return DENSIFY_START + (k - 1) * DENSIFY_STEP
+        except Jammed as jam:
+            return jam
         k += 1
