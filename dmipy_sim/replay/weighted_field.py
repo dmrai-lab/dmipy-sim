@@ -572,6 +572,8 @@ def _escape_list(arrays, name, meta, shape):
             raise ValueError("weighted_field_escape_order: keys must be strictly increasing")
         if np.any((indices < 0) | (indices >= shape)):
             raise ValueError("weighted_field_escape_unused: a key is outside the code tensor")
+    if not np.isfinite(values).all():
+        raise ValueError("weighted_field_escape_nonfinite: escape values must be finite")
     return indices, values
 
 
@@ -641,6 +643,41 @@ def escape_code_name(name):
         if is_weighted_tensor(name) and name.endswith("_codes" + suffix):
             return name.removesuffix(suffix)
     return None
+
+
+def state_escape_requirement(meta, tensors, *, shape_of=None, recompute=False):
+    """State the exact-value feature on a header with a nonempty escape tensor.
+
+    Tensor storage may be an array, a list of array pieces, or a column
+    descriptor when its shape is supplied by shape_of. A projection that
+    discards tensors sets recompute to clear a stale escape declaration.
+    """
+    def has_rows(tensor):
+        if shape_of is not None:
+            return bool(shape_of(tensor)[0])
+        pieces = tensor if isinstance(tensor, list) else (tensor,)
+        return any(len(piece) for piece in pieces)
+
+    escaped = any(has_rows(tensor) for name, tensor in tensors.items()
+                  if escape_code_name(name) is not None and tensor is not None)
+    if not escaped and not recompute:
+        return
+    from dmipy_replay.replay.features import REQUIRES, WEIGHTED_FIELD_ESCAPE_CONTRACT, WEIGHTED_FIELD_ESCAPES
+
+    requires = meta.get(REQUIRES, [])
+    if not isinstance(requires, list) or not all(isinstance(item, str) for item in requires):
+        raise ValueError("requires_invalid: expected a list of feature names")
+    if escaped:
+        meta[REQUIRES] = list(dict.fromkeys([*requires, WEIGHTED_FIELD_ESCAPES]))
+        meta[WEIGHTED_FIELD_ESCAPE_CONTRACT] = True
+    else:
+        meta.pop(WEIGHTED_FIELD_ESCAPE_CONTRACT, None)
+        if WEIGHTED_FIELD_ESCAPES in requires:
+            rest = [item for item in requires if item != WEIGHTED_FIELD_ESCAPES]
+            if rest:
+                meta[REQUIRES] = rest
+            else:
+                del meta[REQUIRES]
 
 
 def code_records(channel):

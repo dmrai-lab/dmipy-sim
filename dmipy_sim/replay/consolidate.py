@@ -79,7 +79,7 @@ from ..math.portable import ordered_sum
 from . import host_dither
 from .weighted_field import (
     check_identity, code_records, counter_rows, counter_runs, descriptor, escape_code_name, identity, is_weighted_rows,
-    join_counter_runs, ordinary_tensors, sparse_axes, weighted_tensors,
+    join_counter_runs, ordinary_tensors, sparse_axes, state_escape_requirement, weighted_tensors,
 )
 
 BAND_GROUPS = (16, 32, 64, 128, 192, 256)                  # cumulative band counts of the position groups (the first at 16 bit)
@@ -443,6 +443,10 @@ def _read_shard(path, *, read_container=None):
         return read_rpk(path)
     if any(is_metadata_column(k) for k in arrays):
         arrays, meta = _restore_metadata_columns(path, arrays, read_container)
+    if descriptor(meta) is not None:
+        from dmipy_replay.replay.weighted_field import check_escape_requirement
+
+        check_escape_requirement(meta, arrays)
     pk = ReplayPack(arrays, meta, source=os.fspath(path))
     pk.susceptibility_field
     return pk
@@ -1099,6 +1103,7 @@ class Consolidator:
             _save_table(self.out, ORIGIN_RUNS, np.concatenate(pieces), columns)
             rel = columns[ORIGIN_RUNS]["parts"][0]["file"]
             self.up.put(os.path.join(self.out, rel), rel)
+        state_escape_requirement(meta, columns, shape_of=lambda column: column["shape"])
         index = {"grid": self.ident0["grid"], "n_rows": int(self.n_rows), "band_groups": list(self.band_groups), "path_groups": list(self.path_groups),
                  "rows": [{"ijk": [int(x) for x in np.unravel_index(v, self.grid.shape)], "pool": p, "start": s, "end": e} for v, p, s, e in self.index]}
         from dmipy_replay.replay.replay import declared_susceptibility_field
@@ -1323,7 +1328,7 @@ _DERIVED = ("band_block", ROW_SOURCE)      # per-row columns the writer derives 
 def _sha(x):
     """sha256 of an array's bytes as stored, C order."""
     import hashlib
-    return hashlib.sha256(memoryview(np.ascontiguousarray(x)).cast("B")).hexdigest()
+    return hashlib.sha256(memoryview(np.ascontiguousarray(x).reshape(-1)).cast("B")).hexdigest()
 
 
 def _file_sha(path):
@@ -1597,15 +1602,16 @@ def _channel_kinds(name, tensors, n, moved):
     names = sorted(tensors)
     if any(is_weighted_rows(k) for k in tensors):
         raise ValueError("consolidate_shard_set does not support sparse weighted_field rows")
-    if any(escape_code_name(k) is not None for k in tensors):
-        raise ValueError("consolidate_shard_set does not support weighted field escape tensors")
     take = (lambda k: True) if moved is None else (lambda k: any(fnmatch.fnmatchcase(k, p) for p in moved))
     streams = {c: recs for c, recs in _events_streams(names).items() if take(c + "_events_offsets")}
     in_stream = {f"{c}_events_offsets" for c in streams} | {r for recs in streams.values() for r in recs}
     kinds = {}
     for k in names:
         dt, shape = tensors[k]
-        if not take(k) and k not in in_stream:
+        code = escape_code_name(k)
+        if code is not None:
+            kinds[k] = "escape" if take(code) else "left"
+        elif not take(k) and k not in in_stream:
             kinds[k] = "left"
         elif k in in_stream:
             kinds[k] = "events"
@@ -1692,7 +1698,7 @@ def _layout_of(recs, grid, sub, state):
     def layout_kinds(record):
         kinds = record["kinds"]
         voxel_tables = {"voxel_ijk", "voxel_certificate"} if "voxel_certificate" in kinds else set()
-        return {k: kind for k, kind in kinds.items() if k not in voxel_tables and kind != "origin_field"}
+        return {k: kind for k, kind in kinds.items() if k not in voxel_tables and kind not in ("origin_field", "escape")}
 
     r0 = recs[0]
     first_kinds = layout_kinds(r0)
@@ -1815,9 +1821,12 @@ def _pass2(state, rec, path, job, cols, streams, scale_names, out_dir, *, read_c
             slabs[k] = np.asarray(arrays[k]); digests[k] = _sha(arrays[k])
         if kind == "row":
             put(k, arrays[k]); digests[k] = _sha(arrays[k])
+    escapes = shard_escape_tables(pk.meta, arrays, rec["kinds"])
+    digests.update({k: _sha(v) for k, v in escapes.items()})
     sums = _variance_sums({k: v for k, v in arrays.items() if rec["kinds"][k] != "left"}, pk.meta)
     _atomic_npz(state.path("pass2", f"s{s:05d}.npz"), **{"slab/" + k: v for k, v in slabs.items()},
-                **{k: v for k, v in sums.items() if v is not None})
+                **{k: v for k, v in sums.items() if v is not None},
+                **{"escape/" + k: v for k, v in escapes.items()})
     for c in list(cols.values()) + list(streams.values()):
         c.fsync()
     out = dict(place=s, tensors=digests, metadata_columns=metadata_columns)
@@ -1968,6 +1977,8 @@ def _variance_sums(arrays, meta):
     from .compression import slice_walkers
     from dmipy_replay.replay.compression import walker_rows
     from dmipy_replay.replay.field import has_susc_path
+
+    arrays = {name: value for name, value in arrays.items() if escape_code_name(name) is None}
     n = int(meta["walk_params"]["n_walkers"]); step = slice_walkers(arrays)
     band_sq = path_sq = None
     origin = _origin_of(meta)
@@ -2031,6 +2042,70 @@ def _save_table(out_dir, name, arr, columns, *, directory="columns", **extra):
                      "parts": [{"file": rel, "rows": None, "data_offset": 8 + hn, "nbytes": int(arr.nbytes)}]}
 
 
+def shard_escape_tables(meta, arrays, kinds):
+    """Validated original sidecar tensors for dense code columns kept by a shard layout."""
+    if "escape" not in kinds.values():
+        return {}
+    weighted = weighted_tensors(arrays, meta, int(meta["walk_params"]["n_walkers"]))
+    return {name: weighted[name] for name, kind in kinds.items() if kind == "escape"}
+
+
+def write_layout_escapes(out_dir, meta, columns, pieces):
+    """Write sidecars as tables indexed by the layout's final code row.
+
+    Each item of pieces is the sidecars in one shard's original code order and
+    the array mapping that shard's row indices to final rows.
+    """
+    parts: dict[str, list[np.ndarray]] = {}
+    for tables, final_rows in pieces:
+        for name, data in tables.items():
+            value = data
+            if name.endswith("_escape_index"):
+                value = data.copy()
+                value[:, 0] = final_rows[value[:, 0]]
+            parts.setdefault(name, []).append(value)
+    channel = descriptor(meta)
+    if channel is None:
+        return
+    for codes, record in code_records(channel):
+        index_name, value_name = f"{codes}_escape_index", f"{codes}_escape_value"
+        if index_name not in parts:
+            continue
+        keys = np.concatenate(parts[index_name])
+        values = np.concatenate(parts[value_name])
+        order = np.lexsort(keys.T[::-1])
+        _save_table(out_dir, index_name, keys[order], columns)
+        _save_table(out_dir, value_name, values[order], columns)
+        record["escapes"] = len(keys)
+    state_escape_requirement(meta, columns, shape_of=lambda column: column["shape"], recompute=True)
+
+
+def verify_layout_escapes(columns, shards, read_column, source_rows, hold):
+    """Hold each sidecar's bytes against its shard's digest in original code order."""
+    tensors = {name for name in columns if escape_code_name(name) is not None}
+    expected = {name for shard in shards for name in shard["tensors"] if escape_code_name(name) is not None}
+    if tensors != expected:
+        raise ValueError("weighted_field_escape_tensors_missing: columnar sidecars disagree with shard custody")
+    for name in sorted(tensors):
+        if not name.endswith("_escape_index"):
+            continue
+        value_name = name.removesuffix("_index") + "_value"
+        keys, values = read_column(name), read_column(value_name)
+        if np.any(keys[:, 0] < 0):
+            raise ValueError("weighted_field_escape_unused: a key is outside the column's rows")
+        sources = source_rows(keys[:, 0])
+        order = np.lexsort((keys[:, 3], keys[:, 2], keys[:, 1], sources[:, 1], sources[:, 0]))
+        local = keys[order].copy()
+        local[:, 0] = sources[order, 1]
+        sorted_values = values[order]
+        cuts = np.searchsorted(sources[order, 0], np.arange(len(shards) + 1))
+        for place, (start, stop) in enumerate(zip(cuts[:-1], cuts[1:])):
+            shard = shards[place]
+            if start != stop or name in shard["tensors"] or value_name in shard["tensors"]:
+                hold(name, place, local[start:stop])
+                hold(value_name, place, sorted_values[start:stop])
+
+
 def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes=1e9, channels=None, state_dir=None,
                           fidelity=None, jobs=1, read_container=None):
     """The shard set ``shards`` (paths of ``.rpk`` packs of ONE walk, in the set's order: a shard's place is its position)
@@ -2048,7 +2123,8 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
     stream ``<c>_events_offsets`` (with its records ``<c>_events_*``) the per-row ``<c>_events_count`` and its records in
     the final row order. A measured voxel table is retained per shard with its own grid and pool labels, separate from
     the layout's columns and fidelity. A tensor outside ``channels`` is left out and listed (``columnar.left_out``); a moved tensor of
-    no such structure is refused by name. Nothing is decoded or requantised.
+    no such structure is refused by name. A dense weighted code column retains its exact-value sidecars, with their
+    indices mapped to final code rows. Nothing is decoded or requantised.
 
     **Parts.** A per-row column is cut into parts at voxel edges, each within ``cap_bytes`` unless one voxel is larger
     (:func:`part_cuts`): no voxel's rows lie in two files.
@@ -2184,6 +2260,15 @@ def consolidate_shard_set(shards, out_dir, *, grid, id, sub=(4, 4, 1), cap_bytes
         origins = [dict(o, field_columns=p["field_columns"]) for o, p in zip(origins, p2)]
         _state_origins(meta, origins)
         _save_table(out_dir, ORIGIN_RUNS, _origin_runs(origins, plan.final_source), columns)
+    def escape_pieces():
+        for place, record in enumerate(recs):
+            if "escape" in record["kinds"].values():
+                with np.load(state.path("pass2", f"s{place:05d}.npz")) as stored:
+                    tables = {name: stored["escape/" + name] for name, kind in record["kinds"].items()
+                              if kind == "escape"}
+                yield tables, plan.final_row[plan.first[place]:plan.first[place + 1]]
+
+    write_layout_escapes(out_dir, meta, columns, escape_pieces())
     shard_rows = [dict(place=r["place"], file=r["file"], sha256=r["sha256"], bytes=r["bytes"], n_walkers=r["n_walkers"], id=r["id"],
                        seed=r["seed"], tensors=_row_tensors(r, p, path)) for r, p, path in zip(recs, p2, shards)]
     for row in shard_rows:
@@ -2328,8 +2413,9 @@ def verify_shard_set(out_dir, *, shard_dir=None):
                 raise ValueError(f"shard {place}: origin field columns disagree with the manifest's tensor digests")
             for k, table in tables.items():
                 hold(k, place, _read_column(out_dir, table))
+    verify_layout_escapes(cols, shards, lambda name: _read_column(out_dir, cols[name]), lambda rows: rs[rows], hold)
     for k, c in cols.items():
-        if k in _DERIVED or k == columnar.get("origin_runs") or k.endswith(EVENT_COUNT_SUFFIX):
+        if k in _DERIVED or k == columnar.get("origin_runs") or k.endswith(EVENT_COUNT_SUFFIX) or escape_code_name(k) is not None:
             continue
         if c.get("per_row"):
             data = _read_column(out_dir, c)

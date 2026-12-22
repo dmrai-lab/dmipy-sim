@@ -2035,6 +2035,8 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         _cx.restate_one_maximum(meta)
         from .host_dither import state_requires
         state_requires(meta, [pk.meta.get("requires") for pk in pks[1:]])  # every shard's features, shard 0's first
+        from .weighted_field import state_escape_requirement
+        state_escape_requirement(meta, arrays)
         charge_field_read(meta, reads)                                   # each shard read the field at its own interval; the pack states the coarsest
         declare_whole_cell_fidelity(meta)
         ReplayPack(arrays, meta).susceptibility_field                    # the merged pack holds the equivalence
@@ -3857,7 +3859,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                 pm["linked_check"] = check
             pack = ReplayPack(arrays, meta, source=out_path)
         if has_weighted:
-            from .weighted_field import CHANNEL, encode_walk_groups
+            from .weighted_field import CHANNEL, encode_walk_groups, state_escape_requirement
 
             arrays, meta = dict(pack.arrays), dict(pack.meta)
             channels = dict(meta["compression"]["channels"])
@@ -3866,6 +3868,7 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                 sealed_lumens=sealed_lumen_field)
             arrays.update(tensors)
             meta["compression"] = dict(meta["compression"], channels=channels)
+            state_escape_requirement(meta, tensors)
             pack = ReplayPack(arrays, meta, source=out_path)
         elif expected_field_weights is not None or sealed_lumen_field is not None:
             raise ValueError("weighted field evidence requires a walk with native weighted channels")
@@ -4542,6 +4545,8 @@ def window_of_pack(pack, t0, T_new, *, K=None, blt_K=None, path_K=None, id=None,
             meta[key] = pack.meta[key]
     meta["fidelity"]["battery"] = {k: np.asarray(env[k]).tolist() for k in _cx.default_battery()}
     _cx.restate_one_maximum(meta)
+    from .weighted_field import state_escape_requirement
+    state_escape_requirement(meta, arrays)
     comp_start = _start_pool(pack.arrays, pack.meta)
     parent_summary = spatial_voxel_summary(pack.meta)
     if comp_start is not None or parent_summary is not None:

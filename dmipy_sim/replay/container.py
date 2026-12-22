@@ -16,8 +16,12 @@ def write_rpk(path, arrays, metadata):
     under the ``"rpk"`` header key: byte for byte what ``safetensors.numpy.save_file`` writes for the contiguous arrays,
     streamed into a sibling file that replaces ``path`` once complete, so a pack mapped from ``path`` keeps reading the
     file it was mapped from (:func:`~dmipy_replay.replay.container.write_safetensors`)."""
+    from .weighted_field import state_escape_requirement
+
+    metadata = dict(metadata)
+    state_escape_requirement(metadata, arrays)
     validate_field_roundoff(metadata)
-    write_safetensors(path, arrays, {"rpk": json.dumps(dict(metadata))})
+    write_safetensors(path, arrays, {"rpk": json.dumps(metadata)})
 
 
 def save_pack(pack, path):
