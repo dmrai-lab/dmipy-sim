@@ -341,8 +341,8 @@ def fixed_near_far_reference():
 
 
 @pytest.mark.parametrize("n", [150, 1000])
-def test_fixed_near_far_upload_matches_main(n, x64, fixed_near_far_reference):
-    """Keep the original fixtures' uploaded coefficients byte-identical."""
+def test_fixed_near_far_tables_match_main(n, x64, fixed_near_far_reference):
+    """Keep the original uploads and check that the outward bounds cover the historical estimates."""
     from dmipy_sim.fields.salted import g_channel_layout
 
     centers, inner, outer, L = _sources(n)
@@ -354,8 +354,13 @@ def test_fixed_near_far_upload_matches_main(n, x64, fixed_near_far_reference):
 
     actual = tables["coefficients"].astype(np.complex64)
     expected = main_tables["coefficients"].astype(np.complex64)
-    assert actual.shape == expected.shape
-    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    matches = {
+        "coefficients": np.array_equal(actual.view(np.uint32), expected.view(np.uint32)),
+        "bound": (tables["bound"].shape == main_tables["bound"].shape
+                  and tables["bound"].dtype == main_tables["bound"].dtype
+                  and np.all(tables["bound"] >= main_tables["bound"])),
+    }
+    assert matches == {"coefficients": True, "bound": True}
 
 
 @pytest.mark.parametrize("n", [150, 1000])
