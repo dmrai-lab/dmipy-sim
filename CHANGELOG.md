@@ -3,6 +3,22 @@
 All notable changes are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 the project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+The sign of `offset_hz` changes: code that compensated for the old sign must stop doing so.
+A positive RF carrier now excites spins at a positive field offset, including in gradient-selected slices and
+magnetization-transfer spectra. The simulator also restores the original frame at the end of each finite pulse.
+Previously, the carrier phase left over from an offset pulse shifted the transverse signal and changed the action of
+later pulses while transverse magnetization persisted, even when the next pulse had zero offset.
+
+`axis_deg` gives the B1 phase at the start of the pulse. For a symmetric pulse of length `T` seconds with centre phase
+`phase` in degrees, set `axis_deg = phase - 180*f*T`, where `f = offset_hz`. For a continuous carrier with phase
+`phase_ref` at time `t_ref`, set `axis_deg = phase_ref + 360*f*(t_start - t_ref)` for each pulse.
+
+The forward engines and replay share the carrier convention through `dmipy-replay>=0.3.5,<0.4`, including the
+`torch` extra. With dmipy-sim 3.0.1 and the new reader, replay follows the corrected convention while forward
+simulation still selects the opposite side and gives different complex signals for offset pulse trains.
+
 ## [3.0.1] - 2026-12-06
 
 A compatibility release for dmipy-replay 0.3. dmipy-sim 3.0.0 accepted only dmipy-replay below 0.3, so it could not be installed beside the current reader. 3.0.1 requires `dmipy-replay>=0.3.1,<0.4` (the `torch` extra likewise): 0.3.1 is the first 0.3 reader whose b-target solve the tests rely on.

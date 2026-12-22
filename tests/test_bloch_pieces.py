@@ -92,3 +92,34 @@ def test_gates_read_accumulated_channels_by_interval_and_sampled_ones_by_interpo
         np.testing.assert_allclose(A1[:, k == kk].sum(1), A1s[:, kk], atol=1e-18)
     with pytest.raises(ValueError, match="outside the walk"):
         replay_bloch(_walk(), DT, np.zeros((1, N_T, 3)), DT, [RFEvent(T + DT, 90.0)])
+
+
+def test_carrier_unwinds_once_when_pulse_ends_on_a_piece_boundary():
+    """Cut first inside the RF pulse and again exactly at its closing edge."""
+    from dataclasses import replace
+    from dmipy_sim import FreeDiffusion
+    from tests.test_bloch_forward import _forward_state, _water_frame, _zero_waveform
+
+    dt = 1e-5
+    stop, inner, end = 580, 81, 132
+    rf = [RFEvent(0.00072, 81.0, axis_deg=21.0, duration_s=0.0012, offset_hz=731.0),
+          RFEvent(0.0033, 57.0, axis_deg=75.0, duration_s=0.001, offset_hz=0.0)]
+    field = 113.0
+
+    def play(start, stop, state=None):
+        pieces = stop - start + 1
+        extra = np.full((1, pieces), 2 * np.pi * field * dt)
+        return replay_bloch(np.zeros((1, pieces, 3)), dt, np.zeros((1, stop + 1, 3)), dt, rf,
+                            t0=start * dt, M_init=state, extra_phase_per_step=extra, return_state=True)[0]
+
+    state = play(0, inner)
+    state = play(inner, end, state)
+    np.testing.assert_allclose(state[0, :, 0], _water_frame(rf[:1], end * dt, field),
+                               atol=0.001, rtol=0)
+    state = play(end, stop, state)
+    np.testing.assert_allclose(state, play(0, stop), atol=1e-12, rtol=0)
+    np.testing.assert_allclose(state[0, :, 0], _water_frame(rf, stop * dt, field),
+                               atol=0.001, rtol=0)
+    wf = replace(_zero_waveform(stop, dt), rf=rf)
+    actual = _forward_state(wf, FreeDiffusion(), off_resonance_hz=field)
+    np.testing.assert_allclose(actual, state[0, :, 0], atol=0.02, rtol=0)

@@ -11,8 +11,8 @@ no replay.  Each step applies, in order:
     finite pulse is spread over its real duration as partial rotations, so the free
     precession acting between them makes off-resonant / imperfect flips EMERGE;
   * free precession: the PHYSICAL gradient phase ``d phi = gamma * G(t).r(t) * dt``
-    rotates ``Mxy`` about z, plus an optional global off-resonance and a per-pulse
-    carrier offset (``offset_hz``);
+    rotates ``Mxy`` about z, plus an optional global off-resonance. A finite RF
+    pulse's carrier (``offset_hz``) advances B1 from its starting phase.
   * relaxation: ``Mxy *= exp(-dt/T2)`` and ``Mz -> M0 + (Mz - M0) exp(-dt/T1)``
     (proper longitudinal recovery toward equilibrium).
 
@@ -39,7 +39,7 @@ from dmipy_replay.replay.bloch import _rf_increment
 from ..geometry._boundary import bind_probability
 
 from dmipy_analytic.constants import GAMMA
-from dmipy_replay.acquisition.rf import RFSchedule
+from dmipy_replay.acquisition.rf import RFSchedule, rf_carrier_phase
 from .gpu import gpu_available
 from ..run import Run
 from dmipy_replay.replay.bloch import _build_crusher
@@ -66,9 +66,9 @@ def _sequence_inputs(waveform, geometry):
 def _build_rf_schedule(rf_events, dt, n_t):
     """Rasterise ``rf_events`` onto the ``n_t``-step grid.
 
-    Returns per-step arrays ``(dflip, axis, carrier_dphi)``: the incremental flip
-    (rad) applied at that step, its B1 axis (rad), and the off-resonance carrier
-    phase (rad) accrued over that step.  A finite pulse (``duration_s`` > 0) is
+    Returns per-step arrays ``(dflip, axis, carrier, unwind)``: the incremental
+    flip, its B1 axis, the phase accrued in the rotating frame, and the return
+    to the original frame at the pulse end (all in radians). A finite pulse (``duration_s`` > 0) is
     centred on its nominal time ``t_s`` and spread over ``round(duration_s/dt)``
     steps with the flip split evenly, or by its envelope (the excitation at ``t_s = 0`` runs
     forward from step 0); ``duration_s = 0`` is the instantaneous hard-pulse limit (one step).  Distinct
@@ -77,18 +77,26 @@ def _build_rf_schedule(rf_events, dt, n_t):
     dflip = np.zeros(n_t, dtype=np.float64)
     axis = np.zeros(n_t, dtype=np.float64)
     carrier = np.zeros(n_t, dtype=np.float64)
+    unwind = np.zeros(n_t, dtype=np.float64)
     for e in RFSchedule(rf_events):
         i0 = int(round(e.t_s / dt))
         nsub = max(1, int(round(e.duration_s / dt))) if e.duration_s > 0.0 else 1
         i_start = max(0, i0 - nsub // 2)
-        off_dphi = 2.0 * np.pi * e.offset_hz * dt
         dflips, axes = e.flip_split(nsub)                      # even, or by the pulse's envelope
         for j in range(nsub):
             i = min(i_start + j, n_t - 1)
             dflip[i] += dflips[j]
             axis[i] = axes[j]
-            carrier[i] += off_dphi
-    return dflip, axis, carrier
+        if e.duration_s > 0.0 and e.offset_hz != 0.0:
+            end = e.duration_s
+            edges = np.linspace(0.0, end, nsub + 1)
+            # Keep the last in-pulse interval separate from the endpoint jump:
+            # MT applies RF and rotating-frame precession together on sub-steps.
+            edges[-1] = np.nextafter(end, 0.0)
+            steps = np.minimum(i_start + np.arange(nsub), n_t - 1)
+            np.add.at(carrier, steps, rf_carrier_phase(e.offset_hz, 0.0, end, edges[:-1], edges[1:]))
+            unwind[steps[-1]] += rf_carrier_phase(e.offset_hz, 0.0, end, edges[-1], end)
+    return dflip, axis, carrier, unwind
 
 
 def _make_bloch_step_fn(geometry, D, dt, T2, T1, M0, off_resonance_hz, rho=0.0,
@@ -301,13 +309,13 @@ def _simulate_bloch(n_walkers, diffusivity, waveform, geometry, *,
         seq, G, dt, echo_steps = _sequence_inputs(waveform, geometry)
         n_meas, n_t, _ = G.shape
 
-        dflip, axis, carrier = _build_rf_schedule(seq.rf, dt, n_t)
+        dflip, axis, carrier, unwind = _build_rf_schedule(seq.rf, dt, n_t)
         crush_rate, has_crush = _build_crusher(seq.crusher, dt, n_t)
         G_scan = jnp.asarray(np.transpose(G, (1, 0, 2)), dtype=jnp.float32)   # (n_t,n_meas,3)
         scan_inputs = (G_scan,
                        jnp.asarray(dflip, dtype=jnp.float32),
                        jnp.asarray(axis, dtype=jnp.float32),
-                       jnp.asarray(carrier, dtype=jnp.float32),
+                       jnp.asarray(carrier + unwind, dtype=jnp.float32),
                        jnp.asarray(crush_rate, dtype=jnp.float32))
 
         # the crusher's per-walker macro coordinate is an independent stream off the master key
@@ -372,7 +380,7 @@ def _equilibrate_burnin(step_fn, r0, walker_keys, uw, M_init, n_meas, dt, dwell_
     n_walkers = r0.shape[0]
     n_chunk = int(max(4, round(float(dwell_time) / dt)))       # ~one dwell (turnover unit)
     z1 = jnp.zeros((n_chunk,), jnp.float32)
-    burn_inputs = (jnp.zeros((n_chunk, n_meas, 3), jnp.float32), z1, z1, z1, z1)  # G,dflip,axis,carrier,crush
+    burn_inputs = (jnp.zeros((n_chunk, n_meas, 3), jnp.float32), z1, z1, z1, z1, z1)
 
     def chunk_walker(r_w, key_w, uw_w, brem_w):
         (r_f, _, key_f, _, brem_f), (_, bf_seq) = jax.lax.scan(
@@ -450,7 +458,7 @@ def _make_bloch_mt_step_fn(geometry, D, dt, n_sub, T2, T1, M0, off_res_global,
 
     def step_fn(carry, inputs):
         r, M, key, uc, bound_rem = carry
-        g_t, rf_dflip, rf_axis, rf_carrier, crush_rate = inputs
+        g_t, rf_dflip, rf_axis, rf_carrier, crush_rate, rf_unwind = inputs
         flip_sub = rf_dflip * inv_nsub                          # RF flip per sub-step
         # off-resonance precession per sub-step (free pools + optional bound offset)
         carr_free_sub = (global_carrier + rf_carrier) * inv_nsub
@@ -521,8 +529,10 @@ def _make_bloch_mt_step_fn(geometry, D, dt, n_sub, T2, T1, M0, off_res_global,
         (r_new, M_sub, key, bound_rem_new), bacc = jax.lax.scan(
             inner, (r, M, key, bound_rem), None, length=n_sub)
         bf = jnp.mean(bacc)                                     # bound occupancy this dt
-        # dt-level diffusion-encoding gradient phase + crusher (unchanged path)
+        # Return from the RF frame after the last sub-step. The gradient and
+        # crusher are also z rotations and commute with the frame change.
         dphi_g = gamma_dt * (g_t @ r_new) + crush_rate * uc
+        dphi_g = jnp.where(rf_unwind != 0.0, dphi_g + rf_unwind, dphi_g)
         cg, sg = jnp.cos(dphi_g), jnp.sin(dphi_g)
         Mx = cg * M_sub[:, 0] - sg * M_sub[:, 1]
         My = sg * M_sub[:, 0] + cg * M_sub[:, 1]
@@ -553,14 +563,15 @@ def _simulate_bloch_mt(n_walkers, diffusivity, waveform, geometry, *,
     sub_steps = resolve_sub_steps(geometry, D, dt, surface=float(surface_relaxivity) > 0.0,
                                   mt_dwell_time=dwell_time, override=sub_steps, f_band=band_hz(G, dt))
 
-    dflip, axis, carrier = _build_rf_schedule(seq.rf, dt, n_t)
+    dflip, axis, carrier, unwind = _build_rf_schedule(seq.rf, dt, n_t)
     crush_rate, has_crush = _build_crusher(seq.crusher, dt, n_t)
     G_scan = jnp.asarray(np.transpose(G, (1, 0, 2)), dtype=jnp.float32)
     scan_inputs = (G_scan,
                    jnp.asarray(dflip, dtype=jnp.float32),
                    jnp.asarray(axis, dtype=jnp.float32),
                    jnp.asarray(carrier, dtype=jnp.float32),
-                   jnp.asarray(crush_rate, dtype=jnp.float32))
+                   jnp.asarray(crush_rate, dtype=jnp.float32),
+                   jnp.asarray(unwind, dtype=jnp.float32))
 
     master_key, r0, walker_keys = seed_walkers(geometry, n_walkers, seed, r0)
     uw = (jax.random.uniform(jax.random.fold_in(master_key, 0xC0FFEE), (n_walkers,),
