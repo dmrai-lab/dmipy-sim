@@ -95,7 +95,7 @@ _near_far_lock = Lock()
 
 
 _WEIGHTED_CACHE_SIZE = 2
-_weighted_cache = OrderedDict()
+_weighted_cache: OrderedDict[bytes, dict] = OrderedDict()
 _weighted_lock = Lock()
 
 
