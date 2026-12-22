@@ -3669,7 +3669,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     coded split-half floors; the field channel's pilot error beside them), or ``"measured"``, which also replays the
     battery on the walk's raw subset against its own coefficients -- the positions, and the field channel on the
     scalar gates and on the vector-Bloch path (:func:`_susc_path_bloch_fidelity`) -- and is refused by name on a walk
-    that kept none. ``voxel_grid`` (a :class:`~dmipy_replay.phantom.Grid`, substrate-attached) adds the per-voxel
+    that kept none. The raw subset is joined by straight lines between block ends, which add an error of their own at
+    strong weighting: a ``"measured"`` truncation usually overstates; ``"derived"`` does not have it. ``voxel_grid``
+    (a :class:`~dmipy_replay.phantom.Grid`, substrate-attached) adds the per-voxel
     certificate a partition needs (:func:`voxel_floor_coded`). Each window is certified on the walk's starting
     voxels and pools, and the pack stores ONE voxel table bounded over all the windows
     (:func:`_combine_window_certificates`): per (voxel, pool) the walkers of the one census, the largest floor over
