@@ -147,7 +147,7 @@ def test_a_slower_view_holds_its_band_and_the_walk_must_cover_the_acquisition(fr
         pk_d.at_diffusivity(-1.0)
     assert pk_d.at_diffusivity(D0) is pk_d
     # the faster view's walk is half as long, and an acquisition that fit the walk need not fit the view
-    with pytest.raises(ValueError, match="beyond the pack"):
+    with pytest.raises(ValueError, match="echo_beyond_walk"):
         pk_d.replay(_seq(0.8 * T), tissue=Tissue(D=2 * D0))
 
 
@@ -180,17 +180,22 @@ def test_nothing_is_decoded_on_the_way(free, monkeypatch):
 
 
 def test_a_study_refuses_a_tissue_at_another_diffusivity_and_takes_the_view(free):
-    """A study contracts the bands once on the walked grid and applies tissues afterwards, so a tissue at
-    another diffusivity cannot be served from those primitives -- every term changes, not the surface divisor
-    alone, which is the half-transformation a mismatched ``Tissue.D`` used to apply silently."""
+    """The name keeps the refusal this test once checked; the reader changed underneath it. A study no longer
+    contracts the primitives once on the walked grid and applies every tissue to them -- it replays each pair in
+    full -- so a tissue at another diffusivity is now served as the time-scaled view (every term recomputed, not
+    the half-transformation a mismatched ``Tissue.D`` used to apply silently), and what is still refused by name
+    is an acquisition that does not fit that view. The view is verified against the pack walked at that
+    diffusivity."""
     from dmipy_replay.replay.study import Acquisition, StudyProtocol, Study
     pk_d, pk_2d = free
     seq = _seq(T / 2)
-    with pytest.raises(ValueError, match="another grid"):
-        pk_d.study(Study(StudyProtocol([Acquisition(seq)]), tissues=[Tissue(D=2 * D0)]))
+    S_tissue = pk_d.study(Study(StudyProtocol([Acquisition(seq)]), tissues=[Tissue(D=2 * D0)]))
     S_view = pk_d.at_diffusivity(2 * D0).study(Study(StudyProtocol([Acquisition(seq)]), tissues=[None]))
     S_own = pk_2d.study(Study(StudyProtocol([Acquisition(seq)]), tissues=[None]))
+    np.testing.assert_allclose(np.asarray(S_tissue), np.asarray(S_view), rtol=RTOL)
     np.testing.assert_allclose(np.asarray(S_view), np.asarray(S_own), rtol=RTOL)
+    with pytest.raises(ValueError, match="echo_beyond_walk"):
+        pk_d.study(Study(StudyProtocol([Acquisition(_seq(0.8 * T))]), tissues=[Tissue(D=2 * D0)]))
 
 
 def test_the_walk_serves_its_line_of_diffusivity_and_permeability_pairs_and_no_other(permeable):

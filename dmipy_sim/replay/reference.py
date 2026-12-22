@@ -417,7 +417,10 @@ class Build:
     ``reproduce(pack, quantity, grid)`` replays the pack and returns
     ``dict(value=, se=, se_kind=, se_derivation=, solver=)`` for that quantity, ON the grid it is handed --
     the reference record's own. ``served_vs_channel(pack)`` returns the largest difference between the signal
-    the pack SERVES a consumer and the one its decoded channel holds.
+    the pack SERVES a consumer and the one its decoded channel holds. The bound is a codec error, so the served
+    signal must be read with the same estimator as the decoded channel -- ``estimator="naive"``, the plain
+    walker mean: the reader's default replay may average over the pack's declared symmetry, and that difference
+    is the estimator's statistics, not a codec error.
     """
     specs: dict
     pack_id: dict
