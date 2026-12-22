@@ -80,30 +80,33 @@ def build_layout(work, coding):
         from dmipy_replay.replay.container import read_safetensors
         from dmipy_sim.replay.container import write_rpk
 
-        # The manifest embeds the input file hashes. Normalise their source before
+        # The manifest embeds the input file hashes. Normalise their build provenance before
         # assembly so the regression still checks those hashes and the file sizes.
         for path in paths:
             arrays, header = read_safetensors(path)
-            write_rpk(path, arrays, _without_build_commit(json.loads(header["rpk"])))
+            write_rpk(path, arrays, _without_build_provenance(json.loads(header["rpk"])))
     layout = work / "layout"
     consolidate_shard_set(paths, layout, grid=grid_for(packs[0]), id="origin-runs-fixture", sub=(2, 2, 1), cap_bytes=2048)
     return layout
 
 
-def _without_build_commit(meta):
-    code = {key: value for key, value in meta["provenance"]["code"].items() if key != "commit"}
+def _without_build_provenance(meta):
+    """``meta`` without the build's own record in ``provenance.code`` (the package version and the commit): the
+    regression digests must not depend on which version built them, nor on whether the package was installed
+    (a checkout records ``"dev"``) or which commit it was at."""
+    code = {key: value for key, value in meta["provenance"]["code"].items() if key not in ("commit", "version")}
     return dict(meta, provenance=dict(meta["provenance"], code=code))
 
 
 def plain_layout_digests(layout):
-    """Hash every published file, excluding the build commit in the layout manifest."""
+    """Hash every published file, excluding the build provenance in the layout manifest."""
     digests = {}
     for path in layout_files(layout):
         name = path.relative_to(layout).as_posix()
         data = path.read_bytes()
         if name == "manifest.json":
             manifest = json.loads(data)
-            manifest["meta"] = _without_build_commit(manifest["meta"])
+            manifest["meta"] = _without_build_provenance(manifest["meta"])
             data = json.dumps(manifest, sort_keys=True).encode()
         digests[name] = sha256(data).hexdigest()
     return digests
