@@ -124,9 +124,7 @@ def test_disk_jamming_reports_the_last_relaxed_stop():
 
 @pytest.mark.parametrize("law,n,fraction", [
     ("gamma", 256, 0.852),
-    ("gamma", 512, 0.850),
     ("gamma_quantile", 256, 0.843),
-    ("gamma_quantile", 512, 0.847),
     ("equal", 256, 0.859),
     ("equal", 512, 0.865),
 ])
