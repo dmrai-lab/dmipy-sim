@@ -24,6 +24,10 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **Packed periodic cells refuse overlapping objects.** Errors name the first ten overlapping pairs, their overlap
+  in metres and the total count, including periodic images. Mixed myelinated and bare cylinders are checked together
+  at their outer walls. Positive gaps below `L × 2⁻²⁴` metres are accepted, with a warning and a `gap_report` giving
+  the number of such pairs and the narrowest gap. Sphere unions continue to allow overlap.
 - **The closed-form cylinder field read takes a walker's compartment from its carried source label.** Earlier versions
   classified it from the float32 radius, so a read could flicker between regions for walkers within rounding distance
   of a wall.

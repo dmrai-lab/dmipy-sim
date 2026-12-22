@@ -15,7 +15,6 @@ import numpy as np
 
 from ..compartments import POOL_IDS
 
-from ..geometry.packing import periodic_min_gap
 from .validation import validate
 from dmipy_replay.spec.substrate import (
     SubstrateSpec,
@@ -250,20 +249,18 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None,
         L = float(g._L_float)
         pools = [PoolSpec(0, "extra", None, water_fraction=1.0), PoolSpec(1, "intra", None, water_fraction=1.0)]
         seeded = {None: [0, 1], "extra": [0], "intra": [1]}[g.pool]
-        centers = np.asarray(getattr(g, "_centers_np", None) if getattr(g, "_centers_np", None) is not None else g._centers_jax, float)
+        centers, radii = g.packed_objects()
         if centers.shape[1] == 2:
             centers = np.column_stack([centers, np.zeros(len(centers))])
         kind = "cylinder" if isinstance(g, PackedCylinders) else "sphere"
         surf = Surface(kind, **({"axis": [0.0, 0.0, 1.0]} if kind == "cylinder" else {}),
-                       instances={"centers": centers.tolist(), "radii": np.asarray(g._radii_np, float).tolist()})
+                       instances={"centers": centers.tolist(), "radii": radii.tolist()})
         table = _kappa_table(g, len(centers))
         wall = Wall("objects", surf, 1, 0, _directional_of(table, kappa), Sided(_rho2(g), _rho2(g)), permeability_table=table)
         bc = ["periodic", "periodic", "open"] if kind == "cylinder" else ["periodic"] * 3
         dom = Domain([-L / 2] * 3, [L / 2] * 3, bc)
         return SubstrateSpec(sid, dom, pools, [wall], Seeding(seeded),
-                             Validity(float(np.min(g._radii_np)), _tiers([wall], pools),
-                                      min_gap=float(periodic_min_gap(centers[:, :2] if kind == "cylinder" else centers,
-                                                                     np.asarray(g._radii_np, float), L))),
+                             Validity(g.length_scales.min_feature, _tiers([wall], pools), min_gap=g.min_gap),
                              description=f"periodic cell of {len(centers)} {kind}s; "
                                          + {None: "both pools", "extra": "the extra-cellular pool", "intra": "the lumens"}[g.pool]
                                          + " seeded", provenance=prov)
@@ -351,7 +348,7 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None,
                 f"periodic cell of {int(sh.sum())} myelinated and {int(pl.sum())} plain cylinders")
         return SubstrateSpec(sid, dom, pools, walls, Seeding(seeded),
                              Validity(float(min([inner.min()] + ([thick.min()] if sh.any() else []))), _tiers(walls, pools),
-                                      min_gap=float(periodic_min_gap(centers[:, :2], outer, L)),
+                                      min_gap=g.min_gap,
                                       thinnest_shell=(float(thick.min()) if sh.any() else None)),
                              realisation={"n_objects": int(N), "packing_fraction": float(np.pi * np.sum(outer ** 2) / L ** 2),
                                           "cell_side": L, "g_ratio": float(np.mean(inner / outer))},

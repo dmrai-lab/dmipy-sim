@@ -462,10 +462,19 @@ def bounce_budget(R_min, nudge, min_gap, step_max):
     one pays for it. (A ``while`` that exits when the batch is done was measured 2.6x slower on a
     sphere and 5x on a mesh under ``vmap``, at identical output -- the dynamic trip count defeats
     XLA's fusion of the outer scan.)
+
+    A negative ``min_gap`` is refused by name: it is an overlap, which the packed cells refuse where
+    they enter, and read here it would divide the step by a negative passage and silently floor the
+    budget at 2.
     """
     import numpy as _np
+    gap = float(min_gap)
+    if not gap >= 0.0:
+        raise ValueError(f"bounce_budget: min_gap must be non-negative, got {gap!r} m")
+    if gap == 0.0:
+        return 32
     chord_floor = 2.0 * _np.sqrt(2.0 * float(nudge) * float(R_min))
-    passage = min(float(min_gap), chord_floor)
+    passage = min(gap, chord_floor)
     return int(_np.clip(_np.ceil(float(step_max) / passage) + 1, 2, 32))
 
 
