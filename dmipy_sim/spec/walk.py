@@ -239,14 +239,32 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     in progress, not the walk.
 
     :func:`walk_cost` estimates or profiles this walk's resolved fixed-step request on a single geometry.
+
+    ``position_integrals`` declares idealised reads on a sealed substrate. Its ``entries`` contain instant times or
+    stretch edges in seconds, and one instant is the declared ``anchor_s``. An explicit ``envelope`` adds bands on
+    the same steps. See the README for the limits and precision parameters.
     """
     if position_integrals is not None:
         from ..engine.position_integrals import walk_integrals
         if backend != "jax" or adaptive_steps or seeding is not None or raw_subset:
             raise ValueError("position_integrals: this walk requires fixed JAX steps and the substrate's own seeding")
-        return walk_integrals(_spec_of_door(spec), n_walkers, T_max, position_integrals, seed=seed,
-                              first_walker=first_walker, require_gpu=require_gpu, batch_size=walker_batch_size,
-                              bounce_budget=bounce_budget, envelope=envelope)
+        if field_read_interval is not None or K_c3 is not None or field_weights is not None or field_far is not None:
+            raise ValueError("field_instants: magnetic fields with idealised reads are unavailable")
+        for name, value in (("block_h", block_h), ("sub_steps", sub_steps), ("K", K), ("window_T", window_T),
+                            ("diffusivity", diffusivity), ("permeability_factor", permeability_factor),
+                            ("object_nodes", object_nodes), ("record_trials", record_trials), ("context", context)):
+            if value is not None:
+                raise ValueError(f"position_integrals: {name} is unavailable on this route")
+        if spool:
+            raise ValueError("position_integrals: spool is unavailable on this route")
+        stated = _spec_of_door(spec)
+        params = dict(spec=stated.id, n_walkers=n_walkers, T_max=str(T_max), seed=seed,
+                      first_walker=first_walker, position_integrals=position_integrals, bounce_budget=bounce_budget,
+                      band_hz=envelope.band_hz if envelope is not None else None)
+        with Run("walk", params=params, run_dir=run_dir) as run:
+            return walk_integrals(stated, n_walkers, T_max, position_integrals, seed=seed,
+                                  first_walker=first_walker, require_gpu=require_gpu, batch_size=walker_batch_size,
+                                  bounce_budget=bounce_budget, envelope=envelope, run=run)
     settings = locals().copy()
     settings.pop("position_integrals")
     settings.pop("run_dir")

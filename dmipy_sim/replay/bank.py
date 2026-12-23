@@ -3704,7 +3704,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
     from ..engine.position_integrals import IntegralWalk, pack_integrals
     if isinstance(walk, IntegralWalk):
         return pack_integrals(walk, id=id, license=license, citation=citation, out_path=out_path,
-                              provenance=provenance, pack_license=pack_license, pack_license_url=pack_license_url)
+                              provenance=provenance, pack_license=pack_license, pack_license_url=pack_license_url,
+                              codec=codec, chunk_walkers=chunk_walkers)
     from ..coefficient_walk import CoefficientWalk
     if (sigma_star is None) != (planned_floor is None):
         raise ValueError("sigma_star (the numerical cap the codec is built for) and planned_floor (the Monte-Carlo floor "

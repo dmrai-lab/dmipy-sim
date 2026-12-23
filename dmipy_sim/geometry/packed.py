@@ -10,7 +10,7 @@ import numpy as np
 
 from ..math.step_law import LONGEST_STEP
 from ._boundary import (keep_side_radial, keep_side_radial_host, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
-                        BounceLoop, WallHit, TrialLog, bounce_budget, wall_push)
+                        BounceLoop, WallHit, TrialLog, bounce_budget, wall_push, path_piece_moment)
 from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
 from .packing import packed_clearance
 
@@ -166,14 +166,8 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
             dlw = jnp.stack([jnp.where(any_hit, -rho_over_D * wall_push(transmit, d_perp, nudge, cos_a, rem_a), f32(0.0)),
                              transmit.astype(f32)])
             if integrate_path:
-                flown = jnp.where(reflecting, t_safe, rem)
                 nudge_length = jnp.where(reflecting, rem_a - rem_new, f32(0))
-                before = pp - p
-                at_wall = before + flown * d
-                # A numerical wall nudge consumes path length too. Include
-                # its own straight piece from the contact to the new point.
-                state = (state + flown * ((before + at_wall) / 2)
-                         + nudge_length * ((at_wall + (p_new - p)) / 2))
+                state = path_piece_moment(state, p, pp, d, rem, t_safe, p_new, reflecting, nudge_length)
             if trials:
                 entry = TrialLog(any_hit, idx[obj].astype(jnp.int32), f32(2.0) * d_perp / R_hit, transmit)
                 return p_new, d_new, rem_new, state, dlw, transmit, reflecting, entry

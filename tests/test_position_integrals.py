@@ -4,7 +4,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from dmipy_sim.engine.position_integrals import _edge_steps
 from dmipy_sim.geometry.packed import PackedCylinders
 
 
@@ -21,28 +20,207 @@ def test_reflected_path_integrates_each_piece():
     assert float(mean_move[0]) == pytest.approx(0.125 * radius, abs=1e-10)
 
 
-def test_integral_edges_are_on_the_physics_grid():
-    np.testing.assert_array_equal(_edge_steps([0, 2.5e-3, 80e-3], 2.5e-3 / 581, 0.1), [0, 581, 18592])
-    with pytest.raises(ValueError, match="nearest"):
-        _edge_steps([0, 0.00011], 0.0001, 0.1)
+def _instant(time):
+    return dict(kind="instant", time_s=time)
 
 
-def test_requested_bands_share_the_walk_with_integrals(tmp_path):
+def _stretch(left, right):
+    return dict(kind="stretch", from_s=left, to_s=right)
+
+
+def _walk(entries, *, geometry=None, duration="0.02", anchor="0", n=32, envelope=None, step=None):
     from dmipy_sim import FreeDiffusion, walk
-    from dmipy_sim.replay.bank import build_replay_pack
-    from dmipy_sim.spec import spec_of
 
-    spec = spec_of(FreeDiffusion())
-    spec = spec.replace(D={pool.name: 2.3e-9 for pool in spec.pools})
-    edges = [0.0, 0.0025, 0.01, 0.0125]
-    plan = dict(edges_s=edges, step_s=0.00025 / 58, block_s=0.00025, sub_steps=58, band_hz=None,
-                bands_per_window=0, pulse_shapes=["square"], gradient_t_per_m_max=1.2, rounding_budget=0.0002,
-                integral_storage="stretches", sequence_notice="square lobes, not playable on a scanner")
-    plain = walk(spec, 32, 0.02, seed=2831, backend="jax", require_gpu=False, position_integrals=plan)
-    bands = {**plan, "band_hz": 400.0, "bands_per_window": 16, "pulse_shapes": ["square", "trapezoid"]}
-    hybrid = walk(spec, 32, 0.02, seed=2831, backend="jax", require_gpu=False, position_integrals=bands)
-    np.testing.assert_allclose(plain.integrals, hybrid.integrals, rtol=2e-6, atol=1e-14)
-    pack = build_replay_pack(hybrid, id="free-hybrid", license="CC0-1.0", citation="", out_path=tmp_path / "hybrid.rpk")
+    geometry = FreeDiffusion() if geometry is None else geometry
+    spec = geometry.spec.replace(D={pool.name: 2e-9 for pool in geometry.spec.pools})
+    return walk(spec, n, duration, seed=2831, envelope=envelope, position_integrals={
+        "entries": entries, "anchor_s": anchor, "step_s": step,
+        "gradient_t_per_m_max": 1.2, "q_rad_per_m_max": 1e6, "rounding_budget": 0.001,
+    })
+
+
+def _pack(walk, out_path=None):
+    from dmipy_sim.replay.bank import build_replay_pack
+
+    return build_replay_pack(walk, id="ideal-position-example", license="CC0-1.0", citation="", out_path=out_path)
+
+
+def _decoded(pack):
+    from dmipy_replay.replay.codec import decode_chunks
+
+    record = pack.meta["compression"]["channels"]["position_integrals"]
+    count = pack.meta["walk_params"]["n_walkers"]
+    return [
+        np.zeros((count, 3)) if row["zero"] else row["number_step"] * decode_chunks(
+            pack.arrays[row["stream"]], pack.arrays[row["chunks"]], row["bits"], record["chunk_walkers"],
+            count, (3,), codec=record["codec"], check_padding=True)
+        for row in record["entries"]
+    ]
+
+
+def test_position_times_require_exact_grid():
+    with pytest.raises(ValueError, match=r"11/100000 s.*nearest 1/10000 and 1/5000 s"):
+        _walk([_instant("0"), _instant("0.00011")], step="0.0001")
+
+
+def test_timed_rows_use_unwrapped_steps_midpoints_and_declared_anchor(monkeypatch, tmp_path):
+    import json
+    from fractions import Fraction
+
+    from safetensors import safe_open
+    from dmipy_sim.engine import position_integrals
+
+    monkeypatch.setattr(position_integrals, "pair_step", lambda key: jnp.array([1.0, 0, 0], dtype=jnp.float32))
+    times = ["0", "0.001", "0.003"]
+    entries = [_instant(t) for t in times] + [_stretch(times[0], times[2]), _stretch(times[1], times[2])]
+    walk = _walk(entries, duration="0.004", anchor=times[1], n=4)
+    path = tmp_path / "ideal.rpk"
+    pack = _pack(walk, path)
+    record = pack.meta["compression"]["channels"]["position_integrals"]
+    step = float(Fraction(record["step_s"]))
+    speed = np.sqrt(6 * walk.diffusivity / step)
+    with safe_open(path, framework="numpy") as file:
+        assert json.loads(file.metadata()["rpk"])["compression"]["channels"]["position_integrals"] == record
+        assert set(file.keys()) == set(pack.arrays)
+    assert record["bands_per_window"] == 0
+    assert record["entries"][1]["zero"]
+    assert record["entries"][1]["stream"] is None
+    assert record["pool_at_instants"] == "comp_static"
+    assert record["notice"].endswith("not playable on a scanner")
+    expected = speed * np.array([-0.001, 0.0, 0.002, 0.003 * 0.0005, 0.002 * 0.001])
+    for row, item, value in zip(_decoded(pack), record["entries"], expected, strict=True):
+        np.testing.assert_allclose(row[:, 0], value, atol=item["rounding_max"] + abs(value) * 2e-6, rtol=0)
+        np.testing.assert_array_equal(row[:, 1:], 0)
+
+
+def test_periodic_path_step_keeps_the_unwrapped_endpoint():
+    radius = 3e-6
+    geometry = PackedCylinders([radius], [[0.0, 0.0]], 4 * radius, pool="extra")
+    start = jnp.array([1.95 * radius, 0, 0], dtype=jnp.float32)
+    displacement = jnp.array([0.1 * radius, 0, 0], dtype=jnp.float32)
+    end, mean, exhausted = geometry.path_step(start, displacement, jax.random.PRNGKey(1), jnp.int32(0))
+    assert not exhausted
+    np.testing.assert_allclose(end, start + displacement, rtol=2e-7)
+    np.testing.assert_allclose(mean, displacement / 2, rtol=2e-7)
+
+
+def test_mixed_entries_and_optional_bands_share_the_walk(tmp_path):
+    from dmipy_replay import Envelope
+
+    zero = _instant("0")
+    instant = _instant("0.0025")
+    stretches = [_stretch("0", "0.0025"), _stretch("0.01", "0.0125")]
+    step = "1/400000"
+    plain = _walk([zero, instant, *stretches], step=step)
+    just_instants = _walk([zero, instant], step=step)
+    just_stretches = _walk([zero, *stretches], step=step)
+    envelope = Envelope("requested band", 400.0, 1.2, (), None, None, None)
+    hybrid = _walk([zero, instant, *stretches], step=step, envelope=envelope)
+    for both, only, banded in zip(plain.rows, (*just_instants.rows, *just_stretches.rows), hybrid.rows, strict=True):
+        np.testing.assert_array_equal(both, only)
+        np.testing.assert_array_equal(both, banded)
+    pack = _pack(hybrid, tmp_path / "hybrid.rpk")
     assert pack.K == 16
-    assert pack.arrays["position_integrals"].shape == (32, 3, 3)
     assert pack.meta["walk_params"]["position_integrals"]["band_hz"] == 400.0
+    for rounded, entry, decoded in zip(hybrid.rows, hybrid.plan["entries"][1:], _decoded(pack)[1:], strict=True):
+        np.testing.assert_array_equal(rounded * entry["number_step"], decoded)
+
+
+@pytest.mark.parametrize(("kwargs", "refusal"), [
+    ({"surface_relaxivity_t2": 1e-6}, "local_time_instants"),
+    ({"permeability": 1e-6}, "permeability"),
+])
+def test_unavailable_wall_physics_is_refused(kwargs, refusal):
+    from dmipy_sim import Sphere
+
+    with pytest.raises(ValueError, match=refusal):
+        _walk([_instant("0"), _instant("0.001")], geometry=Sphere(3e-6, **kwargs))
+
+
+def _compare_moments(displacement, diffusivity_time, exact, q):
+    """Simultaneous normal Monte Carlo intervals for the mean and two moment statistics."""
+    from scipy.stats import norm
+
+    # At most 15 comparisons across free water and the two pores at two times.
+    critical = norm.isf(0.001 / (2 * 15))
+    samples = np.stack((np.cos(q * displacement), displacement**2, displacement**4))
+    signal, second, fourth = samples.mean(axis=1)
+    estimate = np.array([signal, second / (2 * diffusivity_time), fourth / second**2 - 3])
+    # Form each influence value from the paired displacement before averaging.
+    influence = np.stack((samples[0], samples[1] / (2 * diffusivity_time),
+                          samples[2] / second**2 - 2 * fourth / second**3 * samples[1]))
+    for observed, target, se in zip(estimate, exact, influence.std(axis=1, ddof=1) / np.sqrt(len(displacement)), strict=True):
+        assert observed == pytest.approx(target, abs=critical * se)
+
+
+def test_free_instant_pair_matches_gaussian_signal_and_moments():
+    time = 0.008
+    q = 2e5
+    walk = _walk([_instant("0"), _instant("0.001"), _instant("0.009")], duration="0.009", n=1536)
+    _, first, last = _decoded(_pack(walk))
+    pair = last[:, 0] - first[:, 0]
+    _compare_moments(pair, time, [np.exp(-q**2 * time * walk.diffusivity), walk.diffusivity, 0], q)
+
+
+def _neumann_reference(shape, geometry, radius, diffusivity, times, q):
+    from dmipy_sim.math.step_law import SteppedPore
+
+    # Project x, x², x³ and exp(iqx) onto the continuous Neumann eigenfunctions.
+    # The radial integration resolves 16 modes per angular order. Angular orders
+    # above 6 contribute less than 1e-10 at the tested qR = 0.8.
+    pore = SteppedPore(shape, 2 * radius, diffusivity, geometry, n_modes=(6, 16))
+    positions, weights = pore.positions(n_rad=96)
+    if shape == "cylinder":
+        theta = 2 * np.pi * np.arange(48) / 48
+        xy = positions[:, 0, None] * np.exp(1j * theta)
+        positions = np.stack((xy.real, xy.imag, np.zeros_like(xy.real)), axis=-1).reshape(-1, 3)
+        weights = np.repeat(weights / 48, 48)
+    axis = 0 if shape == "cylinder" else 2
+    x = positions[:, axis]
+    weights = weights / weights.sum()
+    modes = pore.modes_at(positions)
+    modes /= np.sqrt((modes**2) @ weights)[:, None]
+    c1, c2, c3, cphase = (modes @ (weights * value) for value in (x, x**2, x**3, np.exp(1j * q * x)))
+    for time in times:
+        decay = np.exp(-diffusivity * time * pore.lam)
+        second = 2 * (weights @ x**2 - decay @ c1**2)
+        fourth = 2 * (weights @ x**4) + decay @ (6 * c2**2 - 8 * c1 * c3)
+        yield decay @ np.abs(cphase)**2, second / (2 * time), fourth / second**2 - 3
+
+
+@pytest.mark.parametrize("shape", ["cylinder", "sphere"])
+def test_sealed_pore_instant_signal_diffusivity_and_kurtosis(shape):
+    from dmipy_sim import Cylinder, Sphere
+
+    radius = 2.5e-6
+    geometry = Sphere(radius) if shape == "sphere" else Cylinder(radius, (0, 0, 1))
+    short, long = "0.0002", "0.008"
+    walk = _walk([_instant("0"), _instant(short), _instant(long)], geometry=geometry, duration=long, n=1536)
+    q = 0.8 / radius
+    times = (float(short), float(long))
+    exact = list(_neumann_reference(shape, geometry, radius, walk.diffusivity, times, q))
+    axis = 2 if shape == "sphere" else 0
+    for end, time, reference in zip(_decoded(_pack(walk))[1:], times, exact, strict=True):
+        _compare_moments(end[:, axis], time, reference, q)
+    if shape == "sphere":
+        assert exact[-1][-1] == pytest.approx(-3 / 7, abs=0.0002)
+
+
+def test_square_lobes_on_stretches_converge_to_instant_pair():
+    from dmipy_analytic.constants import GAMMA
+    from scipy.stats import norm
+
+    n = 1536
+    width, separation = 0.00025, 0.008
+    q = 8e4
+    gradient = q / (GAMMA * width)
+    entries = [_instant("0"), _instant("0.008"), _stretch("0", "0.00025"), _stretch("0.008", "0.00825")]
+    walk = _walk(entries, duration="0.00825", n=n)
+    _, end, first, last = _decoded(_pack(walk))
+    square = np.cos(GAMMA * gradient * (last[:, 0] - first[:, 0]))
+    instant = np.cos(q * end[:, 0])
+    exact = np.exp(-q**2 * walk.diffusivity * np.array([separation - width / 3, separation]))
+    critical = norm.isf(0.001 / 4)
+    for samples, expected in ((square, exact[0]), (square - instant, exact[0] - exact[1])):
+        se = samples.std(ddof=1) / np.sqrt(n)
+        assert samples.mean() == pytest.approx(expected, abs=critical * se + 2 * walk.plan["rounding_budget"])

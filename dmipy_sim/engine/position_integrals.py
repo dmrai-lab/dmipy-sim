@@ -1,275 +1,390 @@
-"""Accumulate displacement integrals on the walk clock."""
+"""Positions and displacement integrals at declared times in the substrate frame."""
 from dataclasses import dataclass
+from fractions import Fraction
+from math import ceil, gcd, isfinite, pi
 
-import jax
-import jax.numpy as jnp
 import numpy as np
+from dmipy_analytic.constants import GAMMA
+from dmipy_replay.spec.substrate import SubstrateSpec
 
+from .._lazy_jax import jax, jnp
+from ..coefficient_walk import CoefficientWalk
+from ..math.step_law import band_step
 from ..spec.build import geometry_from_spec
-from .physics import pair_step, seed_walkers, sub_step_rules
+from .physics import MAX_SUB_STEPS, STEP_TOLERANCE, pair_step, seed_walkers, sub_step_rules
+
+NOTICE = "Idealised pulses, not playable on a scanner"
+
+
+@dataclass(frozen=True)
+class Entry:
+    """An instant or stretch on the exact clock (seconds from the walk start)."""
+
+    kind: str
+    left: Fraction
+    right: Fraction
+
+    @property
+    def duration(self):
+        return self.right - self.left
+
+    def to_meta(self):
+        if self.kind == "instant":
+            return dict(kind=self.kind, time_s=str(self.left), units="m")
+        return dict(kind=self.kind, from_s=str(self.left), to_s=str(self.right), units="m s")
 
 
 @dataclass
 class IntegralWalk:
-    spec: object
+    """A fixed-step walk carrying declared position rows and optional sine bands."""
+
+    spec: SubstrateSpec
     n_walkers: int
     T: float
     diffusivity: float
     seed: int
     first_walker: int
     plan: dict
-    integrals: np.ndarray
+    rows: tuple[np.ndarray, ...]
+    starts: np.ndarray
     compartment: np.ndarray
     work: dict
-    bands: object = None
-
-    @property
-    def n_blocks(self):
-        return round(self.T / self.plan["block_s"])
-
-    @property
-    def sub_steps(self):
-        return self.plan["sub_steps"]
-
-    @property
-    def dt_sim(self):
-        return self.plan["step_s"]
+    bands: CoefficientWalk | None
 
 
-def _edge_steps(times, step, duration):
-    edges = np.asarray(times, np.float64)
-    if (edges.ndim != 1 or len(edges) < 2 or not np.isfinite(edges).all() or edges[0] != 0
-            or np.any(np.diff(edges) <= 0) or edges[-1] > duration):
-        raise ValueError("position_integrals.edges_s: state increasing edges from zero within the walk")
-    indices = np.rint(edges / step).astype(np.int64)
-    off_grid = np.flatnonzero(np.abs(edges / step - indices) > 1e-8)
-    if len(off_grid):
-        edge = edges[off_grid[0]]
-        near = np.array([np.floor(edge / step), np.ceil(edge / step)]) * step
-        raise ValueError(f"position_integrals.edges_s: edge {edge:g} s is off the step grid; nearest {near} s")
-    return indices
+def _time(value, name):
+    """Parse decimal or rational seconds without a binary floating-point clock."""
+    try:
+        return Fraction(str(value))
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError(f"position_integrals.{name}: state finite decimal or rational seconds") from exc
 
 
-def _advance(geometry, starts, keys, labels, indices, diffusion, step, end):
-    length = jnp.float32(np.sqrt(6 * diffusion * step))
-    step_s = jnp.float64(step)
-    path_step = geometry.path_step
-
-    def one(start, key, label):
-        def stretch(carry, interval):
-            def move(_, state):
-                r, key, exhausted, total = state
-                key, draw, wall = jax.random.split(key, 3)
-                after, mean_move, ran_out = path_step(r, pair_step(draw) * length, wall, label)
-                mean = r.astype(jnp.float64) - start.astype(jnp.float64) + mean_move.astype(jnp.float64)
-                return after, key, exhausted | ran_out, total + step_s * mean
-
-            r, key, exhausted = carry
-            r, key, exhausted, value = jax.lax.fori_loop(
-                interval[0], interval[1], move, (r, key, exhausted, jnp.zeros(3, dtype=jnp.float64)))
-            return (r, key, exhausted), value
-
-        state, rows = jax.lax.scan(stretch, (start, key, jnp.bool_(False)),
-                                   jnp.stack((indices[:-1], indices[1:]), axis=1))
-        # Advance the echo padding too. It has no stored integral.
-        state, _ = stretch(state, (indices[-1], end))
-        return rows, state[2]
-
-    return jax.vmap(one)(starts, keys, labels)
+def _entries(plan, end):
+    anchor = _time(plan["anchor_s"], "anchor_s")
+    entries = []
+    for row in plan["entries"]:
+        kind = row["kind"]
+        if kind == "instant":
+            time = _time(row["time_s"], "time_s")
+            entry = Entry(kind, time, time)
+        elif kind == "stretch":
+            entry = Entry(kind, _time(row["from_s"], "from_s"), _time(row["to_s"], "to_s"))
+            if entry.duration <= 0:
+                raise ValueError("position_integrals.entries: stretch edges must increase")
+        else:
+            raise ValueError(f"position_integrals.entries: unknown kind {kind!r}")
+        if entry.left < 0 or entry.right > end:
+            raise ValueError(f"position_integrals.entries: times must be within 0 to {end} s")
+        entries.append(entry)
+    zero = Entry("instant", anchor, anchor)
+    if zero not in entries or len(entries) < 2 or len(set(entries)) != len(entries):
+        raise ValueError("position_integrals.entries: declare the anchor instant and distinct position entries")
+    if Entry("instant", Fraction(0), Fraction(0)) not in entries:
+        raise ValueError("position_integrals.entries: declare the start instant to recover the absolute anchor")
+    return anchor, tuple(entries)
 
 
-def _advance_with_bands(geometry, starts, keys, labels, indices, diffusion, plan, n_windows, n_bw):
-    """Use the ordinary block moments and ring projection on the same steps as the integrals."""
+def _step_index(time, step):
+    ratio = time / step
+    if ratio.denominator != 1:
+        lower = ratio.numerator // ratio.denominator
+        raise ValueError(f"position_integrals.step_s: {time} s is off the step grid; "
+                         f"nearest {lower * step} and {(lower + 1) * step} s")
+    return ratio.numerator
+
+
+def _clock(geometry, diffusion, end, entries, given_step):
+    times = sorted({Fraction(0), end, *(e.left for e in entries), *(e.right for e in entries)})
+    shortest = min(b - a for a, b in zip(times, times[1:]))
+    denom = shortest.denominator
+    for time in times:
+        denom = denom * time.denominator // gcd(denom, time.denominator)
+    tick = Fraction(gcd(*(int(t * denom) for t in times)), denom)
+    gap_s = float(shortest)
+    rules = sub_step_rules(geometry, diffusion, gap_s, f_band=0.0)
+    # The bulk mode decaying on the shortest time scale has rate 1 / gap_s.
+    rules["declared times"] = ceil(gap_s / band_step(1 / (2 * pi * gap_s), STEP_TOLERANCE))
+    count = max(rules.values())
+    if count > MAX_SUB_STEPS:
+        raise ValueError("position_integrals.step_s: the shortest interval needs too many sub-steps")
+    limit = shortest / count
+    step = tick / ceil(tick / limit) if given_step is None else _time(given_step, "step_s")
+    if step <= 0:
+        raise ValueError("position_integrals.step_s: state a positive step")
+    indices = {t: _step_index(t, step) for t in times}
+    if step > limit:
+        raise ValueError(f"position_integrals.step_s: {step} s exceeds the step law limit {limit} s")
+    if indices[end] > np.iinfo(np.int32).max:
+        raise ValueError("position_integrals.step_s: the common grid exceeds the fixed-step index range")
+    return step, indices, rules
+
+
+def _advance(geometry, starts, keys, labels, schedule, diffusion, step, steps, band_count):
+    """Walk the same unwrapped positions with every selection of output rows."""
     from dmipy_replay.replay.compression import cosine_band_scale
     from .accumulate import BLOCK_ORDER, coefficient_form, ring_scan
 
-    count, K, m = plan["sub_steps"], plan["bands_per_window"], BLOCK_ORDER
-    step, block = plan["step_s"], plan["block_s"]
+    instant_steps, stretch_left, stretch_right = schedule
+    order = BLOCK_ORDER
     length = jnp.float32(np.sqrt(6 * diffusion * step))
-    scale = jnp.asarray(cosine_band_scale(K, n_bw * block), dtype=jnp.float64)
-    powers = ((jnp.arange(count, dtype=jnp.float64) + 0.5) / count - 0.5)[:, None] ** jnp.arange(m + 1)
+    scale = jnp.asarray(cosine_band_scale(band_count, steps * step), dtype=jnp.float64) if band_count else None
 
     def one(start, key, label):
-        def interval(carry, block_index):
-            def move(state, i):
-                r, key, exhausted, rows, moments, qv = state
-                key, draw, wall = jax.random.split(key, 3)
-                after, mean_move, ran_out = geometry.path_step(r, pair_step(draw) * length, wall, label)
-                index = block_index * count + i
-                row = jnp.searchsorted(indices, index, side="right") - 1
-                mean = r.astype(jnp.float64) - start.astype(jnp.float64) + mean_move.astype(jnp.float64)
-                rows = rows.at[row].add(step * mean, mode="drop")
+        def interval(carry, index):
+            r, key, exhausted, instants, stretches = carry
+            key, draw, wall = jax.random.split(key, 3)
+            after, mean_move, ran_out = geometry.path_step(r, pair_step(draw) * length, wall, label)
+            end = after.astype(jnp.float64) - start.astype(jnp.float64)
+            instants = jnp.where((instant_steps == index + 1)[:, None], end, instants)
+            mean = r.astype(jnp.float64) - start.astype(jnp.float64) + mean_move.astype(jnp.float64)
+            active = (stretch_left <= index) & (index < stretch_right)
+            stretches = stretches + jnp.where(active[:, None], step * mean, 0.0)
+            carry = after, key, exhausted | ran_out, instants, stretches
+            if band_count:
+                # The single step is at the centre of its projection block.
                 dx = after.astype(jnp.float64) - r.astype(jnp.float64)
-                return (after, key, exhausted | ran_out, rows, moments + powers[i, :, None] * dx,
-                        qv + dx**2), None
+                moments = jnp.zeros((order + 1, 3), dtype=jnp.float64).at[0].set(dx)
+                return carry, None, (moments, None, dx**2, None, None, None, None, None, None)
+            return carry, None, None
 
-            zero = (jnp.zeros((m + 1, 3), dtype=jnp.float64), jnp.zeros(3, dtype=jnp.float64))
-            state, _ = jax.lax.scan(move, (*carry, *zero), jnp.arange(count))
-            return state[:4], None, (state[4], None, state[5], None, None, None, None, None, None)
-
-        def window(carry, w):
-            r_start = carry[0]
-            carry, projected, _, _, _, _, qv, _ = ring_scan(
-                interval, carry, n_bw, K, m, has_blt=False, dtype=jnp.float64, offset=w * n_bw)
-            coeffs, residual = coefficient_form(r_start, carry[0], projected, scale)
-            return carry, (coeffs, residual, qv[0])
-
-        initial = (start, key, jnp.bool_(False), jnp.zeros((len(indices) - 1, 3), dtype=jnp.float64))
-        state, storage = jax.lax.scan(window, initial, jnp.arange(n_windows))
-        return state[3], state[2], storage
+        initial = (start, key, jnp.bool_(False), jnp.zeros((instant_steps.size, 3), dtype=jnp.float64),
+                   jnp.zeros((stretch_left.size, 3), dtype=jnp.float64))
+        if band_count:
+            state, projected, _, _, _, _, qv, _ = ring_scan(
+                interval, initial, steps, band_count, order, has_blt=False, dtype=jnp.float64)
+            coeffs, residual = coefficient_form(start, state[0], projected, scale)
+            bands = (coeffs, residual, qv[0])
+        else:
+            state = jax.lax.fori_loop(0, steps, lambda i, carry: interval(carry, i)[0], initial)
+            bands = ()
+        return state[3], state[4], state[2], bands
 
     return jax.vmap(one)(starts, keys, labels)
 
 
+def _refuse_physics(spec):
+    if (spec.domain.surface_relaxivity or any(w.surface_relaxivity.inside or w.surface_relaxivity.outside
+                                              for w in spec.walls)):
+        raise ValueError("local_time_instants: surface relaxation with idealised reads is unavailable")
+    if any(pool.susceptibility is not None for pool in spec.pools):
+        raise ValueError("field_instants: magnetic fields with idealised reads are unavailable")
+    if any(w.mt_reactivity.inside or w.mt_reactivity.outside for w in spec.walls):
+        raise ValueError("position_integrals: magnetisation transfer is unavailable")
+    if any(w.permeability.in_to_out or w.permeability.out_to_in or w.permeability_table is not None for w in spec.walls):
+        raise ValueError("permeability: idealised walks require sealed walls; volume relaxation needs residence times")
+
+
+def _band_count(end, step, envelope):
+    from .accumulate import BLOCK_OMEGA_H, window_count
+
+    if envelope is None:
+        return 0
+    windows, _ = window_count(float(end))
+    if windows != 1:
+        raise ValueError("position_integrals.bands: optional bands require a single storage window")
+    count = envelope.mode_count(float(end))
+    # Resolve a projection block independently of the already fixed physics grid.
+    # A sub-step per block always divides that grid, including a prime step count.
+    if pi * count * float(step / end) > BLOCK_OMEGA_H:
+        raise ValueError("position_integrals.bands: the chosen step is too coarse for the requested projection band")
+    return count
+
+
 def _coefficients(storage, plan, geometry, spec, diffusion, duration, labels, envelope, seed, first_walker):
-    from ..coefficient_walk import CoefficientWalk
-    from .accumulate import BLOCK_ORDER, window_count
+    from .accumulate import BLOCK_ORDER
 
     pos, residual, qv = (np.concatenate(part) for part in zip(*storage, strict=True))
-    block = dict(h=plan["block_s"], n_blocks=round(duration / plan["block_s"]), m=BLOCK_ORDER,
+    block = dict(h=float(Fraction(plan["step_s"])), n_blocks=plan["steps"], m=BLOCK_ORDER,
                  rule="given", precision="float64", projection_precision="float64",
-                 k0_residual_m=float(np.max(np.abs(residual))), quadratic_variation={"positions_mean_m2": qv.mean(axis=(0, 1)).tolist()})
-    return CoefficientWalk(pos, duration, plan["bands_per_window"], BLOCK_ORDER, block, window_count(duration)[0],
-                           plan["step_s"], plan["sub_steps"], compartment=labels, qv_positions=qv, seed=seed,
+                 k0_residual_m=float(np.max(np.abs(residual))),
+                 quadratic_variation={"positions_mean_m2": qv.mean(axis=0).tolist()})
+    return CoefficientWalk(pos[:, None], duration, plan["bands_per_window"], BLOCK_ORDER, block, 1,
+                           block["h"], 1, compartment=labels, qv_positions=qv[:, None], seed=seed,
                            first_walker=first_walker, spec=spec, geometry=geometry, diffusivity=diffusion, envelope=envelope)
 
 
+def _precision(plan, kind):
+    key = "q_rad_per_m_max" if kind == "instant" else "gradient_t_per_m_max"
+    limit = float(plan[key])
+    budget = float(plan["rounding_budget"])
+    if not isfinite(limit) or limit <= 0 or not isfinite(budget) or budget <= 0:
+        raise ValueError(f"position_integrals.{key} and rounding_budget: state positive finite limits")
+    sensitivity = limit if kind == "instant" else GAMMA * limit
+    number_step = budget / (np.sqrt(3) * sensitivity)
+    if not isfinite(number_step) or number_step <= 0:
+        raise ValueError(f"position_integrals.{key}: no finite rounding step at the stated budget")
+    return number_step, sensitivity
 
-def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, require_gpu, batch_size, bounce_budget, envelope):
-    from dmipy_replay.replay.envelope import Envelope
-    from .accumulate import window_count
 
-    band = plan["band_hz"]
-    if band is not None:
-        if envelope is None:
-            envelope = Envelope("ordered band", band, plan["gradient_t_per_m_max"], (), None, None, None)
-        if envelope.band_hz != band:
-            raise ValueError("position_integrals.band_hz: the plan and envelope disagree")
-    elif envelope is not None:
-        raise ValueError("position_integrals.band_hz: the plan stores no bands")
+def _round_row(values, number_step, entry, seed, first_walker):
+    """Stochastic rounding on the declared lattice, independent of walk keys and row selection."""
+    counter = np.random.PCG64(np.random.SeedSequence([seed, *repr(entry).encode("ascii")]))
+    counter.advance(first_walker * 3)
+    scaled = values / number_step
+    lower = np.floor(scaled)
+    rounded = lower + (np.random.Generator(counter).random(values.shape) < scaled - lower)
+    if not np.isfinite(rounded).all() or np.max(np.abs(rounded)) >= (1 << 31):
+        raise ValueError("position_integrals.rounding_budget: rounded position exceeds integer range")
+    return rounded.astype(np.int32)
+
+
+def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, require_gpu, batch_size, bounce_budget, envelope,
+                   run):
+    """Walk a sealed substrate and store anchored rows on its exact clock."""
     if require_gpu and jax.devices()[0].platform != "gpu":
         raise RuntimeError("position_integrals: a GPU was required")
+    if n_walkers is None or n_walkers <= 0 or batch_size <= 0 or first_walker < 0:
+        raise ValueError("position_integrals: state positive n_walkers and walker_batch_size and nonnegative first_walker")
+    end = _time(duration, "T_max")
+    if end <= 0:
+        raise ValueError("position_integrals.T_max: state a positive duration")
     spec.validate()
+    _refuse_physics(spec)
+    if spec.seeding.rule != "uniform_by_volume":
+        raise ValueError(f"position_integrals.seeding: {spec.seeding.rule!r} is unavailable")
     geometry = geometry_from_spec(spec)
     if not geometry.supports_path_step:
         raise ValueError(f"position_integrals: {type(geometry).__name__} cannot report reflected path pieces")
-    if (any(float(v) != 0.0 for wall in spec.to_dict()["walls"] for v in wall["permeability"].values())
-            or any(pool.susceptibility is not None for pool in spec.pools)):
-        raise ValueError("position_integrals: permeability and spatially varying field are unavailable")
+    diffusion = spec.pool(spec.seeding.pools[0]).D
+    if diffusion is None or not isfinite(diffusion) or diffusion <= 0 or any(pool.D != diffusion for pool in spec.pools):
+        raise ValueError("position_integrals: state a common positive pool diffusivity")
     if bounce_budget is not None:
         geometry.bounce_budget = bounce_budget
     if geometry.has_walls:
         _ = geometry.bounce_loop  # construct the geometry's kernel outside the JAX trace
-    diffusion = spec.pool(spec.seeding.pools[0]).D
-    if diffusion is None or any(pool.D != diffusion for pool in spec.pools):
-        raise ValueError("position_integrals: state a common pool diffusivity")
-    step = float(plan["step_s"])
-    count = int(plan["sub_steps"])
-    block = float(plan["block_s"])
-    rules = sub_step_rules(geometry, diffusion, block, f_band=(0.0 if band is None else band), surface=band is not None)
-    if (not np.isfinite(step) or step <= 0 or count < max(rules.values())
-            or not np.isclose(step * count, block, rtol=1e-12, atol=0)
-            or abs(duration / step - round(duration / step)) > 1e-8):
-        raise ValueError("position_integrals.step_s: the step must divide the walk and meet the step law")
-    indices = _edge_steps(plan["edges_s"], step, duration)
-    stop = round(duration / step)
+
+    anchor, entries = _entries(plan, end)
+    step, indices, rules = _clock(geometry, diffusion, end, entries, plan.get("step_s"))
+    record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=indices[end],
+                  frame="substrate", unwrapped=True, notice=NOTICE, entries=[])
+    bands = _band_count(end, step, envelope)
+    record["bands_per_window"] = bands
+    record["band_hz"] = envelope.band_hz if envelope is not None else None
+    instants = [e.left for e in entries if e.kind == "instant"]
+    stretches = [e for e in entries if e.kind == "stretch"]
+    anchor_index = instants.index(anchor)
+    precisions = {kind: _precision(plan, kind) for kind in {e.kind for e in entries if e.duration or e.left != anchor}}
+    for key in ("q_rad_per_m_max", "gradient_t_per_m_max"):
+        record[key] = float(plan[key]) if key in plan else None
+    record["rounding_budget"] = float(plan["rounding_budget"])
+
     x64 = jax.enable_x64 if hasattr(jax, "enable_x64") else jax.experimental.enable_x64
+    parts: list[list[np.ndarray]] = [[] for _ in entries]
+    rounding = np.zeros(len(entries))
+    storage = []
+    run.phase("walk idealised positions", steps=indices[end], step_s=str(step), step_rule=rules)
     with x64():
+        schedule = tuple(jnp.asarray(values, dtype=jnp.int32) for values in (
+            [indices[t] for t in instants], [indices[e.left] for e in stretches], [indices[e.right] for e in stretches]))
         _, starts, keys, _ = seed_walkers(geometry, n_walkers, seed, first_walker=first_walker)
-        labels = jax.jit(jax.vmap(geometry.classify_position))(starts) != 0
-        # The geometry's binary labels are in the substrate's pool-ID namespace.
-        results, stored_bands = [], []
-        nw, window = window_count(duration)
-        n_bw = round(window / block)
-        if band is None:
-            run = jax.jit(lambda r, k, label: _advance(geometry, r, k, label, jnp.asarray(indices), diffusion, step, stop))
-        else:
-            if envelope.mode_count(window) != plan["bands_per_window"] or n_bw * nw * count != stop:
-                raise ValueError("position_integrals: the stored band or block grid disagrees with the walk")
-            run = jax.jit(lambda r, k, label: _advance_with_bands(
-                geometry, r, k, label, jnp.asarray(indices), diffusion, plan, nw, n_bw))
-        for start in range(0, n_walkers, batch_size):
-            rows, exhausted, *bands = run(starts[start:start + batch_size], keys[start:start + batch_size],
-                                           labels[start:start + batch_size])
-            if bands:
-                stored_bands.append(tuple(np.asarray(part) for part in bands[0]))
+        labels = jax.jit(jax.vmap(lambda r: geometry.pool_of(geometry.classify_position(r))))(starts)
+        advance = jax.jit(lambda r, k, label: _advance(geometry, r, k, label, schedule, diffusion, float(step),
+                                                       indices[end], bands))
+        for first, last in run.batches(n_walkers, batch_size, what="idealised positions"):
+            batch = slice(first, last)
+            points, areas, exhausted, projected = advance(starts[batch], keys[batch], labels[batch])
             if np.any(np.asarray(exhausted)):
                 raise ValueError("position_integrals: a reflected step exhausted the bounce budget")
-            results.append(np.asarray(rows))
-    labels = np.asarray(labels, dtype=np.int16 if band is None else np.int8)
-    coefficients = (_coefficients(stored_bands, plan, geometry, spec, diffusion, duration, labels, envelope, seed, first_walker)
-                    if stored_bands else None)
-    return IntegralWalk(spec, n_walkers, duration, diffusion, seed, first_walker, plan, np.concatenate(results),
+            points, areas = np.asarray(points), np.asarray(areas)
+            origin = points[:, anchor_index]
+            if bands:
+                storage.append(tuple(np.asarray(values) for values in projected))
+            for i, entry in enumerate(entries):
+                if entry.kind == "instant" and entry.left == anchor:
+                    continue
+                if entry.kind == "instant":
+                    full = points[:, instants.index(entry.left)] - origin
+                else:
+                    full = areas[:, stretches.index(entry)] - float(entry.duration) * origin
+                number_step, _ = precisions[entry.kind]
+                rounded = _round_row(full, number_step, entry, seed, first_walker + first)
+                rounding[i] = max(rounding[i], float(np.max(np.linalg.norm(rounded * number_step - full, axis=1))))
+                parts[i].append(rounded)
+
+    rows = []
+    for i, entry in enumerate(entries):
+        item = entry.to_meta()
+        item.update(anchor_s=str(anchor), rounding_max=float(rounding[i]))
+        if parts[i]:
+            number_step, sensitivity = precisions[entry.kind]
+            item.update(number_step=number_step, rounding_phase_max=sensitivity * rounding[i], zero=False)
+            rows.append(np.concatenate(parts[i]))
+        else:
+            item.update(number_step=None, rounding_phase_max=0.0, zero=True)
+        record["entries"].append(item)
+    labels = np.asarray(labels, dtype=np.int8)
+    coefficients = (_coefficients(storage, record, geometry, spec, diffusion, float(end), labels, envelope,
+                                  seed, first_walker) if storage else None)
+    return IntegralWalk(spec, n_walkers, float(end), diffusion, seed, first_walker, record, tuple(rows), np.asarray(starts),
                         labels, {"backend": "jax", "step_rule": rules}, coefficients)
 
 
-def _round_rows(walk):
-    """Stochastic rounding to adjacent float32 values on an independent stream."""
-    full = walk.integrals
-    nearest = full.astype(np.float32)
-    lower = np.where(nearest > full, np.nextafter(nearest, np.float32(-np.inf)), nearest)
-    upper = np.where(nearest < full, np.nextafter(nearest, np.float32(np.inf)), nearest)
-    spacing = upper.astype(np.float64) - lower.astype(np.float64)
-    probability = np.divide(full - lower, spacing, out=np.zeros_like(full), where=spacing > 0)
-    # This stream does not advance the placement or physics keys. Index it by
-    # stable walker ID so partitioning a walk does not change rounded rows.
-    counter = np.random.PCG64(np.random.SeedSequence([walk.seed, 0x729055]))
-    counter.advance(walk.first_walker * full.shape[1] * full.shape[2])
-    return np.where(np.random.Generator(counter).random(full.shape) < probability, upper, lower)
-
-
-def pack_integrals(walk, *, id, license, citation, out_path, provenance, pack_license, pack_license_url):
-    """Assemble the segment-only walk through the usual RPK container writer."""
-    from dmipy_analytic.constants import GAMMA
-    from ..replay.bank import cell_grid
+def pack_integrals(walk, *, id, license, citation, out_path, provenance, pack_license, pack_license_url,
+                   codec, chunk_walkers):
+    """Write the position column as lossless chunks of the walk's rounded integers."""
+    from dmipy_replay import ReplayPack
+    from dmipy_replay.replay.codec import CODEC, MAX_BITS, encode_chunks, lane_dtype
+    from ..replay.bank import build_replay_pack, cell_grid
     from ..replay.container import write_rpk
 
-    rows = _round_rows(walk)
-    plan = walk.plan
-    G = plan["gradient_t_per_m_max"]
-    # |exp(i(a+b)) - exp(ia)| <= |b| for any phase. Sum absolute
-    # vector errors because each stored stretch can have a different direction.
-    errors = np.linalg.norm(rows.astype(np.float64) - walk.integrals, axis=-1)
-    roundoff = float(GAMMA * G * np.max(errors.sum(axis=1)))
-    if not np.isfinite(roundoff) or roundoff > plan["rounding_budget"]:
-        raise ValueError(f"position_integrals.rounding_budget: {roundoff:g} exceeds {plan['rounding_budget']:g}")
+    codec = CODEC if codec is None else codec
+    chunk_walkers = 4096 if chunk_walkers is None else int(chunk_walkers)
+    arrays = {"comp_static": walk.compartment}
+    record = {**walk.plan, "entries": [], "codec": codec, "chunk_walkers": chunk_walkers,
+              "rounding_rule": "stochastic rounding", "pool_at_start": "comp_static",
+              "pool_at_instants": "comp_static", "permeability": "sealed",
+              "reserved": ["local_time_instants", "field_instants"]}
+    part = iter(walk.rows)
+    for index, entry in enumerate(walk.plan["entries"]):
+        item = dict(entry, bits=0, stream=None, chunks=None)
+        if not entry["zero"]:
+            values = next(part)
+            # Signed two's-complement depth, including the asymmetric negative limit.
+            magnitude = max(int(values.max()), -1 - int(values.min()))
+            bits = 1 + max(0, magnitude).bit_length()
+            if bits > MAX_BITS:
+                raise ValueError(f"position_integrals.rounding_budget: entry {index} requires {bits} bits; "
+                                 f"{codec} holds at most {MAX_BITS}")
+            stream, chunks = f"position_integrals_{index}", f"position_integrals_{index}_chunks"
+            arrays[stream], arrays[chunks] = encode_chunks(values.astype(lane_dtype(bits)), bits, chunk_walkers,
+                                                           codec=codec)
+            item.update(bits=bits, stream=stream, chunks=chunks)
+        record["entries"].append(item)
+    roundoff = float(sum(e["rounding_phase_max"] for e in record["entries"]))
+    record["rounding_signal_bound"] = roundoff
+    record["rounding_max_m"] = max((e["rounding_max"] for e in record["entries"] if e["kind"] == "instant"),
+                                   default=0.0)  # lab: fallback-ok no instantaneous displacement
+    record["rounding_max_m_s"] = max((e["rounding_max"] for e in record["entries"] if e["kind"] == "stretch"),
+                                     default=0.0)  # lab: fallback-ok no stretch
+
     sub = walk.spec.to_dict()
     grid = cell_grid(sub["domain"]).to_meta()
     pools, counts = np.unique(walk.compartment, return_counts=True)
-    # This is the variance envelope for means of unit complex signals, including
-    # every allowed direction and timing. It does not certify continuum step bias.
     floor = float(1 / np.sqrt(min(counts)))
-    entries = [dict(kind="stretch", from_s=a, to_s=b, units="m s")
-               for a, b in zip(plan["edges_s"], plan["edges_s"][1:])]
-    record = {**plan, "rounding_signal_bound": roundoff, "clock": "seconds from walk start",
-              "rounding_rule": "stochastic rounding to adjacent float32 values", "entries": entries,
-              "anchor": "walker start position", "frame": "substrate", "kind": "stretch",
-              "array": "position_integrals", "units": "m s", "field": "unavailable",
-              "relaxation": "unavailable", "storage_dtype": "float32", "accumulation_dtype": "float64",
-              "linear_ramp_extension": "a time-weighted position integral per stretch",
-              "instant_extension": "a position displacement at an instant in m from a named anchor"}
-    meta = dict(id=id, license=license, citation=citation, substrate=sub, requires=["position_integrals/1"],
-                provenance=provenance or {}, compression={"channels": {"position_integrals": record}},
+    meta = dict(id=id, license=license, citation=citation, substrate=sub, requires=[],
+                provenance={} if provenance is None else provenance, compression={"K": 0, "channels": {}},
                 walk_params=dict(T_max=walk.T, diffusivity=walk.diffusivity, seed=walk.seed, first_walker=walk.first_walker,
-                                 n_walkers=walk.n_walkers, block={"h": plan["block_s"], "n_blocks": walk.n_blocks},
-                                 position_integrals=record),
+                                 n_walkers=walk.n_walkers, block={"h": float(Fraction(record["step_s"])),
+                                                                 "n_blocks": record["steps"]}),
                 fidelity=dict(certified="rounding and variance bound", continuum_step_error="unmeasured",
                               err_max=roundoff, floor_max=floor,
                               per_voxel=dict(floor_median=floor, grid=grid),
                               pool_floors={str(p): float(1 / np.sqrt(n)) for p, n in zip(pools, counts, strict=True)}))
     if pack_license is not None:
         meta.update(pack_license=pack_license, pack_license_url=pack_license_url)
-    arrays = {"position_integrals": rows, "comp_static": walk.compartment}
-    if walk.bands is not None:
-        from ..replay.bank import build_replay_pack
+    if walk.bands is None:
+        arrays["position_start"] = walk.starts
+        record["start_position"] = "position_start"
+    else:
         legacy = build_replay_pack(walk.bands, id=id, license=license, citation=citation, provenance=provenance,
                                    position_container=None, pack_license=pack_license, pack_license_url=pack_license_url)
         arrays = {**legacy.arrays, **arrays}
-        meta = {**legacy.meta, "requires": [*legacy.meta.get("requires", []), "position_integrals/1"],
-                "walk_params": {**legacy.meta["walk_params"], "position_integrals": record},
-                "compression": {**legacy.meta["compression"], "channels": {**legacy.meta["compression"]["channels"],
-                                                                           "position_integrals": record}}}
+        meta = dict(legacy.meta)
+        record["start_position"] = "window_endpoints"
+    meta["requires"] = [*meta.get("requires", []), "position_integrals/2"]
+    meta["walk_params"]["position_integrals"] = record
+    meta["compression"]["channels"]["position_integrals"] = record
     if out_path is not None:
         write_rpk(out_path, {name: values for name, values in arrays.items() if values is not None}, meta)
-    from dmipy_replay import ReplayPack
     return ReplayPack(arrays, meta, source=out_path)

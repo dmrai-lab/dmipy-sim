@@ -512,6 +512,15 @@ class Bounces(NamedTuple):
     log: object = None          #: the rule's per-iteration log stacked over the budget; None unless the loop logs
 
 
+def path_piece_moment(total, start, before, direction, length, contact_length, after, reflecting, nudge_length):
+    """Accumulate the midpoint moment of a flight and its timed wall displacement."""
+    flight = jnp.where(reflecting, contact_length, length)
+    before = before - start
+    contact = before + flight * direction
+    return (total + flight * ((before + contact) / 2)
+            + nudge_length * ((contact + (after - start)) / 2))
+
+
 class BounceLoop:
     """The wall interaction of every substrate: one single-collision rule, run to exhaustion.
 
