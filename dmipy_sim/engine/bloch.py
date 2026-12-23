@@ -70,8 +70,9 @@ def _build_rf_schedule(rf_events, dt, n_t):
     flip, its B1 axis, the phase accrued in the rotating frame, and the return
     to the original frame at the pulse end (all in radians). A finite pulse (``duration_s`` > 0) is
     centred on its nominal time ``t_s`` and spread over ``round(duration_s/dt)``
-    steps with the flip split evenly, or by its envelope (the excitation at ``t_s = 0`` runs
-    forward from step 0); ``duration_s = 0`` is the instantaneous hard-pulse limit (one step).  Distinct
+    steps with the flip split evenly, or by its envelope; a pulse whose window begins before 0 is refused by name
+    (``rf_pulse_starts_before_sequence``) with the nearest valid pulse, the same one centred at half its length;
+    ``duration_s = 0`` is the instantaneous hard-pulse limit (one step).  Distinct
     pulses are not expected to overlap a step.
 
     Of a finite pulse that runs past the last step only the steps on the grid are played, and the frame returns at the
@@ -83,6 +84,12 @@ def _build_rf_schedule(rf_events, dt, n_t):
     unwind = np.zeros(n_t, dtype=np.float64)
     for e in RFSchedule(rf_events):
         nsub = max(1, int(round(e.duration_s / dt))) if e.duration_s > 0.0 else 1
+        if e.duration_s > 0.0 and e.t_s - e.duration_s / 2.0 < -1e-9 * dt:
+            raise ValueError(
+                f"rf_pulse_starts_before_sequence: the finite pulse {e.label!r} centred at t_s = {e.t_s:.6g} s with "
+                f"duration_s = {e.duration_s:.6g} s begins at {e.t_s - e.duration_s / 2.0:.6g} s, before the sequence "
+                f"starts at 0. Centre it at t_s = {e.duration_s / 2.0:.6g} s (half its length) or later; for the excitation "
+                f"of a sequence built from a SequenceTiming, state t_prep = {e.duration_s / 2.0:.6g} s or more")
         if e.duration_s > 0.0:
             # The first step comes from the pulse's start. The centre of a pulse of odd length lies on half a step, where
             # rounding it would move the pulse by a whole step with the last digit of ``t_s``. A tie takes the later step.

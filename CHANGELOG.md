@@ -525,6 +525,16 @@ the project follows [Semantic Versioning](https://semver.org/).
   permeability sweep, fits it with dmipy-fit's AXR analysis against the barrier-limited two-site prediction, and
   replays one walk from its written pack (`examples/validation/fexi_axr_findings.md`).
 
+### Breaking
+
+- **A finite pulse that begins before the sequence is refused.** A pulse is stated by its centre `t_s` and its length
+  `duration_s`, so one centred earlier than half its length (for example a 2 ms excitation centred at `t = 0`) begins
+  before `t = 0`. The forward engines started it at step 0 and played all of it, where dmipy-replay's reader pressed
+  its first half into `t = 0` and ended it at half its length; the two gave different states. Both now refuse it by
+  name, `rf_pulse_starts_before_sequence`, and the message states the earliest valid centre, `duration_s / 2`. Nothing is shifted or clipped. A hard pulse (`duration_s = 0`) at `t = 0` and a pulse that begins
+  exactly at 0 play as before. To keep what the forward engine played, move the pulse's centre to half its length; for a sequence built with
+  `SequenceTiming(t_excite=...)`, state a `t_prep` of at least `t_excite / 2`.
+
 ## [3.0.2] - 2026-12-22
 
 One correction, for finite RF pulses with a frequency offset (https://github.com/dmrai-lab/dmipy-sim/issues/1057),
