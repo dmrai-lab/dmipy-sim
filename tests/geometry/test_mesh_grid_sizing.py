@@ -32,3 +32,26 @@ def test_an_explicit_cell_size_is_honoured():
     V, F = mesh_shapes.icosphere(1e-6, subdivisions=2)
     m = d.Mesh(V, F, feature_radius=1e-6, cell_size=0.5e-6)
     assert m.cell_size == 0.5e-6
+
+
+def test_mesh_grid_budget_refuses_before_bucketing(monkeypatch):
+    from dmipy_sim.geometry import mesh
+
+    def unexpected_bucketing(*args, **kwargs):
+        pytest.fail("the grid was bucketed before its budget was checked")
+
+    monkeypatch.setattr(mesh, "bucket_by_bbox", unexpected_bucketing)
+    vertices = 1e-6 * np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
+    faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+    # 3^3 cells including the margin. The sloped face spans eight cells and
+    # the three coordinate-plane faces span four each. A cap of four fixes the table width.
+    with pytest.raises(ValueError, match=r"mesh_grid_budget_exceeded: 27 cells, 20 triangle-cell pairs;"
+                                         r" dense table 432 bytes.*4,280 bytes total.*max_grid_bytes=4,279"
+                                         r".*shorter triangles.*feature_radius"):
+        d.Mesh(vertices, faces, cell_size=1e-6, cap=4, max_grid_bytes=4279)
+    # This grid has more cells than fit in an int64. Reporting must precede bucketing
+    # and keep the counts positive even when they exceed the device index range.
+    with pytest.raises(ValueError, match=r"mesh_grid_budget_exceeded: [1-9][\d,]+ cells, "
+                                         r"[1-9][\d,]+ triangle-cell pairs; dense table upper bound"
+                                         r".*max_grid_bytes=2,147,483,648"):
+        d.Mesh(vertices, faces, cell_size=1e-13)

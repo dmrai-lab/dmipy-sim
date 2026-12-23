@@ -51,7 +51,7 @@ FIXED_STEP_BASELINE_ENV = "DMIPY_SIM_FIXED_STEP_BASELINE"
 #: carry the field (``field_coeffs``, ``qv_field``, ``qv_field_increments``) are the walk's with the cell's exactly
 #: periodic field (:class:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField`).
 FAMILIES = {
-    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on Intel(R) Xeon(R) 6975P-C (Tests run 49812733485)
+    # recorded at 4e2c3af9243d4886d8c88fb222edc0add510c5fe on Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz (Tests run 51415182106)
     "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
         "field": {
             "position_coeffs": "3886a6f2918f49d9db8150cab5b0db35708e2004a6c523a077c02f522c99d22b",
@@ -77,14 +77,19 @@ FAMILIES = {
             "qv_boundary": "25802701c078b6cc96f6366a1101e6313d60c927bbff9af86ca01d2e3b002281"
         },
         "forward": [
-            "bd76a93f00d43a0d0427a92dd1462aeafa0cf503abace23519d05dd7842777a9",
+            "a34680307806694aa9ab665ef4cc52674232f817a65c38407dbbe098866e9ae3",
             "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
-            "45d80fd89aaa416b48aa75c31b5a677af425783f6a89df7ee9c24892ea3195f3",
-            "8eb40ffebb5d9d2c85cef70c3df5b61a2e4e1f22d9661bb99419e958518bacc8",
+            "9d8bc8ad22125af8ef154cdb97ac2242e4bebfdc4fb6306fc75b4f3f4b7546cb",
+            "8daa76074ef6514545323a53ca28274681d3ba6ced96e582752b4b400300fad7",
             "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"
         ]
     },
-    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)
+    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967);
+    # "forward" re-recorded on this family after the direct simulation was made to stop at the echo (the
+    # grid's last sample is held over nothing): the signal, the 'full' compartment history (now one point
+    # per sample -- the start plus the state after each played step) and the final log-weight changed by
+    # one step; the initial labels and the final phase did not (the builder wave's readout sample carries
+    # no gradient). field/no_field are unchanged, in both families.
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "field": {
             "position_coeffs": "50414eae62de40d03fb55fa05f74c7afce290f7ffaec55234701f2376300f330",
@@ -110,10 +115,10 @@ FAMILIES = {
             "qv_boundary": "4caf516cb3c64fb27cc5de493cb757f2eb4d89c43ac7eaf6aa7de44d3bf74be6"
         },
         "forward": [
-            "4d4424174b850381ba58cfd4c2cc13430c3eb66d97b48d0dfea1aca5f1e6611f",
+            "89e771fee78bf2caded943d5bf3219be31816fb6fe6877652015639537f84a35",
             "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
-            "dbc2ededdf5901ec41ad255a99e309c84b034c7128ba778065ca43a302cdbb30",
-            "2fc0fd100afb026caaaadfcf399535365c56914cc96bf882993c749005908a97",
+            "08b46e51af5bda36301190731b603be023f0177f02d7f620969c76b910a60129",
+            "9641486875a0cacf4d226e724fb9148993620796a8aedb3c1d570beabb4a5cf6",
             "7d943647b442068342534466ce4c5526b6ef1081908dc93df2908e3386503a1d"
         ]
     },
@@ -123,7 +128,7 @@ FAMILIES = {
 #: Full block and saved-array hashes of the default fixed-step field walk, keyed by canary.
 #: Record these hashes from FIXED_STEP_BASE_REF in the recorded-bits workflow.
 FIXED_STEP_DEFAULT = {
-    # recorded at 2a9e4e2531e8cb9386b4d169067634d1206d9bf8 on Intel(R) Xeon(R) 6975P-C (Tests run 49812733485)
+    # recorded at 2a9e4e2531e8cb9386b4d169067634d1206d9bf8 on Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz (Tests run 51415182106)
     "d0d7a6f831ecca7f9d94e401041709594f0f2ecf0cd90194cc97f1efb76590ea": {
         "boundary_bands": "9f1c92854a752cc5eb1d6ade32c6803d2fc55f25e8f5976ac8f2c36f4c0faea4",
         "boundary_endpoint": "8d51f2d21bf64e2570f49e4054ce2a85bd364c1322911018760e77209617e977",

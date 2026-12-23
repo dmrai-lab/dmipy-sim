@@ -157,7 +157,8 @@ def test_phase_integrates_the_unwrapped_y_position():
     y = positions[..., 1].astype(float)
     assert np.any(y > 3 * UM) and np.any(y < 3 * UM)
     gradient = np.asarray(seq.G_eff[0, :, 1], float)
-    expected = GAMMA * seq.dt * (y @ gradient)
+    # sample i of the gradient is held over the step that ends at position i + 1; the last sample over nothing
+    expected = GAMMA * seq.dt * (y[:, 1:] @ gradient[:-1])
     np.testing.assert_allclose(phase[:, 0], expected, atol=1e-6, rtol=0.0)
 
 

@@ -131,6 +131,6 @@ def test_walk_substeps_keep_the_carrier_phase(mesh_sphere, walk):
     dt, steps, field = 1e-5, 540, 193.0
     rf = [RFEvent(0.0012, 67.0, axis_deg=13.0, duration_s=0.0012, offset_hz=731.0),
           RFEvent(0.0036, 48.0, axis_deg=51.0, duration_s=0.0008)]
-    wf = replace(_zero_waveform(steps, dt), rf=rf)
+    wf = replace(_zero_waveform(steps + 1, dt), rf=rf)   # steps+1 samples play `steps` steps
     actual = _forward_state(wf, geometry, off_resonance_hz=field, sub_steps=12)
     np.testing.assert_allclose(actual, _water_frame(rf, steps * dt, field), atol=0.02, rtol=0)

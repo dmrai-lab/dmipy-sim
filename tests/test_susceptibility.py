@@ -252,7 +252,7 @@ def test_forward_signal_parity_linear_field():
     |S| = exp(−γ²g²D T³/3), AND it must be bit-identical to feeding that same constant
     gradient through the waveform (the already-validated gradient-phase path)."""
     g, dt, n_t, N = 0.05, 1e-4, 200, 20000        # g (T/m); ΔBz = g·x
-    T = n_t * dt
+    T = (n_t - 1) * dt                            # grid span: the readout sample is held over nothing
     exc = [RFEvent(0.0, 90.0, axis_deg=90.0)]   # gradient echo, no 180
     # (a) susceptibility as a linear field
     S_field = _simulate_bloch(N, D, replace(_zero_waveform(n_t, dt), rf=exc), FreeDiffusion(), seed=0, susceptibility=lambda r: g * r[0])[0]
