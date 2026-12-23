@@ -38,8 +38,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from .susceptibility_field import _as_voxel_size, dipole_field, myelin_susceptibility_tensor
 from dmipy_replay.replay.so3 import rotation_of

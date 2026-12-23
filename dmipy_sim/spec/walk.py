@@ -18,7 +18,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ..run import Run, current
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jnp
 
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
 from .build import file_unit_scale, geometry_from_spec
@@ -269,7 +269,7 @@ def walk_cost(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, measu
 
 def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed, K_c3=None,
                                    field_read_interval=None, pilot_walkers=None, n_walkers=None,
-                                   walker_rule=None, **walk_settings):
+                                   walker_rule=None, seeding=None, first_walker=0, **walk_settings):
     """Measure a fixed-step field read on one geometry and return its FieldReadCalibration.
 
     Give the walk's envelope, K_c3 and field_read_interval (s) along with its geometry,
@@ -278,13 +278,21 @@ def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed,
     For near/far this measures cadence error, with the spatial remainder bounded separately by the field
     tables. The field pilot runs on the selected field_pilot engine
     over T_max seconds. ``pilot_walkers`` defaults to the walk's pilot cap and must be at least two.
-    With ``n_walkers=None``, the pilot is the walk of that many walkers from walker zero of seed.
+    With neither ``n_walkers`` nor ``seeding``, the pilot is a walk of that many walkers from ``first_walker``
+    of ``seed``.
     Give an integer ``n_walkers`` at least as large as ``pilot_walkers`` to spread the pilot evenly
-    over a walk of ``n_walkers`` from walker zero, using the walk's pilot selection rule.
-    Only the selected walkers take steps. Per-walker settings have one row per walker of
-    the walk and require a ``walker_rule`` (a string or canonical JSON value) describing the
-    assignment rule and its parameters over the entire walk, including all ``n_walkers``
-    in a spread measurement. Standard errors are dimensionless, one per channel.
+    over an unseeded walk from ``first_walker``. With ``seeding``, give the same stratified
+    design or pre-drawn seeds as to :func:`walk`. The draw provides the walker count, which
+    must be at least two. An explicit ``n_walkers`` must agree with the draw.
+    The pilot takes up to ``pilot_walkers`` rows at evenly spaced indices from the first to the
+    last row, in pool-name order. A fresh draw orders each pool by voxel, and pre-drawn seeds
+    keep their within-pool order. Selection is deterministic for a given draw or seeding and seed.
+    Small strata can fall between selected indices. Only the selected walkers take steps.
+    Supply the full walk's ``permeability_factor`` and ``object_nodes`` as to :func:`walk`.
+    Per-walker and per-object permeability designs require a ``walker_rule``
+    (a string or canonical JSON value) describing the assignment over the entire walk,
+    including any voxel-dependent design parameters. Changing that rule changes the calibration scope.
+    Standard errors are dimensionless, one per channel.
     The walk's walker count and the pilot's selection rule are recorded as evidence, not as
     scope: a walk of another size under the same ``walker_rule`` accepts the calibration, which
     is right for equal pieces of one population and is the caller's statement otherwise.
@@ -296,21 +304,24 @@ def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed,
     if not isinstance(seed, (int, np.integer)) or isinstance(seed, (bool, np.timedelta64)):
         raise ValueError("field calibration pilot seed must be an integer")
     count, seed = int(count), int(seed)
-    spread = n_walkers is not None
-    if spread:
+    spread = n_walkers is not None or seeding is not None
+    if n_walkers is not None:
+        minimum = count if seeding is None else 2
         if (not isinstance(n_walkers, (int, np.integer)) or isinstance(n_walkers, (bool, np.timedelta64))
-                or n_walkers < count):
-            raise ValueError(f"n_walkers must be an integer of at least pilot_walkers ({count})")
+                or n_walkers < minimum):
+            requirement = f"pilot_walkers ({count})" if seeding is None else "two with seeding"
+            raise ValueError(f"n_walkers must be an integer of at least {requirement}")
         n_walkers = int(n_walkers)
-    else:
+    elif seeding is None:
         n_walkers = count
     run_dir = walk_settings.pop("run_dir", None)
     with Run("measure_field_read_calibration",
              params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
-                         adaptive_steps=walk_settings.get("adaptive_steps", False), seed=seed, first_walker=0,
+                         adaptive_steps=walk_settings.get("adaptive_steps", False), seed=seed, first_walker=int(first_walker),
                          **({"pilot_walkers": count} if spread else {})),
              run_dir=run_dir):
-        return _walk_spec(spec, n_walkers, T_max, block_h, envelope=envelope, seed=seed, first_walker=0,
+        return _walk_spec(spec, n_walkers, T_max, block_h, envelope=envelope, seed=seed, seeding=seeding,
+                          first_walker=first_walker,
                           K_c3=K_c3, field_read_interval=field_read_interval, walker_rule=walker_rule,
                           _measure_read=True, _measure_pilot_walkers=count if spread else None, **walk_settings)
 
@@ -422,7 +433,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         from .seeding import DrawnSeeds, StratifiedByVoxel
         if not isinstance(seeding, (StratifiedByVoxel, DrawnSeeds)):
             raise TypeError(f"seeding must be a StratifiedByVoxel or the DrawnSeeds of one, got {type(seeding).__name__}")
-        if n_walkers is not None:
+        if n_walkers is not None and not _measure_read:
             raise TypeError("n_walkers is what a stratified seeding produces: give seeding= or n_walkers=, not both")
         if bundle:
             n_walkers = (int(seeding.n_walkers) if isinstance(seeding, DrawnSeeds)
@@ -497,6 +508,13 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
                 if len(drawn.positions[name]):
                     raise SpecError(f"pool {name!r} is not in spec.seeding.pools")
             names = sorted(drawn.positions)
+            if _measure_read:
+                if n_walkers is not None and n_walkers != drawn.n_walkers:
+                    raise ValueError(f"n_walkers={n_walkers} conflicts with seeding, which draws {drawn.n_walkers} walkers")
+                if drawn.n_walkers < 2:
+                    raise ValueError("seeding must draw at least two walkers for field calibration")
+                if _measure_pilot_walkers is not None:
+                    _measure_pilot_walkers = min(_measure_pilot_walkers, drawn.n_walkers)
             n_walkers = drawn.n_walkers
             if not n_walkers:
                 raise SpecError("the seeding holds no seed of any pool; nothing to walk")

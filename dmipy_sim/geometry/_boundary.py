@@ -26,10 +26,10 @@ side is fixed, and equality counts as the wrong side for BOTH compartments -- an
 walker must be strictly inside, an exterior walker strictly outside. That is what makes
 the rule total: there is no coordinate for which it declines to decide.
 """
+from __future__ import annotations
 from typing import NamedTuple
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 # Plain Python floats, NOT jnp scalars. A module-level jnp value is a DEVICE buffer created
@@ -106,6 +106,29 @@ def keep_side_radial(pos, q, R, want_inside, nudge, active=True):
     # are preserved exactly
     return jnp.where(wrong, pos + q * (target / jnp.maximum(d, _TINY) - jnp.float32(1.0)),
                      pos), wrong
+
+
+def keep_side_radial_host(pos, q, R, want_inside, nudge, active=True):
+    """:func:`keep_side_radial` of float32 rows in NumPy, bit for bit the eager JAX operations it replaces: ``pos`` and
+    ``q`` ``(n, ndim)``, ``R`` ``(n,)``, ``want_inside`` a bool, ``nudge`` a float32 scalar and ``active`` a bool or
+    a bool ``(n,)``. Returns the corrected
+    positions (the seeding pulls a point onto its side of the nearest wall without JAX)."""
+    pos, q, R = (np.asarray(a, np.float32) for a in (pos, q, R))
+    nudge = np.float32(nudge)
+    with np.errstate(over="ignore", invalid="ignore"):
+        sq = q * q
+        # XLA's float32 reduction of a short row adds the even lanes first, ((s0 + s2) + s1) for three
+        d2 = (sq[:, 0] + sq[:, 2]) + sq[:, 1] if sq.shape[-1] == 3 else np.sum(sq, axis=-1, dtype=np.float32)
+        R2 = R * R
+        if want_inside:
+            wrong = d2 >= R2 * np.float32(1.0 - _SURF_EPS)
+        else:
+            wrong = d2 <= R2 * np.float32(1.0 + _SURF_EPS)
+        wrong = np.logical_and(active, wrong)
+        d = np.sqrt(np.maximum(d2, np.float32(0.0)))
+        target = R - nudge if want_inside else R + nudge
+        moved = pos + q * (target / np.maximum(d, np.float32(_TINY)) - np.float32(1.0))[:, None]
+    return np.where(wrong[:, None], moved, pos).astype(np.float32)
 
 
 def keep_side_planar(x, x_wall, want_below, nudge, active=True):

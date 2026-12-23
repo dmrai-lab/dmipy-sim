@@ -6,7 +6,7 @@ spheres; on a periodic square (:func:`bucket_periodic_plane`) the concentric wal
 hollow-cylinder field bucket their cylinders. The (primitive, cell) pairs are generated with numpy and sorted once: primitive ids ascending within each
 cell, ``-1`` padding, and a fixed overflow rule when a cap is given. The gather is traceable and runs under jit.
 """
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jnp
 import numpy as np
 
 NEIGHBOUR_OFFSETS = np.array([[dx, dy, dz] for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)], np.int32)

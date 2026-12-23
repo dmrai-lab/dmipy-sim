@@ -31,8 +31,7 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from ._boundary import vdot, BounceLoop, WallHit, nudge_push
 import numpy as np

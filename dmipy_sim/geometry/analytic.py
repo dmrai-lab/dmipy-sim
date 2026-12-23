@@ -3,8 +3,8 @@
 One closed surface each, with a closed-form ray intersection. The boundary rules
 themselves live in `_boundary`; these supply only the surface parametrisation.
 """
-import jax
-import jax.numpy as jnp
+from __future__ import annotations
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from ..math.step_law import LONGEST_STEP, SPHERE_K1, SPHERE_WALL_COEFFICIENT, CYLINDER_K1, CYLINDER_WALL_COEFFICIENT

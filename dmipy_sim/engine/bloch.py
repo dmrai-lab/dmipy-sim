@@ -32,8 +32,7 @@ import logging
 import warnings
 
 import numpy as np
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from dmipy_replay.replay.bloch import _rf_increment
 from ..geometry._boundary import bind_probability, dwell_left, dwell_scale

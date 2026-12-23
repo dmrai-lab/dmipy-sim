@@ -437,9 +437,21 @@ per walker, window and weight column.
 The pack records the SHA-256 of the two little-endian uint64 matrix dimensions
 followed by C-order little-endian float64 weights. Each window uses the ordinary
 field's integer mode ranges, with steps derived over the selected rows and
-subtractive dither keyed by the original walker index. The decoded rounding
-error is bounded by half a step and has variance step²/12 under the uniform
-dither model. The sparse row-index tensor locates the selected rows within the
+subtractive dither keyed by the original walker index. Code `0` marks a
+coefficient whose magnitude exceeds the plan's admitted maximum or whose
+rounded, dithered integer exceeds the range at its bit depth. For each
+`weighted_field_codes` or `weighted_field_g<i>_codes` tensor, the writer stores
+`<codes tensor name>_escape_index` as int64 with shape `(E, 4)` and
+`<codes tensor name>_escape_value` as float64 with shape `(E,)`, under the
+same window prefix as the codes. Each escape key is
+`[row, column, component, mode]` in lexicographic order, with row relative to
+that code tensor, component 0 for real and 1 for imaginary, and an absolute
+mode index. The window record for a single selection or the window's group
+record for a grouped selection carries `"escapes": E`. The two tensors are
+present even when empty. An older record without `escapes` has no escape
+tensors. Escaped coefficients decode exactly. The half-step rounding bound
+and variance step²/12 under the uniform dither model apply to nonzero codes.
+The sparse row-index tensor locates the selected rows within the
 ordinary tensors. At write and decode, the producer's weighted codec can check
 a caller's re-derived matrix digest and verify signed analytic neighbour sums
 at caller-supplied sealed-lumen positions.

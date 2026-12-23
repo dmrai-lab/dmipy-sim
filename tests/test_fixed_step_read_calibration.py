@@ -115,6 +115,32 @@ def test_default_read_calibration_keeps_original_evidence_and_digest(monkeypatch
     assert data["digest"] == fingerprint({key: value for key, value in data.items() if key != "digest"})
 
 
+def test_unseeded_read_calibration_matches_base_digest(monkeypatch):
+    from dmipy_sim.engine import calibration as records
+
+    # Whole-source and backend-version identities vary by checkout and environment.
+    base_code = "bd3220951d40405f2d8c619a3f5b18c0f244de079355275eb24a4a02a8899109"
+    engine = records.fixed_step_engine
+
+    def reference_engine(backend, precision):
+        return engine(backend, precision) | {"version": "reference", "jaxlib": "reference"}
+
+    def reference_pilot(request, checks, *, call, indices, keep_means):
+        # Fixed pilot statistics make the digest independent of device arithmetic.
+        np.testing.assert_array_equal(indices, np.arange(8))
+        check = np.ones((8, 1, 2, len(checks), 12))
+        check[:, :, 0] = 2 ** -13
+        return {"chk": check}
+
+    monkeypatch.setattr(accumulate, "PILOT_WALKERS", 8)
+    monkeypatch.setattr(records, "code_fingerprint", lambda: base_code)
+    monkeypatch.setattr(records, "fixed_step_engine", reference_engine)
+    monkeypatch.setattr(core, "_jax_field_pilot_for_request", reference_pilot)
+    spec = _cell().spec
+    calibration = measure_field_read_calibration(spec, **_settings(spec))
+    assert calibration.record["digest"] == "72c57de970128b807b8fc54b0aba9cae1cee7b8474b9b2063dfbbd1669634919"
+
+
 @pytest.mark.parametrize("population", [{}, {"n_walkers": 8192}], ids=["default", "spread"])
 def test_read_calibration_cost_counts_pilot_walkers(tmp_path, population):
     spec = _cell().spec
@@ -314,6 +340,103 @@ def test_spread_read_calibration_takes_walk_pilot_rows(monkeypatch):
     read = w.block["field_read"]
     assert data["constants"] == [READ_CONSTANT if value is None else value
                                  for value in read["measured_constants"][str(data["rung"])]]
+
+
+def _stratified_calibration_design(spec):
+    from dmipy_replay.phantom import Grid
+    from dmipy_sim.spec import StratifiedByVoxel
+
+    size = np.subtract(spec.domain.box_max, spec.domain.box_min)
+    grid = Grid(shape=(2, 1, 1), voxel_size_m=tuple(size / [2, 1, 1]))
+    return StratifiedByVoxel(grid, {"extra": 8, "intra_exchanging": 4})
+
+
+def _seeded_read_settings(spec, *, pre_drawn):
+    from dmipy_sim.engine.physics import ObjectNodes
+    from dmipy_sim.spec import WalkContext, draw_seeds
+
+    context = WalkContext(spec)
+    seeding = _stratified_calibration_design(spec)
+    kw = _settings(spec)
+    drawn = draw_seeds(spec, seeding, kw["seed"], context=context)
+    per_object = drawn.start_voxel == 1
+    nodes = ObjectNodes(np.array([0.25, 1.0], np.float32), np.array([0.5, 0.5]), 7, per_object)
+    kw.update(seeding=drawn if pre_drawn else seeding, context=context, first_walker=11, events_capacity=24,
+              object_nodes=nodes)
+    return kw, drawn
+
+
+def _voxel_permeability(drawn, beta):
+    return dict(permeability_factor=np.asarray(beta, np.float32)[drawn.start_voxel],
+                walker_rule={"object_node_voxel": 1, "beta_by_voxel": beta})
+
+
+@pytest.mark.parametrize("pre_drawn", [False, True], ids=["stratified", "drawn"])
+def test_seeded_read_calibration_matches_served_walk(monkeypatch, pre_drawn):
+    from tests.replay.test_weighted_field import cell
+
+    spec = cell().spec
+    kw, drawn = _seeded_read_settings(spec, pre_drawn=pre_drawn)
+    kw.update(_voxel_permeability(drawn, [0.5, 1.0]))
+    n = drawn.n_walkers
+    per_object = drawn.start_voxel == 1
+    start_calls, pilot_calls = [], []
+    seed_walkers, field_pilot = core.seed_walkers, core._jax_field_pilot
+
+    def record_starts(*args, **kwargs):
+        result = seed_walkers(*args, **kwargs)
+        start_calls.append(tuple(np.asarray(a) for a in result[1:3]))
+        return result
+
+    def record_pilot(call, indices, checks, dt_sim, keep_means):
+        pilot_calls.append(indices.copy())
+        return field_pilot(call, indices, checks, dt_sim, keep_means)
+
+    monkeypatch.setattr(core, "seed_walkers", record_starts)
+    monkeypatch.setattr(core, "_jax_field_pilot", record_pilot)
+    count = n + 1 if pre_drawn else 8
+    # A caller can omit the count or state the draw's count.
+    population = {"n_walkers": n} if pre_drawn else {}
+    calibration = measure_field_read_calibration(spec, pilot_walkers=count, **population, **kw)
+    served = walk(spec, field_calibration=calibration, field_weights=np.ones((3, 1)),
+                  field_voxel_thresholds=[0, 2**64], **kw)
+    assert served.block["field_read"]["calibration_digest"] == calibration.record["digest"]
+    assert calibration.record["evidence"]["walk_walkers"] == n
+    assert calibration.record["evidence"]["pilot_walkers"] == min(count, n)
+    measured_indices, = pilot_calls
+    expected = accumulate.pilot_walkers(n, count)
+    np.testing.assert_array_equal(measured_indices, expected)
+    assert per_object[expected].any() and not per_object[expected].all()
+    measured, walked = start_calls
+    starts = np.concatenate([drawn.positions[name] for name in sorted(drawn.positions)]).astype(np.float32)
+    np.testing.assert_array_equal(measured[0], starts)
+    np.testing.assert_array_equal(measured[0], walked[0])
+    np.testing.assert_array_equal(measured[1], walked[1])
+    np.testing.assert_array_equal(served.weighted_field_rows, np.flatnonzero(per_object))
+
+
+def test_seeded_read_calibration_refuses_changed_voxel_beta():
+    from tests.replay.test_weighted_field import cell
+
+    spec = cell().spec
+    kw, drawn = _seeded_read_settings(spec, pre_drawn=True)
+    original = _voxel_permeability(drawn, [0.5, 1.0])
+    changed = _voxel_permeability(drawn, [0.25, 1.0])
+    calibration = measure_field_read_calibration(spec, pilot_walkers=8, **original, **kw)
+    other = measure_field_read_calibration(spec, pilot_walkers=8, **changed, **kw)
+    with pytest.raises(ValueError, match=r"incompatible field calibration scope: walker_rule$"):
+        walk(spec, field_calibration=calibration, **changed, **kw)
+    assert fingerprint(calibration.record["scope"]) != fingerprint(other.record["scope"])
+    assert calibration.record["digest"] != other.record["digest"]
+
+
+def test_seeded_read_calibration_refuses_conflicting_n_walkers():
+    from tests.replay.test_weighted_field import cell
+
+    spec = cell().spec
+    with pytest.raises(ValueError, match=r"n_walkers=25 conflicts with seeding, which draws 24 walkers"):
+        measure_field_read_calibration(spec, pilot_walkers=8, n_walkers=25,
+                                       seeding=_stratified_calibration_design(spec), **_settings(spec))
 
 
 @pytest.mark.parametrize("n_walkers", [7, 24.0, "24", True, np.timedelta64(24, "s")])

@@ -4,12 +4,12 @@ One wall kernel, :func:`packed_wall_kernel`, serves the cylinder (2-D cross-sect
 sphere (3-D) packs: it ray-traces the step against the walls within reach, reflects off the one
 it meets first, and keeps going until the path is spent.
 """
-import jax
-import jax.numpy as jnp
+from __future__ import annotations
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from ..math.step_law import LONGEST_STEP
-from ._boundary import (keep_side_radial, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
+from ._boundary import (keep_side_radial, keep_side_radial_host, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
                         BounceLoop, WallHit, TrialLog, bounce_budget, wall_push)
 from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
 from .packing import periodic_min_gap
@@ -178,7 +178,7 @@ def _seeded_pool(pool):
     raise ValueError(f"pool is None (both pools, by volume), 'extra' or 'intra'; got {pool!r}")
 
 
-def _seed_periodic(n_walkers, key, L, radii, centers, ndim, pool, rng=None):
+def _seed_periodic(n_walkers, key, L, radii, centers, ndim, pool, rng=None, host=False):
     """``(n_walkers, ndim)`` points uniform over the periodic cell ``[-L/2, L/2)^ndim``, kept by membership when
     ``pool`` names one: inside any object for ``"intra"``, outside every object for ``"extra"``. The draws come from
     ``rng`` when one is given (a seeding that continues another's stream), else from a generator seeded by ``key``.
@@ -200,7 +200,7 @@ def _seed_periodic(n_walkers, key, L, radii, centers, ndim, pool, rng=None):
         n_have += len(pts)
     pts = np.concatenate(accepted, axis=0)[:n_walkers].astype(np.float32)
     if pool is not None and len(pts):
-        pts = _seed_keep_side(pts, L, np.asarray(radii), np.asarray(centers), pool == "intra")
+        pts = _seed_keep_side(pts, L, np.asarray(radii), np.asarray(centers), pool == "intra", host=host)
     return pts
 
 
@@ -323,7 +323,7 @@ def _nearest_wall(p, centers, radii, L):
     return k, q
 
 
-def _seed_keep_side(pts, L, radii, centers, want_inside):
+def _seed_keep_side(pts, L, radii, centers, want_inside, host=False):
     """Pull every float32 point of ``pts`` (n, ndim) strictly onto ``want_inside``'s side of its nearest object's
     wall, in the periodic minimum image -- the correction :func:`_seed_periodic` applies once it has cast its float64
     accept test down to float32 (#627).
@@ -334,8 +334,10 @@ def _seed_keep_side(pts, L, radii, centers, want_inside):
     pts = np.asarray(pts, np.float32)
     n = len(pts)
     radii_32 = np.asarray(radii, np.float32)
-    nudge = jnp.float32(1e-4 * float(np.min(radii)))
     k, q = _nearest_wall(pts, np.asarray(centers, np.float32), radii_32, np.float32(L))
+    if host:                    # a native backend's walk: the same float32 operations in NumPy, no JAX
+        return keep_side_radial_host(pts, q, radii_32[k], want_inside, np.float32(1e-4 * float(np.min(radii))))
+    nudge = jnp.float32(1e-4 * float(np.min(radii)))
     rows = seed_rows(n)
     out, _ = jax.vmap(lambda p, qk, rk: keep_side_radial(p, qk, rk, want_inside, nudge))(
         jnp.asarray(pad_rows(pts, rows, 0)), jnp.asarray(pad_rows(q, rows, 0)), jnp.asarray(pad_rows(radii_32[k], rows, 1)))

@@ -35,8 +35,7 @@ import math
 from typing import NamedTuple
 
 import numpy as np
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 
 from .backends import JAX, WalkRequest, FieldSampling, capability_refusal, resolve as resolve_backend
 from .field_roundoff import (BACKEND_ROUNDOFF_VERSION, FIELD_ROUNDOFF_VERSION, accumulation_roundoff, backend_roundoff,
@@ -855,6 +854,8 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                     bounce_budget=(None if geometry.bounce_loop is None else int(geometry.bounce_loop.budget)),
                     step_rule=dict(eps_D=float(plan.eps_D), f_band_hz=float(plan.f_band_hz), dt_p=float(dt_min), sub_steps=int(n_min)),
                     start=start_record(geometry, r0 is not None, D, dt_min), block=block)
+        if _backend is None:
+            work["platform"] = jax.default_backend()
         walk = CoefficientWalk(
             position_coeffs=cat("C"), T=float(T_max), K=K, m=m, block=block, n_windows=n_win, dt_sim=float(dt_min), sub_steps=int(n_min),
             boundary_endpoint=cat("blt_end"), boundary_bands=cat("blt_bands"), compartment=comp_all,
