@@ -16,7 +16,7 @@ import numpy as np
 from ..compartments import POOL_IDS
 
 from ..geometry.packing import periodic_min_gap
-from .validation import validate
+from .validation import packed_periods, validate
 from dmipy_replay.spec.substrate import (
     SubstrateSpec,
     Domain,
@@ -117,6 +117,36 @@ def _pools_from_compartments(g, names, D_by_name, wf_by_name=None):
                             T2=(c.T2 if c is not None else None), T1=(c.T1 if c is not None else None),
                             susceptibility=(Susceptibility(None, None, "radial") if n == "myelin" else None)))
     return out
+
+
+def packed_spec(geometry, kind, sides, centers, radii, *, id, provenance, min_gap=None):
+    """The shared substrate record for a generated or stated periodic pack.
+
+    Centres, radii, side lengths, and the optional already-checked minimum gap use metres.
+    The extent along a cylinder's open axis is nominal.
+    """
+    cyl = kind == "cylinder"
+    periods = np.asarray(sides, float)
+    half = (np.append(periods, periods[0]) if cyl else periods) / 2.0
+    boundary = ["periodic", "periodic", "open"] if cyl else ["periodic"] * 3
+    dom = Domain((-half).tolist(), half.tolist(), boundary)
+    pools = [PoolSpec(0, "extra", None, water_fraction=1.0), PoolSpec(1, "intra", None, water_fraction=1.0)]
+    seeded = {None: [0, 1], "extra": [0], "intra": [1]}[geometry.pool]
+    centers = np.asarray(centers, float)
+    radii = np.asarray(radii, float)
+    if min_gap is None:
+        min_gap = periodic_min_gap(centers, radii, periods)
+    stored = np.column_stack([centers, np.zeros(len(centers))]) if cyl else centers
+    surf = Surface(kind, **({"axis": [0.0, 0.0, 1.0]} if cyl else {}),
+                   instances={"centers": stored.tolist(), "radii": radii.tolist()})
+    table = _kappa_table(geometry, len(centers))
+    wall = Wall("objects", surf, 1, 0, _directional_of(table, _kappa(geometry)),
+                Sided(_rho2(geometry), _rho2(geometry)), permeability_table=table)
+    seeded_name = {None: "both pools", "extra": "the extra-cellular pool", "intra": "the lumens"}[geometry.pool]
+    return SubstrateSpec(id, dom, pools, [wall], Seeding(seeded),
+                         Validity(float(np.min(radii)), _tiers([wall], pools), min_gap=float(min_gap)),
+                         description=f"periodic cell of {len(centers)} {kind}s; {seeded_name} seeded",
+                         provenance=provenance)
 
 
 def spec_of(geometry, *, id=None, provenance=None, surface_dir=None, split_lumens=False):
@@ -245,28 +275,15 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None,
         return SubstrateSpec(sid, Domain(*_box(MARGIN * Rmax), ["open"] * 3), pools, [wall], Seeding([1]),
                              Validity(R, _tiers([wall], pools)),
                              description=f"isolated {type(g).__name__.lower()}; the outside is void unless permeable", provenance=prov)
-    if isinstance(g, (PackedCylinders, PackedSpheres)):
-        kappa = _kappa(g)
-        L = float(g._L_float)
-        pools = [PoolSpec(0, "extra", None, water_fraction=1.0), PoolSpec(1, "intra", None, water_fraction=1.0)]
-        seeded = {None: [0, 1], "extra": [0], "intra": [1]}[g.pool]
-        centers = np.asarray(getattr(g, "_centers_np", None) if getattr(g, "_centers_np", None) is not None else g.device_host("_centers_jax"), float)
-        if centers.shape[1] == 2:
-            centers = np.column_stack([centers, np.zeros(len(centers))])
-        kind = "cylinder" if isinstance(g, PackedCylinders) else "sphere"
-        surf = Surface(kind, **({"axis": [0.0, 0.0, 1.0]} if kind == "cylinder" else {}),
-                       instances={"centers": centers.tolist(), "radii": np.asarray(g._radii_np, float).tolist()})
-        table = _kappa_table(g, len(centers))
-        wall = Wall("objects", surf, 1, 0, _directional_of(table, kappa), Sided(_rho2(g), _rho2(g)), permeability_table=table)
-        bc = ["periodic", "periodic", "open"] if kind == "cylinder" else ["periodic"] * 3
-        dom = Domain([-L / 2] * 3, [L / 2] * 3, bc)
-        return SubstrateSpec(sid, dom, pools, [wall], Seeding(seeded),
-                             Validity(float(np.min(g._radii_np)), _tiers([wall], pools),
-                                      min_gap=float(periodic_min_gap(centers[:, :2] if kind == "cylinder" else centers,
-                                                                     np.asarray(g._radii_np, float), L))),
-                             description=f"periodic cell of {len(centers)} {kind}s; "
-                                         + {None: "both pools", "extra": "the extra-cellular pool", "intra": "the lumens"}[g.pool]
-                                         + " seeded", provenance=prov)
+    if isinstance(g, PackedCylinders):
+        centers = g.centers
+        if not g.rectangular_periodic_cell:
+            # Square cylinder specs historically record the centres read by the wall kernel.
+            centers = centers.astype(np.float32).astype(float)
+        return packed_spec(g, "cylinder", g.cell_sides, centers, g.radii, id=sid, provenance=prov)
+    if isinstance(g, PackedSpheres):
+        return packed_spec(g, "sphere", (float(g._L_float),) * 3, g._centers_np, g._radii_np,
+                           id=sid, provenance=prov)
     if isinstance(g, MyelinatedCylinder):
         ax = [0.0, 0.0, 1.0]
         pools = _pools_from_compartments(g, ["extra", "intra", "myelin"],
@@ -862,7 +879,10 @@ def _geometry_from_spec(spec):
         # the pools the spec seeds, read literally, by role (the class keeps the pools that hold water as None)
         seed_pools = tuple(role_of[i] for i in spec.seeding.pools)
         surfaces = [w.surface for w in (axolemma, sheath, membrane) if w is not None]
-        L = float(dom.box_max[0] - dom.box_min[0])
+        sides = packed_periods(dom, "cylinder")
+        if sides[0] != sides[1]:
+            raise SpecError("PackedMyelinatedCylinders requires a square periodic cross-section")
+        L = float(sides[0])
         ri, g, cs, k_in, k_out, r_in, r_out = [], [], [], [], [], [], []
         def per_instance(v, n):
             return list(v) if isinstance(v, list) else [float(v)] * n
@@ -998,7 +1018,8 @@ def _geometry_from_spec(spec):
             if pool is None and tuple(sorted(spec.seeding.pools)) != (0, 1):
                 raise SpecError(f"a packed cell seeds pools [0, 1], [0] or [1]; the spec seeds {spec.seeding.pools}")
             if s.kind == "cylinder":
-                return PackedCylinders(s.instances["radii"], centers[:, :2], L, orientation=tuple(s.axis or (0, 0, 1)),
+                return PackedCylinders(s.instances["radii"], centers[:, :2], packed_periods(dom, "cylinder"),
+                                       orientation=tuple(s.axis or (0, 0, 1)),
                                        surface_relaxivity_t2=rho2(w), permeability=kappa(w, "PackedCylinders"), pool=pool)
             if s.kind == "sphere":
                 return PackedSpheres(s.instances["radii"], centers, L, surface_relaxivity_t2=rho2(w),
