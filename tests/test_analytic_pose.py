@@ -33,6 +33,35 @@ class Stick:
         b = np.asarray(seq.encoding.bvalues, float); g = np.asarray(seq.encoding.gradient_directions, float)
         return np.exp(-b * self.D_m2_s * (g @ axis) ** 2).astype(np.complex128)
 
+    def angular_band(self, seq):
+        """``(L, eps)``: per measurement, the degree of a spherical polynomial the response stays within ``eps``
+        (sup norm, over the substrate axis) of -- derived, not sampled.
+
+        Per measurement the response is ``exp(-c (g . u)^2)`` with ``c = b D``, zonal about ``g``. With
+        ``h = c / 2`` and ``y = 2 (g . u)^2 - 1`` it is ``exp(-h (1 + y))``; on the Bernstein ellipse
+        ``y = -(z + z^-1) / 2``, ``|z| = e^s`` it is ``exp(-h) sum_j I_j(h) z^j`` (``I_j`` the modified Bessel
+        function), bounded there by ``M = exp(h (cosh s - 1))``, and each retained pair ``z^j + z^-j`` is
+        ``2 (-1)^j T_{2j}(g . u)``, a polynomial of degree ``2j`` in ``g . u``. Discarding ``|j| >= k`` therefore
+        costs at most ``2 M e^{-k s} / (1 - e^{-s})`` on the sphere and leaves a polynomial of degree
+        ``L = 2 (k - 1)``. ``s`` is chosen with ``h (cosh s - 1) = log(4 / eps)`` and ``k`` the smallest integer
+        making that tail at most ``eps / 2``; a measurement with ``c = 0`` is constant (``L = 0``). ``eps`` is
+        1e-12, leaving the other half of the budget to float64 evaluation."""
+        b = np.asarray(seq.encoding.bvalues, float)
+        c = b * self.D_m2_s
+        eps = 1e-12
+        L = np.zeros(b.shape, np.int64)
+        for i, ci in enumerate(c):
+            if ci <= 0.0:
+                continue                                   # a b = 0 row: the response is the constant 1
+            h = ci / 2.0
+            s = 2.0 * np.arcsinh(np.sqrt(np.log(4.0 / eps) / ci))    # h (cosh s - 1) = log(4 / eps)
+            M = np.exp(h * (np.cosh(s) - 1.0))                        # = 4 / eps
+            k = 1
+            while 2.0 * M * np.exp(-k * s) / (1.0 - np.exp(-s)) > eps / 2.0:
+                k += 1
+            L[i] = 2 * (k - 1)
+        return L, eps
+
     def to_meta(self):
         return {"id": self.name, "kind": "analytic", "m0": self.m0, "model": self.model, "params": {"D": self.D_m2_s}}
 

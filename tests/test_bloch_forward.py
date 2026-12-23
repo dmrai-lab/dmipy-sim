@@ -14,6 +14,11 @@ import numpy as np
 from dmipy_replay import ScannerSequence
 from dmipy_replay import RFEvent
 import pytest
+from scipy.linalg import expm
+
+from dmipy_analytic.constants import GAMMA
+from dmipy_replay.acquisition.rf import B1Pulse
+from dmipy_replay.replay.bloch import replay_bloch
 
 from dmipy_sim import simulate, FreeDiffusion
 from dmipy_replay import pgse, set_b
@@ -96,3 +101,74 @@ def test_cpmg_refocuses_static_offset():
     # control: WITHOUT the 180 train the same static offset dephases the phase away
     free = _simulate_bloch(4000, D, replace(wf, rf=exc, readout=echo_steps), FreeDiffusion(), T2=T2, off_resonance_hz=f, seed=0)[0]
     assert abs(np.angle(free[-1])) > 1.0                            # large unrefocused phase
+
+
+def _spin_rotation(x, y, z):
+    """Exact rotation for the integrated angular velocity (x, y, z)."""
+    return expm(np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]]))
+
+
+def _water_frame(rf, stop, field):
+    """Exact water-frame solution of rectangular pulses in a constant field."""
+    magnetization = np.array([0.0, 0.0, 1.0])
+    time = 0.0
+    for event in rf:
+        start, end = event.window
+        magnetization = _spin_rotation(0, 0, 2 * np.pi * field * (start - time)) @ magnetization
+        flip, axis = np.deg2rad([event.flip_deg, event.axis_deg])
+        detuning = 2 * np.pi * (field - event.offset_hz) * event.duration_s
+        rotation = _spin_rotation(flip * np.cos(axis), flip * np.sin(axis), detuning)
+        carrier = _spin_rotation(0, 0, 2 * np.pi * event.offset_hz * event.duration_s)
+        magnetization = carrier @ rotation @ magnetization
+        time = end
+    return _spin_rotation(0, 0, 2 * np.pi * field * (stop - time)) @ magnetization
+
+
+def _forward_state(wf, geometry, **kwargs):
+    signal, mz = _simulate_bloch(4, D, wf, geometry, return_mz=True, **kwargs)
+    return np.array([signal[0].real, signal[0].imag, mz[0]])
+
+
+@pytest.mark.parametrize("offsets", [(731.0, 731.0), (731.0, 0.0, -413.0)])
+def test_fractional_carrier_train_matches_water_frame_and_reader(offsets):
+    dt, steps, field = 1e-5, 1200, 113.0
+    rf = [RFEvent(0.0012 + i * 0.00317, 58.0 + 8.0 * i, axis_deg=13.0 + 51.0 * i,
+                  duration_s=0.0012, offset_hz=offset) for i, offset in enumerate(offsets)]
+    expected = _water_frame(rf, steps * dt, field)
+    wf = replace(_zero_waveform(steps, dt), rf=rf)
+    actual = _forward_state(wf, FreeDiffusion(), off_resonance_hz=field)
+    extra = np.full((1, steps + 1), 2 * np.pi * field * dt)
+    replayed, _ = replay_bloch(np.zeros((1, steps + 1, 3)), dt, np.zeros((1, steps + 1, 3)),
+                               dt, rf, extra_phase_per_step=extra, return_state=True)
+    # Forward uses RF then precession on each step. The reader centres the RF.
+    np.testing.assert_allclose(actual, expected, atol=0.02, rtol=0)
+    np.testing.assert_allclose(replayed[0, :, 0], expected, atol=0.001, rtol=0)
+    np.testing.assert_allclose(actual, replayed[0, :, 0], atol=0.02, rtol=0)
+
+
+def test_positive_carrier_selects_positive_slice_and_matches_turning_envelope():
+    dt, steps, gradient, z = 2e-6, 1000, 0.01, 0.01
+    frequency = GAMMA * gradient * z / (2 * np.pi)
+    pulse = RFEvent(0.001, 90.0, axis_deg=27.0, duration_s=0.0012, offset_hz=frequency)
+    times = (np.arange(600) + 0.5) * dt
+    phase = 2 * np.pi * frequency * times
+    b1 = (np.pi / 2) / (GAMMA * pulse.duration_s)
+    turning = replace(pulse, offset_hz=0.0, envelope=B1Pulse(b1 * np.exp(1j * phase), dt))
+    G = np.zeros((1, steps, 3))
+    G[..., 2] = gradient
+    geom = FreeDiffusion()
+    states = []
+    for position in (z, -z):
+        r0 = np.array([[0.0, 0.0, position]])
+        expected = _water_frame([pulse], steps * dt, GAMMA * gradient * position / (2 * np.pi))
+        wf = ScannerSequence(G=G, dt=dt, rf=[pulse])
+        signal, mz = _simulate_bloch(1, 1e-14, wf, geom, r0=r0, return_mz=True)
+        explicit, explicit_mz = _simulate_bloch(1, 1e-14, replace(wf, rf=[turning]), geom,
+                                                r0=r0, return_mz=True)
+        state = np.array([signal[0].real, signal[0].imag, mz[0]])
+        np.testing.assert_allclose(state, expected, atol=0.035, rtol=0)
+        np.testing.assert_allclose(state, [explicit[0].real, explicit[0].imag, explicit_mz[0]],
+                                   atol=0.035, rtol=0)
+        states.append(state)
+    assert abs(states[0][2]) < 0.01
+    assert states[1][2] > 0.99

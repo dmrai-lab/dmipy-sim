@@ -2,8 +2,8 @@
 
 A real OGSE must (i) null its gradient moment at the echo (q(TE)=0 -> diffusion-only, no net imaging
 gradient), and the cosine form must (ii) be DC-free (zero-mean q) with (iii) a gradient power spectrum peaked
-at the oscillation frequency. Both shapes play the same block on either side of the 180 and hold a whole
-number of periods (cosine) or half-periods (trapezoid lobes); a block that would not is refused, not snapped.
+at the oscillation frequency. The shapes play the same block on either side of the 180 and hold a whole
+number of periods (cosine, sine) or half-periods (trapezoid lobes); a block that would not is refused, not snapped.
 """
 import numpy as np
 import pytest
@@ -63,8 +63,13 @@ def test_a_block_that_does_not_hold_whole_periods_is_refused():
         ogse(BVECS, 37.0, 0.040, gradient_strengths=0.05, shape="cosine", slew_rate=np.inf, n_t=401)
     with pytest.raises(ValueError, match="must be whole"):
         ogse(BVECS, 37.0, 0.040, gradient_strengths=0.05, shape="trapezoid", n_t=401)
+    with pytest.raises(ValueError, match="must be whole"):
+        ogse(BVECS, 37.0, 0.040, gradient_strengths=0.05, shape="sine", n_t=401)
+    # the reader supports shape="sine" since its Does/Parsons/Gore block joined: a whole-period sine is accepted
+    # and an unknown shape is still refused by name
+    assert ogse(BVECS, 25.0, 0.040, gradient_strengths=0.05, shape="sine", n_t=401).n_t == 401
     with pytest.raises(ValueError, match="shape must be"):
-        ogse(BVECS, 25.0, 0.040, gradient_strengths=0.05, shape="sine", n_t=401)
+        ogse(BVECS, 25.0, 0.040, gradient_strengths=0.05, shape="triangle", n_t=401)
 
 
 def test_slew_is_a_limit_not_a_fork():

@@ -428,7 +428,7 @@ def _traced_roundings(graph):
     """Count scalar rounding sites, including the row reduction inside one lattice evaluation."""
     exact = {"bitcast_convert_type", "broadcast_in_dim", "concatenate", "complex", "conj",
              "convert_element_type", "gather", "imag", "iota", "max", "min", "neg", "real",
-             "reshape", "rev", "select_n", "slice", "squeeze", "stack", "transpose"}
+             "reshape", "rev", "select_n", "slice", "split", "squeeze", "stack", "transpose", "unstack"}
     real_cost = {"abs": 1, "add": 1, "sub": 1, "mul": 1, "div": 1, "integer_pow": 1, "sqrt": 1, "log": 4}
     complex_cost = {"add": 2, "sub": 2, "mul": 6, "div": 16, "sin": 16}
     count = 0

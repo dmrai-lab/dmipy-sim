@@ -54,7 +54,7 @@ def test_the_coherence_state_is_derived_and_a_readout_off_the_echo_is_refused():
     se = ScannerSequence(G=G, dt=1e-4, readout=(99,), rf=rf)
     assert se.chi_perp is None and not se.stimulated_echo and se.TM is None and se.echoes == (pytest.approx(100e-4),)
     assert ScannerSequence(G=G, dt=1e-4, rf=rf).readout == (99,)                # defaults to the schedule's echo
-    with pytest.raises(ValueError, match="forms its echo at sample"):
+    with pytest.raises(ValueError, match="disagrees with the schedule's echoes"):
         ScannerSequence(G=G, dt=1e-4, readout=(20,), rf=rf)
     train = [RFEvent(0.0, 90)] + [RFEvent((k + 0.5) * 20e-4, 180) for k in range(4)]
     assert ScannerSequence(G=G, dt=1e-4, rf=train).readout == (20, 40, 60, 80)
@@ -68,8 +68,10 @@ def test_the_coherence_state_is_derived_and_a_readout_off_the_echo_is_refused():
 def test_the_bookkeeping_follows_excite_store_recall_and_refocus():
     dt = 1e-3
     rf = [RFEvent(0.0, 90), RFEvent(10e-3, 90), RFEvent(30e-3, 90),
-          RFEvent(35e-3, 180)]
-    chi, TM, ste, echoes = RFSchedule(rf).coherence(50, dt)
+          RFEvent(45e-3, 180)]
+    chi, TM, ste, echoes = RFSchedule(rf).coherence(60, dt)
     assert chi[:10].all() and not chi[10:30].any() and chi[30:].all()
     assert TM == pytest.approx(20e-3) and ste
-    assert echoes == [pytest.approx(40e-3)]           # 2*35 - 30: refocused from the recall
+    assert echoes == [pytest.approx(50e-3)]           # the stimulated echo at 40 ms, refocused again: 2*45 - 40
+    early = [*rf[:3], RFEvent(35e-3, 180)]            # before the stimulated echo at 40 ms: it never forms
+    assert RFSchedule(early).coherence(60, dt)[3] == []

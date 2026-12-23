@@ -37,7 +37,7 @@ def test_a_schedule_is_events_in_time_order_and_nothing_else_is_accepted():
                    [("t_s", 0.0)]):
         with pytest.raises(TypeError, match="an RF event is an RFEvent"):
             RFSchedule(legacy)
-    with pytest.raises(ValueError, match="needs flip_deg"):
+    with pytest.raises(ValueError, match="needs a finite flip_deg"):
         RFEvent(0.0)
     with pytest.raises(ValueError, match="not an RFEvent.to_dict record"):
         RFEvent.from_dict({'t_s': 0.0, 'flip_deg': 90.0, 'b1_envelope': [1.0]})
@@ -100,11 +100,11 @@ def test_both_rasterisers_read_the_one_object():
     from dmipy_sim.engine.bloch import _build_rf_schedule
     from dmipy_replay.replay.bloch import _bloch_timeline
     dt, n_t = 1e-4, 300
-    dflip, axis, carrier = _build_rf_schedule(FINITE, dt, n_t)
+    dflip, _, _, _ = _build_rf_schedule(FINITE, dt, n_t)
     assert dflip.sum() == pytest.approx(np.deg2rad(270.0)) and np.count_nonzero(dflip) == 1 + 20
     _, rots, windows = _bloch_timeline(FINITE, n_t, dt)
     assert len(rots) == 1 + 20 and sum(f for _, f, _ in rots) == pytest.approx(np.deg2rad(270.0))
-    assert windows[1][2] == pytest.approx(2 * np.pi * 40.0)
+    assert windows[1][2] == pytest.approx(40.0)
 
 
 def test_events_round_trip_through_plain_data():

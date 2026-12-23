@@ -63,7 +63,9 @@ def test_the_c2_container_and_the_static_c1_column():
     np.testing.assert_array_equal(_r_compression.occupancy_events(a1, m1["columns"][0])[0], lab)             # a static column: one label per walker
     act = np.ones(n_t); act[-1] = 0.0                                                         # the readout, held over nothing
     gate = _r_compression.CumulativeGate(chi, 1e-4); on = _r_compression.CumulativeGate(act, 1e-4)
-    got = _r_compression.relaxation_logweight_runs(a1, m1["columns"][0], [0.08, 0.03, 0.01], [1.0, 1.2, 0.3], gate, on, t1=(n_t - 1) * 1e-4)
+    # event_clock_offset=0.0: a static column holds no event times, and the gates run on this test's own clock from 0
+    got = _r_compression.relaxation_logweight_runs(a1, m1["columns"][0], [0.08, 0.03, 0.01], [1.0, 1.2, 0.3], gate, on,
+                                                   t1=(n_t - 1) * 1e-4, event_clock_offset=0.0)
     dense = dense_relaxation_logweight(lab, [0.08, 0.03, 0.01], [1.0, 1.2, 0.3], 1e-4, chi, act)
     np.testing.assert_allclose(got, dense, rtol=1e-12)
     from dmipy_replay.replay.events import EventList

@@ -79,7 +79,12 @@ def _reproduce(pack, quantity, grid):
 
 
 def _served(pack):
-    a = float(np.asarray(pack.replay(_seq())).ravel()[-1])
+    # estimator="naive": the check compares the signal the pack serves with the decoded per-walker channel within
+    # the codec's own error, so both sides must be the SAME estimator. The reader's default replay is now an orbit
+    # average on a pack whose substrate declares a symmetry (these spheres declare full), which differs from the
+    # plain walker mean by the estimator's own statistics (~1e-2 here), not by a codec error; the naive read is
+    # the decoded channel itself.
+    a = float(np.asarray(pack.replay(_seq(), estimator="naive")).ravel()[-1])
     return abs(a - float(abs(_per_walker(pack)[:, -1].sum())))
 
 

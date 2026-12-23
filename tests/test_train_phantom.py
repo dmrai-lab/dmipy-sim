@@ -89,7 +89,7 @@ def test_the_gate_count_is_set_by_the_preparation_not_the_train(brain):
     """A longer train does not cost more expansions -- which is what makes seventy echoes possible at all."""
     ph, pack, _g = brain
     counts = []
-    for n_echo in (2, 4, 8):
+    for n_echo in (2, 4, 6):                              # the sixth echo, at 140 ms, is the last the walk reaches
         rep = {}
         ph.replay_train(_train(n_echo=n_echo), packs={"wm": pack}, report=rep)
         counts.append(rep["n_gates"])

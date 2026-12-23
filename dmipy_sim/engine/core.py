@@ -438,7 +438,7 @@ def _until(waveform, i):
     that sample (a train cut at one of its echoes)."""
     t = i * float(waveform.dt)
     rf = [e for e in waveform.rf if e.t_s <= t + 1e-12]
-    return dataclasses.replace(waveform, G=waveform.G[:, :i + 1], rf=RFSchedule(rf), readout=None)
+    return dataclasses.replace(waveform, G=waveform.G[:, :i + 1], rf=RFSchedule(rf), readout=(int(i),))
 
 
 

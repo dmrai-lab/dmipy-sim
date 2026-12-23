@@ -150,7 +150,7 @@ def test_a_prefix_replay_is_bitwise_the_full_decode_cut_at_the_plan(pack):
         warm = _fresh(pack)
         _r_compression.read_position_coeffs(warm.arrays, dtype=np.float64)
         npt.assert_array_equal(np.asarray(warm.walker_phases(seq)[2]), np.asarray(phi))
-        S = pk.replay(seq, complex_signal=True)
+        S = pk.replay(seq, complex_signal=True, estimator="naive")   # the plain read: the reference below is the per-walker contraction
         assert S.plan == plan
         P = pk._prepare(seq, tissue=None, scanner=None, orientation=None, compartment=None)
         E = _signal_factor(_cut_phase(pk, seq, plan.K), P["voxel"])
@@ -205,10 +205,13 @@ def test_the_planned_error_bounds_the_signal_on_a_pores_pack_including_ogse_400(
 def test_a_zero_gradient_row_decodes_no_position(pack):
     pk = _fresh(pack)
     seq = gre(0.01, n_t=int(round(0.01 / DT)) + 1)
-    S = pk.replay(seq)
+    # estimator="naive": the plain read decodes nothing a zero-gradient row needs; the reader's default replay
+    # additionally reads the C1 occupancy column to judge whether an orbit average may replace the walker mean
+    # (32000 bytes here), which is its own documented judgment, not a position decode
+    S = pk.replay(seq, estimator="naive")
     assert S.plan.K == 0 and S.plan.band_error == 0.0
     assert pk.decoded_bytes == 0
-    S2 = pk.replay(seq, tissue=Tissue(rho2=1e-6))                          # the contact is read, still no band of the positions
+    S2 = pk.replay(seq, tissue=Tissue(rho2=1e-6), estimator="naive")                          # the contact is read, still no band of the positions
     assert S2.plan.K == 0 and pk.decoded_bytes > 0 and not any(k.startswith("position") for k in cache_kinds(pk))
 
 

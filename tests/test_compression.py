@@ -149,7 +149,9 @@ def test_c1_events_round_trip_losslessly():
     npt.assert_array_equal(s2, start)
     assert ev2 == ev
     times = np.linspace(0, 0.1, 17)
-    npt.assert_array_equal(_r_compression.occupancy_at(arrays, meta["columns"][0], times), events_at_instants(ev, start, times))
+    # event_clock_offset=0.0: these synthetic events are encoded on the same clock as `times` (this test's own, from 0)
+    npt.assert_array_equal(_r_compression.occupancy_at(arrays, meta["columns"][0], times, event_clock_offset=0.0),
+                           events_at_instants(ev, start, times))
 
 
 def test_c1_carries_the_mt_bound_pool_as_a_column_on_an_independent_axis():
@@ -167,7 +169,8 @@ def test_c1_carries_the_mt_bound_pool_as_a_column_on_an_independent_axis():
     npt.assert_array_equal(got["comp"][0], comp0); assert got["comp"][1] == comp
     npt.assert_array_equal(got["bound"][0], bnd0); assert got["bound"][1] == bnd
     times = np.linspace(0, T, 31)
-    c, b = (_r_compression.occupancy_at(arrays, col, times) for col in meta["columns"])
+    # event_clock_offset=0.0: the synthetic events and `times` share this test's own clock, from 0
+    c, b = (_r_compression.occupancy_at(arrays, col, times, event_clock_offset=0.0) for col in meta["columns"])
     assert ((c == 1) & (b == 1)).any() and ((c == 2) & (b == 1)).any()         # both states co-occur: two axes
     dwell = np.diff(arrays["bound_events_t"][arrays["bound_events_offsets"][0]:arrays["bound_events_offsets"][1]])
     assert dwell.size == 0 or dwell.min() > 0
@@ -189,7 +192,9 @@ def test_relaxation_on_the_runs_is_exact_at_the_event_instants():
     chi = np.ones(n_g); chi[0] = 0.0; chi[150:] = 0.0                               # transverse for 3/4 of the window
     act = np.ones(n_g); act[-1] = 0.0                                                # the readout, held over nothing
     gate, on = _r_compression.CumulativeGate(chi, dt_g), _r_compression.CumulativeGate(act, dt_g)
-    got = _r_compression.relaxation_logweight_runs(arrays, meta["columns"][0], T2, T1, gate, on, t1=T)
+    # event_clock_offset=0.0: the synthetic events and the gates share this test's own clock, from 0
+    got = _r_compression.relaxation_logweight_runs(arrays, meta["columns"][0], T2, T1, gate, on, t1=T,
+                                                   event_clock_offset=0.0)
     fine = 20000; tf = (np.arange(fine) + 0.5) * T / fine
     lab = events_at_instants(ev, start, tf)
     chi_f = chi[np.minimum((tf / dt_g).astype(int), n_g - 2)]                         # the held gate on the fine grid
@@ -197,7 +202,8 @@ def test_relaxation_on_the_runs_is_exact_at_the_event_instants():
     dense = -(T / fine) * (r2[lab] * chi_f[None, :] + r1[lab] * (1.0 - chi_f)[None, :]).sum(1)
     assert np.abs(got - dense).max() < 2e-3 * np.abs(dense).max()                      # the fine grid's resolution
     a1, m1 = cx.encode_static_occupancy(start)
-    npt.assert_allclose(_r_compression.relaxation_logweight_runs(a1, m1["columns"][0], T2, T1, gate, on, t1=T),
+    npt.assert_allclose(_r_compression.relaxation_logweight_runs(a1, m1["columns"][0], T2, T1, gate, on, t1=T,
+                                                                 event_clock_offset=0.0),
                         dense_relaxation_logweight(start, T2, T1, dt_g, chi, act), rtol=1e-12)
 
 

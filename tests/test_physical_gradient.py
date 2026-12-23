@@ -131,7 +131,7 @@ def test_the_btensor_waveform_declares_its_180():
     seq = S.from_btensor_waveform(G, 1e-4)
     assert seq.rf.refocus_time == pytest.approx(100 * 1e-4) and seq.refocusing_residual < 1e-6
     assert seq.encoding.bvalues[0] > 0 and np.sign(np.asarray(seq.G_eff)[0, 30, 2]) == -np.sign(np.asarray(seq.G_eff)[0, 150, 2])
-    with pytest.raises(ValueError, match="forms its echo at sample"):
+    with pytest.raises(ValueError, match="disagrees with the schedule's echoes"):
         replace(seq, readout=(60,))
 
 

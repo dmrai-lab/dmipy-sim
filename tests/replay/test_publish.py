@@ -52,15 +52,15 @@ def _serve_from(hub, monkeypatch):
     monkeypatch.setenv("DMIPY_REPLAY_CACHE", cache)
     monkeypatch.setattr(rhub, "revision_of", lambda repo, revision="main": "rev0")
 
-    def fake_download(url, dest):
+    def fake_open(url, **_kw):                                  # the network alone: the reader's own download runs
         repo, rel = url.split("/datasets/", 1)[1].split("/resolve/rev0/", 1)
         assert repo == REPO
         src = os.path.join(hub.root, urllib.parse.unquote(rel))
         if not os.path.isfile(src):
             raise urllib.error.HTTPError(url, 404, f"{rel} is not in {repo}", None, None)
-        shutil.copyfile(src, dest)
+        return open(src, "rb")
     import urllib.parse
-    monkeypatch.setattr(rhub, "_download", fake_download)
+    monkeypatch.setattr(rhub, "_open", fake_open)
     return cache
 
 
