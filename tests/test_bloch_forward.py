@@ -28,7 +28,8 @@ D = 2e-9
 
 
 def _zero_waveform(n_t, dt):
-    """A gradient-free timeline of ``n_t`` steps (pure RF + relaxation studies)."""
+    """A gradient-free grid of ``n_t`` samples on ``dt`` (span ``(n_t - 1) * dt``; the last sample is the
+    readout, held over nothing -- pure RF + relaxation studies)."""
     return ScannerSequence(G=np.zeros((1, n_t, 3), dtype=np.float64), dt=dt)
 
 
@@ -38,7 +39,7 @@ def test_transverse_decays_at_T2():
     wf = _zero_waveform(n_t, dt)                       # no gradient
     exc = [RFEvent(0.0, 90.0, axis_deg=90.0)]   # 90_y -> Mx
     s = _simulate_bloch(2000, D, replace(wf, rf=exc), FreeDiffusion(), T2=T2, seed=0)
-    T = n_t * dt
+    T = (n_t - 1) * dt        # the grid spans (n_t-1)*dt: the readout sample is held over nothing
     assert abs(s[0]) == pytest.approx(np.exp(-T / T2), rel=0.02)
     assert abs(np.angle(s[0])) < 1e-3                 # no gradient/offset -> no phase
 
@@ -49,7 +50,7 @@ def test_inversion_recovery_T1():
     wf = _zero_waveform(n_t, dt)
     inv = [RFEvent(0.0, 180.0, axis_deg=0.0)]    # 180_x inverts Mz
     _, mz = _simulate_bloch(2000, D, replace(wf, rf=inv), FreeDiffusion(), T1=T1, M0=1.0, seed=0, return_mz=True)
-    T = n_t * dt
+    T = (n_t - 1) * dt        # grid span, not n_t*dt: the readout sample is held over nothing
     assert mz[0] == pytest.approx(1.0 - 2.0 * np.exp(-T / T1), abs=0.01)
 
 
@@ -59,7 +60,7 @@ def test_off_resonance_precession():
     wf = _zero_waveform(n_t, dt)
     exc = [RFEvent(0.0, 90.0, axis_deg=90.0)]
     s = _simulate_bloch(2000, D, replace(wf, rf=exc), FreeDiffusion(), off_resonance_hz=f, seed=0)     # no relaxation
-    T = n_t * dt
+    T = (n_t - 1) * dt        # grid span: the readout sample is held over nothing
     assert abs(s[0]) == pytest.approx(1.0, rel=1e-3)   # magnitude conserved
     assert np.angle(s[0]) == pytest.approx(2.0 * np.pi * f * T, rel=1e-3)
 
@@ -135,7 +136,9 @@ def test_fractional_carrier_train_matches_water_frame_and_reader(offsets):
     rf = [RFEvent(0.0012 + i * 0.00317, 58.0 + 8.0 * i, axis_deg=13.0 + 51.0 * i,
                   duration_s=0.0012, offset_hz=offset) for i, offset in enumerate(offsets)]
     expected = _water_frame(rf, steps * dt, field)
-    wf = replace(_zero_waveform(steps, dt), rf=rf)
+    # steps+1 samples play `steps` steps: the readout sample is held over nothing, so the grid needs one
+    # sample more than the number of steps it plays.
+    wf = replace(_zero_waveform(steps + 1, dt), rf=rf)
     actual = _forward_state(wf, FreeDiffusion(), off_resonance_hz=field)
     extra = np.full((1, steps + 1), 2 * np.pi * field * dt)
     replayed, _ = replay_bloch(np.zeros((1, steps + 1, 3)), dt, np.zeros((1, steps + 1, 3)),
@@ -154,7 +157,7 @@ def test_positive_carrier_selects_positive_slice_and_matches_turning_envelope():
     phase = 2 * np.pi * frequency * times
     b1 = (np.pi / 2) / (GAMMA * pulse.duration_s)
     turning = replace(pulse, offset_hz=0.0, envelope=B1Pulse(b1 * np.exp(1j * phase), dt))
-    G = np.zeros((1, steps, 3))
+    G = np.zeros((1, steps + 1, 3))          # steps+1 samples play `steps` steps (readout held over nothing)
     G[..., 2] = gradient
     geom = FreeDiffusion()
     states = []
@@ -211,10 +214,9 @@ def test_offset_train_with_relaxation_in_water_frame(route, gradient, count, fre
     steps = 40 + (count - 1) * period + length
     field = 113.0 + GAMMA * gradient * z / (2 * np.pi)
     expected = _relaxing_water_frame(rf, steps, dt, field, T1, T2, (steps,))[0]
-    G = np.zeros((1, steps, 3))
+    G = np.zeros((1, steps + 1, 3))          # steps+1 samples play `steps` steps (readout held over nothing)
     G[..., 2] = gradient
     if route == 'trajectory':
-        G = np.concatenate((G, G[:, -1:]), axis=1)
         trajectory = np.broadcast_to([0.0, 0.0, z], (1, steps + 1, 3))
         phase = np.full((1, steps + 1), 2 * np.pi * 113.0 * dt)
         state, _ = replay_trajectory(trajectory, dt, G, dt, rf, T1=T1, T2=T2,
@@ -289,7 +291,8 @@ def test_the_nearest_valid_pulse_and_a_pulse_that_begins_at_zero_match_the_water
     centre = {'centre': 6e-4, 'half-length': length / 2.0, 'just-before': np.nextafter(length / 2.0, 0.0)}[written]
     rf = [RFEvent(centre, 60.0, axis_deg=13.0, duration_s=length, offset_hz=offset)]
     expected = _water_frame(rf, steps * dt, field)
-    actual = _forward_state(replace(_zero_waveform(steps, dt), rf=rf), FreeDiffusion(), off_resonance_hz=field)
+    # steps+1 samples play `steps` steps: the readout sample is held over nothing.
+    actual = _forward_state(replace(_zero_waveform(steps + 1, dt), rf=rf), FreeDiffusion(), off_resonance_hz=field)
     extra = np.full((1, steps + 1), 2 * np.pi * field * dt)
     replayed, _ = replay_bloch(np.zeros((1, steps + 1, 3)), dt, np.zeros((1, steps + 1, 3)),
                                dt, rf, extra_phase_per_step=extra, return_state=True)
@@ -307,8 +310,9 @@ def test_an_echo_inside_a_carrier_pulse_uses_the_water_frame(binding):
           RFEvent(149 * dt, 60.0, axis_deg=54.0, duration_s=38 * dt, offset_hz=1000.0)]
     reads = (157, 190)
     expected = _relaxing_water_frame(rf, reads[-1], dt, field, T1, T2, reads)
-    seq = ScannerSequence(G=np.zeros((1, reads[-1], 3)), dt=dt, rf=rf,
-                          readout=tuple(step - 1 for step in reads))
+    # readout sample i is the state at i*dt (after step i-1), so the grid needs reads[-1]+1 samples to
+    # play reads[-1] steps and read the samples `reads` themselves.
+    seq = ScannerSequence(G=np.zeros((1, reads[-1] + 1, 3)), dt=dt, rf=rf, readout=reads)
     opts = {}
     if binding:
         opts.update(kappa_MT=1e-5, dwell_time=0.005, T1_bound=T1, T2_bound=T2,
