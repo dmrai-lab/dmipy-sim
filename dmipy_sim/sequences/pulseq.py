@@ -128,7 +128,10 @@ def to_pulseq(waveform, m=0, *, system=None, filename=None,
     raster = float(getattr(sys, 'grad_raster_time', dt) or dt)
     up = dt / raster                                  # rasters per grid step
     if abs(up - round(up)) > 1e-6:
-        TE, q = waveform.T, int(round(waveform.T / raster))
+        # A builder's n_t samples the time from the excitation; the preparation before it is rounded to whole samples.
+        t_excite = next((e.t_s for e in waveform.rf), 0.0)
+        TE = round((waveform.T - t_excite) / dt) * dt
+        q = int(round(TE / raster))
         below = next((m_ for m_ in range(int(up), 0, -1) if q % m_ == 0), None)
         above = next((m_ for m_ in range(int(up) + 1, q + 1) if q % m_ == 0), None)
         near = sorted(q // m_ + 1 for m_ in (below, above) if m_ is not None)
