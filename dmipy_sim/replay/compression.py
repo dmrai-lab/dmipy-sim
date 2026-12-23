@@ -924,7 +924,9 @@ def acquisition_battery(n_t, dt, env):
 def _walker_phases(pos, dt, G):
     """``(N_w, n_meas)`` phase of every walker under every waveform of ``G`` ``(n_meas, n_t, 3)``: the exact
     integral of the on-grid waveform against the piecewise-linear path through a raw subset's block ends ``dt`` apart
-    (the per-block-end weights of `effective_gradient`): the dense oracle a measured certificate reads."""
+    (the per-block-end weights of `effective_gradient`): the path a ``fidelity="measured"`` certificate reads. The
+    straight lines are not the walk: at strong weighting they add an error of their own, which can exceed the truncation
+    being measured, so such a certificate usually overstates the truncation."""
     from dmipy_replay.replay._replay_kernel import effective_gradient
     pos = np.asarray(pos, np.float64); G = np.asarray(G, np.float64)
     W = effective_gradient(G, dt, pos.shape[1], dt)                           # (n_meas, n_t, 3)
