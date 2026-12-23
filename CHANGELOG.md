@@ -5,6 +5,10 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **The forward engine plays a sequence with preparation time.** A sequence built with `SequenceTiming(t_prep=...)`
+  begins `t_prep` before its excitation and states its echo time from the centre of the excitation. The signal is read
+  at the stated sample, and T2 acts from the excitation on. A sequence without preparation gives the same bytes as
+  before.
 - **`ReferenceFamily` is removed; `SubstratePublication` replaces it.** The code no longer treats a "family" as a
   special kind of substrate group. A substrate is an environment defined through the API and a pack comes out of it;
   `dmipy_sim.replay.reference.SubstratePublication` is a plain publication of the substrates it names, run through the
@@ -524,6 +528,16 @@ the project follows [Semantic Versioning](https://semver.org/).
   (`tests/test_fexi.py`). `examples/validation/fexi_axr.py` walks the protocol on permeable packed cylinders across a
   permeability sweep, fits it with dmipy-fit's AXR analysis against the barrier-limited two-site prediction, and
   replays one walk from its written pack (`examples/validation/fexi_axr_findings.md`).
+
+### Breaking
+
+- **A finite pulse that begins before the sequence is refused.** A pulse is stated by its centre `t_s` and its length
+  `duration_s`, so one centred earlier than half its length (for example a 2 ms excitation centred at `t = 0`) begins
+  before `t = 0`. The forward engines started it at step 0 and played all of it, where dmipy-replay's reader pressed
+  its first half into `t = 0` and ended it at half its length; the two gave different states. Both now refuse it by
+  name, `rf_pulse_starts_before_sequence`, and the message states the earliest valid centre, `duration_s / 2`. Nothing is shifted or clipped. A hard pulse (`duration_s = 0`) at `t = 0` and a pulse that begins
+  exactly at 0 play as before. To keep what the forward engine played, move the pulse's centre to half its length, and what
+  follows it by the same time, so that the echo stays an echo.
 
 ## [3.0.2] - 2026-12-22
 
