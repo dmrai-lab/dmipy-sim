@@ -78,6 +78,9 @@ jobs:
             echo "run=yes" >> "$GITHUB_OUTPUT"
           fi
           exit 0
+      - name: Install locked wheel build tools
+        if: steps.creds.outputs.run == 'yes' && steps.budget.outputs.run == 'yes'
+        run: pip install --require-hashes -r ci/locks/publish.lock
       - name: Run the gpu tests on Modal
         if: steps.creds.outputs.run == 'yes' && steps.budget.outputs.run == 'yes'
         run: |
