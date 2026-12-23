@@ -58,7 +58,9 @@ def _refuse_overlapping_objects(spec: SubstrateSpec) -> None:
         names = [f"wall {w.name!r} object {i}" for w in ws for i in range(len(w.surface.instances["radii"]))]
         periods = packed_periods(spec.domain, kind)
         try:
-            check_packed_gaps(f"spec {spec.id!r}", centers, radii, periods, names=names)
+            check_packed_gaps(f"spec {spec.id!r}", centers, radii, periods, names=names,
+                              hint="Move the centres of the named objects apart or shrink their radii in the spec, "
+                                   "or regenerate the cell with packed_request.")
         except ValueError as e:
             raise SpecError(str(e)) from e
         request = spec.request

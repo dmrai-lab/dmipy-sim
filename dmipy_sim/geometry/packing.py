@@ -38,11 +38,12 @@ def _rsa_place(radii_s, L, dim, rng, max_attempts, what):
 
 
 class GapReport(NamedTuple):
-    """Count and minimum of positive clear gaps below the cell's float32 coordinate resolution."""
+    """Count and minimum of the clear gaps below the cell's float32 coordinate resolution (an overlap below it, the
+    rounding of a contact, counts as a gap of zero; an exact contact is not counted)."""
 
     resolution: float  #: Longest cell side times 2**-24, in metres.
     n_below: int
-    narrowest: float | None  #: Metres, or None when no positive gap is below resolution.
+    narrowest: float | None  #: Metres, or None when no gap is below resolution.
 
 
 def _periodic_gaps(centers, radii, L, *, below: float,
@@ -107,10 +108,13 @@ def _checked_gaps(what, centers, radii, L, *, find_minimum: bool,
                   names: list[str] | None = None, hint: str = "") -> tuple[float, GapReport]:
     resolution = float(np.max(L)) * 2.0 ** -24
     minimum, pairs, gaps = _periodic_gaps(centers, radii, L, below=resolution, find_minimum=find_minimum)
-    overlaps = int(np.count_nonzero(gaps < 0))
+    # The walk reads float32 centres, and a spec records them so: float32 rounding of a contact moves it by up to
+    # the resolution. An overlap below it is that rounding of a valid cell, not an overlap; it counts as contact.
+    limit = -resolution
+    overlaps = int(np.count_nonzero(gaps < limit))
     if overlaps:
         parts = []
-        negative = np.flatnonzero(gaps < 0)
+        negative = np.flatnonzero(gaps < limit)
         for k in negative[:10]:
             i, j = pairs[k]
             if names is not None:
@@ -124,28 +128,29 @@ def _checked_gaps(what, centers, radii, L, *, find_minimum: bool,
             listing = f"first ten: {listing}; and {overlaps - 10} more"
         count = "1 object pair overlaps" if overlaps == 1 else f"{overlaps} object pairs overlap"
         raise ValueError(f"{what}: {count} (periodic images included); {listing}." + (f" {hint}" if hint else ""))
-    positive = gaps[gaps > 0]
-    return minimum, GapReport(resolution, int(positive.size), float(positive.min()) if positive.size else None)
+    near = np.maximum(gaps[(gaps != 0) & (gaps < resolution)], 0.0)
+    return max(minimum, 0.0) if minimum > limit else minimum, GapReport(
+        resolution, int(near.size), float(near.min()) if near.size else None)
 
 
-def check_packed_gaps(what, centers, radii, L, *, names: list[str] | None = None) -> GapReport:
+def check_packed_gaps(what, centers, radii, L, *, names: list[str] | None = None, hint: str = "") -> GapReport:
     """Refuse overlaps and report positive gaps below float32 resolution.
 
     Centres, radii and the periodic cell side lengths are in metres. Each object is
     checked against its own nearest periodic image. Optional names identify
     objects by their wall and row in a spec.
     """
-    _, report = _checked_gaps(what, centers, radii, L, find_minimum=False, names=names)
+    _, report = _checked_gaps(what, centers, radii, L, find_minimum=False, names=names, hint=hint)
     return report
 
 
 def packed_clearance(what, centers, radii, L, *, hint="") -> tuple[float, GapReport]:
-    """Return the minimum clear gap in metres and warn about positive sub-resolution gaps."""
+    """Return the minimum clear gap in metres and warn about sub-resolution gaps."""
     minimum, report = _checked_gaps(what, centers, radii, L, find_minimum=True, hint=hint)
     if report.narrowest is not None:
         count = "1 object pair has" if report.n_below == 1 else f"{report.n_below} object pairs have"
         warnings.warn(
-            f"{what}: {count} a positive clear gap below what float32 coordinates resolve "
+            f"{what}: {count} a clear gap below what float32 coordinates resolve "
             f"in this cell ({report.resolution:.3e} m). The narrowest is {report.narrowest:.3e} m.",
             UserWarning, stacklevel=3)
     return minimum, report

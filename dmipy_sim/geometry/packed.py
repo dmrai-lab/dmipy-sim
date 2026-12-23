@@ -386,7 +386,9 @@ class _PackedCell(Geometry):
     def _init_cell(self, L, radii, centers, dim):
         """Check the periodic cell and return its periods, radii and centres in metres."""
         L, radii, centers = _packed_inputs(L, radii, centers, dim)
-        self.min_gap, _ = packed_clearance(type(self).__name__, centers, radii, L)
+        kind = "cylinders" if centers.shape[1] == 2 else "spheres"
+        self.min_gap, self.gap_report = packed_clearance(
+            type(self).__name__, centers, radii, L, hint=f"Place the {kind} with pack_{kind} or move the centres apart.")
         self._periodic_dim = dim
         self._periods = L
         self._radii_np = radii.copy()
@@ -444,7 +446,8 @@ class PackedCylinders(_PackedCell):
         Cylinder radii in metres.
     centers : np.ndarray, shape (N, 2)
         Cylinder centre positions in the cross-section plane, metres.
-        Must come from ``pack_cylinders()`` (or otherwise be non-overlapping).
+        Must come from ``pack_cylinders()`` (or otherwise be non-overlapping): a negative clear gap,
+        periodic images included, is refused by name at construction, listing the overlapping pairs.
     L : float or pair of float
         One side length for a square, or the x and y side lengths, in metres.
     permeability : float, array-like (N,) or PermeabilitySchedule, optional
@@ -674,7 +677,8 @@ class PackedSpheres(_PackedCell):
         Sphere radii in metres.
     centers : np.ndarray, shape (N, 3)
         Sphere centre positions in metres.
-        Must come from ``pack_spheres()`` (or otherwise be non-overlapping).
+        Must come from ``pack_spheres()`` (or otherwise be non-overlapping): a negative clear gap,
+        periodic images included, is refused by name at construction, listing the overlapping pairs.
     L : float or triple of float
         One side length for a cube, or the x, y and z side lengths, in metres.
     surface_relaxivity_t2 : float, optional
