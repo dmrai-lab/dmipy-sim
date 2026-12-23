@@ -46,6 +46,48 @@ class GapReport(NamedTuple):
     narrowest: float | None  #: Metres, or None when no gap is below resolution.
 
 
+class ExteriorNeck(NamedTuple):
+    """Length of a packed-cell neck and the clearance at that neck, both in metres."""
+
+    length: float
+    gap: float
+
+
+def periodic_min_neck(centers, radii, L, min_gap) -> ExteriorNeck:
+    """Return the narrowest neck of a non-overlapping periodic cell, including self images.
+
+    At transverse distance x from the closest points, the leading gap profile is
+    g + x² / R, where R is the harmonic mean of the two radii. Its neck length is sqrt(R g).
+    The previously checked minimum gap (m) bounds the search.
+    """
+    from scipy.spatial import cKDTree
+
+    r = np.asarray(radii, np.float64)
+    c = np.asarray(centers, np.float64)
+    gaps = np.maximum(float(np.min(L)) - 2 * r, 0)
+    i = int(np.argmin(r * gaps))
+    best = float(r[i] * gaps[i])
+    gap = float(gaps[i])
+    if len(r) > 1:
+        # The minimum-gap pair bounds the smallest neck from above.
+        upper = min(best, float(r.max() * min_gap))
+        margin = 8 * np.finfo(np.float64).eps * float(np.max(L))
+        wrapped = np.mod(c + L / 2.0, L)
+        tree = cKDTree(np.where(wrapped == L, 0.0, wrapped), boxsize=L)
+        for i, neighbors in enumerate(tree.query_ball_point(tree.data, r + r.max() + upper / r.min() + margin)):
+            j = np.asarray(neighbors, dtype=np.intp)
+            j = j[j > i]
+            if j.size:
+                delta = c[i] - c[j]
+                delta -= L * np.round(delta / L)
+                clear = np.maximum(np.linalg.norm(delta, axis=1) - r[i] - r[j], 0)
+                neck2 = clear * (2 * r[i] * r[j] / (r[i] + r[j]))
+                k = int(np.argmin(neck2))
+                if (neck2[k], clear[k]) < (best, gap):
+                    best, gap = float(neck2[k]), float(clear[k])
+    return ExteriorNeck(float(np.sqrt(best)), gap)
+
+
 def _periodic_gaps(centers, radii, L, *, below: float,
                    find_minimum: bool) -> tuple[float, np.ndarray, np.ndarray]:
     """Search one periodic tree for gaps below a threshold and optionally for the exact minimum."""

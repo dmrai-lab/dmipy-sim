@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from typing import NamedTuple, Optional
 
 from ._boundary import WallHit, no_hit
+from .packing import ExteriorNeck
 from .._random import seed_key
 from .._threefry import available as _threefry_available, fold_in as _fold_in, permutation as _permutation, randint_int32 as _randint_int32
 from ..compartments import Compartments
@@ -464,6 +465,14 @@ class Geometry(ABC):
 
     #: The sealed step can return its unwrapped end and time-averaged displacement.
     supports_path_step = False
+
+    #: The exterior neck curve was measured for parallel cylinder cross-sections.
+    supports_exterior_neck_curve = False
+
+    @property
+    def exterior_neck(self) -> ExteriorNeck | None:
+        """Return the narrowest periodic neck and its gap in metres, when defined."""
+        return None
 
     def path_step(self, r, step, key, label):
         """Return the unwrapped end, mean displacement in metres, and bounce exhaustion for a sealed step."""

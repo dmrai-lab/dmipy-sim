@@ -5,6 +5,7 @@ sphere (3-D) packs: it ray-traces the step against the walls within reach, refle
 it meets first, and keeps going until the path is spent.
 """
 from __future__ import annotations
+from functools import cached_property
 from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
@@ -12,7 +13,7 @@ from ..math.step_law import LONGEST_STEP
 from ._boundary import (keep_side_radial, keep_side_radial_host, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
                         BounceLoop, WallHit, TrialLog, bounce_budget, wall_push, path_piece_moment)
 from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
-from .packing import packed_clearance
+from .packing import ExteriorNeck, packed_clearance, periodic_min_neck
 
 _TINY = 1e-30
 
@@ -408,6 +409,11 @@ class _PackedCell(Geometry):
         """Smallest radius and minimum periodic wall clearance in metres."""
         return LengthScales(min_feature=float(np.min(self._radii_np)), min_gap=self.min_gap)
 
+    @cached_property
+    def exterior_neck(self) -> ExteriorNeck:
+        """Return the narrowest neck and its gap over the periodic cell, in metres."""
+        return periodic_min_neck(self._centers_np, self._radii_np, self._periods, self.min_gap)
+
     @property
     def cell_sides(self) -> tuple[float, ...]:
         """The periodic side lengths in metres, in axis order."""
@@ -493,6 +499,7 @@ class PackedCylinders(_PackedCell):
     """
     replay_parity = True
     supports_path_step = True
+    supports_exterior_neck_curve = True
 
     supports_permeability = True   #: has a membrane a walker can cross
     carries_side = True            #: `permeate` accepts the walker's own side

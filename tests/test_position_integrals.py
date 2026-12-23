@@ -206,11 +206,53 @@ def test_sealed_waters_share_the_start_labels_at_every_instant():
     np.testing.assert_array_equal(pack.arrays["comp_static"], walk.compartment)
 
 
-def test_step_law_names_unresolved_exterior_clearance():
-    radius = 3e-6
-    geometry = PackedCylinders([radius], [[0.0, 0.0]], 2 * radius + 1e-8, pool="extra")
-    with pytest.raises(ValueError, match="packed_exterior_step_law"):
-        _walk([_instant("0"), _instant("0.001")], duration="0.001", geometry=geometry)
+def _lattice_walk(ratio, *, pool="extra"):
+    from fractions import Fraction
+
+    radius, gap = 10e-6, 3.1e-9
+    geometry = PackedCylinders([radius], [[0.0, 0.0]], 2 * radius + gap, pool=pool)
+    step = Fraction(str(ratio**2 * radius * gap / (6 * 2e-9)))
+    duration = str(32 * step)
+    return _walk([_instant("0"), _instant(duration)], duration=duration, step=str(step), geometry=geometry, n=16)
+
+
+@pytest.mark.parametrize(("ratio", "loss", "scatter"), [
+    (0.56, 1.9, 0.2),
+    (1.07, 6.8, 0.2),
+    (2.24, 20.4, 0.8),
+])
+def test_exterior_step_loss_follows_the_measured_neck_curve(ratio, loss, scatter):
+    pack = _pack(_lattice_walk(ratio))
+    row = pack.meta["fidelity"]["packed_exterior_step"]
+    assert row["step_m"] > row["gap_m"]
+    assert row["step_over_neck"] == pytest.approx(ratio, rel=1e-7)
+    assert row["diffusivity_loss_percent"] == pytest.approx(loss, abs=scatter)
+    assert "Signal error is unmeasured" in row["note"]
+    np.testing.assert_array_equal(pack.arrays["comp_static"], 0)
+
+
+def test_exterior_step_loss_is_unmeasured_above_the_curve():
+    pack = _pack(_lattice_walk(3.3))
+    assert pack.meta["fidelity"]["packed_exterior_step"]["diffusivity_loss_percent"] == "unmeasured"
+
+
+def test_exterior_step_loss_is_absent_for_inside_walkers():
+    pack = _pack(_lattice_walk(0.56, pool="intra"))
+    assert "packed_exterior_step" not in pack.meta["fidelity"]
+    np.testing.assert_array_equal(pack.arrays["comp_static"], 1)
+
+
+def test_ordinary_and_idealised_packs_share_the_exterior_step_curve():
+    from dmipy_replay import Envelope
+    from dmipy_sim import walk
+
+    ideal = _lattice_walk(0.56)
+    envelope = Envelope("narrow lattice", 100.0, 0.08, (), None, None, None)
+    ordinary = walk(ideal.spec, 16, ideal.T, ideal.T / 32, seed=2831, envelope=envelope, sub_steps=1, K=2)
+    stated = _pack(ordinary).meta["fidelity"]["packed_exterior_step"]
+    expected = _pack(ideal).meta["fidelity"]["packed_exterior_step"]
+    assert stated["step_over_neck"] == pytest.approx(expected["step_over_neck"])
+    assert stated["diffusivity_loss_percent"] == pytest.approx(expected["diffusivity_loss_percent"])
 
 
 def test_step_law_rejects_an_on_grid_but_coarse_step():

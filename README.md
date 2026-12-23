@@ -95,10 +95,21 @@ The shortest interval between adjacent times on the clock sets the temporal reso
 regime, and collision rules and the bulk rule for a mode with that interval as its decay time set the
 maximum step. The common rational clock is subdivided until it meets that limit. An explicit
 `step_s` must meet the same limit and land on every time, including the walk end. A grid refusal
-names the two nearest steps. The rule sizes the walk; the pack separately marks continuum error
-as unmeasured. An exterior packed-cell walk is refused as `packed_exterior_step_law` if its
-longest step exceeds the minimum wall clearance. The pore rule alone supplies no error
-bound for that exterior regime.
+names the two nearest steps. Ordinary and idealised packs with water outside packed objects
+carry a `fidelity.packed_exterior_step` row. It estimates the percentage loss in long-time
+diffusivity across sealed parallel cylinders. The bias is toward slower diffusion, and the
+row leaves signal error unmeasured. It uses the step scale `sqrt(6 D dt)` divided by the
+narrowest neck in the cell, including periodic neighbours. The neck length `sqrt(R g)`
+uses the local wall gap `g` and the harmonic mean radius `R` of the facing walls.
+
+The estimate comes from square lattices of cylinders with radii of 0.5 and 1.03 µm,
+gaps of 3 to 45 nm, and step-to-neck ratios of 0.4 to 3.2. The loss is about six times
+the squared ratio in percent up to one neck, with the same curve extended below 0.4.
+Above one neck the estimate interpolates the measurements. The scatter is about one
+percentage point, with the 3 nm gap about two points higher at a ratio of 0.72. The
+neck formula uses the leading term for thin gaps. For other sealed parallel cylinder
+arrangements this is a lattice-based estimate. Ratios above 3.2, gaps outside 3 to 45 nm,
+and other packed wall shapes or permeable cells are marked `unmeasured`.
 
 Only a caller-supplied `envelope` adds bands. The optional band projection uses the same physics
 steps. Every storage-window edge must land on the step grid, and a band too high for the chosen

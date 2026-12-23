@@ -9,9 +9,10 @@ from dmipy_replay.spec.substrate import SubstrateSpec
 
 from .._lazy_jax import jax, jnp
 from ..coefficient_walk import CoefficientWalk
-from ..math.step_law import LONGEST_STEP, band_step
+from ..math.step_law import band_step
 from ..spec.build import geometry_from_spec
-from .physics import MAX_SUB_STEPS, STEP_TOLERANCE, length_scales_of, pair_step, seed_walkers, sub_step_rules
+from .physics import (MAX_SUB_STEPS, PACKED_EXTERIOR_STEP, STEP_TOLERANCE, packed_exterior_step,
+                      pair_step, seed_walkers, sub_step_rules)
 
 NOTICE = "Idealised pulses, not playable on a scanner"
 
@@ -269,10 +270,6 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
 
     anchor, entries = _entries(plan, end)
     step, indices, rules, shortest = _clock(geometry, diffusion, end, entries, plan.get("step_s"))
-    gap = length_scales_of(geometry).min_gap
-    if 0 in spec.seeding.pools and gap is not None and LONGEST_STEP * np.sqrt(6 * diffusion * float(step)) > gap:
-        raise ValueError(f"packed_exterior_step_law: the longest step spans the {gap:g} m wall clearance; "
-                         "the pore step law does not cover that exterior regime")
     record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=indices[end],
                   diffusivity_m2_per_s=str(_time(diffusion, "diffusivity")), clock="seconds from walk start",
                   shortest_interval_s=str(shortest), step_rule_substeps=rules,
@@ -342,8 +339,13 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     labels = np.asarray(labels, dtype=np.int8)
     coefficients = (_coefficients(storage, record, geometry, spec, diffusion, float(end), labels, envelope,
                                   seed, first_walker) if storage else None)
+    work = {"backend": "jax", "step_rule": rules}
+    exterior = packed_exterior_step(geometry, diffusion, float(step), has_exterior=bool(np.any(labels == 0)),
+                                    sealed_fixed=True)
+    if exterior is not None:
+        work[PACKED_EXTERIOR_STEP] = exterior
     return IntegralWalk(spec, n_walkers, float(end), diffusion, seed, first_walker, record, tuple(rows), np.asarray(starts),
-                        labels, {"backend": "jax", "step_rule": rules}, coefficients)
+                        labels, work, coefficients)
 
 
 def pack_integrals(walk, *, id, license, citation, out_path, provenance, pack_license, pack_license_url,
@@ -405,6 +407,8 @@ def pack_integrals(walk, *, id, license, citation, out_path, provenance, pack_li
     meta["requires"] = [*meta.get("requires", []), "position_integrals/2"]
     meta["walk_params"]["position_integrals"] = record
     meta["compression"]["channels"]["position_integrals"] = record
+    if PACKED_EXTERIOR_STEP in walk.work:
+        meta["fidelity"][PACKED_EXTERIOR_STEP] = walk.work[PACKED_EXTERIOR_STEP]
     if out_path is not None:
         write_rpk(out_path, {name: values for name, values in arrays.items() if values is not None}, meta)
     return ReplayPack(arrays, meta, source=out_path)

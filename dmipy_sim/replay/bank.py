@@ -42,6 +42,7 @@ from ..math.portable import (
 )
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
+from ..engine.physics import PACKED_EXTERIOR_STEP, packed_exterior_step
 
 from . import compression as _cx
 from dmipy_replay.acquisition.rf import RFEvent
@@ -3890,6 +3891,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
         dropped = (_work or {}).get("dropped_pool_change")
         if dropped is not None:                       # the walkers the walk excluded, stated in the certificate
             pack.meta["fidelity"]["dropped_pool_change"] = dropped
+        exterior = _coefficient_exterior_step(cw)
+        if exterior is not None:
+            pack.meta["fidelity"][PACKED_EXTERIOR_STEP] = exterior
         stored = {k: v for k, v in pack.arrays.items() if v is not None}
         stored_meta = pack.meta
         validate_field_roundoff(stored_meta)
@@ -3906,6 +3910,21 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             log.info(f"[pack] {id} K={pack.K} windows={n} err={pack.meta['fidelity']['err_max']:.4g} "
                      f"floor={pack.meta['fidelity']['floor_max']:.4g}")
         return pack
+
+
+def _coefficient_exterior_step(cw):
+    """Report the walk's exterior pool where a packed geometry defines a clearance."""
+    labels, events = cw.compartment, cw.comp_events
+    if not ((labels is not None and np.any(labels == 0)) or (events is not None and np.any(events.label == 0))):
+        return None
+    geometry = cw.geometry
+    if geometry is None and any(w.surface.instances and w.surface.kind in ("cylinder", "sphere") for w in cw.spec.walls):
+        from ..spec.build import geometry_from_spec
+
+        geometry = geometry_from_spec(cw.spec)
+    sealed = not any(w.permeability.in_to_out or w.permeability.out_to_in for w in cw.spec.walls)
+    fixed_step = cw.dt_sim if cw.stepping is None else None
+    return packed_exterior_step(geometry, cw.diffusivity, fixed_step, has_exterior=True, sealed_fixed=sealed)
 
 
 def _target_statements(fid, sigma_star, planned_floor):
