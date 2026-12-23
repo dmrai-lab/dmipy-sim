@@ -474,6 +474,10 @@ class Geometry(ABC):
         """Return the narrowest periodic neck and its gap in metres, when defined."""
         return None
 
+    def exterior_path_bounce_budget(self, longest_step_m: float) -> int | None:
+        """Return the loop budget for sealed exterior paths at the longest step, in metres."""
+        return None
+
     def path_step(self, r, step, key, label):
         """Return the unwrapped end, mean displacement in metres, and bounce exhaustion for a sealed step."""
         raise NotImplementedError(f"{type(self).__name__} cannot report reflected path pieces")

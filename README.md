@@ -96,9 +96,11 @@ regime, and collision rules and the bulk rule for a mode with that interval as i
 maximum step. The common rational clock is subdivided until it meets that limit. An explicit
 `step_s` must meet the same limit and land on every time, including the walk end. A grid refusal
 names the two nearest steps. Ordinary and idealised packs with water outside packed objects
-carry a `fidelity.packed_exterior_step` row. It estimates the percentage loss in long-time
+state `fidelity.exterior_step_error`. This is the estimated percentage loss in long-time
 diffusivity across sealed parallel cylinders. The bias is toward slower diffusion, and the
-row leaves signal error unmeasured. It uses the step scale `sqrt(6 D dt)` divided by the
+estimate leaves signal error unmeasured. The adjacent `exterior_step_model` states the
+scope and scatter. The idealised position record lists the applicable `exterior_pools`.
+The estimate uses the step scale `sqrt(6 D dt)` divided by the
 narrowest neck in the cell, including periodic neighbours. The neck length `sqrt(R g)`
 uses the local wall gap `g` and the harmonic mean radius `R` of the facing walls.
 
@@ -112,11 +114,16 @@ arrangements this is a lattice-based estimate. Ratios above 3.2, gaps outside 3 
 and other packed wall shapes or permeable cells are marked `unmeasured`.
 
 Call `plan_position_integrals(spec, T_max, position_integrals)` to see the clock before
-walking. For water outside packed cylinders, its `half_neck` proposal gives a step that
+walking. For water outside packed objects, its `half_neck` proposal gives a step that
 lands on the declared times, the step count per walker, and the difference and factor
 relative to the selected clock. At half a neck the estimated diffusivity loss is 1.5 to
 2 percent within the calibration. Copy the proposal's `step_s` into `position_integrals`
 to use it. A wider step that meets the clock and pore rules remains available.
+
+For an idealised walk with exterior water, the packed-cell bounce budget follows the
+longest step and the wall clearance. The walk records the budget it used. Pass
+`bounce_budget` to set it explicitly. If a batch runs out of bounces, the error names
+the parameter and counts the walker-steps that exhausted it.
 
 Only a caller-supplied `envelope` adds bands. The optional band projection uses the same physics
 steps. Every storage-window edge must land on the step grid, and a band too high for the chosen

@@ -93,7 +93,8 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     """
     N, dim = int(centers.shape[0]), int(centers.shape[1])
     R_min = float(np.min(np.asarray(radii)))
-    loop = BounceLoop(budget or bounce_budget(R_min, nudge, min_gap, step_max), count=count, log=trials)
+    loop = BounceLoop(bounce_budget(R_min, nudge, min_gap, step_max) if budget is None else budget,
+                      count=count, log=trials)
     n_cand = packed_candidate_count(N, R_min, step_max, dim)
     f32 = jnp.float32
     ar = jnp.arange(n_cand)
@@ -413,6 +414,10 @@ class _PackedCell(Geometry):
     def exterior_neck(self) -> ExteriorNeck:
         """Return the narrowest neck and its gap over the periodic cell, in metres."""
         return periodic_min_neck(self._centers_np, self._radii_np, self._periods, self.min_gap)
+
+    def exterior_path_bounce_budget(self, longest_step_m: float) -> int:
+        """Size the sealed exterior loop from the cell clearance and the actual longest step."""
+        return bounce_budget(float(np.min(self._radii_np)), self._nudge, self.min_gap, longest_step_m, cap=None)
 
     @property
     def cell_sides(self) -> tuple[float, ...]:

@@ -18,7 +18,8 @@ from .._threefry import available as _threefry_available, fold_in_many as _fold_
 from ..math.step_law import PAIR_SHORT, PAIR_LONG, PAIR_P_LONG, LONGEST_STEP
 
 
-PACKED_EXTERIOR_STEP = "packed_exterior_step"
+EXTERIOR_STEP_ERROR = "exterior_step_error"
+EXTERIOR_STEP_MODEL = "exterior_step_model"
 _EXTERIOR_RATIOS = (1.0, 1.07, 1.12, 1.45, 1.58, 1.61, 2.24, 2.89, 3.2)
 _EXTERIOR_LOSSES_PERCENT = (6.0, 6.8, 6.7, 11.0, 11.9, 12.4, 20.4, 26.0, 28.5)
 
@@ -40,10 +41,10 @@ def packed_exterior_step(geometry, diffusivity, step_s, *, has_exterior, sealed_
             and 3e-9 - 1e-20 <= neck.gap <= 45e-9 + 1e-20
             and ratio is not None and ratio <= 3.2):
         loss = 6 * ratio**2 if ratio <= 1 else float(np.interp(ratio, _EXTERIOR_RATIOS, _EXTERIOR_LOSSES_PERCENT))
-    return dict(
+    model = dict(
         pool=0, step_m=step_m, neck_m=None if neck is None else neck.length,
         gap_m=None if neck is None else neck.gap, step_over_neck=ratio,
-        diffusivity_loss_percent=loss, measured_step_over_neck=[0.4, 3.2], measured_gap_m=[3e-9, 45e-9],
+        units="percent", measured_step_over_neck=[0.4, 3.2], measured_gap_m=[3e-9, 45e-9],
         scatter_percentage_points=1.0,
         note="Estimated loss of long-time diffusivity across the cylinders for water outside. "
              "The bias is toward slower diffusion. Signal error is unmeasured by this estimate. "
@@ -53,6 +54,7 @@ def packed_exterior_step(geometry, diffusivity, step_s, *, has_exterior, sealed_
              "Other parallel cylinder arrangements use the lattice curve as an estimate. "
              "A fixed step and sealed walls are needed for a number."
     )
+    return {EXTERIOR_STEP_ERROR: loss, EXTERIOR_STEP_MODEL: model}
 
 
 def length_scales_of(geometry):

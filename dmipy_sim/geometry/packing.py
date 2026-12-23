@@ -58,7 +58,7 @@ def periodic_min_neck(centers, radii, L, min_gap) -> ExteriorNeck:
 
     At transverse distance x from the closest points, the leading gap profile is
     g + x² / R, where R is the harmonic mean of the two radii. Its neck length is sqrt(R g).
-    The previously checked minimum gap (m) bounds the search.
+    The minimum gap (m) bounds the search.
     """
     from scipy.spatial import cKDTree
 

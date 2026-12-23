@@ -32,12 +32,12 @@ def _stretch(left, right):
     return dict(kind="stretch", from_s=left, to_s=right)
 
 
-def _walk(entries, *, geometry=None, duration="0.02", anchor="0", n=32, envelope=None, step=None):
+def _walk(entries, *, geometry=None, duration="0.02", anchor="0", n=32, envelope=None, step=None, bounce_budget=None):
     from dmipy_sim import FreeDiffusion, walk
 
     geometry = FreeDiffusion() if geometry is None else geometry
     spec = geometry.spec.replace(D={pool.name: 2e-9 for pool in geometry.spec.pools})
-    return walk(spec, n, duration, seed=2831, envelope=envelope, position_integrals={
+    return walk(spec, n, duration, seed=2831, envelope=envelope, bounce_budget=bounce_budget, position_integrals={
         "entries": entries, "anchor_s": anchor, "step_s": step,
         "gradient_t_per_m_max": 1.2, "q_rad_per_m_max": 1e6, "rounding_budget": 0.001,
     })
@@ -223,36 +223,52 @@ def _lattice_walk(ratio, *, pool="extra"):
 ])
 def test_exterior_step_loss_follows_the_measured_neck_curve(ratio, loss, scatter):
     pack = _pack(_lattice_walk(ratio))
-    row = pack.meta["fidelity"]["packed_exterior_step"]
+    row = pack.meta["fidelity"]["exterior_step_model"]
     assert row["step_m"] > row["gap_m"]
     assert row["step_over_neck"] == pytest.approx(ratio, rel=1e-7)
-    assert row["diffusivity_loss_percent"] == pytest.approx(loss, abs=scatter)
+    assert pack.meta["fidelity"]["exterior_step_error"] == pytest.approx(loss, abs=scatter)
+    assert pack.meta["walk_params"]["position_integrals"]["exterior_pools"] == [0]
     assert "Signal error is unmeasured" in row["note"]
     np.testing.assert_array_equal(pack.arrays["comp_static"], 0)
 
 
 def test_exterior_step_loss_is_unmeasured_above_the_curve():
     pack = _pack(_lattice_walk(3.3))
-    assert pack.meta["fidelity"]["packed_exterior_step"]["diffusivity_loss_percent"] == "unmeasured"
+    assert pack.meta["fidelity"]["exterior_step_error"] == "unmeasured"
+
+
+def test_narrowest_neck_can_belong_to_a_pair_with_a_wider_gap():
+    centers = np.array([[-7, 0], [7, 0], [-0.655, 5], [0.655, 5]]) * 1e-6
+    geometry = PackedCylinders(np.array([3, 3, 0.5, 0.8]) * 1e-6, centers, 20.005e-6)
+    assert geometry.min_gap == pytest.approx(5e-9, rel=1e-9)
+    assert geometry.exterior_neck.gap == pytest.approx(10e-9, rel=1e-9)
+    effective_radius = 2 * 0.5e-6 * 0.8e-6 / (0.5e-6 + 0.8e-6)
+    assert geometry.exterior_neck.length == pytest.approx(np.sqrt(effective_radius * 10e-9), rel=1e-9)
 
 
 def test_exterior_step_loss_is_absent_for_inside_walkers():
     pack = _pack(_lattice_walk(0.56, pool="intra"))
-    assert "packed_exterior_step" not in pack.meta["fidelity"]
+    assert "exterior_step_error" not in pack.meta["fidelity"]
+    assert "exterior_pools" not in pack.meta["walk_params"]["position_integrals"]
     np.testing.assert_array_equal(pack.arrays["comp_static"], 1)
 
 
-def test_ordinary_and_idealised_packs_share_the_exterior_step_curve():
+def test_ordinary_and_idealised_packs_share_the_exterior_step_curve(tmp_path):
     from dmipy_replay import Envelope
-    from dmipy_sim import walk
+    from dmipy_sim import CoefficientWalk, walk
 
     ideal = _lattice_walk(0.56)
     envelope = Envelope("narrow lattice", 100.0, 0.08, (), None, None, None)
     ordinary = walk(ideal.spec, 16, ideal.T, ideal.T / 32, seed=2831, envelope=envelope, sub_steps=1, K=2)
-    stated = _pack(ordinary).meta["fidelity"]["packed_exterior_step"]
-    expected = _pack(ideal).meta["fidelity"]["packed_exterior_step"]
-    assert stated["step_over_neck"] == pytest.approx(expected["step_over_neck"])
-    assert stated["diffusivity_loss_percent"] == pytest.approx(expected["diffusivity_loss_percent"])
+    stated = _pack(ordinary).meta["fidelity"]
+    expected = _pack(ideal).meta["fidelity"]
+    assert stated["exterior_step_model"]["step_over_neck"] == pytest.approx(expected["exterior_step_model"]["step_over_neck"])
+    assert stated["exterior_step_error"] == pytest.approx(expected["exterior_step_error"])
+    path = tmp_path / "ordinary.walk"
+    ordinary.save(path)
+    reloaded = _pack(CoefficientWalk.load(path)).meta["fidelity"]
+    assert reloaded["exterior_step_model"] == stated["exterior_step_model"]
+    assert reloaded["exterior_step_error"] == stated["exterior_step_error"]
 
 
 def test_half_neck_planner_proposes_an_exact_clock_and_counts_its_steps():
@@ -273,12 +289,46 @@ def test_half_neck_planner_proposes_an_exact_clock_and_counts_its_steps():
     assert 0 < finer["additional_steps_per_walker"] == finer["steps"] - plan["steps"]
     assert finer["step_count_factor"] == finer["steps"] / plan["steps"]
     assert finer["target_diffusivity_loss_percent"] == [1.5, 2.0]
-    assert plan["packed_exterior_step"]["step_over_neck"] > 0.5
+    assert plan["exterior_step_model"]["step_over_neck"] > 0.5
 
     inside = PackedCylinders([radius], [[0, 0]], 2 * radius + gap, pool="intra").spec
     inside = plan_position_integrals(inside.replace(D={"extra": 2e-9, "intra": 2e-9}), duration, declaration)
     assert "half_neck" not in inside
     assert inside["step_s"] == plan["step_s"]
+
+
+def test_exterior_bounce_budget_follows_the_cell_and_reports_exhaustion(monkeypatch):
+    import re
+
+    from dmipy_sim.engine import position_integrals
+    from dmipy_sim.math.step_law import LONGEST_STEP
+
+    radius, gap = 3e-6, 5.4e-9
+    side = 2 * radius + gap
+    geometry = PackedCylinders([radius], [[0.0, 0.0]], side, pool="extra")
+    seed_walkers = position_integrals.seed_walkers
+
+    def seed_neck(geometry, n, seed, *, first_walker):
+        start = np.broadcast_to(np.array([side / 2, 0, 0], np.float32), (n, 3))
+        return seed_walkers(geometry, n, seed, r0=start, first_walker=first_walker)
+
+    monkeypatch.setattr(position_integrals, "seed_walkers", seed_neck)
+    monkeypatch.setattr(position_integrals, "pair_step",
+                        lambda key: jnp.array([LONGEST_STEP, 0, 0], dtype=jnp.float32))
+    step, duration = "43/10000000", "43/312500"
+    entries = [_instant("0"), _instant(duration), _stretch("0", duration)]
+    kwargs = dict(geometry=geometry, duration=duration, step=step, n=4)
+    default = _walk(entries, **kwargs)
+    assert default.work["bounce_budget"] > 32
+    assert default.work["exhausted_steps"] == 0
+    override = _walk(entries, bounce_budget=2 * default.work["bounce_budget"], **kwargs)
+    for left, right in zip(default.rows, override.rows, strict=True):
+        assert left.tobytes() == right.tobytes()
+    with pytest.raises(ValueError, match=r"[1-9]\d* walker-steps exhausted bounce_budget=32") as error:
+        _walk(entries, bounce_budget=32, **kwargs)
+    assert int(re.search(r"\d+(?= walker-steps)", str(error.value)).group()) % 4 == 0
+    with pytest.raises(ValueError, match="bounce_budget must be a positive integer"):
+        _walk(entries, bounce_budget=0, **kwargs)
 
 
 def test_step_law_rejects_an_on_grid_but_coarse_step():

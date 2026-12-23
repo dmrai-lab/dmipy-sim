@@ -9,9 +9,9 @@ from dmipy_replay.spec.substrate import SubstrateSpec
 
 from .._lazy_jax import jax, jnp
 from ..coefficient_walk import CoefficientWalk
-from ..math.step_law import band_step
+from ..math.step_law import LONGEST_STEP, band_step
 from ..spec.build import geometry_from_spec
-from .physics import (MAX_SUB_STEPS, PACKED_EXTERIOR_STEP, STEP_TOLERANCE, packed_exterior_step,
+from .physics import (EXTERIOR_STEP_ERROR, EXTERIOR_STEP_MODEL, MAX_SUB_STEPS, STEP_TOLERANCE, packed_exterior_step,
                       pair_step, seed_walkers, sub_step_rules)
 
 NOTICE = "Idealised pulses, not playable on a scanner"
@@ -128,7 +128,7 @@ def _clock(geometry, diffusion, end, entries, given_step, *, has_exterior):
 
 def _half_neck(geometry, diffusion, end, tick, limit, selected_steps):
     neck = geometry.exterior_neck
-    if neck is None or neck.length <= 0 or not geometry.supports_exterior_neck_curve:
+    if neck is None or neck.length <= 0:
         return None
     half_neck_s = (neck.length / 2)**2 / (6 * diffusion)
     step = tick / max(ceil(tick / limit), ceil(tick / half_neck_s))
@@ -138,7 +138,7 @@ def _half_neck(geometry, diffusion, end, tick, limit, selected_steps):
                 additional_steps_per_walker=steps - selected_steps, step_count_factor=steps / selected_steps,
                 fits_index_range=steps <= np.iinfo(np.int32).max,
                 target_diffusivity_loss_percent=(
-                    [1.5, 2.0] if target is not None and target["diffusivity_loss_percent"] != "unmeasured"
+                    [1.5, 2.0] if target is not None and target[EXTERIOR_STEP_ERROR] != "unmeasured"
                     else "unmeasured"))
 
 
@@ -163,7 +163,7 @@ def _advance(geometry, starts, keys, labels, schedule, diffusion, step, layout):
             mean = r.astype(jnp.float64) - start.astype(jnp.float64) + mean_move.astype(jnp.float64)
             active = (stretch_left <= index) & (index < stretch_right)
             stretches = stretches + jnp.where(active[:, None], step * mean, 0.0)
-            carry = after, key, exhausted | ran_out, instants, stretches
+            carry = after, key, exhausted + ran_out.astype(jnp.int32), instants, stretches
             if band_count:
                 # The single step is at the centre of its projection block.
                 dx = after.astype(jnp.float64) - r.astype(jnp.float64)
@@ -171,7 +171,7 @@ def _advance(geometry, starts, keys, labels, schedule, diffusion, step, layout):
                 return carry, None, (moments, None, dx**2, None, None, None, None, None, None)
             return carry, None, None
 
-        initial = (start, key, jnp.bool_(False), jnp.zeros((instant_steps.size, 3), dtype=jnp.float64),
+        initial = (start, key, jnp.int32(0), jnp.zeros((instant_steps.size, 3), dtype=jnp.float64),
                    jnp.zeros((stretch_left.size, 3), dtype=jnp.float64))
         bands: tuple = ()
         if band_count:
@@ -291,7 +291,7 @@ def plan_integral_clock(spec, duration, plan):
     exterior = packed_exterior_step(geometry, diffusion, float(step), has_exterior=0 in spec.seeding.pools,
                                     sealed_fixed=True)
     if exterior is not None:
-        record[PACKED_EXTERIOR_STEP] = exterior
+        record.update(exterior)
     return record
 
 
@@ -306,9 +306,19 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
         raise ValueError("position_integrals: state positive n_walkers and walker_batch_size and nonnegative first_walker")
     geometry, diffusion, end, anchor, entries, step, record = _prepare_clock(spec, duration, plan)
     if bounce_budget is not None:
-        geometry.bounce_budget = bounce_budget
-    if geometry.has_walls:
-        _ = geometry.bounce_loop  # construct the geometry's kernel outside the JAX trace
+        if (isinstance(bounce_budget, (bool, np.bool_))
+                or not isinstance(bounce_budget, (int, np.integer)) or bounce_budget < 1):
+            raise ValueError(f"bounce_budget must be a positive integer, got {bounce_budget!r}")
+        if geometry.bounce_loop is None:
+            raise ValueError("bounce_budget does not apply to a geometry without a bounce loop")
+        geometry.bounce_budget = int(bounce_budget)
+    elif 0 in spec.seeding.pools:
+        longest_step = LONGEST_STEP * float(np.sqrt(6 * diffusion * float(step)))
+        geometry.bounce_budget = geometry.exterior_path_bounce_budget(longest_step)
+    # Construct the selected kernel outside the JAX trace.
+    loop = geometry.bounce_loop
+    budget = None if loop is None else int(loop.budget)
+    record["bounce_budget"] = budget
 
     layout = _band_layout(end, step, envelope)
     bands = layout[2]
@@ -326,7 +336,8 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     parts: list[list[np.ndarray]] = [[] for _ in entries]
     rounding = np.zeros(len(entries))
     storage = []
-    run.phase("walk idealised positions", steps=record["steps"], step_s=str(step), step_rule=record["step_rule_substeps"])
+    run.phase("walk idealised positions", steps=record["steps"], step_s=str(step),
+              step_rule=record["step_rule_substeps"], bounce_budget=budget)
     with x64():
         schedule = tuple(jnp.asarray(values, dtype=jnp.int32) for values in (
             [_step_index(t, step) for t in instants], [_step_index(e.left, step) for e in stretches],
@@ -337,8 +348,10 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
         for first, last in run.batches(n_walkers, batch_size, what="idealised positions"):
             batch = slice(first, last)
             points, areas, exhausted, projected = advance(starts[batch], keys[batch], labels[batch])
-            if np.any(np.asarray(exhausted)):
-                raise ValueError("position_integrals: a reflected step exhausted the bounce budget")
+            count = int(np.sum(np.asarray(exhausted), dtype=np.int64))
+            if count:
+                raise ValueError(f"position_integrals: {count} walker-steps exhausted bounce_budget={budget} "
+                                 "in this batch. Increase bounce_budget or use a shorter step_s.")
             points, areas = np.asarray(points), np.asarray(areas)
             origin = points[:, anchor_index]
             if bands:
@@ -376,11 +389,13 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     labels = np.asarray(labels, dtype=np.int8)
     coefficients = (_coefficients(storage, record, geometry, spec, diffusion, float(end), labels, envelope,
                                   seed, first_walker) if storage else None)
-    work = {"backend": "jax", "step_rule": record["step_rule_substeps"]}
+    work = dict(backend="jax", step_rule=record["step_rule_substeps"], bounce_budget=budget,
+                walker_steps=n_walkers * record["steps"], exhausted_steps=0)
     exterior = packed_exterior_step(geometry, diffusion, float(step), has_exterior=bool(np.any(labels == 0)),
                                     sealed_fixed=True)
     if exterior is not None:
-        work[PACKED_EXTERIOR_STEP] = exterior
+        record["exterior_pools"] = [0]
+        work.update(exterior)
     return IntegralWalk(spec, n_walkers, float(end), diffusion, seed, first_walker, record, tuple(rows), np.asarray(starts),
                         labels, work, coefficients)
 
@@ -444,8 +459,8 @@ def pack_integrals(walk, *, id, license, citation, out_path, provenance, pack_li
     meta["requires"] = [*meta.get("requires", []), "position_integrals/2"]
     meta["walk_params"]["position_integrals"] = record
     meta["compression"]["channels"]["position_integrals"] = record
-    if PACKED_EXTERIOR_STEP in walk.work:
-        meta["fidelity"][PACKED_EXTERIOR_STEP] = walk.work[PACKED_EXTERIOR_STEP]
+    if "exterior_pools" in record:
+        meta["fidelity"].update({key: walk.work[key] for key in (EXTERIOR_STEP_ERROR, EXTERIOR_STEP_MODEL)})
     if out_path is not None:
         write_rpk(out_path, {name: values for name, values in arrays.items() if values is not None}, meta)
     return ReplayPack(arrays, meta, source=out_path)

@@ -278,7 +278,7 @@ def plan_position_integrals(spec, T_max, position_integrals):
 
     Give the substrate, duration in seconds and the same position declaration as for
     :func:`walk`. The plan states the exact step and its count per walker. For water
-    outside packed cylinders it also proposes an exact grid at half a neck or finer,
+    outside packed objects it also proposes an exact grid at half a neck or finer,
     gives the step cost, and states the estimated exterior diffusivity loss where measured.
     """
     from ..engine.position_integrals import plan_integral_clock
