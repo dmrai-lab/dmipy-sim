@@ -99,7 +99,7 @@ def _step_index(time, step):
     return ratio.numerator
 
 
-def _clock(geometry, diffusion, end, entries, given_step):
+def _clock(geometry, diffusion, end, entries, given_step, *, has_exterior):
     times = sorted({Fraction(0), end, *(e.left for e in entries), *(e.right for e in entries)})
     shortest = min(b - a for a, b in zip(times, times[1:]))
     denom = shortest.denominator
@@ -122,7 +122,24 @@ def _clock(geometry, diffusion, end, entries, given_step):
         raise ValueError(f"position_integrals.step_s: {step} s exceeds the step law limit {limit} s")
     if indices[end] > np.iinfo(np.int32).max:
         raise ValueError("position_integrals.step_s: the common grid exceeds the fixed-step index range")
-    return step, indices, rules, shortest
+    proposal = _half_neck(geometry, diffusion, end, tick, limit, indices[end]) if has_exterior else None
+    return step, rules, shortest, proposal
+
+
+def _half_neck(geometry, diffusion, end, tick, limit, selected_steps):
+    neck = geometry.exterior_neck
+    if neck is None or neck.length <= 0 or not geometry.supports_exterior_neck_curve:
+        return None
+    half_neck_s = (neck.length / 2)**2 / (6 * diffusion)
+    step = tick / max(ceil(tick / limit), ceil(tick / half_neck_s))
+    steps = _step_index(end, step)
+    target = packed_exterior_step(geometry, diffusion, half_neck_s, has_exterior=True, sealed_fixed=True)
+    return dict(target_step_m=neck.length / 2, step_s=str(step), steps=steps,
+                additional_steps_per_walker=steps - selected_steps, step_count_factor=steps / selected_steps,
+                fits_index_range=steps <= np.iinfo(np.int32).max,
+                target_diffusivity_loss_percent=(
+                    [1.5, 2.0] if target is not None and target["diffusivity_loss_percent"] != "unmeasured"
+                    else "unmeasured"))
 
 
 def _advance(geometry, starts, keys, labels, schedule, diffusion, step, layout):
@@ -241,15 +258,7 @@ def _round_row(values, number_step, entry, seed, first_walker):
     return rounded.astype(np.int32)
 
 
-def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, require_gpu, batch_size, bounce_budget, envelope,
-                   run):
-    """Walk a sealed substrate and store anchored rows on its exact clock."""
-    from dmipy_replay.replay.codec import MAX_BITS, lane_dtype
-
-    if require_gpu and jax.devices()[0].platform != "gpu":
-        raise RuntimeError("position_integrals: a GPU was required")
-    if n_walkers is None or n_walkers <= 0 or batch_size <= 0 or first_walker < 0:
-        raise ValueError("position_integrals: state positive n_walkers and walker_batch_size and nonnegative first_walker")
+def _prepare_clock(spec, duration, plan):
     end = _time(duration, "T_max")
     if end <= 0:
         raise ValueError("position_integrals.T_max: state a positive duration")
@@ -263,17 +272,44 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     diffusion = spec.pool(spec.seeding.pools[0]).D
     if diffusion is None or not isfinite(diffusion) or diffusion <= 0 or any(pool.D != diffusion for pool in spec.pools):
         raise ValueError("position_integrals: state a common positive pool diffusivity")
+    anchor, entries = _entries(plan, end)
+    step, rules, shortest, proposal = _clock(geometry, diffusion, end, entries, plan.get("step_s"),
+                                            has_exterior=0 in spec.seeding.pools)
+    record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=_step_index(end, step),
+                  diffusivity_m2_per_s=str(_time(diffusion, "diffusivity")), clock="seconds from walk start",
+                  shortest_interval_s=str(shortest), step_rule_substeps=rules,
+                  frame="substrate", unwrapped=True, notice=NOTICE, entries=[])
+    if proposal is not None:
+        record["half_neck"] = proposal
+    return geometry, diffusion, end, anchor, entries, step, record
+
+
+def plan_integral_clock(spec, duration, plan):
+    """Return the idealised walk's physics clock, entries, and exterior step proposal."""
+    geometry, diffusion, _, _, entries, step, record = _prepare_clock(spec, duration, plan)
+    record["entries"] = [entry.to_meta() for entry in entries]
+    exterior = packed_exterior_step(geometry, diffusion, float(step), has_exterior=0 in spec.seeding.pools,
+                                    sealed_fixed=True)
+    if exterior is not None:
+        record[PACKED_EXTERIOR_STEP] = exterior
+    return record
+
+
+def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, require_gpu, batch_size, bounce_budget, envelope,
+                   run):
+    """Walk a sealed substrate and store anchored rows on its exact clock."""
+    from dmipy_replay.replay.codec import MAX_BITS, lane_dtype
+
+    if require_gpu and jax.devices()[0].platform != "gpu":
+        raise RuntimeError("position_integrals: a GPU was required")
+    if n_walkers is None or n_walkers <= 0 or batch_size <= 0 or first_walker < 0:
+        raise ValueError("position_integrals: state positive n_walkers and walker_batch_size and nonnegative first_walker")
+    geometry, diffusion, end, anchor, entries, step, record = _prepare_clock(spec, duration, plan)
     if bounce_budget is not None:
         geometry.bounce_budget = bounce_budget
     if geometry.has_walls:
         _ = geometry.bounce_loop  # construct the geometry's kernel outside the JAX trace
 
-    anchor, entries = _entries(plan, end)
-    step, indices, rules, shortest = _clock(geometry, diffusion, end, entries, plan.get("step_s"))
-    record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=indices[end],
-                  diffusivity_m2_per_s=str(_time(diffusion, "diffusivity")), clock="seconds from walk start",
-                  shortest_interval_s=str(shortest), step_rule_substeps=rules,
-                  frame="substrate", unwrapped=True, notice=NOTICE, entries=[])
     layout = _band_layout(end, step, envelope)
     bands = layout[2]
     record["bands_per_window"] = bands
@@ -290,10 +326,11 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     parts: list[list[np.ndarray]] = [[] for _ in entries]
     rounding = np.zeros(len(entries))
     storage = []
-    run.phase("walk idealised positions", steps=indices[end], step_s=str(step), step_rule=rules)
+    run.phase("walk idealised positions", steps=record["steps"], step_s=str(step), step_rule=record["step_rule_substeps"])
     with x64():
         schedule = tuple(jnp.asarray(values, dtype=jnp.int32) for values in (
-            [indices[t] for t in instants], [indices[e.left] for e in stretches], [indices[e.right] for e in stretches]))
+            [_step_index(t, step) for t in instants], [_step_index(e.left, step) for e in stretches],
+            [_step_index(e.right, step) for e in stretches]))
         _, starts, keys, _ = seed_walkers(geometry, n_walkers, seed, first_walker=first_walker)
         labels = jax.jit(jax.vmap(lambda r: geometry.pool_of(geometry.classify_position(r))))(starts)
         advance = jax.jit(lambda r, k, label: _advance(geometry, r, k, label, schedule, diffusion, float(step), layout))
@@ -339,7 +376,7 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     labels = np.asarray(labels, dtype=np.int8)
     coefficients = (_coefficients(storage, record, geometry, spec, diffusion, float(end), labels, envelope,
                                   seed, first_walker) if storage else None)
-    work = {"backend": "jax", "step_rule": rules}
+    work = {"backend": "jax", "step_rule": record["step_rule_substeps"]}
     exterior = packed_exterior_step(geometry, diffusion, float(step), has_exterior=bool(np.any(labels == 0)),
                                     sealed_fixed=True)
     if exterior is not None:

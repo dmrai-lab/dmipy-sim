@@ -273,6 +273,19 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
         return _walk_spec(**settings)
 
 
+def plan_position_integrals(spec, T_max, position_integrals):
+    """Plan a sealed idealised walk without stepping walkers.
+
+    Give the substrate, duration in seconds and the same position declaration as for
+    :func:`walk`. The plan states the exact step and its count per walker. For water
+    outside packed cylinders it also proposes an exact grid at half a neck or finer,
+    gives the step cost, and states the estimated exterior diffusivity loss where measured.
+    """
+    from ..engine.position_integrals import plan_integral_clock
+
+    return plan_integral_clock(_spec_of_door(spec), T_max, position_integrals)
+
+
 def walk_cost(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, measure=False, **walk_settings):
     """Return a :class:`~dmipy_sim.engine.core.WalkCost` for a fixed-step :func:`walk` on one geometry.
 

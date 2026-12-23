@@ -255,6 +255,32 @@ def test_ordinary_and_idealised_packs_share_the_exterior_step_curve():
     assert stated["diffusivity_loss_percent"] == pytest.approx(expected["diffusivity_loss_percent"])
 
 
+def test_half_neck_planner_proposes_an_exact_clock_and_counts_its_steps():
+    from fractions import Fraction
+
+    from dmipy_sim import plan_position_integrals
+
+    radius, gap = 3e-6, 5.4e-9
+    duration = "1/1000"
+    declaration = dict(anchor_s="0", entries=[_instant("0"), _instant(duration)])
+    spec = PackedCylinders([radius], [[0.0, 0.0]], 2 * radius + gap, pool="extra").spec
+    spec = spec.replace(D={"extra": 2e-9, "intra": 2e-9})
+    plan = plan_position_integrals(spec, duration, declaration)
+    finer = plan["half_neck"]
+    step = Fraction(finer["step_s"])
+    assert Fraction(duration) / step == finer["steps"]
+    assert np.sqrt(6 * 2e-9 * float(step)) <= np.sqrt(radius * gap) / 2
+    assert 0 < finer["additional_steps_per_walker"] == finer["steps"] - plan["steps"]
+    assert finer["step_count_factor"] == finer["steps"] / plan["steps"]
+    assert finer["target_diffusivity_loss_percent"] == [1.5, 2.0]
+    assert plan["packed_exterior_step"]["step_over_neck"] > 0.5
+
+    inside = PackedCylinders([radius], [[0, 0]], 2 * radius + gap, pool="intra").spec
+    inside = plan_position_integrals(inside.replace(D={"extra": 2e-9, "intra": 2e-9}), duration, declaration)
+    assert "half_neck" not in inside
+    assert inside["step_s"] == plan["step_s"]
+
+
 def test_step_law_rejects_an_on_grid_but_coarse_step():
     entries = [_instant("0"), _instant("0.001"), _instant("0.02")]
     with pytest.raises(ValueError, match="step law limit"):
