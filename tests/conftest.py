@@ -152,6 +152,7 @@ def n_resolving(delta, sd, *, comparisons=1, runs=1, alpha=1e-3):
 
 
 def pytest_addoption(parser):
+    parser.addoption("--require-test-pass", action="store_true", help="Fail if any selected test is skipped.")
     parser.addoption(
         "--heavy",
         action="store_true",
@@ -162,6 +163,13 @@ def pytest_addoption(parser):
             "Slower (~10×), but tolerances can be tightened."
         ),
     )
+
+def pytest_sessionfinish(session, exitstatus):
+    if exitstatus == pytest.ExitCode.OK and session.config.getoption("--require-test-pass"):
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter.stats.get("skipped"):
+            reporter.write_line("--require-test-pass: skipped tests are failures")
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 def pytest_configure(config):
     """Scale N_WALKERS before test files are collected and imported."""

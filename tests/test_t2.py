@@ -45,9 +45,9 @@ def test_t2_scales_diffusion_signal():
     b_values = np.linspace(1e8, 2e9, 6)
     bvecs = np.tile([1., 0., 0.], (6, 1))
     wf = set_b(pgse(bvecs, 1e-3, 40e-3, gradient_strengths=1.0, n_t=500, slew_rate=np.inf), b_values)
-    # Magnetisation is fully transverse throughout, so T2 accumulates over the
-    # whole scan: tau_perp = n_t * dt.
-    tau_perp = wf.G.shape[1] * wf.dt
+    # Magnetisation is fully transverse throughout, so T2 accrues over every played step: a grid of
+    # n_t samples plays n_t - 1 (the grid's last sample is held over nothing), tau_perp = (n_t - 1) * dt.
+    tau_perp = (wf.G.shape[1] - 1) * wf.dt
 
     S_no_T2 = simulate(N_CPU, D, wf, FreeDiffusion(), seed=SEED)
     S_T2    = simulate(N_CPU, D, wf, FreeDiffusion(), seed=SEED, T2=T2)

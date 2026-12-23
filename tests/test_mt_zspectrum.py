@@ -145,7 +145,7 @@ def test_mt_carrier_keeps_water_and_bound_offsets_on_positive_side():
     mz_values = []
     for offset in (-720.0, -300.0, 300.0, 720.0):
         pulse = RFEvent(0.002, 90.0, axis_deg=31.0, duration_s=duration, offset_hz=offset)
-        wf = replace(ScannerSequence(G=np.zeros((1, steps, 3)), dt=dt), rf=[pulse])
+        wf = replace(ScannerSequence(G=np.zeros((1, steps + 1, 3)), dt=dt), rf=[pulse])  # +1 sample: readout held over nothing
         signal, mz, fraction = _simulate_bloch(
             256, D, wf, Sphere(radius=R), return_mz=True, return_bound_frac=True, seed=3,
             off_resonance_hz=water, off_resonance_bound=bound_shift, kappa_MT=R / (3 * dwell),

@@ -284,6 +284,12 @@ jobs:
           path: junit-test.xml
           retention-days: 30
 
+      - name: Check Pulseq interoperability
+        if: matrix.python-version == '3.12' && matrix.group == 0
+        run: |
+          pip install --no-deps --require-hashes -r ci/locks/pulseq.lock
+          JAX_PLATFORMS=cpu pytest --require-test-pass --tb=short -m "not gpu" -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true tests/test_pulseq_interop.py tests/test_readout_window.py tests/test_timing.py tests/test_scanner_limits.py
+
       - name: Save JAX compilation cache
         if: always() && steps.tests.outcome != 'skipped' && github.ref == 'refs/heads/main' && steps.jaxcache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

@@ -5,6 +5,14 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **The direct simulation stops at the echo.** `simulate` and the Bloch and exchange engines played one time step
+  too many, so relaxation and wall loss acted over `TE + dt`: a still spin with T2 20 ms read at 40 ms lost 2.0 % at a
+  step of 0.4 ms and 0.1 % at 0.025 ms; the difference is now below 1e-5. A waveform whose gradient is not zero on its
+  last sample had its b-value counted one step too long (by 8 % at 80 steps). With `return_positions="full"`, point `i`
+  is now the position at sample `i`; it was one step later. A hard pulse on the last sample of the grid is refused by
+  name. Reading a pack was already exact and gives the same bytes.
+- **Oversized mesh grids are refused before bucketing.** `Mesh(max_grid_bytes=...)` defaults to 2 GiB and
+  reports the cell count, triangle-cell pair count and estimated bytes when the dense grid exceeds the budget.
 - **Packed cells refuse overlapping objects.** `PackedCylinders`, `PackedSpheres` and `PackedMyelinatedCylinders`,
   and a stored spec of any of them (`geometry_from_spec`, `walk`, the drivers, `packed_request`), now raise on a cell
   whose objects overlap; before, two cylinders overlapping by 3 µm built and walked without a word. The error names

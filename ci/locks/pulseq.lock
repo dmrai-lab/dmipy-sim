@@ -1,0 +1,3 @@
+--only-binary=:all:
+pypulseq==1.5.0.post1 \
+    --hash=sha256:235bd463530153db3fd00cd759315db87148c9c3cadb1dca1fc16347039fecdf

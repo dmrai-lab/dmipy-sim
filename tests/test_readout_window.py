@@ -25,8 +25,8 @@ from dmipy_sim.sequences import make_system, to_pulseq
 def _spin_echo_with_readout(g_T=0.03, delta=8e-3, Delta=30e-3, g_ro=0.01, t_ro=2e-3):
     """A foreign spin echo, as a scanner would play it: 90, diffusion lobe, 180 midway between the lobes, lobe,
     then a prephaser and a readout on y with the ADC open across the readout's flat top and CENTRED on the echo.
-    Returns ``(seq, t_readout)`` with the readout gradient's ``(t0, t1)`` -- prephaser included, since it is
-    played to read and not to encode -- from the excitation's centre."""
+    Returns the sequence, the readout interval from the excitation centre and the
+    excitation centre on the file clock. The readout interval includes the prephaser."""
     sysd = make_system('siemens_prisma', grad_raster_time=1e-5)
     seq = pp.Sequence(system=sysd)
     trap = pp.make_trapezoid('x', amplitude=g_T * sysd.gamma, flat_time=delta, system=sysd)
@@ -49,7 +49,7 @@ def _spin_echo_with_readout(g_T=0.03, delta=8e-3, Delta=30e-3, g_ro=0.01, t_ro=2
     seq.add_block(pp.make_delay(TE_abs - (seq.duration()[0] + ro.rise_time + t_ro / 2)))
     seq.add_block(ro, pp.make_adc(num_samples=64, duration=t_ro, delay=ro.rise_time, system=sysd))
     t_ro1 = seq.duration()[0]
-    return seq, (t_ro0 - t90c, t_ro1 - t90c)
+    return seq, (t_ro0 - t90c, t_ro1 - t90c), t90c
 
 
 def _import(seq, **kw):
@@ -63,19 +63,20 @@ def test_a_file_with_a_readout_gradient_is_refused_undeclared_and_accepted_decla
     """The bug, and the fix. The budget read from the file's blocks puts its readout window exactly where the
     file plays its readout gradient. Undeclared, that gradient is encoding as far as the budget knows and is
     refused -- naming what to declare; declared, it is the readout and the file validates."""
-    seq, t_ro = _spin_echo_with_readout()
+    seq, t_ro, t90c = _spin_echo_with_readout()
     wf = _import(seq)
     assert wf.timing is not None and wf.readout_window is None
     with pytest.raises(ValueError, match="readout_s"):
         wf.validate()
     ok = _import(seq, readout_s=t_ro)
-    assert ok.readout_window == pytest.approx(t_ro)
+    start, stop = (edge + t90c for edge in t_ro)
+    assert ok.readout_window == pytest.approx((start, stop))
     ok.validate()
     # what was declared is the readout: zero encoding inside the window, the played gradient untouched
     t = np.arange(ok.n_t) * ok.dt
-    inside = (t >= t_ro[0]) & (t <= t_ro[1])
+    inside = (t >= start) & (t <= stop)
     assert np.abs(np.asarray(ok.designed_gradient)[:, inside, :]).max() == 0.0
-    flat = (t >= t_ro[1] - 1.5e-3) & (t <= t_ro[1] - 0.5e-3)         # the readout lobe's flat top, 10 mT/m on y
+    flat = (t >= stop - 1.5e-3) & (t <= stop - 0.5e-3)              # the readout lobe's flat top, 10 mT/m on y
     np.testing.assert_allclose(np.asarray(ok.readout_gradient)[0, flat, 1], 0.01, rtol=1e-2)
     np.testing.assert_array_equal(np.asarray(ok.G), np.asarray(ok.played_gradient))
 
@@ -84,7 +85,7 @@ def test_the_readout_is_balanced_at_the_echo_and_adds_almost_no_diffusion_weight
     """The echo of a foreign file is read at its ADC's centre, where a readout balanced by its prephaser leaves
     no net moment -- so nothing winds across the voxel there (dmipy-sim#375) -- and the readout's own b is
     parts in ten thousand of the diffusion encoding's."""
-    seq, t_ro = _spin_echo_with_readout()
+    seq, t_ro, t90c = _spin_echo_with_readout()
     ok = _import(seq, readout_s=t_ro)
     assert not ok.unbalanced
     b = float(ok.b()[0])
@@ -94,7 +95,7 @@ def test_the_readout_is_balanced_at_the_echo_and_adds_almost_no_diffusion_weight
     # the ADC's last sample, by contrast, sits at the edge of k-space: the moment there is a good part of the
     # readout's own, which is the imaging kernel and not the echo
     q = np.cumsum(np.asarray(ok.G_eff, np.float64) * ok.dt, axis=1)[0, :, 1]
-    last = int(round((t_ro[1] - 0.6e-3) / ok.dt))                # inside the readout's flat top, near its end
+    last = int(round((t_ro[1] + t90c - 0.6e-3) / ok.dt))         # inside the readout's flat top, near its end
     assert abs(q[last]) > 0.3 * np.abs(q).max()
     assert abs(q[ok.echo_idx - 1]) < 2 * 0.01 * ok.dt             # at the echo: within two samples of the readout
 

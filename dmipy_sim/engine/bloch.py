@@ -47,25 +47,27 @@ _log = logging.getLogger("dmipy_sim.engine.bloch")
 from dmipy_replay.acquisition.waveforms import band_hz
 from .physics import resolve_sub_steps, _warn_if_step_outruns_the_lookup, seed_walkers, pair_step
 from .core import walk_compiler_options
+from .sequence_grid import played_steps
 
 
 # ── per-step RF rotation (Rodrigues about the in-plane B1 axis) ──────────────────
 def _sequence_inputs(waveform, geometry):
-    """The sequence behind ``waveform`` (a scheme wraps one as ``.waveform``), its PHYSICAL gradient in the
-    substrate frame, its step, and the echo samples to read (``None`` when the readout is the last sample)."""
-    seq = waveform.waveform if hasattr(waveform, 'waveform') else waveform
-    G = np.asarray(seq.G, dtype=np.float64)                 # (n_meas, n_t, 3)
+    """The sequence behind ``waveform`` (a scheme wraps one as ``.waveform``), its PLAYED gradient in the
+    substrate frame, its step, and the echo samples to read (``None`` when the readout is the grid's last
+    sample, whose state is the final carry).
+
+    Reads the one rule of :func:`dmipy_sim.engine.sequence_grid.played_steps`: a grid of ``n_t`` samples spans
+    ``(n_t - 1) * dt`` and plays ``n_t - 1`` steps -- the samples ``0 .. n_t - 2``, each held over one step;
+    the grid's last sample is held over nothing. The state at sample ``i`` is the state after step ``i - 1``,
+    so readout sample ``i`` reads the scan output ``i - 1``. This holds for every sequence, with or without a
+    preparation time -- it is what the prepared branch did (``G[:, :-1]``, readout shifted by one), now
+    unconditionally.
+    """
+    seq, n_played, _readout, echo_steps = played_steps(waveform)
+    G = np.asarray(seq.G, dtype=np.float64)[:, :n_played]     # the played samples; the grid's last sample is held over nothing
     _orient_R = geometry._orient_R
     if _orient_R is not None:
         G = G @ np.asarray(_orient_R, dtype=np.float64)
-    readout = tuple(int(i) for i in seq.readout)
-    timing = getattr(seq, 'timing', None)
-    if timing is not None and timing.t_prep > 0.0:
-        # The scan returns the state after each held step. The grid's final sample
-        # closes the last step and the state at sample i comes from step i - 1.
-        G = G[:, :-1]
-        readout = tuple(i - 1 for i in readout)
-    echo_steps = None if readout == (G.shape[1] - 1,) else list(readout)
     return seq, G, float(seq.dt), echo_steps
 
 
@@ -82,7 +84,11 @@ def _build_rf_schedule(rf_events, dt, n_t):
     pulses are not expected to overlap a step.
 
     Of a finite pulse that runs past the last step only the steps on the grid are played, and the frame returns at the
-    last of them: the state is the one a longer sequence has at that step. A pulse that begins after the end is refused.
+    last of them: the state is the one a longer sequence has at that step. A pulse that begins after the end is refused;
+    a hard pulse beginning exactly at the grid's last sample (the sample held over nothing -- the readout instant
+    when the readout sits at the grid's end) is refused by name (``rf_pulse_at_readout``) rather than moved onto
+    the last played step, and a finite pulse beginning there plays no step -- nothing of it fits inside the
+    acquisition.
     """
     dflip = np.zeros(n_t, dtype=np.float64)
     axis = np.zeros(n_t, dtype=np.float64)
@@ -105,6 +111,14 @@ def _build_rf_schedule(rf_events, dt, n_t):
             i_start = int(round(e.t_s / dt))
         if i_start > n_t:
             raise ValueError(f"RF event at t = {e.t_s:.6g} s begins after the sequence's end at {n_t * dt:.6g} s")
+        if e.duration_s <= 0.0 and i_start == n_t:
+            # A hard pulse beginning exactly at the grid's last sample would act over the sample that is held over
+            # nothing; clamping it onto the last played step would move it a whole step early. Refuse it by name.
+            raise ValueError(
+                f"rf_pulse_at_readout: the hard pulse {e.label!r} at t_s = {e.t_s:.6g} s begins exactly at the "
+                f"grid's last sample (t = {n_t * dt:.6g} s), which is held over nothing -- the readout instant when "
+                f"the readout sits at the grid's end. Move it one sample earlier (t_s = {(n_t - 1) * dt:.6g} s) or "
+                f"later, past the grid's end.")
         dflips, axes = e.flip_split(nsub)                      # even, or by the pulse's envelope
         played = min(nsub, n_t - i_start) if e.duration_s > 0.0 else 1
         for j in range(played):
@@ -608,8 +622,9 @@ def _simulate_bloch_mt(n_walkers, diffusivity, waveform, geometry, *,
                        T1_bound, off_resonance_bound, sub_steps, return_bound_frac,
                        equilibrate_binding="burnin", susceptibility=None):
     """MT forward path (see ``_simulate_bloch``).  Returns ``signals`` then, in order,
-    ``mz`` (if ``return_mz``) and the walker-mean ``bound_frac`` time series (n_t,)
-    (if ``return_bound_frac``)."""
+    ``mz`` (if ``return_mz``) and the walker-mean ``bound_frac`` time series (n_t - 1,)
+    (if ``return_bound_frac``).  Entry ``j`` of ``bound_frac`` is the state after played step ``j``, at sample
+    ``j + 1`` of the grid."""
     if dwell_time <= 0.0:
         raise ValueError("dwell_time must be > 0 when kappa_MT > 0 (MT on).")
     from .mt import refuse_unsupported_permeable_mt
@@ -712,5 +727,5 @@ def _simulate_bloch_mt(n_walkers, diffusivity, waveform, geometry, *,
         # the exact saturation; no occupancy blend).
         out.append(np.asarray(jnp.mean(M_final[:, :, 2], axis=0)))
     if return_bound_frac:
-        out.append(np.asarray(jnp.mean(bf_seq, axis=0)))    # (n_t,)
+        out.append(np.asarray(jnp.mean(bf_seq, axis=0)))    # (n_t - 1,)
     return out[0] if len(out) == 1 else tuple(out)

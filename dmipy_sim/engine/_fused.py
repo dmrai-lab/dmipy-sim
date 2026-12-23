@@ -15,6 +15,7 @@ from ..run import Run, current
 from .core import cached_batch
 from .physics import (make_step_fn, make_myelin_step_fn, make_packed_myelin_step_fn, seed_walkers)
 from .core import walk_compiler_options
+from .sequence_grid import played_steps
 
 
 def _ensemble_signal(spin_w, phi, log_w=None):
@@ -56,7 +57,11 @@ def simulate_fused(
         Omit for MyelinatedCylinder (D values are in the geometry).
     waveform : ScannerSequence
         One sequence (a multi-TE :class:`~dmipy_replay.acquisition.scanner_sequence.Protocol` is the public
-        entry's). Its effective gradient has shape (n_measurements, n_t, 3).
+        entry's). Its effective gradient has shape (n_measurements, n_t, 3); the engine plays the grid's
+        samples ``0 .. n_t - 2`` -- ``n_t - 1`` steps, the last sample held over nothing, per
+        :func:`dmipy_sim.engine.sequence_grid.played_steps` -- and returns the final carry, the state at the
+        grid's last sample. The readout must be that last sample alone: a multi-echo readout, or a readout
+        before it, is refused by name (it has no fused counterpart).
     geometry : Geometry
         Boundary geometry. Provides init_positions() and reflect().
     seed : int
@@ -74,9 +79,13 @@ def simulate_fused(
         transverse waveform (spin echo) T1 never acts.
     return_positions : {False, True, 'full'}, optional
         False (default): no positions.  True: final walker positions,
-        (n_walkers, 3).  'full': per-timestep positions, (n_walkers, n_timesteps,
-        3) — trajectory export for visualisation/analysis (e.g. combine with
-        return_compartments='full' to select walkers that permeated).  Supported
+        (n_walkers, 3).  'full': per-sample positions, (n_walkers, n_t, 3)
+        — trajectory export for visualisation/analysis (e.g. combine with
+        return_compartments='full' to select walkers that permeated).  Point ``i`` is the
+        state at sample ``i`` of the waveform's grid
+        (:func:`dmipy_sim.engine.sequence_grid.played_steps`): point 0 is the start (``r0``),
+        point ``i`` the state after step ``i - 1``, and the last point the state at the
+        grid's last sample -- a grid of ``n_t`` samples gives ``n_t`` points.  Supported
         for standard geometries including Mesh; not the myelin step-fn paths.
     return_compartments : {False, 'final', 'full'}, optional
         Controls compartment-ID output.  Default False (no change to return
@@ -88,8 +97,8 @@ def simulate_fused(
           ``(n_walkers,)``.
         - ``'full'``: return ``(compartment_origin, compartment_current_full)``
           where ``compartment_current_full`` has shape
-          ``(n_walkers, n_timesteps)`` containing the compartment ID at every
-          timestep.
+          ``(n_walkers, n_t)``: the compartment ID at every sample of the grid
+          (point 0 the initial compartment, point ``i`` the ID after step ``i - 1``).
 
     r0 : array-like of shape (n_walkers, 3), optional
         Custom initial walker positions in metres (lab frame, float32).
@@ -131,7 +140,7 @@ def simulate_fused(
         return_compartments is not False.
     compartment_current : np.ndarray
         - shape (n_walkers,) when return_compartments='final'.
-        - shape (n_walkers, n_timesteps) when return_compartments='full'.
+        - shape (n_walkers, n_t) when return_compartments='full' -- one entry per sample of the grid.
         Only returned when return_compartments is not False.
     """
     with Run("simulate_fused", params=dict(n_walkers=n_walkers, diffusivity=diffusivity, geometry=type(geometry).__name__)):
@@ -197,7 +206,24 @@ def simulate_fused(
         # Accept AcquisitionScheme (any object with .waveform) or raw ScannerSequence
         if hasattr(waveform, 'waveform'):
             waveform = waveform.waveform
-        G = waveform.G_eff      # (n_measurements, n_t, 3), the effective gradient
+        # The one rule of sequence_grid.played_steps: a grid of n_t samples spans (n_t - 1) * dt and plays n_t - 1
+        # steps -- the samples 0 .. n_t - 2, each held over one step; the grid's last sample is held over
+        # nothing. The final carry after those steps is the state at the grid's last sample, which is the
+        # signal this route returns -- so the readout must be that sample alone.
+        _seq, n_played, readout, _echo_steps = played_steps(waveform)
+        if readout != (n_played,):
+            if len(readout) > 1:
+                raise ValueError(
+                    f"the fused route reads one sample -- the final carry after the {n_played} played steps, the "
+                    f"state at the grid's last sample; a multi-echo readout {list(readout)} has no fused "
+                    f"counterpart. Use simulate_cpmg (one coefficient walk replayed at every echo), or a geometry "
+                    f"the coefficient walk serves.")
+            raise ValueError(
+                f"the fused route reads the final carry, the state at the grid's last sample ({n_played} of "
+                f"{n_played + 1}); a readout at sample {readout[0]}, before the grid's last sample, has no fused "
+                f"counterpart. Use a geometry the coefficient walk serves (it reads at any readout sample), or "
+                f"simulate_cpmg.")
+        G = np.asarray(waveform.G_eff)[:, :n_played]   # (n_measurements, n_played, 3), the PLAYED effective gradient
         dt = waveform.dt
         f_band = band_hz(G, dt)                 # the band the step law resolves (physics.tolerance_sub_steps)
 
@@ -209,18 +235,19 @@ def simulate_fused(
         if _orient_R is not None:
             G = G @ jnp.asarray(_orient_R, G.dtype)
 
-        n_measurements, n_t, _ = G.shape
-
+        n_measurements = G.shape[0]
+        n_t = n_played                          # the played steps; every scan below runs over exactly these
 
         # Transpose G for scan: (n_t, n_measurements, 3).  Each step also receives a
         # scalar transverse-coherence flag chi_t: 1 where the magnetisation is
         # transverse (T2 + surface relaxivity act), 0 where it is stored
         # longitudinally (only T1 acts).  A waveform with no chi_perp schedule is a
         # spin echo (chi_t == 1 throughout).  step_fn receives inputs = (g_t, chi_t).
+        # chi_perp is cut to the played samples like G: the grid's last sample is held over nothing.
         G_scan = jnp.transpose(G, (1, 0, 2))
         chi_perp = getattr(waveform, 'chi_perp', None)
         if chi_perp is not None:
-            chi_perp_scan = jnp.asarray(chi_perp, dtype=jnp.float32).reshape(n_t)
+            chi_perp_scan = jnp.asarray(np.asarray(chi_perp)[:n_played], dtype=jnp.float32).reshape(n_t)
         else:
             chi_perp_scan = jnp.ones((n_t,), dtype=jnp.float32)
         scan_inputs = (G_scan, chi_perp_scan)
@@ -360,15 +387,16 @@ def simulate_fused(
         result = [np.array(signals)]
 
         if return_positions == 'full':
-            result.append(np.array(pos_seq))        # (n_walkers, n_timesteps, 3)
+            # point i is the state at sample i of the grid: point 0 the start, point i the state after step i - 1
+            result.append(np.concatenate([np.asarray(r0)[:, None, :], np.array(pos_seq)], axis=1))
         elif return_positions:
             result.append(np.array(final_r))
 
         if track_comp:
             result.append(np.array(comp_origin_jax))
             if return_compartments == 'full':
-                # comp_seq: (n_walkers, n_t) — transpose from scan output
-                result.append(np.array(comp_seq))
+                # point i is the compartment at sample i: point 0 the initial ID, point i the ID after step i - 1
+                result.append(np.concatenate([np.asarray(comp_origin_jax)[:, None], np.array(comp_seq)], axis=1))
             else:  # 'final'
                 result.append(np.array(comp_final))
 

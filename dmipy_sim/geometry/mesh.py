@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import itertools
+import math
 from collections import deque
 import warnings
 from typing import NamedTuple
@@ -57,6 +58,42 @@ from ..compartments import POOL_NAMES, Compartments, Pool
 # bias falls ~O(h^2); measured: ratio 0.075 -> ~8x noise, 0.038 -> at noise floor).
 # Restricted diffusion and surface relaxivity are unaffected at these ratios.
 _PERM_EDGE_RATIO_MAX = 0.05
+
+
+_DEFAULT_MAX_GRID_BYTES = 2 * 1024**3
+
+
+def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
+    """Refuse a dense grid whose estimated allocation exceeds the byte limit."""
+    cells = math.prod(dims)
+    # Python integer arithmetic keeps products and totals exact even for a refused grid.
+    pairs = sum(math.prod(map(int, span)) for span in hi - lo + 1)
+    if cap is None:
+        # A cell cannot contain more triangles than overlap its coordinate along any one axis.
+        # The maximum on each axis is reached at an interval start. Ends are inclusive.
+        width = min(
+            int((np.arange(1, len(lo) + 1) - np.searchsorted(
+                np.sort(hi[:, axis]), np.sort(lo[:, axis]), side="left")).max())
+            for axis in range(3)
+        )
+        table_label = "dense table upper bound"
+    else:
+        width = max(1, int(cap))
+        table_label = "dense table"
+    table_bytes = cells * width * np.dtype(np.int32).itemsize
+    # Reserve 20 int64 slots per pair for enumeration, sorting and indexing temporaries,
+    # and three int64 slots per cell for occupancy and prefix sums in bucket_by_bbox.
+    workspace_bytes = (20 * pairs + 3 * cells) * np.dtype(np.int64).itemsize
+    required = table_bytes + workspace_bytes
+    if required > max_grid_bytes or cells > np.iinfo(np.int32).max:
+        raise ValueError(
+            f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; "
+            f"{table_label} {table_bytes:,} bytes and bucketing workspace estimate "
+            f"{workspace_bytes:,} bytes ({required:,} bytes total). "
+            f"max_grid_bytes={max_grid_bytes:,}; cell indices must also fit in int32. "
+            "Use shorter triangles to reduce bounding-box overlap, or increase feature_radius "
+            "where appropriate to allow larger default grid cells."
+        )
 
 
 def _smooth_vertex_normals(V, F):
@@ -780,6 +817,11 @@ class Mesh(Geometry):
         gather's device memory scales with the candidates, so the smallest cell that
         still holds a triangle is the right one. ``quality_report()`` and
         :meth:`memory_estimate` show the consequence.
+    max_grid_bytes : int, optional
+        Limit in bytes for the dense grid and its estimated bucketing workspace,
+        default 2 GiB (2,147,483,648 bytes). For an uncapped table, the estimate
+        uses an upper bound on row width. Setup refuses a grid over this limit
+        before allocating the table or enumerating triangle-cell pairs.
     """
     replay_parity = True
 
@@ -796,7 +838,8 @@ class Mesh(Geometry):
                  voxel_max=None, feature_radius=None,
                  permeability=None, compartments=None, orientation=None,
                  R=None, cell_size=None, cap=None, max_bounces=None, pool="intra", reject_escape=True,
-                 box_reflect=True, adaptive_nudge=False, seeding=None):
+                 box_reflect=True, adaptive_nudge=False, seeding=None,
+                 max_grid_bytes: int = _DEFAULT_MAX_GRID_BYTES):
         #: Where this surface's walkers start, when that is not a property of the surface: the
         #: :class:`~dmipy_sim.spec.substrate.Seeding` the spec it was built from declares, so
         #: :func:`~dmipy_sim.spec.spec_of` can write it back and ``spec -> geometry -> spec`` stays a fixed
@@ -864,6 +907,53 @@ class Mesh(Geometry):
         self.radius = float(feature_radius)              # read by core sub-step auto-tune
         # NB: `radius` here is a MESHING parameter, not a pore size -- see
         # `radius_is_mesh_feature` on the class and physics.tolerance_sub_steps.
+        step_l = self.radius / 6.0
+        if cell_size is None:
+            # Keep a few triangles per cell and bound the collision sub-step.
+            cell_size = float(np.clip(3.0 * self.edge_p90, step_l, 4.0 * step_l))
+        self.cell_size = float(cell_size)
+        if not math.isfinite(self.cell_size) or self.cell_size <= 0:
+            raise ValueError("Mesh cell_size must be finite and positive")
+        if not isinstance(max_grid_bytes, (int, np.integer)) or max_grid_bytes < 1:
+            raise ValueError("Mesh max_grid_bytes must be a positive integer")
+        self.margin = self.cell_size
+        self.grid_min = self.vmin - self.margin
+        grid_max = self.vmax + self.margin
+        dims = tuple(max(1, math.ceil(size)) for size in (grid_max - self.grid_min) / self.cell_size)
+
+        # Count periodic copies in the same order as the collision table.
+        tmin, tmax = _e.min(1), _e.max(1)
+        ghosts = []
+        lower, upper = [tmin], [tmax]
+        shifts = [(-1, 0, 1) if p else (0,) for p in self.periodic]
+        for combo in itertools.product(*shifts):
+            if combo == (0, 0, 0):
+                continue
+            keep = np.ones(len(F), bool)
+            shift = np.zeros(3)
+            for a, direction in enumerate(combo):
+                if direction == -1:
+                    keep &= tmax[:, a] > self.vmax[a] - self.margin
+                    shift[a] = -self.L[a]
+                elif direction == 1:
+                    keep &= tmin[:, a] < self.vmin[a] + self.margin
+                    shift[a] = self.L[a]
+            if keep.any():
+                ghosts.append((keep, shift))
+                lower.append(tmin[keep] + shift)
+                upper.append(tmax[keep] + shift)
+        # Keep the ranges representable even when a grid has more than int64 cells on an axis.
+        index_dtype = np.int64 if max(dims) < 2**53 else object
+        last_cell = np.asarray(dims, dtype=index_dtype) - 1
+        lo = np.clip(np.floor((np.concatenate(lower) - self.grid_min) / self.cell_size), 0, last_cell)
+        hi = np.clip(np.floor((np.concatenate(upper) - self.grid_min) / self.cell_size), 0, last_cell)
+        if index_dtype is object:
+            lo, hi = np.frompyfunc(int, 1, 1)(lo), np.frompyfunc(int, 1, 1)(hi)
+        else:
+            lo, hi = lo.astype(np.int64), hi.astype(np.int64)
+        _check_grid_budget(lo, hi, dims, cap, int(max_grid_bytes))
+        self.dims = np.asarray(dims, dtype=int)
+
         self.reject_escape = bool(reject_escape)         # impermeable-leak safety net
         # Reflect at the voxel faces INSIDE the bounce loop (dmipy-sim#61), DEFAULT ON. A mirror applied to
         # the position after the step is a reflection of space with no collision test, so it can teleport a
@@ -1048,54 +1138,15 @@ class Mesh(Geometry):
                 f"call .quality_report() for details.",
                 stacklevel=2)
 
-        step_l = self.radius / 6.0                             # the reflection step; the crossing rule is the walk's, not the grid's
-        if cell_size is None:
-            # a few triangles per cell, never finer than the step (the collision rule would then
-            # ask for sub-steps below the R/6 rule) and never coarser than the previous 4 step.
-            # At 4 step a 20k-triangle sphere gathered 1091 triangles per cell and asked 18.5 GiB
-            # for 4000 walkers; at the step it gathers a few tens.
-            cell_size = float(np.clip(3.0 * self.edge_p90, step_l, 4.0 * step_l))
-        self.cell_size = float(cell_size)
-        self.margin = self.cell_size
-
         vn = _smooth_vertex_normals(V, F)
-        tri_v = V[F]
         tri_vn = vn[F]
-        tmin, tmax = tri_v.min(1), tri_v.max(1)
-        all_tri, all_vn = [tri_v], [tri_vn]
-
-        # ghost replication across periodic faces/edges/corners
-        for combo in itertools.product((-1, 0, 1), repeat=3):
-            if all(c == 0 for c in combo):
-                continue
-            if any(combo[a] != 0 and not self.periodic[a] for a in range(3)):
-                continue
-            keep = np.ones(len(F), bool)
-            shift = np.zeros(3)
-            for a in range(3):
-                if combo[a] == -1:
-                    keep &= tmax[:, a] > self.vmax[a] - self.margin
-                    shift[a] = -self.L[a]
-                elif combo[a] == +1:
-                    keep &= tmin[:, a] < self.vmin[a] + self.margin
-                    shift[a] = +self.L[a]
-            if keep.any():
-                all_tri.append(tri_v[keep] + shift)
-                all_vn.append(tri_vn[keep])
-        tri_all = np.concatenate(all_tri, 0)
-        vn_all = np.concatenate(all_vn, 0)
+        tri_all = np.concatenate([_e, *(_e[keep] + shift for keep, shift in ghosts)])
+        vn_all = np.concatenate([tri_vn, *(tri_vn[keep] for keep, _ in ghosts)])
         self.n_ghost = len(tri_all) - len(F)
 
         nrm_all = np.cross(tri_all[:, 1] - tri_all[:, 0], tri_all[:, 2] - tri_all[:, 0])
         nrm_all /= np.maximum(np.linalg.norm(nrm_all, axis=1, keepdims=True), 1e-30)
 
-        # uniform grid over [vmin - margin, vmax + margin]
-        self.grid_min = self.vmin - self.margin
-        grid_max = self.vmax + self.margin
-        self.dims = np.maximum(1, np.ceil((grid_max - self.grid_min) / self.cell_size).astype(int))
-        cs = self.cell_size
-        lo = np.clip(np.floor((tri_all.min(1) - self.grid_min) / cs).astype(int), 0, self.dims - 1)
-        hi = np.clip(np.floor((tri_all.max(1) - self.grid_min) / cs).astype(int), 0, self.dims - 1)
         cell_tri, C, self.max_occ, self.overflow = bucket_by_bbox(lo, hi, self.dims, cap)
         self.C = C
 
