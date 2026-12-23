@@ -701,6 +701,10 @@ class FreeDiffusion(Geometry):
     def _wall(self, r, step, kappa_over_D, rho_over_D, key):
         return no_hit(r + step, counting=self.count_walls)
 
+    def path_step(self, r, step, key, label):
+        """End and mean displacement along a free straight step."""
+        return r + step, step / 2, jnp.bool_(False)
+
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:
         """Compartment ID: always 0 (single compartment)."""
         return jnp.int32(0)

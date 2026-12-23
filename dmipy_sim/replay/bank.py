@@ -3701,6 +3701,10 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             raise ValueError(f"codec={codec!r} needs chunk_walkers= (a power of two; 4096 is recommended)")
         if int(chunk_walkers) < 1 or int(chunk_walkers) & (int(chunk_walkers) - 1):
             raise ValueError(f"chunk_walkers must be a power of two, got {chunk_walkers}")
+    from ..engine.position_integrals import IntegralWalk, pack_integrals
+    if isinstance(walk, IntegralWalk):
+        return pack_integrals(walk, id=id, license=license, citation=citation, out_path=out_path,
+                              provenance=provenance, pack_license=pack_license, pack_license_url=pack_license_url)
     from ..coefficient_walk import CoefficientWalk
     if (sigma_star is None) != (planned_floor is None):
         raise ValueError("sigma_star (the numerical cap the codec is built for) and planned_floor (the Monte-Carlo floor "

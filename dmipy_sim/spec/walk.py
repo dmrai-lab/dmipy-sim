@@ -37,7 +37,7 @@ def _spec_of_door(substrate):
     return as_geometry(substrate).spec
 
 
-def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivity=None,
+def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffusivity=None,
               seed=0, n_probe=200_000, field_res=None, field_budget=None, field_cutoff_m=25e-6,
               field_cutoff_tol=0.02, field_cutoff_max_m=50e-6, require_gpu=None, walker_batch_size=50_000, tiers="all",
               seeding=None, adaptive_steps=False, field_read_interval=None, K_c3=None, field_far=None, field_gather_every=4,
@@ -47,7 +47,7 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, field_sketch=None, field_sketch_table=None):
+              field_source_read=None, field_sketch=None, field_sketch_table=None, position_integrals=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
@@ -240,7 +240,15 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
 
     :func:`walk_cost` estimates or profiles this walk's resolved fixed-step request on a single geometry.
     """
+    if position_integrals is not None:
+        from ..engine.position_integrals import walk_integrals
+        if backend != "jax" or adaptive_steps or seeding is not None or raw_subset:
+            raise ValueError("position_integrals: this walk requires fixed JAX steps and the substrate's own seeding")
+        return walk_integrals(_spec_of_door(spec), n_walkers, T_max, position_integrals, seed=seed,
+                              first_walker=first_walker, require_gpu=require_gpu, batch_size=walker_batch_size,
+                              bounce_budget=bounce_budget, envelope=envelope)
     settings = locals().copy()
+    settings.pop("position_integrals")
     settings.pop("run_dir")
     with Run("walk", params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
                                  adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker), run_dir=run_dir):
