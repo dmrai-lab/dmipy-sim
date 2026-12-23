@@ -24,6 +24,10 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- **An echo inside a pulse with a carrier offset is now stated in the scanner's frame.** The Bloch engines, with and
+  without binding, stated it in the turning frame of the pulse, in every release up to 3.0.2. Two 60° pulses at 500 and
+  1,000 Hz with an echo inside the second gave 0.08 − 0.65i in 3.0.2 where −0.26 + 0.61i is right. Echoes after the
+  pulses keep their values.
 - **The closed-form cylinder field read takes a walker's compartment from its carried source label.** Earlier versions
   classified it from the float32 radius, so a read could flicker between regions for walkers within rounding distance
   of a wall.

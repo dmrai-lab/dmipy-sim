@@ -257,6 +257,7 @@ def _simulate_bloch(n_walkers, diffusivity, waveform, geometry, *,
     its PHYSICAL gradient ``G``, its RF schedule ``rf`` (each pulse a Rodrigues rotation about its B1 axis;
     ``duration_s = 0`` an instantaneous hard pulse, ``offset_hz`` an off-resonance carrier), its emergent
     voxel-scale ``crusher``, and its ``readout``: the signal at the last sample, or at every echo of a train.
+    Every signal is stated in one frame, the one turning at the scanner's reference frequency, inside a pulse too.
 
     Parameters
     ----------
