@@ -5,6 +5,12 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **A dataset page keeps its notes and is not overwritten in silence.** The manifest takes `notes`, short texts the
+  card shows under "Notes" right after its opening paragraph; `publish(..., notes=[...])` adds them, a publish that
+  states none keeps those there, and `remove_note` removes one. Before a publish replaces the README it compares the
+  live page with what the live manifest renders; a page edited by hand is refused (`card_edited_by_hand`) with the
+  differing lines, and the two ways on: put the text into `notes`, or pass the live page's sha256 as `replace_card`. A
+  manifest without notes renders the same bytes as before.
 - **The forward engine plays a sequence with preparation time.** A sequence built with `SequenceTiming(t_prep=...)`
   begins `t_prep` before its excitation and states its echo time from the centre of the excitation. The signal is read
   at the stated sample, and T2 acts from the excitation on. A sequence without preparation gives the same bytes as
