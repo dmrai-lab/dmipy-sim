@@ -162,6 +162,15 @@ def test_requirement_files_are_locked():
     assert not errors, "\n".join(errors)
 
 
+def test_pinned_packages_have_no_workflow_vcs_install():
+    for name in ("tests", "gpu-tier", "publish"):
+        workflow = (ROOT / ".github" / "workflows" / f"{name}.yml").read_text()
+        assert "git+https" not in workflow, name
+    gpu_tool = (ROOT / "tools/gpu_tier.py").read_text()
+    assert "git+https" not in gpu_tool
+
+
 if __name__ == "__main__":
     test_ci_inputs_are_pinned()
     test_requirement_files_are_locked()
+    test_pinned_packages_have_no_workflow_vcs_install()
