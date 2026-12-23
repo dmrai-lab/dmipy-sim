@@ -500,7 +500,7 @@ jobs:
   latest:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       JAX_PLATFORMS: cpu
     steps:
@@ -538,8 +538,11 @@ jobs:
                   changed = "yes" if resolved != pinned else "no"
                   print(f"| {name} | {pinned} | {resolved} | {changed} |")
           PY
-      - name: Smoke-test replay pack writing
-        run: pytest tests/replay/test_host_dither.py -q --tb=short -m "not gpu"
+      - name: Test what depends on the newest versions
+        # the field modules count the operations JAX traces, and a new JAX brings new names for them
+        run: >-
+          pytest tests/replay/test_host_dither.py tests/test_spec_field_closed_form.py tests/replay/test_field_roundoff.py
+          -q --tb=short -m "not gpu"
 
   nightly-failed:
     # A red nightly has no pull request to show it on: this job makes it loud. It runs only on the schedule, only when

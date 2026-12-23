@@ -273,6 +273,20 @@ def test_the_bloch_route_reads_at_the_acquisitions_readout(packs):
     npt.assert_allclose(np.abs(a), one.replay(short, tissue=TIS0, tol=None), rtol=2e-3)      # the Bloch route reads every band
 
 
+def test_the_end_state_is_the_walks_own_after_a_crossing_in_the_last_window(packs):
+    """Walkers that change pool in the second of two windows end in the pool the walk itself last recorded, in one
+    window and in two; the label at the last window's opening differs, so a clock off by one window is seen."""
+    from dmipy_sim.replay.continuation import end_state
+    w1, w2, one, two = packs
+    last = np.asarray(w2.raw_compartment)[:, -1]
+    opening = np.asarray(w2.raw_compartment)[:, (N_T - 1) // 2]
+    assert np.count_nonzero(last != opening) >= 3
+    for pack in (one, two):
+        r_end, pool = end_state(pack)
+        npt.assert_array_equal(pool, last)
+        npt.assert_allclose(r_end, np.asarray(w2.raw_positions)[:, -1], atol=2e-12)
+
+
 def test_a_walk_continues_from_its_end_and_appends_as_windows():
     """A 10 ms pack extended by 10 ms with a fresh seed has the layout of a 20 ms walk stored in two windows, its
     second window starts exactly where the first ended, its table records both walks, its certificate is the bound

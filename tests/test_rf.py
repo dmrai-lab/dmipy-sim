@@ -140,7 +140,7 @@ def test_bir4_tunable_and_b1_insensitive():
 
 
 def test_composite_beats_hard_off_nominal():
-    comp = B1Pulse.composite([(90, 0), (180, 90), (90, 0)], 1e-5, peak_b1=19e-6)
+    comp = B1Pulse.composite([(90, 0), (180, 90), (90, 0)], 1e-5, peak_b1=19e-6, flip_deg=180)
     hard = B1Pulse.hard(180, comp.duration, 1e-5)
     _, mz_c = bloch_simulate(comp, df_hz=0.0, b1_scale=0.7)
     _, mz_h = bloch_simulate(hard, df_hz=0.0, b1_scale=0.7)

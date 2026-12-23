@@ -37,7 +37,7 @@ def test_a_schedule_is_events_in_time_order_and_nothing_else_is_accepted():
                    [("t_s", 0.0)]):
         with pytest.raises(TypeError, match="an RF event is an RFEvent"):
             RFSchedule(legacy)
-    with pytest.raises(ValueError, match="needs flip_deg"):
+    with pytest.raises(ValueError, match="needs a finite flip_deg"):
         RFEvent(0.0)
     with pytest.raises(ValueError, match="not an RFEvent.to_dict record"):
         RFEvent.from_dict({'t_s': 0.0, 'flip_deg': 90.0, 'b1_envelope': [1.0]})
