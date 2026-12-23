@@ -284,7 +284,7 @@ def test_the_forward_vector_bloch_oracle_is_the_continuum_slab_with_bound_pools(
     exc = [RFEvent(0.0, 90.0, axis_deg=90.0, duration_s=0.0, offset_hz=0.0)]
     comparisons = 3 * len(STEPS)
     for step in STEPS:
-        wf = replace(ScannerSequence(G=np.zeros((1, step, 3)), dt=DT), rf=exc)
+        wf = replace(ScannerSequence(G=np.zeros((1, step + 1, 3)), dt=DT), rf=exc)  # +1 sample plays `step` steps
         r0 = np.zeros((n, 3), np.float32)
         r0[:, 0] = np.random.default_rng(31).uniform(0.0, 2.0 * R, n)
         sig, bf = _simulate_bloch(n, D, wf, g, seed=31, r0=r0, kappa_MT=K_ON, dwell_time=TAU, T2_bound=1.0 / R2B,

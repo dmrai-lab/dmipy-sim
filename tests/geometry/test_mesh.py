@@ -160,18 +160,40 @@ def test_compartment_bulk_parsing():
 
 
 def test_return_positions_full():
-    """The shapes and the identities (last step is the final position, same signal) are exact, so they need no count;
-    the confinement fraction below is the one statistic: 60 walkers, at most one outside (the original 1 % of 300)."""
+    """The shapes and the identities (last point is the final position, same signal) are exact, so they need no
+    count; the confinement fraction below is the one statistic: 60 walkers, at most one outside (the original
+    1 % of 300)."""
     n = 60
     V, F = icosphere(2)
     g = Mesh(V, F)
     wf = _short_wf(2, 100)
     sig, pos = simulate_fused(n, D, wf, g, seed=1, return_positions='full')
-    assert pos.shape == (n, 100, 3)                     # per-timestep positions
+    # one point per SAMPLE of the grid: the waveform's 100 samples give 100 points -- point 0 the start,
+    # point i the state after step i - 1, the last the state at the readout (the grid's last sample,
+    # held over nothing).
+    assert pos.shape == (n, 100, 3)                     # per-sample positions
     sig2, fin = simulate_fused(n, D, wf, g, seed=1, return_positions=True)
-    npt.assert_allclose(pos[:, -1, :], np.asarray(fin), atol=1e-9)   # last step == final
+    npt.assert_allclose(pos[:, -1, :], np.asarray(fin), atol=1e-9)   # last point == final
     npt.assert_array_equal(np.asarray(sig), np.asarray(sig2))        # identical physics
     assert (np.linalg.norm(pos.reshape(-1, 3), axis=1) < R * 1.02).mean() > 0.99      # over n x 100 positions
+
+
+def test_return_positions_full_points_sit_at_their_samples():
+    """Point i of the 'full' history is the position at sample i: point 0 is the walkers' start and the
+    last point is the state at the readout (the grid's last sample). Before the echo rule, the points
+    were the states after each of n_t played steps -- every point one step later, and no start point."""
+    n = 60
+    V, F = icosphere(2)
+    g = Mesh(V, F)
+    wf = _short_wf(2, 100)
+    rng = np.random.default_rng(3)
+    r0 = (rng.uniform(-1.0, 1.0, (n, 3)) * (0.5 * float(g.radius))).astype(np.float32)
+    sig, pos = simulate_fused(n, D, wf, g, seed=1, r0=r0, return_positions='full')
+    assert pos.shape == (n, 100, 3)                     # one point per sample of the 100-sample grid
+    npt.assert_array_equal(pos[:, 0, :], r0)             # point 0 is the walkers' start
+    sig2, fin = simulate_fused(n, D, wf, g, seed=1, r0=r0, return_positions=True)
+    npt.assert_allclose(pos[:, -1, :], np.asarray(fin), atol=1e-9)   # last point is the state at the readout
+    npt.assert_array_equal(np.asarray(sig), np.asarray(sig2))
 
 
 def test_periodic_ghosts_created():

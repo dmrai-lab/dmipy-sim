@@ -84,7 +84,13 @@ FAMILIES = {
             "d74f0785f9b4e8d7cafade4125099db0551920906277888b20293a58be3ccef9"
         ]
     },
-    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967)
+    # recorded at ef9f64d946303c0854dff2b6b2d2f717737e652a on AMD EPYC 9V45 96-Core Processor (Tests run 49813400967);
+    # "forward" re-recorded on this family after the direct simulation was made to stop at the echo (the
+    # grid's last sample is held over nothing): the signal, the 'full' compartment history (now one point
+    # per sample -- the start plus the state after each played step) and the final log-weight changed by
+    # one step; the initial labels and the final phase did not (the builder wave's readout sample carries
+    # no gradient). field/no_field are unchanged. The d0d7a6f8 family's "forward" entry below still
+    # predates that fix and needs re-recording on its host.
     "e74c68c7486e5194fea424efc88122e001a185a20b6925b53b1b9f79a1cef439": {
         "field": {
             "position_coeffs": "50414eae62de40d03fb55fa05f74c7afce290f7ffaec55234701f2376300f330",
@@ -110,10 +116,10 @@ FAMILIES = {
             "qv_boundary": "4caf516cb3c64fb27cc5de493cb757f2eb4d89c43ac7eaf6aa7de44d3bf74be6"
         },
         "forward": [
-            "4d4424174b850381ba58cfd4c2cc13430c3eb66d97b48d0dfea1aca5f1e6611f",
+            "89e771fee78bf2caded943d5bf3219be31816fb6fe6877652015639537f84a35",
             "c411c50a8a9d328af16bb9757147c4000467fd76f7793a9ba63c08a40fe46ed0",
-            "dbc2ededdf5901ec41ad255a99e309c84b034c7128ba778065ca43a302cdbb30",
-            "2fc0fd100afb026caaaadfcf399535365c56914cc96bf882993c749005908a97",
+            "08b46e51af5bda36301190731b603be023f0177f02d7f620969c76b910a60129",
+            "9641486875a0cacf4d226e724fb9148993620796a8aedb3c1d570beabb4a5cf6",
             "7d943647b442068342534466ce4c5526b6ef1081908dc93df2908e3386503a1d"
         ]
     },
