@@ -9,9 +9,9 @@ from dmipy_replay.spec.substrate import SubstrateSpec
 
 from .._lazy_jax import jax, jnp
 from ..coefficient_walk import CoefficientWalk
-from ..math.step_law import band_step
+from ..math.step_law import LONGEST_STEP, band_step
 from ..spec.build import geometry_from_spec
-from .physics import MAX_SUB_STEPS, STEP_TOLERANCE, pair_step, seed_walkers, sub_step_rules
+from .physics import MAX_SUB_STEPS, STEP_TOLERANCE, length_scales_of, pair_step, seed_walkers, sub_step_rules
 
 NOTICE = "Idealised pulses, not playable on a scanner"
 
@@ -121,7 +121,7 @@ def _clock(geometry, diffusion, end, entries, given_step):
         raise ValueError(f"position_integrals.step_s: {step} s exceeds the step law limit {limit} s")
     if indices[end] > np.iinfo(np.int32).max:
         raise ValueError("position_integrals.step_s: the common grid exceeds the fixed-step index range")
-    return step, indices, rules
+    return step, indices, rules, shortest
 
 
 def _advance(geometry, starts, keys, labels, schedule, diffusion, step, layout):
@@ -180,7 +180,8 @@ def _refuse_physics(spec):
         raise ValueError("field_instants: magnetic fields with idealised reads are unavailable")
     if any(w.mt_reactivity.inside or w.mt_reactivity.outside for w in spec.walls):
         raise ValueError("position_integrals: magnetisation transfer is unavailable")
-    if any(w.permeability.in_to_out or w.permeability.out_to_in or w.permeability_table is not None for w in spec.walls):
+    # Spec validation checks that these are the maxima of any permeability table.
+    if any(w.permeability.in_to_out or w.permeability.out_to_in for w in spec.walls):
         raise ValueError("permeability: idealised walks require sealed walls; volume relaxation needs residence times")
 
 
@@ -267,9 +268,14 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
         _ = geometry.bounce_loop  # construct the geometry's kernel outside the JAX trace
 
     anchor, entries = _entries(plan, end)
-    step, indices, rules = _clock(geometry, diffusion, end, entries, plan.get("step_s"))
+    step, indices, rules, shortest = _clock(geometry, diffusion, end, entries, plan.get("step_s"))
+    gap = length_scales_of(geometry).min_gap
+    if 0 in spec.seeding.pools and gap is not None and LONGEST_STEP * np.sqrt(6 * diffusion * float(step)) > gap:
+        raise ValueError(f"packed_exterior_step_law: the longest step spans the {gap:g} m wall clearance; "
+                         "the pore step law does not cover that exterior regime")
     record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=indices[end],
                   diffusivity_m2_per_s=str(_time(diffusion, "diffusivity")), clock="seconds from walk start",
+                  shortest_interval_s=str(shortest), step_rule_substeps=rules,
                   frame="substrate", unwrapped=True, notice=NOTICE, entries=[])
     layout = _band_layout(end, step, envelope)
     bands = layout[2]

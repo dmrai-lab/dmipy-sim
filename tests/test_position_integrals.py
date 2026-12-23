@@ -18,6 +18,10 @@ def test_reflected_path_integrates_each_piece():
     # Both pieces span the same radial interval. The whole-step chord
     # would report zero mean displacement.
     assert float(mean_move[0]) == pytest.approx(0.125 * radius, abs=1e-10)
+    origin = jnp.zeros(3, dtype=jnp.float32)
+    almost_axial = jnp.array([1e-8 * radius, 0, 0.1 * radius], dtype=jnp.float32)
+    end, _, _ = geometry.path_step(origin, almost_axial, jax.random.PRNGKey(0), jnp.bool_(True))
+    np.testing.assert_array_equal(end, geometry.reflect(origin, almost_axial))
 
 
 def _instant(time):
@@ -118,11 +122,12 @@ def test_requested_bands_share_the_walk_with_integrals(tmp_path):
     zero = _instant("0")
     instant = _instant("0.0025")
     stretches = [_stretch("0", "0.0025"), _stretch("0.01", "0.0125")]
-    plain = _walk([zero, instant, *stretches])
-    just_instants = _walk([zero, instant])
-    just_stretches = _walk([zero, *stretches])
+    step = "1/4000"
+    plain = _walk([zero, instant, *stretches], step=step)
+    just_instants = _walk([zero, instant], step=step)
+    just_stretches = _walk([zero, *stretches], step=step)
     envelope = Envelope("requested band", 400.0, 1.2, (), None, None, None)
-    hybrid = _walk([zero, instant, *stretches], envelope=envelope)
+    hybrid = _walk([zero, instant, *stretches], step=step, envelope=envelope)
     assert hybrid.plan["step_s"] == plain.plan["step_s"]
     for both, only, banded in zip(plain.rows, (*just_instants.rows, *just_stretches.rows), hybrid.rows, strict=True):
         np.testing.assert_array_equal(both, only)
@@ -160,8 +165,8 @@ def test_requested_bands_share_the_walk_with_integrals(tmp_path):
 def test_optional_bands_keep_the_positions_across_windows():
     from dmipy_replay import Envelope
 
-    entries = [_instant("0"), _instant("0.1"), _instant("0.2"), _stretch("0.05", "0.15")]
-    envelope = Envelope("requested band", 40.0, 1.2, (), None, None, None)
+    entries = [_instant("0"), _instant("0.001"), _instant("0.1"), _instant("0.2"), _stretch("0.05", "0.15")]
+    envelope = Envelope("requested band", 20.0, 1.2, (), None, None, None)
     plain = _walk(entries, duration="0.2", n=4)
     hybrid = _walk(entries, duration="0.2", n=4, envelope=envelope)
     assert hybrid.bands.n_windows == 2
@@ -178,6 +183,43 @@ def test_unavailable_wall_physics_is_refused(kwargs, refusal):
 
     with pytest.raises(ValueError, match=refusal):
         _walk([_instant("0"), _instant("0.001")], geometry=Sphere(3e-6, **kwargs))
+
+
+def test_field_on_idealised_walk_is_refused():
+    from dmipy_sim import FreeDiffusion, walk
+
+    with pytest.raises(ValueError, match="field_instants"):
+        walk(FreeDiffusion(), 4, "0.001", position_integrals={}, K_c3=1)
+
+
+def test_sealed_waters_share_the_start_labels_at_every_instant():
+    from dmipy_sim.geometry import PermeabilitySchedule
+
+    radius = 3e-6
+    schedule = PermeabilitySchedule([0.0005], [0, 0])
+    geometry = PackedCylinders([radius], [[0.0, 0.0]], 3 * radius, permeability=schedule)
+    walk = _walk([_instant("0"), _instant("0.001")], duration="0.001", geometry=geometry)
+    pack = _pack(walk)
+    record = pack.meta["compression"]["channels"]["position_integrals"]
+    assert record["pool_at_start"] == record["pool_at_instants"] == "comp_static"
+    np.testing.assert_array_equal(np.unique(pack.arrays["comp_static"]), [0, 1])
+    np.testing.assert_array_equal(pack.arrays["comp_static"], walk.compartment)
+
+
+def test_step_law_names_unresolved_exterior_clearance():
+    radius = 3e-6
+    geometry = PackedCylinders([radius], [[0.0, 0.0]], 2 * radius + 1e-8, pool="extra")
+    with pytest.raises(ValueError, match="packed_exterior_step_law"):
+        _walk([_instant("0"), _instant("0.001")], duration="0.001", geometry=geometry)
+
+
+def test_step_law_rejects_an_on_grid_but_coarse_step():
+    entries = [_instant("0"), _instant("0.001"), _instant("0.02")]
+    with pytest.raises(ValueError, match="step law limit"):
+        _walk(entries, step="0.001")
+    walk = _walk(entries, n=4)
+    assert walk.plan["shortest_interval_s"] == "1/1000"
+    assert walk.plan["step_rule_substeps"]["declared times"] > 1
 
 
 def _compare_moments(displacement, diffusivity_time, exact, q):

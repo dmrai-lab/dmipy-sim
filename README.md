@@ -96,7 +96,9 @@ regime, and collision rules and the bulk rule for a mode with that interval as i
 maximum step. The common rational clock is subdivided until it meets that limit. An explicit
 `step_s` must meet the same limit and land on every time, including the walk end. A grid refusal
 names the two nearest steps. The rule sizes the walk; the pack separately marks continuum error
-as unmeasured.
+as unmeasured. An exterior packed-cell walk is refused as `packed_exterior_step_law` if its
+longest step exceeds the minimum wall clearance. The pore rule alone supplies no error
+bound for that exterior regime.
 
 Only a caller-supplied `envelope` adds bands. The optional band projection uses the same physics
 steps. Every storage-window edge must land on the step grid, and a band too high for the chosen

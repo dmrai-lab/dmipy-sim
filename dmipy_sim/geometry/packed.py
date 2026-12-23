@@ -619,7 +619,8 @@ class PackedCylinders(_PackedCell):
         """End, mean displacement along the step, and whether the bounce budget was exhausted."""
         xy = step[:2]
         length = jnp.linalg.norm(xy)
-        direction = xy / jnp.maximum(length, _TINY)
+        direction = jnp.where(length > 0, xy / jnp.maximum(length, self._eps_detect),
+                              jnp.zeros(2, jnp.float32))
         hit, average = self._kernel(r[:2], direction, length, label != 0, jnp.float32(0), jnp.float32(0),
                                     key, integrate_path=True)
         return jnp.append(hit.r, r[2] + step[2]), jnp.append(average, step[2] / 2), hit.exhausted

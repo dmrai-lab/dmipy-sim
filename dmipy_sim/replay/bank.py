@@ -3703,6 +3703,16 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             raise ValueError(f"chunk_walkers must be a power of two, got {chunk_walkers}")
     from ..engine.position_integrals import IntegralWalk, pack_integrals
     if isinstance(walk, IntegralWalk):
+        for name, value in (("weights", weights), ("envelope", envelope), ("battery", battery), ("K", K),
+                            ("temporal_bandwidth_hz", temporal_bandwidth_hz), ("diffusivity", diffusivity),
+                            ("substrate_frame", substrate_frame), ("fidelity", fidelity), ("window_T", window_T),
+                            ("sigma_star", sigma_star), ("planned_floor", planned_floor)):
+            if value is not None:
+                raise ValueError(f"position_integrals: {name} is unavailable when assembling idealised rows")
+        if weighted_field_plan is not None or susc_path_K is not None or link_field:
+            raise ValueError("field_instants: magnetic fields with idealised reads are unavailable")
+        if blt_temporal_K is not None:
+            raise ValueError("local_time_instants: surface relaxation with idealised reads is unavailable")
         return pack_integrals(walk, id=id, license=license, citation=citation, out_path=out_path,
                               provenance=provenance, pack_license=pack_license, pack_license_url=pack_license_url,
                               codec=codec, chunk_walkers=chunk_walkers)
