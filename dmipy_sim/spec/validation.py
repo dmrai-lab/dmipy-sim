@@ -1,7 +1,7 @@
 """Producer constraints on substrate specs."""
 
 import numpy as np
-from dmipy_replay.spec.substrate import SpecError, SubstrateSpec, Wall
+from dmipy_replay.spec.substrate import Domain, SpecError, SubstrateSpec, Wall
 
 
 def validate(spec: SubstrateSpec) -> SubstrateSpec:
@@ -13,6 +13,25 @@ def validate(spec: SubstrateSpec) -> SubstrateSpec:
         raise SpecError(f"pool 'intra' cannot be combined with split lumen pools {sorted(split)!r}")
     _refuse_overlapping_objects(spec)
     return spec
+
+
+def check_packing_fraction(declared: float, actual: float) -> None:
+    """Refuse a declared dimensionless fraction different from the packed objects' measure."""
+    if not np.isclose(declared, actual, rtol=1e-12, atol=0.0):
+        raise SpecError(f"packing_fraction {declared:.16g} disagrees with the objects' fraction {actual:.16g}")
+
+
+def packed_periods(domain: Domain, kind: str) -> np.ndarray:
+    """Side lengths in metres of a centred packed domain, with the cylinder axis open."""
+    boundary = ["periodic", "periodic", "open"] if kind == "cylinder" else ["periodic"] * 3
+    if list(domain.boundary) != boundary:
+        raise SpecError(f"packed {kind} domain.boundary must be {boundary!r}")
+    dim = 2 if kind == "cylinder" else 3
+    lo = np.asarray(domain.box_min[:dim], float)
+    hi = np.asarray(domain.box_max[:dim], float)
+    if np.any(lo != -hi):
+        raise SpecError(f"packed {kind} domain.box_min and domain.box_max must centre the periodic axes at zero")
+    return hi - lo
 
 
 def _refuse_overlapping_objects(spec: SubstrateSpec) -> None:
@@ -28,7 +47,6 @@ def _refuse_overlapping_objects(spec: SubstrateSpec) -> None:
              if w.surface.instances and w.surface.kind in ("cylinder", "sphere")]
     if not walls:
         return
-    L = float(spec.domain.box_max[0] - spec.domain.box_min[0])
     groups: dict[tuple[str, int | None], list[Wall]] = {}
     for w in walls:
         groups.setdefault((w.surface.kind, w.outside_pool), []).append(w)
@@ -38,15 +56,18 @@ def _refuse_overlapping_objects(spec: SubstrateSpec) -> None:
         if kind == "cylinder":
             centers = centers[:, :2]    # the cross-section plane, as the packed constructors read it
         names = [f"wall {w.name!r} object {i}" for w in ws for i in range(len(w.surface.instances["radii"]))]
-        axes = 2 if kind == "cylinder" else 3
-        side = L
-        if not all(b == "periodic" for b in spec.domain.boundary[:axes]):
-            # a cell that is not periodic has no images: test in a box too wide for any to touch
-            centers = centers - 0.5 * (centers.max(axis=0) + centers.min(axis=0))
-            side = 4.0 * float(np.max(np.abs(centers), initial=0.0) + radii.max()) + L
+        periods = packed_periods(spec.domain, kind)
         try:
-            check_packed_gaps(f"spec {spec.id!r}", centers, radii, side, names=names,
+            check_packed_gaps(f"spec {spec.id!r}", centers, radii, periods, names=names,
                               hint="Move the centres of the named objects apart or shrink their radii in the spec, "
                                    "or regenerate the cell with packed_request.")
         except ValueError as e:
             raise SpecError(str(e)) from e
+        request = spec.request
+        generator = request.get("generator") if request is not None else None
+        if generator and generator.get("name") == "dmipy_sim.spec.producers.stated_pack":
+            declared = request["packing_fraction"]
+            if declared is not None:
+                dim = len(periods)
+                measure = np.pi * np.sum(radii ** 2) if dim == 2 else (4.0 / 3.0) * np.pi * np.sum(radii ** 3)
+                check_packing_fraction(float(declared), float(measure / np.prod(periods)))

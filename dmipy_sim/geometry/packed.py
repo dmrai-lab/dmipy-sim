@@ -51,7 +51,7 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     """The wall interaction of a periodic pack of disjoint objects, in ``centers``' space.
 
     ``centers`` is ``(N, 2)`` for parallel cylinders (the cross-section plane) or ``(N, 3)`` for
-    spheres; ``|q - c_k| = radii_k`` are the walls, ``L`` the periodic cell. Ray-traced hits
+    spheres; ``|q - c_k| = radii_k`` are the walls, ``L`` the periodic side length or lengths (m). Ray-traced hits
     against the walls within reach of the step, ``d_perp = remaining * |cos alpha|`` at the hit,
     specular multi-bounce reflection off the wall the ray actually meets, a strict side sentinel
     at the end (:mod:`._boundary`). A walker's side -- outside every object, or inside one -- is
@@ -96,6 +96,17 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     n_cand = packed_candidate_count(N, R_min, step_max, dim)
     f32 = jnp.float32
     ar = jnp.arange(n_cand)
+    L = jnp.asarray(L)
+    periods = np.broadcast_to(np.asarray(L), (dim,))
+    r_max = float(np.max(np.asarray(radii)))
+    # An image other than the nearest one can be hit when a wall comes within
+    # one step of the minimum-image bisector. Include both neighbours on those axes.
+    offsets = [(-side, 0.0, side) if side / 2.0 - r_max < step_max else (0.0,) for side in periods]
+    shifts = np.stack(np.meshgrid(*offsets, indexing="ij"), axis=-1).reshape(-1, dim)
+    n_images = len(shifts)
+    image_shifts = jnp.asarray(shifts, f32)
+    image_rows = jnp.repeat(ar, n_images) if n_images > 1 else ar
+    hit_rows = jnp.arange(n_cand * n_images)
 
     def _wrap(q):
         return q - L * jnp.floor(q / L + f32(0.5))
@@ -111,18 +122,22 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
         else:
             idx = ar
         c_c, R_c = centers[idx], radii[idx]
+        if n_images > 1:
+            R_c = R_c[image_rows]
         per_object = jnp.ndim(kappa_over_D) == 1                               # static: one kappa per object
         k_c = kappa_over_D[idx] if per_object else kappa_over_D
         if node_key is not None:                                               # the walker's node factor per candidate
             k_n = k_c * nodes.factors[nodes.node_of(node_key, idx)]            # (n_cand,)
 
         def rule(pp, d, rem, state, i):
-            q = _wrap(pp[None, :] - c_c)                                       # (n_cand, dim)
+            q = _wrap(pp[None, :] - c_c)
+            if n_images > 1:
+                q = (q[:, None, :] + image_shifts).reshape(-1, dim)
             d2 = jnp.sum(q * q, -1)
             kc = jnp.argmin(d2 / (R_c * R_c))
             in_own = d2[kc] < R_c[kc] * R_c[kc]                                # inside one object
             t_en, t_ex, disc = ray_sphere_t(q, d, R_c)
-            t = jnp.where((ar == kc) & in_own, t_ex, t_en)
+            t = jnp.where((hit_rows == kc) & in_own, t_ex, t_en)
             t = jnp.where((disc > 0) & (t > eps) & (t < rem), t, jnp.inf)
             kh = jnp.argmin(t)
             t_hit = t[kh]
@@ -135,9 +150,10 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
             cos_a = jnp.sqrt(jnp.maximum(disc[kh], f32(0.0))) / R_hit
             d_perp = jnp.where(any_hit, rem_a * cos_a, f32(0.0))
             stay_in = in_own & (kh == kc)
-            k_hit = k_c[kh] if per_object else k_c
+            obj = image_rows[kh] if n_images > 1 else kh
+            k_hit = k_c[obj] if per_object else k_c
             if node_key is not None:
-                k_hit = k_n[kh] if node_on is None else jnp.where(node_on, k_n[kh], k_hit)
+                k_hit = k_n[obj] if node_on is None else jnp.where(node_on, k_n[obj], k_hit)
             transmit = any_hit & trial_granted(words[i], transmit_probability(k_hit, d_perp))
             d_refl = specular(d, n_out)
             d_refl = d_refl / jnp.maximum(jnp.linalg.norm(d_refl), _TINY)
@@ -150,7 +166,7 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
             dlw = jnp.stack([jnp.where(any_hit, -rho_over_D * wall_push(transmit, d_perp, nudge, cos_a, rem_a), f32(0.0)),
                              transmit.astype(f32)])
             if trials:
-                entry = TrialLog(any_hit, idx[kh].astype(jnp.int32), f32(2.0) * d_perp / R_hit, transmit)
+                entry = TrialLog(any_hit, idx[obj].astype(jnp.int32), f32(2.0) * d_perp / R_hit, transmit)
                 return p_new, d_new, rem_new, state, dlw, transmit, reflecting, entry
             return p_new, d_new, rem_new, state, dlw, transmit, reflecting
 
@@ -179,7 +195,7 @@ def _seeded_pool(pool):
 
 
 def _seed_periodic(n_walkers, key, L, radii, centers, ndim, pool, rng=None, host=False):
-    """``(n_walkers, ndim)`` points uniform over the periodic cell ``[-L/2, L/2)^ndim``, kept by membership when
+    """``(n_walkers, ndim)`` points uniform over the periodic cell with bounds ``-L/2`` and ``L/2``, kept by membership when
     ``pool`` names one: inside any object for ``"intra"``, outside every object for ``"extra"``. The draws come from
     ``rng`` when one is given (a seeding that continues another's stream), else from a generator seeded by ``key``.
 
@@ -209,7 +225,7 @@ _SEED_CHUNK = 4096
 
 
 def _near_objects(pts, centers, L, reach):
-    """``(idx, cell)`` for the points ``pts`` (n, ndim) of the periodic cell ``[-L/2, L/2)^ndim``: ``idx`` (n, K) holds,
+    """``(idx, cell)`` for the points ``pts`` (n, ndim) of the periodic cell with bounds ``-L/2`` and ``L/2``: ``idx`` (n, K) holds,
     ascending along each row and padded with ``-1``, the indices of every object whose centre lies within ``reach`` of
     the point in the minimum image (and of some farther ones). An object a row leaves out is at least ``cell`` from
     its point in the minimum image (``cell >= reach``); ``cell`` is ``inf`` when every row lists every object.
@@ -223,7 +239,7 @@ def _near_objects(pts, centers, L, reach):
     N = len(centers)
     G = int(np.ceil(N ** (1.0 / ndim)))
     if reach > 0.0:
-        G = min(G, int(np.floor(L / reach)))
+        G = min(G, int(np.floor(np.min(L) / reach)))
     if G < 3:
         return np.broadcast_to(np.arange(N), (n, N)), np.inf
     cell = L / G
@@ -244,7 +260,7 @@ def _near_objects(pts, centers, L, reach):
         cols.append(np.where(j < counts[nb][:, None], order[np.minimum(starts[nb][:, None] + j, N - 1)], N))
     idx = np.sort(np.concatenate(cols, axis=1), axis=1)
     idx = idx[:, :max(1, int((idx < N).sum(axis=1).max()))]
-    return np.where(idx < N, idx, -1), cell
+    return np.where(idx < N, idx, -1), float(np.min(cell))
 
 
 def _inside_any(pts, L, radii, centers):
@@ -299,7 +315,7 @@ def _nearest_wall(p, centers, radii, L):
     n, ndim = p.shape
     N = len(radii)
     r_max = float(np.max(radii))
-    idx, cell = _near_objects(p, centers, float(L), 3.0 * r_max)
+    idx, cell = _near_objects(p, centers, np.asarray(L, np.float64), 3.0 * r_max)
     bound = cell - r_max - 1e-3 * cell if np.isfinite(cell) else np.inf     # every object searched: every point sure
     k = np.empty(n, dtype=np.int64)
     q = np.empty((n, ndim), dtype=np.float32)
@@ -344,15 +360,82 @@ def _seed_keep_side(pts, L, radii, centers, want_inside, host=False):
     return np.asarray(out)[:n]
 
 
-class PackedCylinders(Geometry):
-    """Diffusion in a periodic square domain packed with cylinders: two pools of water.
+def _packed_inputs(L, radii, centers, dim):
+    """Finite positive periods and radii, and finite centres with one row per object."""
+    lengths = np.asarray(L, np.float64)
+    if lengths.shape not in ((), (dim,)) or not np.all(np.isfinite(lengths) & (lengths > 0)):
+        raise ValueError(f"cell sides must be a positive finite length or {dim} positive finite lengths in metres")
+    if lengths.ndim == 0:
+        periods = float(lengths)
+    elif np.all(lengths == lengths[0]):
+        periods = float(lengths[0])
+    else:
+        periods = lengths.copy()
+    radii = np.asarray(radii, np.float64).ravel()
+    centers = np.asarray(centers, np.float64)
+    if not radii.size or not np.all(np.isfinite(radii) & (radii > 0)):
+        raise ValueError("radii must be nonempty, finite and positive in metres")
+    if centers.shape != (len(radii), dim) or not np.all(np.isfinite(centers)):
+        raise ValueError(f"centers must be a finite ({len(radii)}, {dim}) array in metres")
+    return periods, radii, centers
+
+
+class _PackedCell(Geometry):
+    """The periodic data and length scales shared by plain cylinder and sphere packs."""
+
+    def _init_cell(self, L, radii, centers, dim):
+        """Check the periodic cell and return its periods, radii and centres in metres."""
+        L, radii, centers = _packed_inputs(L, radii, centers, dim)
+        kind = "cylinders" if centers.shape[1] == 2 else "spheres"
+        self.min_gap, self.gap_report = packed_clearance(
+            type(self).__name__, centers, radii, L, hint=f"Place the {kind} with pack_{kind} or move the centres apart.")
+        self._periodic_dim = dim
+        self._periods = L
+        self._radii_np = radii.copy()
+        self._centers_np = centers.copy()
+        return L, radii, centers
+
+    @property
+    def length_scales(self) -> LengthScales:
+        """Smallest radius and minimum periodic wall clearance in metres."""
+        return LengthScales(min_feature=float(np.min(self._radii_np)), min_gap=self.min_gap)
+
+    @property
+    def cell_sides(self) -> tuple[float, ...]:
+        """The periodic side lengths in metres, in axis order."""
+        return tuple(float(x) for x in np.broadcast_to(self._periods, (self._periodic_dim,)))
+
+    @property
+    def rectangular_periodic_cell(self) -> bool:
+        """Whether the periodic cell has unequal side lengths."""
+        return np.ndim(self._periods) != 0
+
+    @property
+    def cell_measure(self) -> float:
+        """The periodic cell area (m²) or volume (m³)."""
+        return float(self._periods ** self._periodic_dim if np.ndim(self._periods) == 0
+                     else np.prod(self._periods))
+
+    @property
+    def centers(self) -> np.ndarray:
+        """The stated centres in metres, in object order."""
+        return self._centers_np.copy()
+
+    @property
+    def radii(self) -> np.ndarray:
+        """The stated radii in metres, in object order."""
+        return self._radii_np.copy()
+
+
+class PackedCylinders(_PackedCell):
+    """Diffusion in a periodic rectangular cross-section packed with cylinders: two pools of water.
 
     The lumens are pool 1 (intra) and the interstitial space pool 0 (extra); both hold water,
     and walkers are seeded uniformly over the cell by default, so the intra fraction is the
     cylinders' area fraction. ``pool="extra"`` or ``"intra"`` seeds one pool alone. A walker
     is reflected specularly (or permeated, with ``permeability``) at a cylinder wall from
-    either side. The cross-section boundary is periodic (walkers wrap around the square
-    box); diffusion along the shared cylinder axis is unrestricted.
+    either side. The walls repeat along both cross-section axes. Diffusion along the
+    shared cylinder axis is unrestricted.
 
     All N cylinders are parallel along +z of the substrate frame.
     Use ``pack_cylinders()`` to generate collision-free centre positions.
@@ -365,8 +448,8 @@ class PackedCylinders(Geometry):
         Cylinder centre positions in the cross-section plane, metres.
         Must come from ``pack_cylinders()`` (or otherwise be non-overlapping): a negative clear gap,
         periodic images included, is refused by name at construction, listing the overlapping pairs.
-    L : float
-        Side-length of the periodic square domain in metres.
+    L : float or pair of float
+        One side length for a square, or the x and y side lengths, in metres.
     permeability : float, array-like (N,) or PermeabilitySchedule, optional
         Membrane permeability κ (m/s) of every cylinder's wall, one per cylinder (the order of ``radii``), or a
         :class:`~dmipy_sim.geometry.PermeabilitySchedule` (κ piecewise constant in time, each value one number or one
@@ -384,9 +467,6 @@ class PackedCylinders(Geometry):
     min_gap : float
         Minimum clear gap between any two cylinder surfaces (including periodic
         images), metres. It sizes the bounce budget of the wall kernel.
-    gap_report : GapReport
-        The float32 resolution of the cell in metres, the count of positive gaps below it,
-        and the narrowest of those gaps in metres.
 
     Notes
     -----
@@ -424,25 +504,13 @@ class PackedCylinders(Geometry):
 
     def __init__(self, radii, centers, L, orientation=(0., 0., 1.),
                  surface_relaxivity_t2=None, permeability=None, pool=None):
-        radii   = np.asarray(radii,   dtype=np.float64).ravel()
-        centers = np.asarray(centers, dtype=np.float64)
+        L, radii, centers = self._init_cell(L, radii, centers, 2)
         self.pool = _seeded_pool(pool)
-        if centers.shape != (len(radii), 2):
-            raise ValueError(
-                f"centers shape {centers.shape} does not match "
-                f"({len(radii)}, 2) for {len(radii)} cylinders.")
-        if np.any(radii <= 0):
-            raise ValueError("All radii must be positive.")
         self.surface_relaxivity_t2 = (
             float(surface_relaxivity_t2)
             if surface_relaxivity_t2 is not None else None
         )
         self.permeability, self.permeability_table = permeability_of(permeability, len(radii), "PackedCylinders")
-        self.min_gap, self.gap_report = packed_clearance(
-            "PackedCylinders", centers, radii, float(L), hint="Place the cylinders with pack_cylinders or move the centres apart.")
-
-        self._L_float  = float(L)
-        self._radii_np = radii.copy()
 
         orientation = np.asarray(orientation, dtype=np.float64)
         self.orientation = (orientation / np.linalg.norm(orientation)).astype(np.float32)
@@ -464,19 +532,10 @@ class PackedCylinders(Geometry):
             min_gap=self.min_gap, count=count, budget=budget, trials=trials, nodes=nodes)
         self._walls = {(c, None): self._build_kernel(c, None) for c in (False, True)}
 
-    @property
-    def length_scales(self):
-        return LengthScales(min_feature=float(np.min(self._radii_np)), min_gap=self.min_gap)
-
-    def packed_objects(self):
-        """Return the cylinder centres as the walk holds them (float32 values) and the stated radii, in metres, as
-        float64 arrays: what a spec of this cell records."""
-        return np.asarray(self.device_host("_centers_jax"), float), self._radii_np.copy()
-
     def init_positions(self, n_walkers, key):
         """Uniform placement in the periodic box: over the whole cell (``pool=None``, so the lumens hold their
         area fraction of the walkers), or in the one pool named. z = 0; walkers are free along the axis."""
-        xy = _seed_periodic(n_walkers, key, self._L_float, self._radii_np, np.array(self._centers_jax), 2, self.pool)
+        xy = _seed_periodic(n_walkers, key, self._periods, self._radii_np, np.array(self._centers_jax), 2, self.pool)
         return jnp.array(np.concatenate([xy, np.zeros((n_walkers, 1), dtype=np.float32)], axis=1), dtype=jnp.float32)
 
     @property
@@ -598,16 +657,12 @@ class PackedCylinders(Geometry):
         return float(2.0 * np.pi * np.sum(self._radii_np) * float(L))
 
     def volume_fraction(self) -> float:
-        """Intra-cylindrical volume fraction: Σ π·Rk² / L² (dimensionless).
-
-        Returns the fraction of the periodic square cross-section area
-        (side L) occupied by the cylinder cross-sections.
-        """
-        return float(np.pi * np.sum(self._radii_np ** 2) / self._L_float ** 2)
+        """Area of the cylinder cross-sections divided by the periodic cell area."""
+        return float(np.pi * np.sum(self._radii_np ** 2) / self.cell_measure)
 
 
-class PackedSpheres(Geometry):
-    """Diffusion in a periodic cubic domain packed with spheres: two pools of water.
+class PackedSpheres(_PackedCell):
+    """Diffusion in a rectangular periodic domain packed with spheres: two pools of water.
 
     The spheres' interiors are pool 1 (intra) and the interstitial space pool 0 (extra); both
     hold water, and walkers are seeded uniformly over the cell by default, so the intra
@@ -624,8 +679,8 @@ class PackedSpheres(Geometry):
         Sphere centre positions in metres.
         Must come from ``pack_spheres()`` (or otherwise be non-overlapping): a negative clear gap,
         periodic images included, is refused by name at construction, listing the overlapping pairs.
-    L : float
-        Side-length of the periodic cubic domain in metres.
+    L : float or triple of float
+        One side length for a cube, or the x, y and z side lengths, in metres.
     surface_relaxivity_t2 : float, optional
         Surface relaxivity ρ₂ in m/s.  Brownstein-Tarr weight on each
         reflection.  Default None (no surface relaxation).
@@ -640,9 +695,6 @@ class PackedSpheres(Geometry):
     min_gap : float
         Minimum clear gap between any two sphere surfaces (including periodic
         images), metres. It sizes the bounce budget of the wall kernel.
-    gap_report : GapReport
-        The float32 resolution of the cell in metres, the count of positive gaps below it,
-        and the narrowest of those gaps in metres.
     """
     replay_parity = True
 
@@ -664,26 +716,13 @@ class PackedSpheres(Geometry):
 
     def __init__(self, radii, centers, L,
                  surface_relaxivity_t2=None, permeability=None, pool=None):
-        radii   = np.asarray(radii,   dtype=np.float64).ravel()
-        centers = np.asarray(centers, dtype=np.float64)
+        L, radii, centers = self._init_cell(L, radii, centers, 3)
         self.pool = _seeded_pool(pool)
-        if centers.shape != (len(radii), 3):
-            raise ValueError(
-                f"centers shape {centers.shape} does not match "
-                f"({len(radii)}, 3) for {len(radii)} spheres.")
-        if np.any(radii <= 0):
-            raise ValueError("All radii must be positive.")
         self.surface_relaxivity_t2 = (
             float(surface_relaxivity_t2)
             if surface_relaxivity_t2 is not None else None
         )
         self.permeability, self.permeability_table = permeability_of(permeability, len(radii), "PackedSpheres")
-        self.min_gap, self.gap_report = packed_clearance(
-            "PackedSpheres", centers, radii, float(L), hint="Place the spheres with pack_spheres or move the centres apart.")
-
-        self._L_float   = float(L)
-        self._radii_np  = radii.copy()
-        self._centers_np = centers.copy()
 
         self._L_jax       = jnp.float32(L)
         self._radii_jax   = jnp.array(radii,   dtype=jnp.float32)   # (N,)
@@ -700,18 +739,10 @@ class PackedSpheres(Geometry):
             min_gap=self.min_gap, count=count, budget=budget, trials=trials)
         self._walls = {(c, None): self._build_kernel(c, None) for c in (False, True)}
 
-    @property
-    def length_scales(self):
-        return LengthScales(min_feature=float(np.min(self._radii_np)), min_gap=self.min_gap)
-
-    def packed_objects(self):
-        """Return the stated sphere centres and radii in metres as float64 arrays."""
-        return self._centers_np.copy(), self._radii_np.copy()
-
     def init_positions(self, n_walkers, key):
-        """Uniform placement in the periodic cube: over the whole cell (``pool=None``, so the spheres hold their
+        """Uniform placement in the periodic box: over the whole cell (``pool=None``, so the spheres hold their
         volume fraction of the walkers), or in the one pool named."""
-        return jnp.array(_seed_periodic(n_walkers, key, self._L_float, self._radii_np, self._centers_np, 3, self.pool),
+        return jnp.array(_seed_periodic(n_walkers, key, self._periods, self._radii_np, self._centers_np, 3, self.pool),
                          dtype=jnp.float32)
 
     @property
@@ -772,8 +803,5 @@ class PackedSpheres(Geometry):
         return float(4.0 * np.pi * np.sum(self._radii_np ** 2))
 
     def volume_fraction(self) -> float:
-        """Intra-sphere volume fraction: Σ (4/3)·π·Rk³ / L³."""
-        return float(
-            (4.0 / 3.0) * np.pi * np.sum(self._radii_np ** 3)
-            / self._L_float ** 3
-        )
+        """The volume of the spheres divided by the periodic cell volume."""
+        return self.volume() / self.cell_measure

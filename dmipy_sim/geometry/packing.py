@@ -1,6 +1,6 @@
 """Packing helpers -- generate non-overlapping object positions for the packed geometries."""
-import warnings
 from typing import NamedTuple
+import warnings
 
 import numpy as np
 
@@ -41,31 +41,34 @@ class GapReport(NamedTuple):
     """Count and minimum of the clear gaps below the cell's float32 coordinate resolution (an overlap below it, the
     rounding of a contact, counts as a gap of zero; an exact contact is not counted)."""
 
-    resolution: float  #: Cell side times 2**-24, in metres.
+    resolution: float  #: Longest cell side times 2**-24, in metres.
     n_below: int
     narrowest: float | None  #: Metres, or None when no gap is below resolution.
 
 
-def _periodic_gaps(centers, radii, L: float, *, below: float,
+def _periodic_gaps(centers, radii, L, *, below: float,
                    find_minimum: bool) -> tuple[float, np.ndarray, np.ndarray]:
     """Search one periodic tree for gaps below a threshold and optionally for the exact minimum."""
     from scipy.spatial import cKDTree
 
     c = np.asarray(centers, np.float64)
     r = np.asarray(radii, np.float64)
-    self_gaps = L - 2.0 * r
+    L = np.asarray(L, np.float64)
+    shortest = float(np.min(L))
+    self_gaps = shortest - 2.0 * r
     minimum = float(self_gaps.min(initial=np.inf))
     ids = np.flatnonzero(self_gaps < below)
     rows = [np.column_stack((ids, ids))]
     gaps = [self_gaps[ids]]
     if len(r) > 1:
-        tree = cKDTree(np.mod(c + L / 2.0, L), boxsize=L)
+        wrapped = np.mod(c + L / 2.0, L)
+        tree = cKDTree(np.where(wrapped == L, 0.0, wrapped), boxsize=L)
         diameter = 2.0 * float(r.max())
         reach = diameter + max(0.0, below)
         # Allow for rounding in the tree's wrapped coordinates. A pair's actual gap is
         # evaluated below in the original coordinates using its minimum-image displacement.
-        margin = 8.0 * np.finfo(np.float64).eps * L
-        limit = np.sqrt(c.shape[1]) * L / 2.0
+        margin = 8.0 * np.finfo(np.float64).eps * float(np.max(L))
+        limit = float(np.linalg.norm(np.broadcast_to(L, (c.shape[1],)))) / 2.0
         first = True
         while True:
             radius = reach + margin if (first and below > 0) or reach >= limit else reach
@@ -97,14 +100,14 @@ def periodic_min_gap(centers, radii, L):
     The periodic neighbour search expands until the distance to every omitted
     pair exceeds the smallest gap found plus twice the largest radius.
     """
-    minimum, _, _ = _periodic_gaps(centers, radii, float(L), below=-np.inf, find_minimum=True)
+    minimum, _, _ = _periodic_gaps(centers, radii, L, below=-np.inf, find_minimum=True)
     return minimum
 
 
 def _checked_gaps(what, centers, radii, L, *, find_minimum: bool,
                   names: list[str] | None = None, hint: str = "") -> tuple[float, GapReport]:
-    resolution = float(L) * 2.0 ** -24
-    minimum, pairs, gaps = _periodic_gaps(centers, radii, float(L), below=resolution, find_minimum=find_minimum)
+    resolution = float(np.max(L)) * 2.0 ** -24
+    minimum, pairs, gaps = _periodic_gaps(centers, radii, L, below=resolution, find_minimum=find_minimum)
     # The walk reads float32 centres, and a spec records them so: float32 rounding of a contact moves it by up to
     # the resolution. An overlap below it is that rounding of a valid cell, not an overlap; it counts as contact.
     limit = -resolution
@@ -133,7 +136,7 @@ def _checked_gaps(what, centers, radii, L, *, find_minimum: bool,
 def check_packed_gaps(what, centers, radii, L, *, names: list[str] | None = None, hint: str = "") -> GapReport:
     """Refuse overlaps and report positive gaps below float32 resolution.
 
-    Centres, radii and the periodic cell side are in metres. Each object is
+    Centres, radii and the periodic cell side lengths are in metres. Each object is
     checked against its own nearest periodic image. Optional names identify
     objects by their wall and row in a spec.
     """

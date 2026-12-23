@@ -984,6 +984,79 @@ def packed_request(kind, n_objects, radius_law, target_fraction, *, method="rsa"
     return dataclasses.replace(spec, request=request, realisation=realisation, provenance=prov).validate()
 
 
+def stated_pack(kind, centers, radii, cell_sides, *, source: str, packing_fraction=None,
+                surface_relaxivity_t2=None, permeability=None, pool=None, id=None):
+    """Describe caller-supplied cylinders or spheres in a periodic cell.
+
+    Centres, radii and side lengths are in metres. A cylinder cell takes two
+    cross-section coordinates and side lengths, and a sphere cell takes three.
+    Periodic bounds are centred at zero. Centres are stored in the given order
+    and precision. A supplied fraction (area for cylinders, volume for spheres)
+    must match the measured fraction to a relative tolerance of 1e-12. The
+    source identifies the data used for the centres, radii and cell.
+    """
+    from .build import packed_spec
+
+    if kind not in _DIM:
+        raise ValueError(f"stated_pack kind must be 'cylinder' or 'sphere', got {kind!r}")
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("stated_pack source must identify the caller's packing")
+    dim = _DIM[kind]
+    if np.shape(cell_sides) != (dim,):
+        raise ValueError(f"stated_pack cell_sides must give {dim} lengths in metres for {kind}s")
+    _, geometry_type = _packers()[kind]
+    geom = geometry_type(radii, centers, cell_sides, surface_relaxivity_t2=surface_relaxivity_t2,
+                         permeability=permeability, pool=pool)
+    actual = geom.volume_fraction()
+    if packing_fraction is not None:
+        from .validation import check_packing_fraction
+        check_packing_fraction(float(packing_fraction), actual)
+    spec = packed_spec(geom, kind, geom.cell_sides, geom.centers, geom.radii,
+                       id=f"substrate/stated-{kind}" if id is None else id,
+                       provenance={"source": "stated by the caller", "cite": source}, min_gap=geom.min_gap)
+    request = dict(generator={"name": "dmipy_sim.spec.producers.stated_pack", "version": _version()},
+                   packing_fraction=None if packing_fraction is None else float(packing_fraction))
+    realisation = dict(n_objects=len(geom.radii), packing_fraction=actual, cell_sides=list(geom.cell_sides),
+                       min_gap=geom.min_gap, smallest_feature=spec.validity.smallest_feature)
+    return dataclasses.replace(spec, request=request, realisation=realisation).validate()
+
+
+def cylinder_lattice(lattice, radius, *, spacing=None, area_fraction=None, repeats=(1, 1),
+                     source=None, surface_relaxivity_t2=None, permeability=None, pool=None, id=None):
+    """Describe a square or hexagonal lattice of parallel cylinders.
+
+    Give the radius and either the centre spacing in metres or the disc area
+    fraction. The rectangular repeat contains one cylinder for a square lattice
+    or two for a hexagonal lattice. Repeats gives the positive integer cell
+    counts in x and y. Walls, seeding and provenance follow :func:`stated_pack`.
+    """
+    if lattice not in ("square", "hexagonal"):
+        raise ValueError(f"lattice must be 'square' or 'hexagonal', got {lattice!r}")
+    if (spacing is None) == (area_fraction is None):
+        raise ValueError("give exactly one of spacing and area_fraction")
+    radius = float(radius)
+    if not np.isfinite(radius) or radius <= 0.0:
+        raise ValueError("radius must be positive and finite in metres")
+    n = np.asarray(repeats)
+    if n.shape != (2,) or n.dtype.kind not in "iu" or np.any(n < 1):
+        raise ValueError("repeats must give two positive integers")
+    aspect = 1.0 if lattice == "square" else np.sqrt(3.0)
+    motif = np.zeros((1, 2)) if lattice == "square" else np.array([[-0.25, -0.25], [0.25, 0.25]])
+    if area_fraction is not None:
+        if not np.isfinite(area_fraction) or not 0.0 < area_fraction <= len(motif) * np.pi / (4.0 * aspect):
+            raise ValueError(f"area_fraction is outside the non-overlapping {lattice} lattice range")
+        spacing = radius * np.sqrt(len(motif) * np.pi / (aspect * area_fraction))
+    if spacing is None or not np.isfinite(spacing) or spacing <= 0.0:
+        raise ValueError("spacing must be positive and finite in metres")
+    unit = np.array([spacing, spacing * aspect])
+    tiles = np.indices(tuple(n)).reshape(2, -1).T
+    centers = ((tiles[:, None, :] + (1 - n) / 2.0 + motif) * unit).reshape(-1, 2)
+    return stated_pack("cylinder", centers, np.full(len(centers), radius), unit * n,
+                       source=f"{lattice} cylinder lattice" if source is None else source,
+                       packing_fraction=area_fraction, surface_relaxivity_t2=surface_relaxivity_t2,
+                       permeability=permeability, pool=pool, id=id)
+
+
 #: The dimension of a packed shape's packing: a cylinder pack is the 2-D packing of its cross-section.
 _DIM = {"cylinder": 2, "sphere": 3}
 

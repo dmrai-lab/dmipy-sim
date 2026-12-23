@@ -403,17 +403,14 @@ def test_object_larger_than_its_cell_overlaps_its_own_image_in_a_spec():
         validate(SubstrateSpec.from_dict(d))
 
 
-def test_spec_of_a_cell_that_is_not_periodic_has_no_images():
-    """Objects 2 um from opposite faces overlap through the periodic image only. In a periodic cell that is
-    refused; in a cell whose in-plane faces are not periodic there is no image, and the spec is accepted."""
+def test_an_overlap_through_the_periodic_image_is_refused_and_a_packed_cell_must_be_periodic():
+    """Objects 2 um from opposite faces overlap through the periodic image only. A packed cell without periodic
+    faces is refused for its faces, so no spec escapes the check by stating other ones."""
     d = _spec_dict_with_centers([[-9e-6, 0.0], [9e-6, 0.0]])   # 18e-6 apart, image distance 2e-6 < r + r
     with pytest.raises(SpecError, match="1 object pair overlaps"):
         validate(SubstrateSpec.from_dict(d))
     d["domain"]["boundary"] = ["reflect", "reflect", "open"]
-    validate(SubstrateSpec.from_dict(d))
-    d["domain"]["boundary"] = ["reflect", "reflect", "open"]
-    d["walls"][0]["surface"]["instances"]["centers"] = [[-1e-6, 0.0, 0.0], [1e-6, 0.0, 0.0]]
-    with pytest.raises(SpecError, match="1 object pair overlaps"):
+    with pytest.raises(SpecError, match="domain.boundary must be"):
         validate(SubstrateSpec.from_dict(d))
 
 
