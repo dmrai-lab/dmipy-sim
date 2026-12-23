@@ -5,6 +5,10 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **The forward engine plays a sequence with preparation time.** A sequence built with `SequenceTiming(t_prep=...)`
+  begins `t_prep` before its excitation and states its echo time from the centre of the excitation. The signal is read
+  at the stated sample, and T2 acts from the excitation on. A sequence without preparation gives the same bytes as
+  before.
 - **`ReferenceFamily` is removed; `SubstratePublication` replaces it.** The code no longer treats a "family" as a
   special kind of substrate group. A substrate is an environment defined through the API and a pack comes out of it;
   `dmipy_sim.replay.reference.SubstratePublication` is a plain publication of the substrates it names, run through the

@@ -59,6 +59,12 @@ def _sequence_inputs(waveform, geometry):
     if _orient_R is not None:
         G = G @ np.asarray(_orient_R, dtype=np.float64)
     readout = tuple(int(i) for i in seq.readout)
+    timing = getattr(seq, 'timing', None)
+    if timing is not None and timing.t_prep > 0.0:
+        # The scan returns the state after each held step. The grid's final sample
+        # closes the last step and the state at sample i comes from step i - 1.
+        G = G[:, :-1]
+        readout = tuple(i - 1 for i in readout)
     echo_steps = None if readout == (G.shape[1] - 1,) else list(readout)
     return seq, G, float(seq.dt), echo_steps
 
@@ -89,7 +95,8 @@ def _build_rf_schedule(rf_events, dt, n_t):
                 f"rf_pulse_starts_before_sequence: the finite pulse {e.label!r} centred at t_s = {e.t_s:.6g} s with "
                 f"duration_s = {e.duration_s:.6g} s begins at {e.t_s - e.duration_s / 2.0:.6g} s, before the sequence "
                 f"starts at 0. Centre it at t_s = {e.duration_s / 2.0:.6g} s (half its length) or later, "
-                f"and move what follows it by as much")
+                f"and move what follows it by as much. For a sequence built with SequenceTiming, "
+                f"state t_prep = {e.duration_s / 2.0:.6g} s or more.")
         if e.duration_s > 0.0:
             # The first step comes from the pulse's start. The centre of a pulse of odd length lies on half a step, where
             # rounding it would move the pulse by a whole step with the last digit of ``t_s``. A tie takes the later step.

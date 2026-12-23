@@ -267,6 +267,7 @@ def test_a_pulse_that_begins_before_the_sequence_is_refused_with_the_nearest_val
         with pytest.raises(ValueError, match='rf_pulse_starts_before_sequence') as refused:
             play()
         assert f't_s = {length / 2:.6g} s (half its length)' in str(refused.value)
+        assert f'SequenceTiming, state t_prep = {length / 2:.6g} s or more' in str(refused.value)
         assert f'begins at {centre - length / 2:.6g} s' in str(refused.value)
 
 
@@ -344,3 +345,45 @@ def test_a_pulse_that_begins_after_the_sequence_is_refused():
     for duration in (0.0, 40e-5):
         with pytest.raises(ValueError, match="after the sequence's end"):
             _build_rf_schedule([RFEvent(130e-5, 60.0, duration_s=duration)], 1e-5, 100)
+
+
+
+def test_prepared_builder_echo_is_coherent_in_the_forward_and_replay_engines():
+    from dmipy_replay import SequenceTiming
+    from dmipy_sim.replay.trajectories import replay_bloch as read_trajectories
+
+    dt, te, length = 20e-6, 40e-3, 2e-3
+    budget = SequenceTiming(length, 0.12e-3, 2e-3, t_prep=length / 2)
+    seq = pgse([1, 0, 0], 4e-3, 20e-3, bvalues=0, TE=te, n_t=2001, timing=budget)
+    hard = replace(seq, rf=[replace(event, duration_s=0.0) for event in seq.rf])
+    fields = np.linspace(-100.0, 100.0, 5)
+    extra = np.broadcast_to(2 * np.pi * dt * fields[:, None], (len(fields), seq.n_t))
+    walk = np.zeros((*extra.shape, 3))
+    def forward(wf):
+        return np.array([_simulate_bloch(1, D, wf, FreeDiffusion(), off_resonance_hz=f, seed=0)[0] for f in fields])
+
+    def replay(wf):
+        return read_trajectories(walk, dt, wf.G, wf.dt, wf.rf, extra_phase_per_step=extra,
+                                 echo_steps=wf.readout, echo_per_walker=True)[0, 0]
+
+    delay = (2 / np.pi - 0.5) * length + budget.t_refocus / 2 + dt
+    floor = np.mean(np.cos(2 * np.pi * fields * delay))
+    for engine in (forward, replay):
+        hard_xy = engine(hard)
+        unit = hard_xy / np.abs(hard_xy)
+        np.testing.assert_allclose(unit, np.full(fields.size, unit[2]), atol=2e-5, rtol=0)
+        relative = engine(seq) / hard_xy
+        coherence = abs(relative.mean()) / np.abs(relative).mean()
+        print(f"{engine.__name__}: finite coherence {coherence:.8f}, bound {floor:.8f}")
+        assert coherence >= floor
+
+
+def test_the_forward_t2_clock_stops_at_the_prepared_readout():
+    from dmipy_replay import SequenceTiming
+
+    dt, te, t2 = 1e-4, 40e-3, 50e-3
+    budget = SequenceTiming(0.0, 0.0, 0.0, t_prep=4e-3)
+    seq = pgse([1, 0, 0], 4e-3, 20e-3, bvalues=0, TE=te, n_t=401, timing=budget)
+    signal = _simulate_bloch(1, D, seq, FreeDiffusion(), T2=t2, seed=0)
+    # The forward scan compounds a float32 exponential at every step.
+    np.testing.assert_allclose(abs(signal), [np.exp(-te / t2)], atol=2e-5, rtol=0)
