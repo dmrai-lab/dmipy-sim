@@ -319,12 +319,15 @@ from dmipy_sim.spec import cylinder_lattice, stated_pack
 
 cell = stated_pack("cylinder", [[0.0, 0.0]], [1e-6], [3e-6, 4e-6],
                    source="Measured cell")
+sphere_cell = stated_pack("sphere", [[0.0, 0.0, 0.0]], [2.4e-6], [5.2e-6, 6e-6, 7e-6],
+                          source="Measured sphere cell")
 hex_cell = cylinder_lattice("hexagonal", radius=1e-6, spacing=2.1e-6,
                             repeats=(3, 2), pool="extra")
 ```
 
 The cylinder centres are in the cross-section plane. The periodic bounds are
-centred at zero and the cylinder axis is open. A hexagonal repeat has two
+centred at zero and the cylinder axis is open. A sphere cell is periodic on
+all three axes. A hexagonal repeat has two
 cylinders and side lengths equal to the nearest-neighbour spacing and
 `sqrt(3)` times that spacing. A square repeat has one cylinder. Supply
 `area_fraction` in place of `spacing` to derive the spacing from the radius.

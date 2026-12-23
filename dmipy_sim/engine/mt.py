@@ -337,8 +337,8 @@ def equilibrium_bound_fraction(geometry, kappa_MT, dwell_time):
         return None
     if isinstance(geometry, (PackedCylinders, PackedSpheres)) and geometry.pool is None:
         spheres = isinstance(geometry, PackedSpheres)
-        radii = np.asarray(geometry._radii_np, float) if spheres else geometry.radii
-        cell = geometry._L_float ** 3 if spheres else geometry.cell_measure
+        radii = geometry.radii
+        cell = geometry.cell_measure
         volume = geometry.volume()                         # per unit length for cylinders
         k = _first_permeabilities(geometry, radii.size)
         if np.all(k > 0.0):

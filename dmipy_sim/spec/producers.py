@@ -986,22 +986,24 @@ def packed_request(kind, n_objects, radius_law, target_fraction, *, method="rsa"
 
 def stated_pack(kind, centers, radii, cell_sides, *, source: str, packing_fraction=None,
                 surface_relaxivity_t2=None, permeability=None, pool=None, id=None):
-    """Describe caller-supplied cylinders in a periodic cell.
+    """Describe caller-supplied cylinders or spheres in a periodic cell.
 
-    Centres, radii and both cross-section side lengths are in metres. The cell
-    is centred at zero in the substrate frame. Centres are stored in the given
-    order and precision. A supplied area fraction must match the measured
-    fraction to a relative tolerance of 1e-12. The source identifies the data
-    used for the centres, radii and cell.
+    Centres, radii and side lengths are in metres. A cylinder cell takes two
+    cross-section coordinates and side lengths, and a sphere cell takes three.
+    Periodic bounds are centred at zero. Centres are stored in the given order
+    and precision. A supplied fraction (area for cylinders, volume for spheres)
+    must match the measured fraction to a relative tolerance of 1e-12. The
+    source identifies the data used for the centres, radii and cell.
     """
     from .build import packed_spec
 
-    if kind != "cylinder":
-        raise ValueError(f"stated_pack kind must be 'cylinder', got {kind!r}")
+    if kind not in _DIM:
+        raise ValueError(f"stated_pack kind must be 'cylinder' or 'sphere', got {kind!r}")
     if not isinstance(source, str) or not source.strip():
         raise ValueError("stated_pack source must identify the caller's packing")
-    if np.shape(cell_sides) != (2,):
-        raise ValueError("stated_pack cell_sides must give two lengths in metres")
+    dim = _DIM[kind]
+    if np.shape(cell_sides) != (dim,):
+        raise ValueError(f"stated_pack cell_sides must give {dim} lengths in metres for {kind}s")
     _, geometry_type = _packers()[kind]
     geom = geometry_type(radii, centers, cell_sides, surface_relaxivity_t2=surface_relaxivity_t2,
                          permeability=permeability, pool=pool)

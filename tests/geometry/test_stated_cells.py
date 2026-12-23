@@ -8,7 +8,7 @@ from scipy.special import j1
 
 from dmipy_analytic.constants import GAMMA
 from dmipy_replay.sequences import pgse
-from dmipy_replay.spec.substrate import SpecError, Susceptibility
+from dmipy_replay.spec.substrate import SpecError, SubstrateSpec, Susceptibility
 from dmipy_sim.engine._fused import simulate_fused
 from dmipy_sim.engine.core import _walk_geometry
 from dmipy_sim.geometry import PackedCylinders
@@ -216,10 +216,13 @@ def test_hexagonal_diffraction_uses_continuous_positions_and_has_sixty_degree_sy
     spec = cylinder_lattice("hexagonal", radius, spacing=spacing, pool="extra")
     k2 = 4 * np.pi / spacing
     k1 = k2 / np.sqrt(3)
-    delta = 2e-3
-    angles = _directions([0, 60, 30, 30, 0, 0])
-    k = np.array([k2, k2, k1, k2, k1, GAMMA * delta * 1.2])
-    waveform = pgse(angles, delta, 200e-3, gradient_strengths=k / (GAMMA * delta), n_t=1010, slew_rate=np.inf)
+    # Short probes on the same walk resolve the narrow-pulse peak separately
+    # from the 2 ms experiment, for which D*delta*k² is of order one.
+    widths = np.array([2e-3] * 6 + [0.2e-3] * 3)
+    angles = _directions([0, 60, 30, 30, 0, 0, 0, 60, 30])
+    k = np.array([k2, k2, k1, k2, k1, GAMMA * widths[5] * 1.2, k2, k2, k1])
+    waveform = pgse(angles, widths, 200e-3, gradient_strengths=k / (GAMMA * widths),
+                    TE=202e-3, n_t=1010, slew_rate=np.inf)
     # 50 us steps give sqrt(6 D dt) = 0.775 um (R/12.3). The wall kernel
     # traces repeated impacts within a step and the 0.1 um passage is explicit.
     _, _, phase = simulate_fused(2048, D, waveform, geometry_from_spec(spec), seed=21,
@@ -227,7 +230,7 @@ def test_hexagonal_diffraction_uses_continuous_positions_and_has_sixty_degree_sy
     fraction = spec.realisation["packing_fraction"]
     extra = (1 - fraction) * np.cos(phase)
     mean, se = _mean_error(extra)
-    z = z_family(7)
+    z = z_family(10)
     # For nonzero reciprocal vectors, the extracellular Fourier integral is
     # minus the integral over the disc. The decorrelated narrow-pulse signal,
     # weighted by the extracellular water share, is |f 2 J1(kR)/(kR)|²/(1-f).
@@ -235,8 +238,8 @@ def test_hexagonal_diffraction_uses_continuous_positions_and_has_sixty_degree_sy
     # A finite pulse averages over an additional diffusion length sqrt(D delta).
     # Its leading phase-variance scale is D*delta*k². Allow that fraction of
     # the peak, in addition to the family-wise sampling error.
-    pulse_error = expected * D * delta * k**2
-    for i in (0, 1, 2):
+    pulse_error = expected * D * widths * k**2
+    for i in (0, 1, 2, 6, 7, 8):
         assert abs(mean[i] - expected[i]) < z * se[i] + pulse_error[i]
     for i, j in ((0, 1), (0, 3), (2, 4)):
         diff, diff_se = _mean_error(extra[:, i] - extra[:, j])
@@ -249,10 +252,74 @@ def test_hexagonal_diffraction_uses_continuous_positions_and_has_sixty_degree_sy
     # disc. The Neumann-mode propagator includes the finite gradient lobes.
     from dmipy_analytic.restricted.matrix_method import matrix_restricted_signal
 
-    gradient = waveform.G_eff[-1, :, 0]
+    gradient = waveform.G_eff[5, :, 0]
     intra_coarse, intra = [
         fraction * matrix_restricted_signal("cylinder", gradient, waveform.dt, D, 2 * radius, n_modes=modes)
         for modes in ((8, 6), (12, 8))
     ]
     reference_error = abs(intra - intra_coarse)
-    assert abs(intra + mean[-1] - 0.053) < z * se[-1] + reference_error + 0.0005
+    assert abs(intra + mean[5] - 0.053) < z * se[5] + reference_error + 0.0005
+
+
+def test_stated_sphere_cell_uses_three_distinct_periods():
+    import jax
+    import jax.numpy as jnp
+
+    radius = 2.4 * UM
+    center = [0, 0, 2.1 * UM]
+    sides = np.array([9.0, 7.0, 5.2]) * UM
+    fraction = (4 * np.pi * radius**3 / 3) / np.prod(sides)
+    spec = stated_pack("sphere", [center], [radius], sides, source=SOURCE,
+                       packing_fraction=fraction, pool="extra")
+    spec = SubstrateSpec.from_dict(spec.to_dict())
+    geom = geometry_from_spec(spec)
+    assert geom.spec == spec
+    assert spec.domain.boundary == ["periodic"] * 3
+    np.testing.assert_array_equal(geom.cell_sides, sides)
+    np.testing.assert_array_equal(geom.centers, [center])
+    assert geom.volume_fraction() == pytest.approx(fraction)
+    assert spec.validity.min_gap == pytest.approx(0.4 * UM)
+    assert geom.length_scales.min_gap == spec.validity.min_gap
+
+    assert int(geom.classify_position(jnp.array([0, 0, -3.1 * UM]))) == 1
+    hit = geom.interact(jnp.array([0, 0, -0.6 * UM]), jnp.array([0, 0, -0.2 * UM]))
+    assert float(hit.r[2]) == pytest.approx(-0.6 * UM, abs=3e-4 * UM)
+    starts = np.asarray(geom.init_positions(512, jax.random.PRNGKey(16)))
+    assert np.all(np.abs(starts) <= sides / 2)
+    offsets = starts - center
+    offsets -= sides * np.rint(offsets / sides)
+    assert np.all(np.linalg.norm(offsets, axis=1) > radius)
+
+
+@pytest.mark.parametrize("radius_um", [2.4, 2.58])
+def test_stated_sphere_repeats_keep_cubic_lattice_clearance(radius_um):
+    spacing, radius = 5.2 * UM, radius_um * UM
+    one = stated_pack("sphere", [[0, 0, 0]], [radius], [spacing] * 3, source=SOURCE)
+    two = stated_pack("sphere", [[-spacing / 2, 0, 0], [spacing / 2, 0, 0]],
+                      [radius, radius], [2 * spacing, spacing, spacing], source=SOURCE)
+    assert one.validity.min_gap == two.validity.min_gap == pytest.approx(spacing - 2 * radius)
+    assert one.realisation["packing_fraction"] == pytest.approx(two.realisation["packing_fraction"])
+
+
+def test_refuses_sphere_overlap_across_z_seam_and_against_own_image():
+    from dmipy_sim.geometry import PackedSpheres
+
+    sides = np.array([9.0, 7.0, 5.2]) * UM
+    with pytest.raises(ValueError, match=r"objects 0 and 1, overlap 2.000e-07 m"):
+        stated_pack("sphere", [[0, 0, -2.2 * UM], [0, 0, 2.2 * UM]], [0.5 * UM] * 2, sides, source=SOURCE)
+    with pytest.raises(ValueError, match=r"object 0 against its own periodic image, overlap 1.000e-07 m"):
+        PackedSpheres([2.65 * UM], [[0, 0, 0]], sides)
+
+def test_sphere_z_period_does_not_wrap_the_coefficient_walk():
+    spec = stated_pack("sphere", [[3 * UM, 0, 0]], [R], [9 * UM, 7 * UM, 5 * UM], source=SOURCE)
+    n = 32
+    starts = np.tile([0, 0, 2.5 * UM], (n, 1))
+    geom = geometry_from_spec(spec)
+    with pytest.raises(ValueError, match="backend.*rectangular periodic packed cell"):
+        _walk_geometry(n, D, geom, 0.2e-3, 0.1e-3, tiers=(), backend=_Still())
+    walk = _walk_geometry(n, D, geom, 0.2e-3, 0.1e-3, tiers=(), K=2, seed=13, sub_steps=60,
+                          r0=starts, raw_subset=n, require_gpu=False)
+    assert np.any(walk.raw_positions[:, -1, 2] > 2.5 * UM)
+    np.testing.assert_allclose(walk.position_coeffs[:, 0, 1, 2],
+                               walk.raw_positions[:, -1, 2] - walk.raw_positions[:, 0, 2],
+                               atol=1e-11, rtol=0.0)

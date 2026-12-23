@@ -275,15 +275,15 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None,
         return SubstrateSpec(sid, Domain(*_box(MARGIN * Rmax), ["open"] * 3), pools, [wall], Seeding([1]),
                              Validity(R, _tiers([wall], pools)),
                              description=f"isolated {type(g).__name__.lower()}; the outside is void unless permeable", provenance=prov)
-    if isinstance(g, PackedCylinders):
+    if isinstance(g, (PackedCylinders, PackedSpheres)):
+        kind = "cylinder" if isinstance(g, PackedCylinders) else "sphere"
         centers = g.centers
-        if not g.rectangular_periodic_cell:
+        gap: float | None = g.min_gap
+        if kind == "cylinder" and not g.rectangular_periodic_cell:
             # Square cylinder specs historically record the centres read by the wall kernel.
             centers = centers.astype(np.float32).astype(float)
-        return packed_spec(g, "cylinder", g.cell_sides, centers, g.radii, id=sid, provenance=prov)
-    if isinstance(g, PackedSpheres):
-        return packed_spec(g, "sphere", (float(g._L_float),) * 3, g._centers_np, g._radii_np,
-                           id=sid, provenance=prov)
+            gap = None
+        return packed_spec(g, kind, g.cell_sides, centers, g.radii, id=sid, provenance=prov, min_gap=gap)
     if isinstance(g, MyelinatedCylinder):
         ax = [0.0, 0.0, 1.0]
         pools = _pools_from_compartments(g, ["extra", "intra", "myelin"],
@@ -1013,7 +1013,6 @@ def _geometry_from_spec(spec):
             if s.kind == "cylinder" and len(spec.pools) == 3:
                 return packed_cell(None, None, w)                  # plain cylinders with a (empty) sheath pool
             centers = np.asarray(s.instances["centers"], float)
-            L = float(dom.box_max[0] - dom.box_min[0])
             pool = {(0, 1): None, (0,): "extra", (1,): "intra"}.get(tuple(sorted(spec.seeding.pools)))
             if pool is None and tuple(sorted(spec.seeding.pools)) != (0, 1):
                 raise SpecError(f"a packed cell seeds pools [0, 1], [0] or [1]; the spec seeds {spec.seeding.pools}")
@@ -1022,7 +1021,8 @@ def _geometry_from_spec(spec):
                                        orientation=tuple(s.axis or (0, 0, 1)),
                                        surface_relaxivity_t2=rho2(w), permeability=kappa(w, "PackedCylinders"), pool=pool)
             if s.kind == "sphere":
-                return PackedSpheres(s.instances["radii"], centers, L, surface_relaxivity_t2=rho2(w),
+                return PackedSpheres(s.instances["radii"], centers, packed_periods(dom, "sphere"),
+                                     surface_relaxivity_t2=rho2(w),
                                      permeability=kappa(w, "PackedSpheres"), pool=pool)
         if s.kind == "sphere":
             refuse_pose(s, "Sphere")
