@@ -124,12 +124,13 @@ def _clock(geometry, diffusion, end, entries, given_step):
     return step, indices, rules
 
 
-def _advance(geometry, starts, keys, labels, schedule, diffusion, step, steps, band_count):
+def _advance(geometry, starts, keys, labels, schedule, diffusion, step, layout):
     """Walk the same unwrapped positions with every selection of output rows."""
     from dmipy_replay.replay.compression import cosine_band_scale
     from .accumulate import BLOCK_ORDER, coefficient_form, ring_scan
 
     instant_steps, stretch_left, stretch_right = schedule
+    windows, steps, band_count = layout
     order = BLOCK_ORDER
     length = jnp.float32(np.sqrt(6 * diffusion * step))
     scale = jnp.asarray(cosine_band_scale(band_count, steps * step), dtype=jnp.float64) if band_count else None
@@ -156,10 +157,14 @@ def _advance(geometry, starts, keys, labels, schedule, diffusion, step, steps, b
                    jnp.zeros((stretch_left.size, 3), dtype=jnp.float64))
         bands: tuple = ()
         if band_count:
-            state, projected, _, _, _, _, qv, _ = ring_scan(
-                interval, initial, steps, band_count, order, has_blt=False, dtype=jnp.float64)
-            coeffs, residual = coefficient_form(start, state[0], projected, scale)
-            bands = (coeffs, residual, qv[0])
+            def window(carry, index):
+                position = carry[0]
+                state, projected, _, _, _, _, qv, _ = ring_scan(
+                    interval, carry, steps, band_count, order, has_blt=False, dtype=jnp.float64, offset=index * steps)
+                coeffs, residual = coefficient_form(position, state[0], projected, scale)
+                return state, (coeffs, residual, qv[0])
+
+            state, bands = jax.lax.scan(window, initial, jnp.arange(windows))
         else:
             state = jax.lax.fori_loop(0, steps, lambda i, carry: interval(carry, i)[0], initial)
         return state[3], state[4], state[2], bands
@@ -179,20 +184,20 @@ def _refuse_physics(spec):
         raise ValueError("permeability: idealised walks require sealed walls; volume relaxation needs residence times")
 
 
-def _band_count(end, step, envelope):
+def _band_layout(end, step, envelope):
     from .accumulate import BLOCK_OMEGA_H, window_count
 
     if envelope is None:
-        return 0
+        return 1, _step_index(end, step), 0
     windows, _ = window_count(float(end))
-    if windows != 1:
-        raise ValueError("position_integrals.bands: optional bands require a single storage window")
-    count = envelope.mode_count(float(end))
+    window = end / windows
+    steps = _step_index(window, step)
+    count = envelope.mode_count(float(window))
     # Resolve a projection block independently of the already fixed physics grid.
     # A sub-step per block always divides that grid, including a prime step count.
-    if pi * count * float(step / end) > BLOCK_OMEGA_H:
+    if pi * count * float(step / window) > BLOCK_OMEGA_H:
         raise ValueError("position_integrals.bands: the chosen step is too coarse for the requested projection band")
-    return count
+    return windows, steps, count
 
 
 def _coefficients(storage, plan, geometry, spec, diffusion, duration, labels, envelope, seed, first_walker):
@@ -202,9 +207,9 @@ def _coefficients(storage, plan, geometry, spec, diffusion, duration, labels, en
     block = dict(h=float(Fraction(plan["step_s"])), n_blocks=plan["steps"], m=BLOCK_ORDER,
                  rule="given", precision="float64", projection_precision="float64",
                  k0_residual_m=float(np.max(np.abs(residual))),
-                 quadratic_variation={"positions_mean_m2": qv.mean(axis=0).tolist()})
-    return CoefficientWalk(pos[:, None], duration, plan["bands_per_window"], BLOCK_ORDER, block, 1,
-                           block["h"], 1, compartment=labels, qv_positions=qv[:, None], seed=seed,
+                 quadratic_variation={"positions_mean_m2": qv.mean(axis=(0, 1)).tolist()})
+    return CoefficientWalk(pos, duration, plan["bands_per_window"], BLOCK_ORDER, block, pos.shape[1],
+                           block["h"], 1, compartment=labels, qv_positions=qv, seed=seed,
                            first_walker=first_walker, spec=spec, geometry=geometry, diffusivity=diffusion, envelope=envelope)
 
 
@@ -266,7 +271,8 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=indices[end],
                   diffusivity_m2_per_s=str(_time(diffusion, "diffusivity")), clock="seconds from walk start",
                   frame="substrate", unwrapped=True, notice=NOTICE, entries=[])
-    bands = _band_count(end, step, envelope)
+    layout = _band_layout(end, step, envelope)
+    bands = layout[2]
     record["bands_per_window"] = bands
     record["band_hz"] = envelope.band_hz if envelope is not None else None
     instants = [e.left for e in entries if e.kind == "instant"]
@@ -287,8 +293,7 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
             [indices[t] for t in instants], [indices[e.left] for e in stretches], [indices[e.right] for e in stretches]))
         _, starts, keys, _ = seed_walkers(geometry, n_walkers, seed, first_walker=first_walker)
         labels = jax.jit(jax.vmap(lambda r: geometry.pool_of(geometry.classify_position(r))))(starts)
-        advance = jax.jit(lambda r, k, label: _advance(geometry, r, k, label, schedule, diffusion, float(step),
-                                                       indices[end], bands))
+        advance = jax.jit(lambda r, k, label: _advance(geometry, r, k, label, schedule, diffusion, float(step), layout))
         for first, last in run.batches(n_walkers, batch_size, what="idealised positions"):
             batch = slice(first, last)
             points, areas, exhausted, projected = advance(starts[batch], keys[batch], labels[batch])

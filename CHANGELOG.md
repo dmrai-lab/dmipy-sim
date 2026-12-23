@@ -5,6 +5,7 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- Idealised pulse walks store losslessly coded positions at declared instants and displacement integrals over declared stretches, with optional sine bands.
 - **Packed cells refuse overlapping objects.** `PackedCylinders`, `PackedSpheres` and `PackedMyelinatedCylinders`,
   and a stored spec of any of them (`geometry_from_spec`, `walk`, the drivers, `packed_request`), now raise on a cell
   whose objects overlap; before, two cylinders overlapping by 3 µm built and walked without a word. The error names

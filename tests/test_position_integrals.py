@@ -118,12 +118,12 @@ def test_requested_bands_share_the_walk_with_integrals(tmp_path):
     zero = _instant("0")
     instant = _instant("0.0025")
     stretches = [_stretch("0", "0.0025"), _stretch("0.01", "0.0125")]
-    step = "1/400000"
-    plain = _walk([zero, instant, *stretches], step=step)
-    just_instants = _walk([zero, instant], step=step)
-    just_stretches = _walk([zero, *stretches], step=step)
+    plain = _walk([zero, instant, *stretches])
+    just_instants = _walk([zero, instant])
+    just_stretches = _walk([zero, *stretches])
     envelope = Envelope("requested band", 400.0, 1.2, (), None, None, None)
-    hybrid = _walk([zero, instant, *stretches], step=step, envelope=envelope)
+    hybrid = _walk([zero, instant, *stretches], envelope=envelope)
+    assert hybrid.plan["step_s"] == plain.plan["step_s"]
     for both, only, banded in zip(plain.rows, (*just_instants.rows, *just_stretches.rows), hybrid.rows, strict=True):
         np.testing.assert_array_equal(both, only)
         np.testing.assert_array_equal(both, banded)
@@ -155,6 +155,18 @@ def test_requested_bands_share_the_walk_with_integrals(tmp_path):
     sampling_error = norm.isf(0.001) * phase_errors.std(ddof=1) / np.sqrt(len(phase_errors))
     rounding_error = pack.meta["walk_params"]["position_integrals"]["rounding_signal_bound"]
     assert phase_errors.mean() <= path_error + rounding_error + sampling_error
+
+
+def test_optional_bands_keep_the_positions_across_windows():
+    from dmipy_replay import Envelope
+
+    entries = [_instant("0"), _instant("0.1"), _instant("0.2"), _stretch("0.05", "0.15")]
+    envelope = Envelope("requested band", 40.0, 1.2, (), None, None, None)
+    plain = _walk(entries, duration="0.2", n=4)
+    hybrid = _walk(entries, duration="0.2", n=4, envelope=envelope)
+    assert hybrid.bands.n_windows == 2
+    for banded, idealised in zip(hybrid.rows, plain.rows, strict=True):
+        np.testing.assert_array_equal(banded, idealised)
 
 
 @pytest.mark.parametrize(("kwargs", "refusal"), [

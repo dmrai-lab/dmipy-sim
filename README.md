@@ -99,8 +99,8 @@ names the two nearest steps. The rule sizes the walk; the pack separately marks 
 as unmeasured.
 
 Only a caller-supplied `envelope` adds bands. The optional band projection uses the same physics
-steps and currently serves a single storage window. A band too high for the chosen projection
-blocks is refused. Retain the same clock when comparing walks with different entry lists.
+steps. Every storage-window edge must land on the step grid, and a band too high for the chosen
+projection blocks is refused. Use the same clock when comparing walks with different entry lists.
 
 The `position_integrals/2` channel records decimal or rational seconds from the walk start.
 Each nonzero row descriptor names its payload and chunk offsets. The payload is the standard
