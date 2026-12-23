@@ -95,7 +95,7 @@ def test_from_pulseq_native_file():
     seq.add_block(pp.make_delay(gap))
     seq.add_block(pp.make_block_pulse(np.pi, duration=1e-3, system=sysd, use='refocusing'))
     seq.add_block(trap)
-    seq.add_block(pp.make_delay(gap))                        # the readout sits at the spin echo, as far after the 180 as the 90 before it
+    seq.add_block(pp.make_delay(gap + 0.5e-3))               # to the spin echo: as far after the 180 as the 90's centre before it
     seq.add_block(pp.make_adc(num_samples=1, duration=1e-5, system=sysd))
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "native.seq")
