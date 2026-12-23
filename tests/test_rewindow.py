@@ -3,6 +3,7 @@ on every tier and every route, to the rewindowed pack's certified floor, whateve
 prefix of its windows is a range of it; a pose expansion reads the windows an acquisition reaches and no more.
 Every window is a closed-form re-projection of the parent's stored functions (the bridge and the field modes by
 their window maps, the events sliced), never a decode to saves."""
+import dataclasses
 import time
 
 import numpy as np
@@ -50,6 +51,11 @@ def _dirs(n, seed=0):
     return u / np.linalg.norm(u, axis=1, keepdims=True)
 
 
+def _at_last_echo(train):
+    """The train read at its last echo alone: a pack's replay forms one value per measurement."""
+    return dataclasses.replace(train, readout=train.readout[-1:])
+
+
 def _waveforms():
     """100 diffusion measurements and a train: PGSE inside window 0, PGSE across two windows, PGSTE across three,
     an eight-echo train across all four."""
@@ -58,7 +64,8 @@ def _waveforms():
     return {"pgse_1": sequences.pgse(two, 1e-3, 3e-3, bvalues=b(0.5e9, 1e9), TE=5e-3, n_t=200, slew_rate=np.inf),
             "pgse_2": sequences.pgse(two, 2e-3, 6e-3, bvalues=b(1e9, 2e9), TE=10e-3, n_t=400, slew_rate=np.inf),
             "pgste_3": sequences.pgste(two, 1.5e-3, 10e-3, bvalues=b(0.5e9, 1e9), TE=15e-3, n_t=600, slew_rate=np.inf),
-            "train_4": sequences.cpmg(8, 2.4e-3, gradient_directions=[[1.0, 0, 0]], bvalues=[0.0], n_t_per_echo=40)}
+            "train_4": _at_last_echo(sequences.cpmg(8, 2.4e-3, gradient_directions=[[1.0, 0, 0]], bvalues=[0.0],
+                                                    n_t_per_echo=40))}
 
 
 def test_the_windows_and_their_record(packs):
@@ -116,7 +123,7 @@ def test_a_train_deeper_than_a_windows_field_channel_is_refused(packs):
     refuses it by name, where the eight-echo train across all four windows (two pulses in each) is served above."""
     parent, seg, _ = packs
     assert parent.envelope.max_refocusing_pulses == 8 and seg.envelope.max_refocusing_pulses == 2
-    deep = sequences.cpmg(8, 1.2e-3, gradient_directions=[[1.0, 0, 0]], bvalues=[0.0], n_t_per_echo=40)
+    deep = _at_last_echo(sequences.cpmg(8, 1.2e-3, gradient_directions=[[1.0, 0, 0]], bvalues=[0.0], n_t_per_echo=40))
     parent.replay(deep, complex_signal=True, **KNOBS["field"])
     with pytest.raises(ValueError, match=r"refocusing pulses within one .* storage window"):
         seg.replay(deep, complex_signal=True, **KNOBS["field"])

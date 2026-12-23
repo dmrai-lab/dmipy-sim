@@ -273,6 +273,20 @@ def test_the_bloch_route_reads_at_the_acquisitions_readout(packs):
     npt.assert_allclose(np.abs(a), one.replay(short, tissue=TIS0, tol=None), rtol=2e-3)      # the Bloch route reads every band
 
 
+def test_the_end_state_is_the_walks_own_after_a_crossing_in_the_last_window(packs):
+    """Walkers that change pool in the second of two windows end in the pool the walk itself last recorded, in one
+    window and in two; the label at the last window's opening differs, so a clock off by one window is seen."""
+    from dmipy_sim.replay.continuation import end_state
+    w1, w2, one, two = packs
+    last = np.asarray(w2.raw_compartment)[:, -1]
+    opening = np.asarray(w2.raw_compartment)[:, (N_T - 1) // 2]
+    assert np.count_nonzero(last != opening) >= 3
+    for pack in (one, two):
+        r_end, pool = end_state(pack)
+        npt.assert_array_equal(pool, last)
+        npt.assert_allclose(r_end, np.asarray(w2.raw_positions)[:, -1], atol=2e-12)
+
+
 def test_a_walk_continues_from_its_end_and_appends_as_windows():
     """A 10 ms pack extended by 10 ms with a fresh seed has the layout of a 20 ms walk stored in two windows, its
     second window starts exactly where the first ended, its table records both walks, its certificate is the bound
@@ -305,6 +319,35 @@ def test_a_walk_continues_from_its_end_and_appends_as_windows():
     assert longer.n_windows == 4 and longer.n_t == 81 and longer.windows["walks"][-1] == dict(first=2, last=3, seed=9)
     long_seq = dr.pgse([[1, 0, 0]], 0.005, 0.02, gradient_strengths=0.2, n_t=61, slew_rate=np.inf)   # 30 ms: three windows
     assert 0.0 < float(longer.replay(long_seq)[0]) < 1.0
+
+
+def test_a_pack_cut_from_the_middle_of_a_walk_is_not_continued():
+    """A pack whose provenance states it was cut from a longer walk at a nonzero instant keeps that walk's event
+    clock, and a continuation's events would be on this pack's own: the continuation is refused by name
+    (``window_clocks_mixed``), the name the reader refuses to read such a mixed clock by. A cut from the start
+    (``t0 = 0``) is one clock and continues."""
+    import copy
+    from dmipy_replay import ReplayPack
+    from dmipy_sim.replay.continuation import append_windows, continue_walk
+    g = d.Cylinder(2e-6, (0, 0, 1))
+    kw = dict(license="x", citation="x", blt_temporal_K=16, window_T=0.01,
+              envelope=walk_envelope(G_max=battery_reach(0.01), band_hz=TEST_BAND_HZ, rho2_max=None, of=g))
+    one = _float_pack(_walk_geometry(200, 2e-9, g, 0.01, 5e-4, seed=0, require_gpu=False, K=16, window_T=0.01),
+                      id="t/cut", **kw)
+
+    def with_cut(t0):
+        meta = copy.deepcopy(one.meta)
+        meta.setdefault("provenance", {})["window"] = dict(t0=t0)
+        return ReplayPack(one.arrays, meta)
+
+    cut_start = with_cut(0.0)                       # cut from the start: one clock
+    cont = continue_walk(cut_start, 0.01, seed=7, require_gpu=False)
+    assert append_windows(cut_start, cont, seed=7).n_windows == 2
+    cut_middle = with_cut(0.005)                     # cut from the middle of a longer walk
+    with pytest.raises(ValueError, match="window_clocks_mixed"):
+        continue_walk(cut_middle, 0.01, seed=7, require_gpu=False)
+    with pytest.raises(ValueError, match="window_clocks_mixed"):
+        append_windows(cut_middle, cont, seed=7)
 
 
 def test_shards_of_a_windowed_walk_merge(packs):

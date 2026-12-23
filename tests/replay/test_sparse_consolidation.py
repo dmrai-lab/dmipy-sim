@@ -153,10 +153,14 @@ def test_sparse_layout_keeps_original_walker_keys(layouts):
 
 def test_sparse_layout_ordinary_columns_are_byte_identical(layouts):
     ordinary, sparse = layouts["ordinary"], layouts["sparse"]
-    assert ordinary[1]["columns"] == sparse[1]["columns"]
-    for name, column in sparse[1]["columns"].items():
+    extra = {f"weighted_field_codes_escape_{kind}" for kind in ("index", "value")}
+    assert set(sparse[1]["columns"]) == set(ordinary[1]["columns"]) | extra
+    for name, column in ordinary[1]["columns"].items():
+        assert column == sparse[1]["columns"][name]
         for part in column["parts"]:
             assert (sparse[0] / part["file"]).read_bytes() == (ordinary[0] / part["file"]).read_bytes(), name
+    for name in extra:
+        assert _layout_tensor(sparse, "columns", name).size == 0
 
 
 def test_sparse_layout_rebases_rows_after_an_empty_block(tmp_path):
@@ -374,8 +378,11 @@ def test_grouped_assembly_refuses_mismatched_metadata(tmp_path, field):
 
 
 def test_grouped_layout_sorts_dense_codes_with_ordinary_rows(tmp_path):
+    from dmipy_replay.replay.features import WEIGHTED_FIELD_ESCAPES
+    from dmipy_sim.replay.bank import merge_packs
     from dmipy_sim.replay.consolidate import Consolidator, prepare_block
-    from dmipy_sim.replay.weighted_field import counter_rows, decode_weighted_field, descriptor, is_weighted_tensor
+    from dmipy_sim.replay.weighted_field import (counter_rows, decode_weighted_field, descriptor, escape_code_name,
+                                                is_weighted_tensor)
     from tests.replay.test_weighted_field import grouped_fixture
 
     walk, env, matrix, plan, settings = grouped_fixture(8 * H)
@@ -384,12 +391,22 @@ def test_grouped_layout_sorts_dense_codes_with_ordinary_rows(tmp_path):
     ijk, inside = grid.bin(np.asarray(walk.position_coeffs[:, 0, 0]))
     assert inside.all()
     layout = walk_layout(walk, env)
-    shards = [make_pack(walk.take(np.flatnonzero(ijk[:, 0] % 2 == parity)), env, voxel_grid=grid,
-                        weighted_field_plan=plan, blt_container=layout) for parity in range(2)]
+    shards = []
+    for parity in range(2):
+        piece = walk.take(np.flatnonzero(ijk[:, 0] % 2 == parity))
+        groups = []
+        for group in piece.weighted_groups:
+            coeffs = np.asarray(group["coeffs"]).copy()
+            peaks = np.asarray(plan["pilot"]["a_max"])[group["columns"]]
+            location = np.unravel_index(peaks.argmax(), peaks.shape)
+            coeffs[(-1, 0, *location)] = 10 * peaks[location] * plan["pilot"]["headroom"]
+            groups.append(dict(group, coeffs=coeffs))
+        shards.append(make_pack(replace(piece, weighted_groups=groups), env, voxel_grid=grid,
+                                weighted_field_plan=plan, blt_container=layout))
     path = tmp_path / "layout"
     con = Consolidator(path, grid=grid, cap_bytes=200)
     orders = []
-    parts = {k: [] for k in shards[0].arrays if is_weighted_tensor(k)}
+    parts = {k: [] for k in shards[0].arrays if is_weighted_tensor(k) and escape_code_name(k) is None}
     offset = 0
     for i, pack in enumerate(shards):
         prepared = prepare_block(str(i), pack, grid)
@@ -412,6 +429,7 @@ def test_grouped_layout_sorts_dense_codes_with_ordinary_rows(tmp_path):
         con = Consolidator(path, grid=grid, cap_bytes=200)
         con.resume()
     manifest, index = con.finish("grouped")
+    assert WEIGHTED_FIELD_ESCAPES in manifest["meta"]["requires"]
     assert set(manifest["sparse_columns"]) == set(parts) - {"weighted_field_g0_codes"}
     layout = (path, manifest, index)
     actual = {}
@@ -419,13 +437,24 @@ def test_grouped_layout_sorts_dense_codes_with_ordinary_rows(tmp_path):
         table = "columns" if k == "weighted_field_g0_codes" else "sparse_columns"
         actual[k] = _layout_tensor(layout, table, k)
         assert_same_bits(actual[k], np.concatenate(values), k)
+    for k in shards[0].arrays:
+        if escape_code_name(k) is not None:
+            actual[k] = _layout_tensor(layout, "columns", k)
+            assert manifest["columns"][k]["per_row"] is False
     channel = descriptor(manifest["meta"])
     indices, _ = counter_rows(channel)
     np.testing.assert_array_equal(indices, np.concatenate(orders))
+    merged = merge_packs(shards, id="joined", device="numpy")
+    assert WEIGHTED_FIELD_ESCAPES in merged.meta["requires"]
+    merged_channel = descriptor(merged.meta)
     for group in range(2):
+        assert channel["windows"][0]["groups"][group]["escapes"] == 2
+        assert merged_channel["windows"][0]["groups"][group]["escapes"] == 2
         actual_modes = decode_weighted_field(actual, channel, expected_weights=matrix, group=group)
         expected = np.concatenate([decode_weighted_field(pk.arrays, descriptor(pk.meta),
                                                         expected_weights=matrix, group=group) for pk in shards])
+        assert_same_bits(decode_weighted_field(merged.arrays, merged_channel, expected_weights=matrix, group=group),
+                         expected, "merged escape rows")
         stored_indices = indices if group == 0 else actual["weighted_field_g1_indices"]
         source_indices = np.concatenate([counter_rows(descriptor(pk.meta))[0] if group == 0 else
                                          pk.arrays["weighted_field_g1_indices"] for pk in shards])
@@ -468,3 +497,50 @@ def test_grouped_secondary_codec_rewindow_and_truncate(tmp_path):
     for name in truncated.arrays:
         if is_weighted_tensor(name):
             assert_same_bits(truncated.arrays[name], child.arrays[name], name)
+
+
+@pytest.mark.parametrize("with_escapes", [False, True])
+def test_dense_shard_set_keeps_escape_sidecars_in_final_row_order(tmp_path, with_escapes):
+    from dmipy_replay.replay.features import WEIGHTED_FIELD_ESCAPES
+    from dmipy_sim.replay.consolidate import consolidate_shard_set, verify_shard_set
+    from dmipy_sim.replay.container import save_pack
+    from dmipy_sim.replay.weighted_field import descriptor
+    from tests.replay.test_weighted_field import grouped_fixture
+
+    walk, env, _, plan, _ = grouped_fixture(8 * H, dense=True)
+    layout = walk_layout(walk, env)
+    grid = grouped_grid(walk, 4)
+    first, second = walk.take(np.arange(20)), walk.take(np.arange(20, N))
+    if with_escapes:
+        groups = list(second.weighted_groups)
+        group = groups[1]
+        data = np.asarray(group["coeffs"]).copy()
+        column, component, mode = np.unravel_index(np.abs(data[5, 0]).argmax(), data[5, 0].shape)
+        peak = np.asarray(plan["pilot"]["a_max"])[group["columns"][column], component, mode]
+        data[5, 0, column, component, mode] = 10 * peak * plan["pilot"]["headroom"]
+        groups[1] = dict(group, coeffs=data)
+        second = replace(second, weighted_groups=groups)
+    paths, packs = [], []
+    for i, piece in enumerate((first, second)):
+        pack = make_pack(piece, env, weighted_field_plan=plan, blt_container=layout)
+        path = tmp_path / f"shard-{i}.rpk"
+        save_pack(pack, path)
+        paths.append(path)
+        packs.append(pack)
+    out = tmp_path / "layout"
+    manifest, index = consolidate_shard_set(paths, out, grid=grid, id="dense")
+    assert (WEIGHTED_FIELD_ESCAPES in manifest["meta"].get("requires", [])) is with_escapes
+    record = descriptor(manifest["meta"])["windows"][0]["groups"][1]
+    assert record["escapes"] == int(with_escapes)
+    layout = (out, manifest, index)
+    keys = _layout_tensor(layout, "columns", "weighted_field_g1_codes_escape_index")
+    values = _layout_tensor(layout, "columns", "weighted_field_g1_codes_escape_value")
+    assert len(keys) == len(values) == int(with_escapes)
+    if with_escapes:
+        sources = _layout_tensor(layout, "columns", "row_source")
+        np.testing.assert_array_equal(sources[keys[:, 0]], [[1, 5]])
+        assert_same_bits(values, packs[1].arrays["weighted_field_g1_codes_escape_value"], "dense layout escape values")
+    else:
+        positions, _ = consolidate_shard_set(paths, tmp_path / "positions", grid=grid, id="positions", channels=["pos_*"])
+        assert WEIGHTED_FIELD_ESCAPES not in positions["meta"].get("requires", [])
+    verify_shard_set(out)

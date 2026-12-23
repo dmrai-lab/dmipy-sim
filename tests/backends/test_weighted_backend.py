@@ -121,6 +121,7 @@ def test_weighted_backend_parity_every_column_and_digests(layout, record_propert
         assert got["rows_digest"] == want["rows_digest"]
         assert len(want["rows"]) > 0
         a, b = got["coeffs"], want["coeffs"]
+        assert a.flags.c_contiguous
         check_modes(a, b, "weighted backend admission")
         scale = np.maximum(np.abs(a).max(axis=(-2, -1), keepdims=True),
                            np.abs(b).max(axis=(-2, -1), keepdims=True))
@@ -161,6 +162,7 @@ def test_weighted_backend_binds_single_group_reference(layout, selection):
     expected, _ = run_walk(**settings)
     assert actual.work["weighted_field_map"] == {"reference_available": True}
     group = actual.weighted_groups[0]
+    assert group["reference"].flags.c_contiguous
     np.testing.assert_array_equal(group["reference"], expected.weighted_field_reference[:, :, group["columns"]])
     np.testing.assert_array_equal(actual.weighted_field_reference, expected.weighted_field_reference)
 

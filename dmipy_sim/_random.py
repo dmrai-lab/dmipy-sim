@@ -1,6 +1,6 @@
 """Seed construction shared by the walk, geometry and acquisition helpers."""
 
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jnp
 import numpy as np
 
 

@@ -131,3 +131,40 @@ def test_equilibrate_binding_is_exactly_burnin_fast_or_off():
         warnings.simplefilter("error")
         assert resolve("fast", cyl, G=G, T2=0.05, T2_bound=1e-4) == "fast"        # MR-dark bound pool
         assert resolve("fast", cyl, G=0 * G, T2=0.05, T2_bound=0.04) == "fast"    # no gradient
+
+
+def test_mt_carrier_keeps_water_and_bound_offsets_on_positive_side():
+    """Near-static exchange gives independently resolvable water and bound lines."""
+    from dmipy_replay.replay.bloch import _bloch_timeline
+    from dmipy_sim.replay.trajectories import replay_bloch
+    from tests.test_bloch_forward import _water_frame
+
+    water, bound_shift = 300.0, 420.0
+    dt, steps, duration = 1e-5, 480, 0.0032
+    dwell = 1e4
+    mz_values = []
+    for offset in (-720.0, -300.0, 300.0, 720.0):
+        pulse = RFEvent(0.002, 90.0, axis_deg=31.0, duration_s=duration, offset_hz=offset)
+        wf = replace(ScannerSequence(G=np.zeros((1, steps, 3)), dt=dt), rf=[pulse])
+        signal, mz, fraction = _simulate_bloch(
+            256, D, wf, Sphere(radius=R), return_mz=True, return_bound_frac=True, seed=3,
+            off_resonance_hz=water, off_resonance_bound=bound_shift, kappa_MT=R / (3 * dwell),
+            dwell_time=dwell, T2_bound=np.inf, T1_bound=np.inf, equilibrate_binding='fast', sub_steps=3)
+        f_bound = float(np.mean(fraction))
+        assert 0.4 < f_bound < 0.6
+        water_state = _water_frame([pulse], steps * dt, water)
+        bound_state = _water_frame([pulse], steps * dt, water + bound_shift)
+        expected = (1 - f_bound) * water_state + f_bound * bound_state
+        actual = np.array([signal[0].real, signal[0].imag, mz[0]])
+        np.testing.assert_allclose(actual, expected, atol=0.001, rtol=0)
+        edges, _, _ = _bloch_timeline([pulse], steps + 1, dt)
+        bound = np.broadcast_to([[0.0], [1.0]], (2, edges.size - 1))
+        extra = np.full((2, steps + 1), 2 * np.pi * water * dt)
+        states, _ = replay_bloch(
+            np.zeros((2, steps + 1, 3)), dt, np.zeros((1, steps + 1, 3)), dt, [pulse],
+            extra_phase_per_step=extra, bound_frac=bound, off_resonance_bound=bound_shift,
+            T2_bound=np.inf, T1_bound=np.inf, return_state=True)
+        replayed = states[0] @ np.array([1 - f_bound, f_bound])
+        np.testing.assert_allclose(actual, replayed, atol=0.002, rtol=0)
+        mz_values.append(mz[0])
+    assert min(mz_values[:2]) - max(mz_values[2:]) > 0.35

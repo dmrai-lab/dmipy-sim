@@ -46,16 +46,20 @@ def _W(pack, wf):
 def test_gradient_replay_is_the_mode_space_contraction(packs):
     full, plain = packs
     wf = _wf(plain.n_t, plain.dt)
-    np.testing.assert_allclose(plain.replay(wf, tol=None), replay_signal(plain, _W(plain, wf)), rtol=1e-12)     # every stored band: the reference's
-    np.testing.assert_allclose(full.replay(wf, tol=None), replay_signal(full, _W(full, wf)), rtol=1e-12)
+    # estimator="naive": the reference is the plain per-walker contraction; the reader's default replay now averages
+    # over this cylinder pack's declared axial symmetry, which differs from the plain mean by the estimator's own
+    # statistics, not by a codec error (the reader's changelog: naive returns the previous numbers bit for bit)
+    np.testing.assert_allclose(plain.replay(wf, tol=None, estimator="naive"), replay_signal(plain, _W(plain, wf)), rtol=1e-12)     # every stored band: the reference's
+    np.testing.assert_allclose(full.replay(wf, tol=None, estimator="naive"), replay_signal(full, _W(full, wf)), rtol=1e-12)
 
 
 def test_relaxation_applies_the_packs_per_pool_rates(packs):
     full, plain = packs
     wf = _wf(full.n_t, full.dt)
     ch = full.meta["compression"]["channels"]["compartment"]
+    # event_clock_offset=0.0: `full` is a whole one-window pack, so its walk clock is the stored event clock
     comp = occupancy_at(full.arrays, next(c for c in ch["columns"] if c["name"] == "comp"),
-                        np.arange(full.n_t) * full.dt)                   # the pool at every block end (an impermeable pack: static)
+                        np.arange(full.n_t) * full.dt, event_clock_offset=0.0)   # the pool at every block end (an impermeable pack: static)
     from dmipy_replay.replay._replay_kernel import bin_gate
     chi = bin_gate(np.ones(wf.n_t), wf.dt, full.n_t, full.dt)[0]     # the acquisition ends at its echo: no relaxation
     logw = dense_relaxation_logweight(comp, [0.08, 0.03], [1.0, 1.2], full.dt, chi, chi)   # counted over the walk beyond it
@@ -64,7 +68,7 @@ def test_relaxation_applies_the_packs_per_pool_rates(packs):
     C = read_position_coeffs(full.arrays, dtype=np.float64)
     phi = C.reshape(C.shape[0], -1) @ W
     ref = np.abs((np.exp(logw)[:, None] * np.exp(1j * phi)).sum(0) / C.shape[0])
-    np.testing.assert_allclose(full.replay(wf, tissue=Tissue(T2=T2, T1=T1), tol=None), ref, rtol=1e-12)
+    np.testing.assert_allclose(full.replay(wf, tissue=Tissue(T2=T2, T1=T1), tol=None, estimator="naive"), ref, rtol=1e-12)
     assert full.replay(wf, tissue=Tissue(T2=T2, T1=T1))[0] < full.replay(wf)[0]         # T2 costs signal, also at b = 0
     with pytest.raises(ValueError, match="no compartment channel"):
         plain.replay(wf, tissue=Tissue(T2=T2))
@@ -90,8 +94,8 @@ def test_surface_relaxivity_uses_the_recorded_diffusivity(packs):
     rho2 = 1e-5
     from dmipy_replay.replay._replay_kernel import bin_gate
     ref = replay_signal(full, W, rho2_over_D=rho2 / D0, gate=np.ones(wf.n_t), dt_gate=wf.dt)   # contact after the echo is not in it
-    np.testing.assert_allclose(full.replay(wf, tissue=Tissue(rho2=rho2), tol=None), ref, rtol=1e-12)
-    np.testing.assert_allclose(full.replay(wf, tissue=Tissue(rho2=rho2, D=D0), tol=None), ref, rtol=1e-12)
+    np.testing.assert_allclose(full.replay(wf, tissue=Tissue(rho2=rho2), tol=None, estimator="naive"), ref, rtol=1e-12)
+    np.testing.assert_allclose(full.replay(wf, tissue=Tissue(rho2=rho2, D=D0), tol=None, estimator="naive"), ref, rtol=1e-12)
     # The reader now answers "no C2 channel" first. Tighten this to that message
     # when the CI reader pin includes that change (the lab's ticket on the CI reader pin).
     with pytest.raises(ValueError, match="no C2|beyond this pack's contact envelope"):
@@ -102,9 +106,11 @@ def test_surface_relaxivity_uses_the_recorded_diffusivity(packs):
 def test_any_waveform_grid_and_a_sequence_are_accepted(packs):
     full, _ = packs
     wf_fine = _wf(4 * full.n_t, full.dt / 4)                            # the same pulses, four times the samples
-    fine = full.replay(wf_fine, tol=None)
+    # estimator="naive" on both sides: the reference is the plain per-walker contraction (see the note in
+    # test_gradient_replay_is_the_mode_space_contraction)
+    fine = full.replay(wf_fine, tol=None, estimator="naive")
     np.testing.assert_allclose(fine, replay_signal(full, _W(full, wf_fine)), rtol=1e-12)   # resampled onto the pack grid
-    same = full.replay(_wf(full.n_t, full.dt))
+    same = full.replay(_wf(full.n_t, full.dt), estimator="naive")
     np.testing.assert_allclose(fine, same, rtol=0.1)                    # two discretisations of one waveform
     seq = _seqmod.pgse([[1, 0, 0]], 2e-3, 6e-3, bvalues=[1e9], n_t=200, slew_rate=np.inf)
     s = full.replay(seq)

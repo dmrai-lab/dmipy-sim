@@ -41,8 +41,9 @@ def _dense_logweights(pk, seq, T2, T1, rho2):
     n_t, dt = pk.n_t, pk.dt
     G = np.asarray(seq.G); chi_wf = np.ones(G.shape[1]) if seq.chi_perp is None else np.asarray(seq.chi_perp).reshape(-1)
     active = bin_gate(np.ones(chi_wf.shape[0]), seq.dt, n_t, dt)[0]; chi = bin_gate(chi_wf, seq.dt, n_t, dt)[0]
+    # event_clock_offset=0.0: `pk` is a whole one-window pack, so its walk clock is the stored event clock
     comp = _r_compression.occupancy_at(pk.arrays, next(c for c in ch["compartment"]["columns"] if c["name"] == "comp"),
-                            np.arange(n_t) * dt)                                    # the pool at every block end
+                            np.arange(n_t) * dt, event_clock_offset=0.0)          # the pool at every block end
     lw = dense_relaxation_logweight(comp, T2, T1, dt, chi, active)
     meta = dict(ch["boundary_local_time"])
     bands = _r_compression.bridge_bands(pk.arrays, meta)

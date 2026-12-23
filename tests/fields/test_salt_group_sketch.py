@@ -10,13 +10,29 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from dmipy_sim.fields.hollow_cylinder import HollowCylinderField, image_tail_bound, lattice_regular_part, series_tail
+from dmipy_sim.fields.hollow_cylinder import (
+    HollowCylinderField, _shift_fixed_columns, image_tail_bound, lattice_regular_part, series_tail,
+)
 from dmipy_sim.fields.salted import (RULE_SALT_GROUP, SALT_GROUP_RULE, check_sketch_record, g_channel_layout,
                                      salt_groups, signed_buckets, sketch_record)
 from dmipy_sim.fields.weighted import far_sketch_read, far_sketch_tables
 from dmipy_sim.replay.weighted_field import check_weight_rule
 from tests.fields.test_salted_field import N_GROUPED, compact_modes, forty_cell, make_grouped_walk
 from tests.replay.test_weighted_field import H, K, K_POSITION, assert_same_bits, run_walk
+
+
+@pytest.mark.parametrize("order", [0, 10, 511])
+def test_fixed_column_shift_preserves_taylor_bytes(order):
+    rng = np.random.default_rng(42)
+    alpha = rng.normal(size=(5, 512)) + 1j * rng.normal(size=(5, 512))
+    tau = np.array([-.25+.125j, 0j, .0625-.25j])
+    scale = .03125
+    expected = np.broadcast_to(alpha, (len(tau), *alpha.shape)).copy()
+    for i in range(order + 1):
+        for j in range(alpha.shape[1] - 2, i - 1, -1):
+            expected[..., j] += tau[:, None] * expected[..., j + 1]
+    expected = expected[..., :order + 1] * scale ** np.arange(order + 1)
+    assert_same_bits(_shift_fixed_columns(alpha, tau, order, scale), expected, "fixed-column series")
 
 
 # Key word 0, key word 1, salt group at S=32, salt group at S=4.

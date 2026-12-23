@@ -39,11 +39,15 @@ concurrency:
 env:
   # the forms and the reader at the commits this revision was tested against: dmipy-analytic main
   # through dmrai-lab/dmipy-analytic#23 (permeable_shell, its convention and surface tests), and
-  # dmipy-replay main through dmrai-lab/dmipy-replay#45 (release 0.3.4's feature gate, which refuses a header
-  # stating "requires" by name on the read path, plus host_dither.decode_position_coeffs, which the
-  # dithered certificate positions decode through)
+  # dmipy-replay main at the merge of dmrai-lab/dmipy-replay#100: the shared RF carrier phase of release 0.3.5
+  # (rf_carrier_phase), which the forward Bloch engines import, together with host_dither.decode_position_coeffs,
+  # which the dithered certificate positions decode through (0.3.5 does not have it). The reader's main since
+  # 0.3.5 also requires the C1 event clock offset (window_event_t0) in the occupancy reads, chooses the replay
+  # estimator per row (estimator="naive" is the plain walker mean), and asks analytic pose forms for their
+  # angular band, turns a sinc pulse by the flip it states, reads the echo a sequence names and
+  # recovers M_z toward 1 per walker
   DMIPY_ANALYTIC_REF: be8ece558451389fbf9303981b78cfc1dade3aea
-  DMIPY_REPLAY_REF: 5807befb8b8d61a164b89352c5230a83119933ce
+  DMIPY_REPLAY_REF: ba2ee61df4f826a5a127ca2e8d6690853006a85e
   # bump this number by hand to drop every group's compile cache: the key changes, the entries of
   # the older number are never read again and leave by eviction
   JAX_CACHE_EPOCH: "1"
@@ -496,7 +500,7 @@ jobs:
   latest:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       JAX_PLATFORMS: cpu
     steps:
@@ -534,8 +538,10 @@ jobs:
                   changed = "yes" if resolved != pinned else "no"
                   print(f"| {name} | {pinned} | {resolved} | {changed} |")
           PY
-      - name: Smoke-test replay pack writing
-        run: pytest tests/replay/test_host_dither.py -q --tb=short -m "not gpu"
+      - name: Test what depends on the newest versions
+        # the field modules count the operations JAX traces, and a new JAX brings new names for them
+        run: |
+          pytest tests/replay/test_host_dither.py tests/test_spec_field_closed_form.py tests/replay/test_field_roundoff.py --tb=short -m "not gpu" -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
 
   nightly-failed:
     # A red nightly has no pull request to show it on: this job makes it loud. It runs only on the schedule, only when

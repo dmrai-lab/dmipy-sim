@@ -35,8 +35,7 @@ import logging
 import math
 import time
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from .accumulate import (Kind, moment_scan, ring_scan, coefficient_form, field_mode_form, block_length,

@@ -12,6 +12,7 @@ between the block ends.
 import functools
 from typing import NamedTuple
 
+import importlib.util
 import numpy as np
 
 from dmipy_analytic.constants import GAMMA
@@ -26,12 +27,9 @@ from dmipy_replay.replay._replay_kernel import (
 from dmipy_replay.replay.bloch import _bloch_replay_output, _bloch_replay_terms, _rf_increment
 
 # JAX optional — dmipy-sim does not hard-require JAX for the NumPy replay path.
-try:
-    import jax
-    import jax.numpy as jnp
-    _JAX_AVAILABLE = True
-except ImportError:
-    _JAX_AVAILABLE = False
+# (imported on first use: the package imports no JAX until a JAX program runs)
+from dmipy_sim._lazy_jax import jax, jnp
+_JAX_AVAILABLE = importlib.util.find_spec("jax") is not None
 
 _GAMMA_JAX = float(GAMMA)  # rad/(s·T) — exactly GAMMA, so the JAX and NumPy
                            # replay phases can never drift from a stale literal.
