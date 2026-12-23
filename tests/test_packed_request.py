@@ -3,8 +3,6 @@
 What was asked and what came out are two records, the same request gives the same spec, an infeasible
 fraction is refused by name before anything is placed, and a hand-drawn `PackedSpheres`/`PackedCylinders`
 (radii the caller drew itself) still has a spec -- it simply carries no `request`."""
-import time
-
 import numpy as np
 import pytest
 
@@ -15,6 +13,10 @@ from dmipy_replay.spec.substrate import SubstrateSpec
 from dmipy_sim.geometry import PackedSpheres, PackedCylinders
 
 LAW = {"law": "gamma", "shape": 4.0, "scale": 0.5e-6, "r_min": 0.2e-6}
+
+
+def _no_placement(*args, **kwargs):
+    pytest.fail("a refused request was placed")
 
 
 @pytest.mark.parametrize("kind", ["sphere", "cylinder"])
@@ -47,11 +49,10 @@ def test_geometry_from_spec_round_trips_a_produced_spec(kind, geom_cls):
 
 
 @pytest.mark.parametrize("kind,bad_fraction", [("sphere", 0.5), ("cylinder", 0.8)])
-def test_an_infeasible_fraction_is_refused_by_name_before_any_placement(kind, bad_fraction):
-    t0 = time.perf_counter()
+def test_an_infeasible_fraction_is_refused_by_name_before_any_placement(kind, bad_fraction, monkeypatch):
+    monkeypatch.setattr("dmipy_sim.spec.producers._PACKERS", {kind: (_no_placement, None)})
     with pytest.raises(ValueError, match="saturation"):
         packed_request(kind, 500, LAW, bad_fraction, seed=0)
-    assert time.perf_counter() - t0 < 1.0
     with pytest.raises(ValueError, match=str(RSA_LIMIT[kind])):
         packed_request(kind, 500, LAW, bad_fraction, seed=0)
 
@@ -202,9 +203,9 @@ def test_a_densified_request_is_one_path_of_the_same_objects(kind, top):
     assert alone.to_dict() == specs[1].to_dict()                         # a snapshot is the path's, whoever asks
 
 
-def test_a_densified_request_states_its_gap_and_its_reach_or_is_refused_by_name():
+def test_a_densified_request_states_its_gap_and_its_reach_or_is_refused_by_name(monkeypatch):
     law = _quantile_law(0.25)
-    t0 = time.perf_counter()
+    monkeypatch.setattr("dmipy_sim.geometry.densify._start", _no_placement)
     with pytest.raises(ValueError, match="needs min_gap"):
         packed_request("cylinder", 2000, law, 0.7, method="densify", seed=0)
     with pytest.raises(ValueError, match="disk packing upper bound"):
@@ -218,10 +219,9 @@ def test_a_densified_request_states_its_gap_and_its_reach_or_is_refused_by_name(
         packed_request("sphere", 20, law, (0.1, 0.2), method="densify", seed=0, min_gap=1e-9, id="one")
     with pytest.raises(ValueError, match="repeats"):
         packed_request("sphere", 20, law, (0.1, 0.1), method="densify", seed=0, min_gap=1e-9)
-    assert time.perf_counter() - t0 < 1.0
 
 
-def test_ten_thousand_disks_well_above_sampled_jamming_are_refused_in_five_seconds(monkeypatch):
+def test_ten_thousand_disks_well_above_sampled_jamming_are_refused_from_the_samples_alone(monkeypatch):
     n = 10_000
     law = dict(LAW, scale=0.25e-6)
     sample_sizes = []
@@ -232,11 +232,8 @@ def test_ten_thousand_disks_well_above_sampled_jamming_are_refused_in_five_secon
         return pack_cylinders(radii, *args, **kwargs)
 
     monkeypatch.setattr("dmipy_sim.geometry.densify.pack_cylinders", sample_only)
-    start = time.perf_counter()
     with pytest.raises(ValueError, match=r"disk packing fraction 0\.9000 .*sampled jamming fraction 0\.\d+"):
         packed_request("cylinder", n, law, 0.90, method="densify", seed=0, min_gap=1e-9)
-    elapsed = time.perf_counter() - start
-    assert elapsed < 5.0, elapsed
     assert len(sample_sizes) == 3
 
 

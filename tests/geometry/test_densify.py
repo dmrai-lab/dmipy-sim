@@ -178,9 +178,9 @@ def test_a_path_is_a_deterministic_function_of_its_seed():
 
 
 # ── refusals, before anything is placed ───────────────────────────────────────────────────────────────────────────
-def test_a_fraction_beyond_the_reachable_limit_or_below_the_start_is_refused_by_name():
+def test_a_fraction_beyond_the_reachable_limit_or_below_the_start_is_refused_by_name(monkeypatch):
     r = _quantile_radii(0.25, 5000, 2)
-    t0 = time.perf_counter()
+    monkeypatch.setattr("dmipy_sim.geometry.densify._start", lambda *a, **k: pytest.fail("a refused request was placed"))
     with pytest.raises(ValueError, match="disk packing upper bound"):
         densify_packing(r, (0.5, 1.01), 2, seed=0, min_gap=GAP)
     with pytest.raises(ValueError, match="disk packing upper bound"):
@@ -191,7 +191,6 @@ def test_a_fraction_beyond_the_reachable_limit_or_below_the_start_is_refused_by_
         densify_packing(r, (0.5,), 2, seed=0, min_gap=0.0)
     with pytest.raises(ValueError, match="FLOAT32_GAP"):          # 5,000 disks at 0.1: a cell of ~410 radii
         densify_packing(r, (0.1, 0.5), 2, seed=0, min_gap=1e-5 * R)
-    assert time.perf_counter() - t0 < 1.0
 
 
 # ── 10^4 objects, a packed family's size, on a laptop ──────────────────────────────────────────────────────────────
