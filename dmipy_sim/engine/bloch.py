@@ -99,6 +99,13 @@ def _build_rf_schedule(rf_events, dt, n_t):
     return dflip, axis, carrier, unwind
 
 
+def _read_bloch_echoes(xy_seq, echo_steps, carrier, unwind):
+    """Read the ensemble signal in the water frame, including inside an RF pulse."""
+    echoes = jnp.mean(xy_seq, axis=0)[jnp.asarray(echo_steps, dtype=int)]
+    phase = -np.cumsum(carrier + unwind)[echo_steps]
+    return np.asarray(echoes.T) * np.exp(1j * phase).astype(echoes.dtype)
+
+
 def _make_bloch_step_fn(geometry, D, dt, T2, T1, M0, off_resonance_hz, rho=0.0,
                         field_fn=None, sub_steps=None, f_band=None):
     """Per-timestep forward Bloch scan body (per walker; M is (n_meas, 3)).
@@ -354,8 +361,7 @@ def _simulate_bloch(n_walkers, diffusivity, waveform, geometry, *,
             M_final, xy_seq, work_w = jax.jit(jax.vmap(simulate_walker, in_axes=(0, 0, 0)),
                                               compiler_options=walk_compiler_options())(r0, walker_keys, uw)
             # xy_seq: (n_walkers, n_t, n_meas) complex -> walker-mean at the echo steps
-            echoes = jnp.mean(xy_seq, axis=0)[jnp.asarray(echo_steps, dtype=int)]   # (n_echo,n_meas)
-            signals = np.asarray(echoes.T)                     # (n_meas, n_echo)
+            signals = _read_bloch_echoes(xy_seq, echo_steps, carrier, unwind)
         else:
             M_final, work_w = jax.jit(jax.vmap(simulate_walker, in_axes=(0, 0, 0)),
                                       compiler_options=walk_compiler_options())(r0, walker_keys, uw)  # (n_w,n_meas,3)
@@ -668,8 +674,7 @@ def _simulate_bloch_mt(n_walkers, diffusivity, waveform, geometry, *,
                           f"the MT bound pool may be off-equilibrium.", stacklevel=2)
 
     if echo_steps is not None:
-        echoes = jnp.mean(xy_seq, axis=0)[jnp.asarray(echo_steps, dtype=int)]
-        signals = np.asarray(echoes.T)              # (n_meas, n_echo)
+        signals = _read_bloch_echoes(xy_seq, echo_steps, carrier, unwind)
     else:
         signals = np.asarray(jnp.mean(M_final[:, :, 0] + 1j * M_final[:, :, 1], axis=0))
 
