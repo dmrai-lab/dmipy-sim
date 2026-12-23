@@ -323,3 +323,21 @@ def test_sphere_z_period_does_not_wrap_the_coefficient_walk():
     np.testing.assert_allclose(walk.position_coeffs[:, 0, 1, 2],
                                walk.raw_positions[:, -1, 2] - walk.raw_positions[:, 0, 2],
                                atol=1e-11, rtol=0.0)
+
+
+def test_a_wall_met_at_an_image_keeps_its_own_permeability():
+    """Two cylinders in a cell so narrow that their images along x are searched too: one sealed, one leaky. Water that
+    starts outside enters the leaky one only, whichever image of a wall it meets, and whichever row it is stated in."""
+    sides, centers = np.array([2.1, 6.0]) * UM, np.array([[0.0, -1.5], [0.0, 1.5]]) * UM
+    for leaky in (0, 1):
+        kappa = [0.0, 0.0]
+        kappa[leaky] = 5e-5
+        geom = geometry_from_spec(stated_pack("cylinder", centers, [R, R], sides, source=SOURCE,
+                                              permeability=kappa, pool="extra"))
+        walk = _walk_geometry(1024, D, geom, 4e-3, 2e-3, tiers=(), K=2, seed=31, sub_steps=432, raw_subset=1024,
+                              require_gpu=False)
+        end = np.asarray(walk.raw_positions, float)[:, -1, None, :2] - centers
+        end -= sides * np.rint(end / sides)
+        inside = np.count_nonzero(np.hypot(end[..., 0], end[..., 1]) < R, axis=0)
+        assert inside[1 - leaky] == 0
+        assert inside[leaky] > 100
