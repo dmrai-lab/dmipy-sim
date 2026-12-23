@@ -28,7 +28,7 @@ from threading import Lock
 import numpy as np
 from dmipy_replay.replay.field import CHANNEL_NAMES
 
-from ..math.portable import complex_abs
+from ..math.portable import complex_abs, complex_mul, ordered_matmul, ordered_sum
 
 #: The rows ``j = 1 .. LATTICE_ROWS`` either side of the real axis that :func:`lattice_regular_part` sums. A row pair
 #: contributes at most ``8 e^pi e^(-2 pi j)`` times the ``j = 0`` row's scale ``(pi / L)^2`` anywhere in the cell
@@ -94,10 +94,17 @@ _near_far_cache = OrderedDict()
 _near_far_lock = Lock()
 
 
+_WEIGHTED_CACHE_SIZE = 2
+_weighted_cache: OrderedDict[bytes, dict] = OrderedDict()
+_weighted_lock = Lock()
+
+
 def clear_near_far_cache():
     """Discard the process's cached hollow-cylinder near / far host tables."""
     with _near_far_lock:
         _near_far_cache.clear()
+    with _weighted_lock:
+        _weighted_cache.clear()
 
 
 def _near_far_key(field):
@@ -472,6 +479,24 @@ class HollowCylinderField:
         weights = weight_matrix(weights)
         if weights.shape[0] != len(self.centers):
             raise ValueError("field_weights requires one row per field source, in source order")
+        # Keyed by the content of every input: the near / far key (sources, cell side, settings; the grid, order and
+        # near list are determined by it), the weight matrix and the sketch columns. At most two results are kept.
+        digest = sha256(b"weighted_near_far:")
+        digest.update(_near_far_key(self))
+        digest.update(f"{weights.dtype.str}:{weights.shape}:{tuple(int(c) for c in sketch)!r}:".encode("ascii"))
+        digest.update(np.ascontiguousarray(weights).tobytes())
+        key = digest.digest()
+        with _weighted_lock:
+            if key not in _weighted_cache:
+                _weighted_cache[key] = self._weighted_near_far_uncached(weights, sketch)
+                if len(_weighted_cache) > _WEIGHTED_CACHE_SIZE:
+                    _weighted_cache.popitem(last=False)
+            _weighted_cache.move_to_end(key)
+            tables = _weighted_cache[key]
+        return dict(tables)
+
+    def _weighted_near_far_uncached(self, weights, sketch):
+        """Build the weighted tables; the arrays are returned read-only so no caller can edit the kept copy."""
         nf = self.near_far()
         columns = tuple(c for c in range(weights.shape[1]) if c not in sketch)
         if columns:
@@ -481,7 +506,11 @@ class HollowCylinderField:
             cells = len(nf["near"])
             coefficients = np.empty((cells, 0, nf["order"] + 1), np.complex128)
             bound = np.empty((cells, 0), np.float64)
-        return dict(columns=columns, coefficients=np.ascontiguousarray(coefficients), bound=bound)
+        coefficients = np.ascontiguousarray(coefficients)
+        coefficients.flags.writeable = False
+        bound = np.asarray(bound)
+        bound.flags.writeable = False
+        return dict(columns=columns, coefficients=coefficients, bound=bound)
 
     def sketch_near_far(self, signed_weights):
         """Return complex128 far series and float64 remainder bounds for sparse sketch weights.
@@ -598,20 +627,29 @@ class HollowCylinderField:
 
     def walk_read_diagnostics(self, *, counted):
         """Return a device predicate pair (near either wall, outside the supported position range)."""
-        import jax.numpy as jnp
-
         # Allow eight additional roundings for the wall comparison: norm,
         # radius cast and subtraction, and construction of the band width.
         u = 2.0**-24
         gamma = 8 * u / (1 - 8 * u)
-        c, a, b = (jnp.asarray(v, jnp.float32) for v in (self.centers, self.inner_radii, self.outer_radii))
         center_cast = np.linalg.norm(self.centers.astype(np.float32).astype(np.float64) - self.centers, axis=1)
-        L = None if self.L is None else jnp.float32(self.L)
-        if L is not None:
+        if self.L is not None:
             displacement = periodic_coordinate_offset(self.centers, self.L)
-            offset = jnp.asarray(np.nextafter(displacement.astype(np.float32), np.float32(np.inf)))
+            offset_host = np.nextafter(displacement.astype(np.float32), np.float32(np.inf))
+
+        def arrays():
+            """The predicate's arrays as constants of the program that reads it: built where it is traced (a walk a
+            native backend takes asks for the predicate and never traces it, so builds none and imports no JAX)."""
+            import jax.numpy as jnp
+
+            c, a, b = (jnp.asarray(v, jnp.float32) for v in (self.centers, self.inner_radii, self.outer_radii))
+            L = None if self.L is None else jnp.float32(self.L)
+            offset = None if self.L is None else jnp.asarray(offset_host)
+            return c, a, b, L, offset
 
         def diagnostics(r):
+            import jax.numpy as jnp
+
+            c, a, b, L, offset = arrays()
             xy = r[:2]
             outside = ~jnp.isfinite(r).all()
             if L is not None:
@@ -929,6 +967,15 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
             T.append(jnp.sum(q, axis=1))
         return jnp.stack(T, 1)                                         # T_m, m = 1 .. max_order + 2
 
+    def weighted_poles(term, weights):
+        # Keep multiplication out of the reduction's first addition on every CPU.
+        def column(weight):
+            real = jax.lax.optimization_barrier(term.real * weight)
+            imag = jax.lax.optimization_barrier(term.imag * weight)
+            return jax.lax.complex(ordered_sum(real, axis=1, xp=jnp), ordered_sum(imag, axis=1, xp=jnp))
+
+        return jax.lax.map(column, weights.T).T
+
     @jax.jit
     def _pole_sums(z0, keep, order_arr):
         dl = z0[:, None] - poles_j[None, :]
@@ -936,10 +983,16 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
         q = (jnp.where(keep, pw_j / (dl * dl), 0.0) if ordinary is None
              else jnp.where(keep, 1.0 / (dl * dl), 0.0))
         r = -cs / dl
+        if ordinary is not None:
+            def power(q, k):
+                return q * r, weighted_poles((k + 1) * q, pw_j)
+
+            _, terms = jax.lax.scan(power, q, jnp.arange(order_arr.shape[0]))
+            return jnp.moveaxis(terms, 0, -1)
         out = []
         for k in range(order_arr.shape[0]):
             term = (k + 1) * q
-            out.append(jnp.sum(term, axis=1) if ordinary is None else term @ pw_j)
+            out.append(jnp.sum(term, axis=1))
             q = q * r
         return jnp.stack(out, axis=-1)
 
@@ -986,7 +1039,8 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
         absolute = np.abs(w)
         if sparse:
             absolute_sparse = csr_matrix(absolute.T)
-        images = absolute.sum(axis=0) * image_tail_bound(rho, L, order)
+        areas = absolute.sum(axis=0) if sparse else ordered_sum(absolute)
+        images = areas * image_tail_bound(rho, L, order)
         out = []
         for s0 in range(0, G * G, chunk):
             near = table[s0:s0 + chunk]
@@ -995,8 +1049,16 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
             rows, slots = np.nonzero(near >= 0)
             d[rows, near[rows, slots]] = np.inf
             tails = series_tail(rho / d, order) / d**2
-            reduced = (absolute_sparse @ np.ascontiguousarray(tails.T)).T if sparse else tails @ absolute
-            out.append(reduced + images)
+            if sparse:
+                reduced = (absolute_sparse @ np.ascontiguousarray(tails.T)).T
+                out.append(reduced + images)
+                continue
+            reduced = np.stack([ordered_sum(tails * column, axis=1) for column in absolute.T], axis=1)
+            depth = (n - 1).bit_length()
+            # Each positive term pays for its product, the source sum and the joining addition.
+            nu = (depth + 2) * (np.finfo(np.float64).eps / 2)
+            total = reduced + images
+            out.append(np.nextafter(total / (1 - 2 * nu), np.inf, where=total > 0, out=total))
         return np.concatenate(out)
 
     with _host():
@@ -1030,33 +1092,37 @@ def _build_near_far(field, *, ordinary=None, strengths=None, sparse=False):
                 e = u - (m + 1j * k) * L
                 drop = (pik[None, :, j] >= 0) & (idx != j)
                 val = val - jnp.where(drop, 1.0 / jnp.where(drop, e * e, 1.0), 0.0)
-            if sparse:
+            if ordinary is not None:
                 return val
-            return jnp.sum(wk[None, :] * val, axis=1) if ordinary is None else val @ wk
+            return jnp.sum(wk[None, :] * val, axis=1)
 
         f = np.zeros((NEAR_FAR_SAMPLES,) + w.shape[1:], complex)
         step = max(1, int(2 ** 21 // NEAR_FAR_SAMPLES))
         for s0 in range(0, n, step):
             weights = w[s0:s0 + step]
             values = np.asarray(_global(jnp.asarray(zs), jnp.asarray(cz[s0:s0 + step]),
-                                        None if sparse else jnp.asarray(weights),
+                                        jnp.asarray(weights) if ordinary is None else None,
                                         jnp.asarray(pole_index[s0:s0 + step])))
             if sparse:
                 values = _reduce_sparse_complex(csr_matrix(weights.T), values.T).T
+            elif ordinary is not None:
+                reduced = np.empty((len(values), weights.shape[1]), np.complex128)
+                reduced.real = ordered_matmul(values.real, weights)
+                reduced.imag = ordered_matmul(values.imag, weights)
+                values = reduced
             f += values
         alpha = np.fft.fft(f, axis=0).T / NEAR_FAR_SAMPLES             # V(Rg t) = sum_p alpha_p t^p
         if sparse:
             return _sketch_coefficients(alpha, Z0, Rg, order, cs, own, poles, pole_w, chunk), bound
-        tau = Z0 / Rg
-        if ordinary is not None:
-            # Keep the fixed-column Taylor shift in the original order of operations.
-            tau = tau[:, None]
-        a = np.broadcast_to(alpha, (G * G,) + alpha.shape).copy()
-        deg = NEAR_FAR_SAMPLES - 1
-        for i in range(order + 1):                                     # Taylor shift to tau (Knuth 4.6.4)
-            for j in range(deg - 1, i - 1, -1):
-                a[..., j] += tau * a[..., j + 1]
-        coef = a[..., :order + 1] * (cs / Rg) ** np.arange(order + 1)
+        if ordinary is None:
+            tau = Z0 / Rg
+            a = np.broadcast_to(alpha, (G * G,) + alpha.shape).copy()
+            for i in range(order + 1):                                 # Taylor shift to tau (Knuth 4.6.4)
+                for j in range(NEAR_FAR_SAMPLES - 2, i - 1, -1):
+                    a[..., j] += tau * a[..., j + 1]
+            coef = a[..., :order + 1] * (cs / Rg) ** np.arange(order + 1)
+        else:
+            coef = _shift_fixed_columns(alpha, Z0 / Rg, order, cs / Rg)
 
         # the explicit poles per cell, but each near cylinder's nearest image
         for s0 in range(0, G * G, chunk):
@@ -1082,6 +1148,32 @@ def _reduce_sparse_complex(weights, values):
     """Apply sparse real weights to both components of complex128 values."""
     interleaved = np.ascontiguousarray(values).view(np.float64)
     return (weights @ interleaved).view(np.complex128)
+
+
+def _shift_fixed_columns(alpha, tau, order, scale):
+    """Translate complex128 series by each cell's offset and rescale their retained powers."""
+    # Each stage depends on the previous stage at this power and the same
+    # stage at the next power. Visit powers first to keep only two adjacent
+    # powers, preserving the multiply and add order of the Taylor shift.
+    tau = tau[:, None]
+    shape = (order + 1, len(tau), len(alpha))
+    higher = np.empty(shape, np.complex128)
+    higher[:] = alpha[:, -1]
+    current = np.empty_like(higher)
+    coeff = np.empty((*shape[1:], order + 1), np.complex128)
+    coeff[..., -1] = alpha[:, -1]  # Also handles order equal to the degree.
+    for power in range(alpha.shape[1] - 2, -1, -1):
+        current[0] = complex_mul(tau, higher[0])
+        np.add(alpha[:, power], current[0], out=current[0])
+        last = min(power, order)
+        for stage in range(1, last + 1):
+            current[stage] = complex_mul(tau, higher[stage])
+            np.add(current[stage - 1], current[stage], out=current[stage])
+        if power <= order:
+            coeff[..., power] = current[last]
+        higher, current = current, higher
+    coeff *= scale ** np.arange(order + 1)
+    return coeff
 
 
 def _sketch_coefficients(alpha, centers, Rg, order, cs, own, poles, pole_weights, chunk):

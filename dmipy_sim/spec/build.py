@@ -250,7 +250,7 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None,
         L = float(g._L_float)
         pools = [PoolSpec(0, "extra", None, water_fraction=1.0), PoolSpec(1, "intra", None, water_fraction=1.0)]
         seeded = {None: [0, 1], "extra": [0], "intra": [1]}[g.pool]
-        centers = np.asarray(getattr(g, "_centers_np", None) if getattr(g, "_centers_np", None) is not None else g._centers_jax, float)
+        centers = np.asarray(getattr(g, "_centers_np", None) if getattr(g, "_centers_np", None) is not None else g.device_host("_centers_jax"), float)
         if centers.shape[1] == 2:
             centers = np.column_stack([centers, np.zeros(len(centers))])
         kind = "cylinder" if isinstance(g, PackedCylinders) else "sphere"
@@ -305,8 +305,8 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None,
         def instances(sel, radii):
             return {"centers": centers[sel].tolist(), "radii": radii[sel].tolist()}
         pools = _pools_from_compartments(g, ["extra", "intra", "myelin"],
-                                         {"extra": scalar(g._D_extra_jax, "D_extra"), "intra": scalar(g._D_intra_jax, "D_intra"),
-                                          "myelin": scalar(g._D_myelin_jax, "D_myelin")})
+                                         {"extra": scalar(g.device_host("_D_extra_jax"), "D_extra"), "intra": scalar(g.device_host("_D_intra_jax"), "D_intra"),
+                                          "myelin": scalar(g.device_host("_D_myelin_jax"), "D_myelin")})
         seeded_names = set(g.seeded_pools)
         lumen_names = [name for name, present in (("intra_sealed", sh.any()), ("intra_exchanging", pl.any()))
                        if present]
@@ -331,16 +331,16 @@ def _spec_without_frame(geometry, *, id=None, provenance=None, surface_dir=None,
         pool_ids = {p.name: p.id for p in pools}
         walls = []
         if sh.any():
-            (ki, ti), (ko, to) = per_axon(g._kappa_inner_jax, sh), per_axon(g._kappa_outer_jax, sh)
-            ri, ro = scalar(g._rho_inner_jax, "rho_inner", sh), scalar(g._rho_outer_jax, "rho_outer", sh)
+            (ki, ti), (ko, to) = per_axon(g.device_host("_kappa_inner_jax"), sh), per_axon(g.device_host("_kappa_outer_jax"), sh)
+            ri, ro = scalar(g.device_host("_rho_inner_jax"), "rho_inner", sh), scalar(g.device_host("_rho_outer_jax"), "rho_outer", sh)
             walls += [Wall("axolemma", Surface("cylinder", axis=ax, instances=instances(sh, inner)),
                            pool_ids["intra_sealed" if split_lumens else "intra"], 2, ki, Sided(ri, ri),
                            permeability_table=ti),
                       Wall("sheath", Surface("cylinder", axis=ax, instances=instances(sh, outer)),
                            2, 0, ko, Sided(ro, ro), permeability_table=to)]
         if pl.any():
-            kp, tp = per_axon(g._kappa_outer_jax, pl)
-            rp = scalar(g._rho_outer_jax, "rho_outer", pl)
+            kp, tp = per_axon(g.device_host("_kappa_outer_jax"), pl)
+            rp = scalar(g.device_host("_rho_outer_jax"), "rho_outer", pl)
             walls.append(Wall("membrane", Surface("cylinder", axis=ax, instances=instances(pl, outer)),
                               pool_ids["intra_exchanging" if split_lumens else "intra"], 0, kp, Sided(rp, rp),
                               permeability_table=tp))

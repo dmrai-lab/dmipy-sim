@@ -5,8 +5,7 @@ the geometry, diffusivity, and dt. The returned function is JIT-compiled
 on first call via jax.jit applied in core.py.
 """
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 from ..geometry._boundary import bind_probability, dwell_left, dwell_scale
 import warnings
 from typing import NamedTuple
@@ -15,6 +14,7 @@ import numpy as np
 
 from dmipy_analytic.constants import GAMMA
 from .._random import seed_key
+from .._threefry import available as _threefry_available, fold_in_many as _fold_in_many, seed_key as _host_seed_key, split as _host_split
 from ..math.step_law import PAIR_SHORT, PAIR_LONG, PAIR_P_LONG, LONGEST_STEP
 
 
@@ -41,9 +41,7 @@ def walker_keys(walker_key, first_walker, n_walkers):
     """The step streams of the walkers ``first_walker .. first_walker + n_walkers - 1``: ``fold_in(walker_key, i)``
     for walker ``i``, a function of the key and the index alone (counter-based threefry: the same key words as
     ``split(walker_key, n)[i]``)."""
-    first, n = int(first_walker), int(n_walkers)
-    if first < 0 or n < 0 or first + n > WALKER_INDEX_LIMIT:
-        raise ValueError(f"the walkers {first} .. {first + n - 1} are not within the {WALKER_INDEX_LIMIT} a seed indexes")
+    first, n = _walker_index_range(first_walker, n_walkers)
     idx = jnp.asarray(np.arange(first, first + n, dtype=np.uint32))
     return jax.vmap(jax.random.fold_in, in_axes=(None, 0))(walker_key, idx)
 
@@ -56,7 +54,14 @@ def seed_keys(seed):
     return master_key, pos_key, walker_key
 
 
-def seed_walkers(geometry, n_walkers, seed, r0=None, *, first_walker=0):
+def _walker_index_range(first_walker, n_walkers):
+    first, n = int(first_walker), int(n_walkers)
+    if first < 0 or n < 0 or first + n > WALKER_INDEX_LIMIT:
+        raise ValueError(f"the walkers {first} .. {first + n - 1} are not within the {WALKER_INDEX_LIMIT} a seed indexes")
+    return first, n
+
+
+def seed_walkers(geometry, n_walkers, seed, r0=None, *, first_walker=0, host=False):
     """The walk's random state from its seed: ``(master_key, r0, walker_keys, labels)`` of the walkers
     ``first_walker .. first_walker + n_walkers - 1`` of the seed.
 
@@ -67,6 +72,25 @@ def seed_walkers(geometry, n_walkers, seed, r0=None, *, first_walker=0):
     otherwise or when ``r0`` is given. Every engine entry point draws its state here, which is what makes their walks
     one walk; a driver that needs a further independent stream folds it off the master key."""
     from ..geometry.base import initial_positions, placement
+    if host and _threefry_available():
+        # the same words as below, computed in NumPy (a native backend's walk imports no JAX): NumPy arrays out
+        if (not isinstance(seed, (int, np.integer)) or isinstance(seed, (bool, np.bool_, np.timedelta64))
+                or not 0 <= int(seed) < 2**64):
+            raise ValueError(f"seed must be an integer in [0, 2^64); got {seed!r}")
+        master_key = _host_seed_key(seed)
+        pos_key, walker_key = _host_split(master_key)
+        first, n = _walker_index_range(first_walker, n_walkers)
+        keys = _fold_in_many(walker_key, np.arange(first, first + n, dtype=np.uint32))
+        labels = None
+        if r0 is None:
+            r0, labels = placement(geometry, n_walkers, pos_key, first_walker)
+            r0 = np.asarray(r0, np.float32)
+            if labels is not None:
+                labels = np.asarray(labels, np.int32)
+                geometry._init_compartments = labels
+        else:
+            r0 = initial_positions(geometry, n_walkers, pos_key, r0)
+        return master_key, r0, keys, labels
     master_key, pos_key, walker_key = seed_keys(seed)
     keys = walker_keys(walker_key, first_walker, n_walkers)
     labels = None
@@ -441,7 +465,7 @@ def has_membrane(geometry) -> bool:
     if geometry.permeability is not None and float(geometry.permeability) > 0.0:
         return True
     if geometry._is_myelinated or geometry._is_packed_myelinated:
-        return bool(np.any(np.asarray(geometry._kappa_inner_jax) > 0) or np.any(np.asarray(geometry._kappa_outer_jax) > 0))
+        return bool(np.any(geometry.device_host("_kappa_inner_jax") > 0) or np.any(geometry.device_host("_kappa_outer_jax") > 0))
     return False
 
 
@@ -526,7 +550,7 @@ def crossing_p_max(geometry, diffusivity: float, dt_sim: float) -> float:
         return 0.0
     kappas = [] if geometry.permeability is None else [float(geometry.permeability)]
     if geometry._is_myelinated or geometry._is_packed_myelinated:
-        kappas += [float(np.max(np.asarray(geometry._kappa_inner_jax))), float(np.max(np.asarray(geometry._kappa_outer_jax)))]
+        kappas += [float(np.max(geometry.device_host("_kappa_inner_jax"))), float(np.max(geometry.device_host("_kappa_outer_jax")))]
     x = 2.0 * max(kappas) / float(diffusivity) * LONGEST_STEP * float(np.sqrt(6.0 * float(diffusivity) * float(dt_sim)))
     return x / (1.0 + x)
 

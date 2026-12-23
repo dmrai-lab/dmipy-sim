@@ -85,6 +85,15 @@ def portable_log(x):
     return np.add(np.multiply(e, _LN2_HI), np.add(np.multiply(e, _LN2_LO), log_m))
 
 
+def portable_log1p(x):
+    """Return log(1 + x) for finite x > -1, including increments smaller than one ulp of 1."""
+    x = np.asarray(x, np.float64)
+    y = np.add(1.0, x)
+    log_y = portable_log(y)
+    correction = np.where(x < 1.0, np.subtract(x, np.subtract(y, 1.0)), np.subtract(1.0, np.subtract(y, x)))
+    return np.add(log_y, np.divide(correction, y))
+
+
 def portable_geomspace(lo, hi, n):
     """``n`` points from ``lo`` to ``hi`` (both positive), equally spaced in the logarithm, with the same bits on every
     CPU (``np.geomspace``'s ``log`` / ``power`` move with NumPy's SIMD dispatch): ``lo exp(i / (n - 1) log(hi / lo))``
@@ -147,18 +156,19 @@ def complex_abs(z):
     return np.where(np.isinf(real) | np.isinf(imag), np.inf, magnitude)[()]
 
 
-def ordered_sum(values, axis=0):
+def ordered_sum(values, axis=0, *, xp=np):
     """Sum float64 values along one axis using a fixed tree of adjacent pairs.
 
     An unpaired value advances to the next level unchanged. An empty axis sums to zero.
+    Pass the array namespace when tracing the same tree with JAX.
     """
-    rows = np.moveaxis(np.asarray(values, np.float64), axis, 0)
+    rows = xp.moveaxis(xp.asarray(values, xp.float64), axis, 0)
     if not len(rows):
-        return np.zeros(rows.shape[1:], np.float64)
+        return xp.zeros(rows.shape[1:], xp.float64)
     while len(rows) > 1:
         end = len(rows) - len(rows) % 2
-        pairs = np.add(rows[:end:2], rows[1:end:2])
-        rows = pairs if end == len(rows) else np.concatenate((pairs, rows[end:]))
+        pairs = xp.add(rows[:end:2], rows[1:end:2])
+        rows = pairs if end == len(rows) else xp.concatenate((pairs, rows[end:]))
     return rows[0]
 
 

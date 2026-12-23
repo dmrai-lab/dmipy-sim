@@ -29,8 +29,7 @@ is :func:`dmipy_sim.spec.label_volume_spec`.
 """
 from __future__ import annotations
 
-import jax
-import jax.numpy as jnp
+from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from ._boundary import BounceLoop, WallHit, representable_nudge, transmit_probability, wall_push
