@@ -79,9 +79,13 @@ def _build_rf_schedule(rf_events, dt, n_t):
     carrier = np.zeros(n_t, dtype=np.float64)
     unwind = np.zeros(n_t, dtype=np.float64)
     for e in RFSchedule(rf_events):
-        i0 = int(round(e.t_s / dt))
         nsub = max(1, int(round(e.duration_s / dt))) if e.duration_s > 0.0 else 1
-        i_start = max(0, i0 - nsub // 2)
+        if e.duration_s > 0.0:
+            # The first step comes from the pulse's start. The centre of a pulse of odd length lies on half a step, where
+            # rounding it would move the pulse by a whole step with the last digit of ``t_s``. A tie takes the later step.
+            i_start = max(0, int(np.floor(e.t_s / dt - nsub / 2 + 0.5 + 1e-6)))
+        else:
+            i_start = int(round(e.t_s / dt))
         dflips, axes = e.flip_split(nsub)                      # even, or by the pulse's envelope
         for j in range(nsub):
             i = min(i_start + j, n_t - 1)

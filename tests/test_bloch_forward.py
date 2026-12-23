@@ -234,8 +234,22 @@ def test_offset_train_with_relaxation_in_water_frame(route, gradient, count, fre
         signal, mz = _simulate_bloch(1, 1e-16, seq, geometry, r0=np.array([[0.0, 0.0, z]]),
                                      off_resonance_hz=113.0, T1=T1, T2=T2, return_mz=True, **opts)
         actual = [signal[0].real, signal[0].imag, mz[0]]
-    # The forward engine splits RF and precession at the waveform step.
-    np.testing.assert_allclose(actual, expected, atol=0.035, rtol=0)
+    # The forward engines turn by the pulse and then by the gradient in each step, a first-order error that halves with the
+    # step. The replay of a trajectory takes both at once, and so does the binding engine for a uniform field.
+    exact = route == 'trajectory' or (route == 'binding' and gradient == 0.0)
+    np.testing.assert_allclose(actual, expected, atol=1e-3 if exact else 0.035, rtol=0)
+
+
+@pytest.mark.parametrize('length', [1, 2, 37, 38, 75])
+@pytest.mark.parametrize('start', [0, 1, 10, 130])
+def test_a_pulse_starts_on_its_own_step_however_its_centre_is_written(length, start):
+    from dmipy_sim.engine.bloch import _build_rf_schedule
+
+    dt = 2e-5
+    centre = start * dt + length * dt / 2
+    for written in (centre, (start + length / 2) * dt, np.nextafter(centre, 0.0), np.nextafter(centre, 1.0)):
+        flips, *_ = _build_rf_schedule([RFEvent(written, 60.0, duration_s=length * dt)], dt, 400)
+        assert np.flatnonzero(flips).tolist() == list(range(start, start + length))
 
 
 @pytest.mark.parametrize('binding', [False, True], ids=['plain', 'binding'])
@@ -255,4 +269,4 @@ def test_an_echo_inside_a_carrier_pulse_uses_the_water_frame(binding):
                     off_resonance_bound=0.0, equilibrate_binding='off')
     signal = _simulate_bloch(1, 1e-16, seq, Sphere(radius=0.01), r0=np.zeros((1, 3)),
                              T1=T1, T2=T2, off_resonance_hz=field, sub_steps=2, **opts)
-    np.testing.assert_allclose(signal[0], expected[:, 0] + 1j * expected[:, 1], atol=0.035, rtol=0)
+    np.testing.assert_allclose(signal[0], expected[:, 0] + 1j * expected[:, 1], atol=1e-3 if binding else 0.035, rtol=0)
