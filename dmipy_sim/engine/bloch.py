@@ -73,30 +73,47 @@ def _build_rf_schedule(rf_events, dt, n_t):
     steps with the flip split evenly, or by its envelope (the excitation at ``t_s = 0`` runs
     forward from step 0); ``duration_s = 0`` is the instantaneous hard-pulse limit (one step).  Distinct
     pulses are not expected to overlap a step.
+
+    Of a finite pulse that runs past the last step only the steps on the grid are played, and the frame returns at the
+    last of them: the state is the one a longer sequence has at that step. A pulse that begins after the end is refused.
     """
     dflip = np.zeros(n_t, dtype=np.float64)
     axis = np.zeros(n_t, dtype=np.float64)
     carrier = np.zeros(n_t, dtype=np.float64)
     unwind = np.zeros(n_t, dtype=np.float64)
     for e in RFSchedule(rf_events):
-        i0 = int(round(e.t_s / dt))
         nsub = max(1, int(round(e.duration_s / dt))) if e.duration_s > 0.0 else 1
-        i_start = max(0, i0 - nsub // 2)
+        if e.duration_s > 0.0:
+            # The first step comes from the pulse's start. The centre of a pulse of odd length lies on half a step, where
+            # rounding it would move the pulse by a whole step with the last digit of ``t_s``. A tie takes the later step.
+            i_start = max(0, int(np.floor(e.t_s / dt - nsub / 2 + 0.5 + 1e-6)))
+        else:
+            i_start = int(round(e.t_s / dt))
+        if i_start > n_t:
+            raise ValueError(f"RF event at t = {e.t_s:.6g} s begins after the sequence's end at {n_t * dt:.6g} s")
         dflips, axes = e.flip_split(nsub)                      # even, or by the pulse's envelope
-        for j in range(nsub):
+        played = min(nsub, n_t - i_start) if e.duration_s > 0.0 else 1
+        for j in range(played):
             i = min(i_start + j, n_t - 1)
             dflip[i] += dflips[j]
             axis[i] = axes[j]
-        if e.duration_s > 0.0 and e.offset_hz != 0.0:
+        if played > 0 and e.duration_s > 0.0 and e.offset_hz != 0.0:
             end = e.duration_s
             edges = np.linspace(0.0, end, nsub + 1)
             # Keep the last in-pulse interval separate from the endpoint jump:
             # MT applies RF and rotating-frame precession together on sub-steps.
             edges[-1] = np.nextafter(end, 0.0)
-            steps = np.minimum(i_start + np.arange(nsub), n_t - 1)
-            np.add.at(carrier, steps, rf_carrier_phase(e.offset_hz, 0.0, end, edges[:-1], edges[1:]))
-            unwind[steps[-1]] += rf_carrier_phase(e.offset_hz, 0.0, end, edges[-1], end)
+            steps = i_start + np.arange(played)
+            carrier[steps] += rf_carrier_phase(e.offset_hz, 0.0, end, edges[:played], edges[1:played + 1])
+            unwind[steps[-1]] += rf_carrier_phase(e.offset_hz, 0.0, end, edges[played], end)
     return dflip, axis, carrier, unwind
+
+
+def _read_bloch_echoes(xy_seq, echo_steps, carrier, unwind):
+    """Read the ensemble signal in the water frame, including inside an RF pulse."""
+    echoes = jnp.mean(xy_seq, axis=0)[jnp.asarray(echo_steps, dtype=int)]
+    phase = -np.cumsum(carrier + unwind)[echo_steps]
+    return np.asarray(echoes.T) * np.exp(1j * phase).astype(echoes.dtype)
 
 
 def _make_bloch_step_fn(geometry, D, dt, T2, T1, M0, off_resonance_hz, rho=0.0,
@@ -250,6 +267,7 @@ def _simulate_bloch(n_walkers, diffusivity, waveform, geometry, *,
     its PHYSICAL gradient ``G``, its RF schedule ``rf`` (each pulse a Rodrigues rotation about its B1 axis;
     ``duration_s = 0`` an instantaneous hard pulse, ``offset_hz`` an off-resonance carrier), its emergent
     voxel-scale ``crusher``, and its ``readout``: the signal at the last sample, or at every echo of a train.
+    Every signal is stated in one frame, the one turning at the scanner's reference frequency, inside a pulse too.
 
     Parameters
     ----------
@@ -354,8 +372,7 @@ def _simulate_bloch(n_walkers, diffusivity, waveform, geometry, *,
             M_final, xy_seq, work_w = jax.jit(jax.vmap(simulate_walker, in_axes=(0, 0, 0)),
                                               compiler_options=walk_compiler_options())(r0, walker_keys, uw)
             # xy_seq: (n_walkers, n_t, n_meas) complex -> walker-mean at the echo steps
-            echoes = jnp.mean(xy_seq, axis=0)[jnp.asarray(echo_steps, dtype=int)]   # (n_echo,n_meas)
-            signals = np.asarray(echoes.T)                     # (n_meas, n_echo)
+            signals = _read_bloch_echoes(xy_seq, echo_steps, carrier, unwind)
         else:
             M_final, work_w = jax.jit(jax.vmap(simulate_walker, in_axes=(0, 0, 0)),
                                       compiler_options=walk_compiler_options())(r0, walker_keys, uw)  # (n_w,n_meas,3)
@@ -668,8 +685,7 @@ def _simulate_bloch_mt(n_walkers, diffusivity, waveform, geometry, *,
                           f"the MT bound pool may be off-equilibrium.", stacklevel=2)
 
     if echo_steps is not None:
-        echoes = jnp.mean(xy_seq, axis=0)[jnp.asarray(echo_steps, dtype=int)]
-        signals = np.asarray(echoes.T)              # (n_meas, n_echo)
+        signals = _read_bloch_echoes(xy_seq, echo_steps, carrier, unwind)
     else:
         signals = np.asarray(jnp.mean(M_final[:, :, 0] + 1j * M_final[:, :, 1], axis=0))
 

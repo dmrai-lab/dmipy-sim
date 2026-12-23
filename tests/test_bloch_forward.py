@@ -172,3 +172,130 @@ def test_positive_carrier_selects_positive_slice_and_matches_turning_envelope():
         states.append(state)
     assert abs(states[0][2]) < 0.01
     assert states[1][2] > 0.99
+
+
+def _relaxing_water_frame(rf, steps, dt, field, T1, T2, reads):
+    """Midpoint exponential of the augmented Bloch system in the stationary frame."""
+    h = dt / 4
+    times = (np.arange(steps * 4) + 0.5) * h
+    b1 = np.zeros(times.size, dtype=complex)
+    for event in rf:
+        start, end = event.window
+        live = (times >= start) & (times < end)
+        phase = np.deg2rad(event.axis_deg) + 2 * np.pi * event.offset_hz * (times[live] - start)
+        b1[live] += np.deg2rad(event.flip_deg) / (end - start) * np.exp(1j * phase)
+    wz = 2 * np.pi * field
+    m = np.array([0.0, 0.0, 1.0, 1.0])
+    out = []
+    for i, b in enumerate(b1, 1):
+        generator = [[-1 / T2, -wz, b.imag, 0], [wz, -1 / T2, -b.real, 0],
+                     [-b.imag, b.real, -1 / T1, 1 / T1], [0, 0, 0, 0]]
+        m = expm(h * np.asarray(generator)) @ m
+        if i % 4 == 0 and i // 4 in reads:
+            out.append(m[:3])
+    return np.asarray(out)
+
+
+@pytest.mark.parametrize('count,frequency,length,period', [(2, 500.0, 100, 200), (4, 1000.0, 38, 107)])
+@pytest.mark.parametrize('gradient', [0.0, 0.01], ids=['no-slice', 'slice'])
+@pytest.mark.parametrize('route', ['free', 'substeps', 'permeable', 'binding', 'trajectory'])
+def test_offset_train_with_relaxation_in_water_frame(route, gradient, count, frequency, length, period):
+    from dmipy_sim import Sphere
+    from dmipy_sim.replay.trajectories import replay_bloch as replay_trajectory
+
+    dt, T1, T2, z = 1e-5, 0.09, 0.025, 0.002
+    # The cases state timings on a 20 us grid. Resolve them on two forward steps.
+    length, period = 2 * length, 2 * period
+    rf = [RFEvent((20 + i * period + length / 2) * dt, 60.0, axis_deg=23 + 31 * i,
+                  duration_s=length * dt, offset_hz=frequency) for i in range(count)]
+    steps = 40 + (count - 1) * period + length
+    field = 113.0 + GAMMA * gradient * z / (2 * np.pi)
+    expected = _relaxing_water_frame(rf, steps, dt, field, T1, T2, (steps,))[0]
+    G = np.zeros((1, steps, 3))
+    G[..., 2] = gradient
+    if route == 'trajectory':
+        G = np.concatenate((G, G[:, -1:]), axis=1)
+        trajectory = np.broadcast_to([0.0, 0.0, z], (1, steps + 1, 3))
+        phase = np.full((1, steps + 1), 2 * np.pi * 113.0 * dt)
+        state, _ = replay_trajectory(trajectory, dt, G, dt, rf, T1=T1, T2=T2,
+                                     extra_phase_per_step=phase, return_state=True)
+        actual = state[0, :, 0]
+    else:
+        geometry = FreeDiffusion() if route == 'free' else Sphere(radius=0.01)
+        if route == 'permeable':
+            geometry = Sphere(radius=0.01, permeability=1e-5)
+        opts = dict(sub_steps=1 if route == 'free' else 2)
+        if route == 'binding':
+            # Equal rates isolate the RF operator from exchange. Start away from the wall
+            # so the constant-gradient oracle also describes the nearly static walk.
+            opts.update(kappa_MT=1e-5, dwell_time=0.005, T1_bound=T1, T2_bound=T2,
+                        off_resonance_bound=0.0, equilibrate_binding='off')
+        seq = ScannerSequence(G=G, dt=dt, rf=rf)
+        signal, mz = _simulate_bloch(1, 1e-16, seq, geometry, r0=np.array([[0.0, 0.0, z]]),
+                                     off_resonance_hz=113.0, T1=T1, T2=T2, return_mz=True, **opts)
+        actual = [signal[0].real, signal[0].imag, mz[0]]
+    # The forward engines turn by the pulse and then by the gradient in each step, a first-order error that halves with the
+    # step. The replay of a trajectory takes both at once, and so does the binding engine for a uniform field.
+    exact = route == 'trajectory' or (route == 'binding' and gradient == 0.0)
+    np.testing.assert_allclose(actual, expected, atol=1e-3 if exact else 0.035, rtol=0)
+
+
+@pytest.mark.parametrize('length', [1, 2, 37, 38, 75])
+@pytest.mark.parametrize('start', [0, 1, 10, 130])
+def test_a_pulse_starts_on_its_own_step_however_its_centre_is_written(length, start):
+    from dmipy_sim.engine.bloch import _build_rf_schedule
+
+    dt = 2e-5
+    centre = start * dt + length * dt / 2
+    for written in (centre, (start + length / 2) * dt, np.nextafter(centre, 0.0), np.nextafter(centre, 1.0)):
+        flips, *_ = _build_rf_schedule([RFEvent(written, 60.0, duration_s=length * dt)], dt, 400)
+        assert np.flatnonzero(flips).tolist() == list(range(start, start + length))
+
+
+@pytest.mark.parametrize('binding', [False, True], ids=['plain', 'binding'])
+def test_an_echo_inside_a_carrier_pulse_uses_the_water_frame(binding):
+    from dmipy_sim import Sphere
+
+    dt, T1, T2, field = 2e-5, 0.09, 0.025, 113.0
+    rf = [RFEvent(47.5 * dt, 60.0, axis_deg=23.0, duration_s=75 * dt, offset_hz=500.0),
+          RFEvent(149 * dt, 60.0, axis_deg=54.0, duration_s=38 * dt, offset_hz=1000.0)]
+    reads = (157, 190)
+    expected = _relaxing_water_frame(rf, reads[-1], dt, field, T1, T2, reads)
+    seq = ScannerSequence(G=np.zeros((1, reads[-1], 3)), dt=dt, rf=rf,
+                          readout=tuple(step - 1 for step in reads))
+    opts = {}
+    if binding:
+        opts.update(kappa_MT=1e-5, dwell_time=0.005, T1_bound=T1, T2_bound=T2,
+                    off_resonance_bound=0.0, equilibrate_binding='off')
+    signal = _simulate_bloch(1, 1e-16, seq, Sphere(radius=0.01), r0=np.zeros((1, 3)),
+                             T1=T1, T2=T2, off_resonance_hz=field, sub_steps=2, **opts)
+    np.testing.assert_allclose(signal[0], expected[:, 0] + 1j * expected[:, 1], atol=1e-3 if binding else 0.035, rtol=0)
+
+
+@pytest.mark.parametrize('offsets', [(0.0, 0.0), (500.0, 1000.0)], ids=['on-resonance', 'offset'])
+@pytest.mark.parametrize('binding', [False, True], ids=['plain', 'binding'])
+def test_a_sequence_that_ends_inside_a_pulse_is_the_longer_one_read_there(binding, offsets):
+    from dmipy_sim import Sphere
+
+    dt = 2e-5
+    rf = [RFEvent(47.5 * dt, 60.0, axis_deg=23.0, duration_s=75 * dt, offset_hz=offsets[0]),
+          RFEvent(149 * dt, 60.0, axis_deg=54.0, duration_s=38 * dt, offset_hz=offsets[1])]
+    opts = dict(kappa_MT=1e-5, dwell_time=0.005, T1_bound=0.09, T2_bound=0.025, off_resonance_bound=0.0,
+                equilibrate_binding='off') if binding else {}
+
+    def play(steps, readout):
+        seq = ScannerSequence(G=np.zeros((1, steps, 3)), dt=dt, rf=rf, readout=readout)
+        return _simulate_bloch(1, 1e-16, seq, Sphere(radius=0.01), r0=np.zeros((1, 3)), T1=0.09, T2=0.025,
+                               off_resonance_hz=113.0, sub_steps=2, **opts)[0]
+
+    ends = (131, 149, 157, 168, 169)                       # the second pulse plays steps 130 to 167
+    longer = play(190, tuple(end - 1 for end in ends))
+    np.testing.assert_allclose([np.ravel(play(end, (end - 1,)))[0] for end in ends], longer, atol=1e-6, rtol=0)
+
+
+def test_a_pulse_that_begins_after_the_sequence_is_refused():
+    from dmipy_sim.engine.bloch import _build_rf_schedule
+
+    for duration in (0.0, 40e-5):
+        with pytest.raises(ValueError, match="after the sequence's end"):
+            _build_rf_schedule([RFEvent(130e-5, 60.0, duration_s=duration)], 1e-5, 100)
