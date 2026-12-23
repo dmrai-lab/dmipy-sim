@@ -8,14 +8,16 @@ The hub is whatever the caller names: ``repo`` is ``owner/name`` and the commits
 a :class:`~dmipy_sim.replay.hub.FakeHub` in the tests. The pack's own header is the record: a pack carries its
 ``id``, ``license``, ``citation`` and ``fidelity`` and one without any of them is refused, since those are the
 contract a consumer reads. The manifest (``{"schema": "substratecommons/1", "substrate": ..., "packs": [row, ...]}``)
-holds one row per published file, keyed on the path, and the card is rendered from the manifest alone, never
-edited by hand.
+holds one row per published file, keyed on the path, and the card is rendered from the manifest alone: text a page
+should keep goes into the manifest's ``notes``, and a page edited by hand is refused, not overwritten.
 
 ::
 
     python -m dmipy_sim.replay.publish PACK.rpk --repo OWNER/NAME [--path packs/x.rpk] [--message ...]
 """
 import argparse
+import difflib
+import hashlib
 import json
 import logging
 import os
@@ -35,8 +37,13 @@ MANIFEST = "manifest.json"
 README = "README.md"
 CONTRACT = ("id", "license", "citation", "fidelity")     # what a published pack must carry in its header
 
-__all__ = ["publish", "manifest_row", "render_readme",
+__all__ = ["publish", "remove_note", "manifest_row", "render_readme", "CardEditedByHand",
            "header_of", "code_commit"]
+
+
+class CardEditedByHand(RuntimeError):
+    """``card_edited_by_hand``: the dataset's live README is not the page last written from its manifest, so a publish
+    would overwrite text somebody wrote on it."""
 
 
 
@@ -262,6 +269,9 @@ def render_readme(manifest, repo):
               "can be replayed on it. Load one with `ReplayPack.load(\"hf://" + repo + "/<path>\")`; the manifest "
               "(`manifest.json`) holds the sha256 every load is checked against. This file is rendered from the "
               "manifest by `dmipy_sim.replay.publish`.", ""]
+    notes = [str(n) for n in manifest.get("notes") or []]
+    if notes:
+        lines += ["## Notes", ""] + [f"* {n}" for n in notes] + [""]
     sub = manifest.get("substrate")
     if sub:
         lines += ["## Substrate", "", f"`{sub.get('id')}`", ""]
@@ -313,7 +323,8 @@ def _hub_sha256(hub, path):
     return sha256_of(hub.get_live(path))
 
 
-def publish(pack_or_path, repo, *, path=None, hub=None, message=None, published_commit=None):
+def publish(pack_or_path, repo, *, path=None, hub=None, message=None, published_commit=None, notes=None,
+            replace_card=None):
     """Put a pack in the dataset ``repo`` (``owner/name``) and return its URI ``hf://owner/name/<path>``.
 
     ``pack_or_path`` is a ``.rpk`` file or a :class:`~dmipy_replay.ReplayPack` (written to a temporary
@@ -326,7 +337,13 @@ def publish(pack_or_path, repo, *, path=None, hub=None, message=None, published_
     running as, as distinct from the pack's sealed ``built_commit``. A caller that already knows it (the
     reference-pack protocol's stricter, clean-and-pushed :func:`~dmipy_sim.replay.reference.code_commit`) passes
     it; left out, this reads one itself with :func:`code_commit`'s lenient form (no clean-tree or pushed-branch
-    requirement -- a plain ``publish()`` call is not that protocol)."""
+    requirement -- a plain ``publish()`` call is not that protocol).
+
+    ``notes`` are short texts the card shows under "Notes" right after its opening paragraph, kept in the manifest:
+    those given are added after the ones there are (a text already there is not repeated), and a publish that gives
+    none keeps what is there; :func:`remove_note` removes one. The card is replaced only when it is what the live
+    manifest renders: a page edited by hand is refused (:class:`CardEditedByHand`) unless ``replace_card`` is the
+    sha256 of the live page, which says that the page's text is given up."""
     from .container import save_pack
     from dmipy_replay import ReplayPack
     if isinstance(pack_or_path, ReplayPack):
@@ -337,13 +354,82 @@ def publish(pack_or_path, repo, *, path=None, hub=None, message=None, published_
             save_pack(pack_or_path, local)
             pack_or_path.source = source                          # the temporary file is not where the pack lives
             return _publish_file(local, pack_or_path.meta, repo, path=path, hub=hub, message=message,
-                                 published_commit=published_commit)
+                                 published_commit=published_commit, notes=notes, replace_card=replace_card)
     local = os.fspath(pack_or_path)
     return _publish_file(local, header_of(local), repo, path=path, hub=hub, message=message,
-                         published_commit=published_commit)
+                         published_commit=published_commit, notes=notes, replace_card=replace_card)
 
 
-def _publish_file(local, meta, repo, *, path, hub, message, published_commit=None):
+def _page_files(manifest, repo):
+    """The manifest and the page it renders, as one commit writes them; the manifest states the page's sha256."""
+    readme = render_readme(manifest, repo).encode()
+    manifest["card_sha256"] = hashlib.sha256(readme).hexdigest()
+    return {MANIFEST: json.dumps(manifest, indent=1).encode(), README: readme}
+
+
+def _check_card(hub, head, manifest, repo, replace_card):
+    """Refuse to replace a live README that is not the page last written here: the one whose sha256 the live ``manifest``
+    states (``card_sha256``), so that a changed template is no edit. A manifest without it is compared with what it
+    renders today. A dataset with no card yet is not concerned. ``replace_card`` is the sha256 of the live page, given to
+    replace it knowingly."""
+    if not hub.exists(README):
+        return
+    with open(hub.get_at(README, head), "rb") as f:
+        live = f.read()
+    live_sha = hashlib.sha256(live).hexdigest()
+    written = manifest.get("card_sha256")
+    expected = render_readme(manifest, repo).encode()
+    if live_sha == written or (written is None and live == expected):
+        return
+    if replace_card == live_sha:
+        log.warning("publish: replacing the card edited by hand (sha256 %s)", live_sha)
+        return
+    diff = [l for l in difflib.unified_diff(expected.decode(errors="replace").splitlines(),
+                                            live.decode(errors="replace").splitlines(),
+                                            "rendered from manifest.json", "live README.md", lineterm="", n=0)
+            if not l.startswith("@@")]
+    shown = "\n".join(diff[:40]) + (f"\n... ({len(diff) - 40} more lines)" if len(diff) > 40 else "")
+    raise CardEditedByHand(
+        f"card_edited_by_hand: {repo}'s README.md was edited by hand"
+        f"{' or written by an older version' if written is None else ''}; publishing would overwrite it. "
+        f"Lines that differ from what its manifest renders:\n{shown}\n"
+        f"Either put the text into the manifest's `notes` (publish(..., notes=[...])), or replace the page knowingly "
+        f"with publish(..., replace_card=\"{live_sha}\") (the live page's sha256).")
+
+
+def remove_note(repo, note, *, hub=None, message=None, replace_card=None):
+    """Remove one note from the dataset's manifest (``note``: its text, or its index) and write the card again. The
+    one explicit way to take a note off a page; an edited page is refused as in :func:`publish`."""
+    if hub is None:
+        from .hub import Hub
+        hub = Hub(repo)
+    from .hub import StaleParent
+    for _ in range(MANIFEST_TRIES):
+        head = hub.head()
+        manifest = _load_manifest(hub, head)
+        notes = list(manifest.get("notes") or [])
+        if isinstance(note, int) and not isinstance(note, bool):
+            if not -len(notes) <= note < len(notes):
+                raise ValueError(f"remove_note: {repo} has {len(notes)} notes, none at index {note}")
+            notes.pop(note)
+        elif note in notes:
+            notes.remove(note)
+        else:
+            raise ValueError(f"remove_note: {note!r} is not one of {repo}'s notes {notes}")
+        _check_card(hub, head, manifest, repo, replace_card)
+        manifest["notes"] = notes
+        if not notes:
+            del manifest["notes"]
+        try:
+            hub.commit(_page_files(manifest, repo), [],
+                       message or "remove a note from the card", parent=head)
+            return
+        except StaleParent:
+            continue
+    raise RuntimeError(f"{repo}: the manifest moved under every one of {MANIFEST_TRIES} attempts")
+
+
+def _publish_file(local, meta, repo, *, path, hub, message, published_commit=None, notes=None, replace_card=None):
     _check_contract(meta)
     if hub is None:
         from .hub import Hub
@@ -357,6 +443,9 @@ def _publish_file(local, meta, repo, *, path, hub, message, published_commit=Non
             published_commit = None
     sha, nbytes = sha256_of(local), os.path.getsize(local)
     row = manifest_row(meta, path, sha, nbytes, local=local, published_commit=published_commit)
+    for note in notes or ():
+        if len(str(note).splitlines()) != 1:
+            raise ValueError(f"publish: a note is one line of the page, not {str(note)!r}: write one note per line")
     from .hub import StaleParent
     for attempt in range(MANIFEST_TRIES):
         # the manifest is read at the head and the commit declares that head as its parent: two publishers of one
@@ -364,13 +453,16 @@ def _publish_file(local, meta, repo, *, path, hub, message, published_commit=Non
         # write silently dropped the earlier one's row (nine packs of the canonical pores had none)
         head = hub.head()
         manifest = _load_manifest(hub, head)
+        _check_card(hub, head, manifest, repo, replace_card)       # the page as it is, against the manifest as it is
         manifest["schema"] = manifest.get("schema") or SCHEMA
+        if notes:
+            held = manifest.get("notes") or []
+            manifest["notes"] = held + [n for n in notes if n not in held]
         manifest["packs"] = [r for r in manifest.get("packs") or [] if r.get("path") != path] + [row]
         if not manifest.get("substrate"):
             manifest["substrate"] = _substrate_summary(meta.get("substrate"))
-        readme = render_readme(manifest, repo)
         try:
-            hub.commit({path: local, MANIFEST: json.dumps(manifest, indent=1).encode(), README: readme.encode()}, [],
+            hub.commit({path: local, **_page_files(manifest, repo)}, [],
                        message or f"publish {meta['id']} ({path})", parent=head)
             break
         except StaleParent:

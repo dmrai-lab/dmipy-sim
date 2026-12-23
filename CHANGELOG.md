@@ -23,6 +23,13 @@ the project follows [Semantic Versioning](https://semver.org/).
   `L × 2⁻²⁴` metres (what float32 coordinates resolve; the rounding of a contact) is read as contact and gives a
   warning, and `gap_report` states how many pairs and the narrowest. A packed cell must be periodic. Sphere unions and curved tubes still allow overlap. If you hold a cell that overlaps, re-pack it; its signals were not those of the stated
   substrate. The walk of a cell without overlap is unchanged.
+- **A dataset page keeps its notes and is not overwritten in silence.** The manifest takes `notes`, short texts the
+  card shows under "Notes" right after its opening paragraph; `publish(..., notes=[...])` adds them, a publish that
+  states none keeps those there, and `remove_note` removes one. The manifest states the sha256 of the page as
+  last written (`card_sha256`); before a publish replaces the README it compares the live page with that, and a page
+  edited by hand is refused (`card_edited_by_hand`) with the
+  differing lines, and the two ways on: put the text into `notes`, or pass the live page's sha256 as `replace_card`. A
+  manifest without notes renders the same bytes as before.
 - **The forward engine plays a sequence with preparation time.** A sequence built with `SequenceTiming(t_prep=...)`
   begins `t_prep` before its excitation and states its echo time from the centre of the excitation. The signal is read
   at the stated sample, and T2 acts from the excitation on. A sequence without preparation gives the same bytes as

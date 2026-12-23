@@ -1919,6 +1919,7 @@ class SubstratePublication:
                     row.update(verdicts[row["path"]])
         adds = {"README.md": os.path.join(self.dir, "README.md")}
         if manifest is not None:
+            manifest["card_sha256"] = sha256_of(adds["README.md"])     # this page is the one last written
             adds[MANIFEST] = json.dumps(manifest, indent=1).encode()
         for s in STAGES[:STAGES.index("card") + 1]:
             adds[f"records/{s}.json"] = self.records.path(s)

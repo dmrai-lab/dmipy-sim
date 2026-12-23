@@ -272,3 +272,104 @@ def test_pack_license_rides_the_row_and_the_card():
     plain = P.manifest_row(dict(meta, pack_license=None), "packs/y.rpk", "0" * 64, 10)
     assert "pack_license" not in plain and P.render_readme({"packs": [plain]}, "o/n").startswith("---\nlicense: cc-by-4.0")
     assert P._hub_license_tags("MIT") == ["mit"]
+
+
+# ------------------------------- the card's notes and the hand-edited page -------------------------------
+def _readme(hub):
+    return open(os.path.join(hub.root, "README.md")).read()
+
+
+def test_a_manifest_without_notes_renders_the_same_bytes_and_notes_only_add_their_block(pack, hub):
+    pub.publish(pack, REPO, hub=hub)
+    man = _manifest(hub)
+    plain = pub.render_readme(man, REPO)
+    assert "notes" not in man and plain == _readme(hub) and "## Notes" not in plain
+    assert pub.render_readme({**man, "notes": []}, REPO) == plain
+    with_notes = pub.render_readme({**man, "notes": ["first", "second"]}, REPO)
+    assert with_notes.replace("## Notes\n\n* first\n* second\n\n", "", 1) == plain
+    assert with_notes.index("## Notes") < with_notes.index("## Substrate")           # right after the opening paragraph
+    assert with_notes.index("rendered from the manifest") < with_notes.index("## Notes")
+
+
+def test_notes_survive_a_second_publish_and_are_removed_only_by_the_explicit_call(pack, hub):
+    pub.publish(pack, REPO, hub=hub, notes=["The accuracy statement does not cover the contact tier."])
+    assert "* The accuracy statement does not cover the contact tier." in _readme(hub)
+    pub.publish(_pack(id="test/other"), REPO, hub=hub)                                # states none: keeps those there
+    assert _manifest(hub)["notes"] == ["The accuracy statement does not cover the contact tier."]
+    assert "* The accuracy statement does not cover the contact tier." in _readme(hub)
+    pub.publish(pack, REPO, hub=hub, notes=["Kept as a record.", "The accuracy statement does not cover the contact tier."])
+    assert _manifest(hub)["notes"] == ["The accuracy statement does not cover the contact tier.", "Kept as a record."]
+    pub.remove_note(REPO, 0, hub=hub)
+    assert _manifest(hub)["notes"] == ["Kept as a record."] and "contact tier" not in _readme(hub)
+    pub.remove_note(REPO, "Kept as a record.", hub=hub)
+    assert "notes" not in _manifest(hub) and "## Notes" not in _readme(hub)
+    with pytest.raises(ValueError, match="not one of"):
+        pub.remove_note(REPO, "never there", hub=hub)
+
+
+def test_a_card_edited_by_hand_is_refused_and_nothing_is_written(pack, hub):
+    pub.publish(pack, REPO, hub=hub)
+    path = os.path.join(hub.root, "README.md")
+    with open(path, "a") as f:
+        f.write("\nThis dataset is kept as a record.\n")
+    before = {f: open(os.path.join(hub.root, f), "rb").read() for f in hub.files()}
+    n_commits = len(hub.log)
+    with pytest.raises(pub.CardEditedByHand, match="card_edited_by_hand") as e:
+        pub.publish(_pack(id="test/other"), REPO, hub=hub, notes=["x"])
+    assert "+This dataset is kept as a record." in str(e.value) and "`notes`" in str(e.value)
+    assert sha256_of(path) in str(e.value)
+    assert len(hub.log) == n_commits and {f: open(os.path.join(hub.root, f), "rb").read() for f in hub.files()} == before
+    with pytest.raises(pub.CardEditedByHand):                                  # another page's sha256 is not the live one's
+        pub.publish(pack, REPO, hub=hub, replace_card="0" * 64)
+    assert len(hub.log) == n_commits
+
+
+def test_the_live_pages_sha256_replaces_an_edited_card(pack, hub):
+    pub.publish(pack, REPO, hub=hub)
+    path = os.path.join(hub.root, "README.md")
+    with open(path, "a") as f:
+        f.write("\nhand-written\n")
+    pub.publish(pack, REPO, hub=hub, replace_card=sha256_of(path))
+    assert "hand-written" not in _readme(hub) and _readme(hub) == pub.render_readme(_manifest(hub), REPO)
+
+
+def test_the_first_publish_of_a_dataset_with_no_page_is_not_concerned(pack, hub):
+    assert not hub.exists("README.md")
+    pub.publish(pack, REPO, hub=hub)
+    assert hub.exists("README.md")
+
+
+def test_a_changed_template_is_no_edit_and_a_hand_written_line_still_is(pack, hub, monkeypatch):
+    pub.publish(pack, REPO, hub=hub)
+    path = os.path.join(hub.root, "README.md")
+    assert _manifest(hub)["card_sha256"] == sha256_of(path)
+    render = pub.render_readme
+    monkeypatch.setattr(pub, "render_readme", lambda manifest, repo: render(manifest, repo) + "\nA new closing line.\n")
+    pub.publish(_pack(id="test/other"), REPO, hub=hub)
+    assert "A new closing line." in _readme(hub) and _manifest(hub)["card_sha256"] == sha256_of(path)
+    with open(path, "a") as f:
+        f.write("\nhand-written\n")
+    with pytest.raises(pub.CardEditedByHand, match="was edited by hand;"):
+        pub.publish(pack, REPO, hub=hub)
+
+
+def test_a_manifest_that_states_no_page_is_compared_with_todays_rendering(pack, hub):
+    pub.publish(pack, REPO, hub=hub)
+    manifest = _manifest(hub)
+    del manifest["card_sha256"]
+    with open(os.path.join(hub.root, "manifest.json"), "w") as f:
+        json.dump(manifest, f)
+    pub.publish(pack, REPO, hub=hub)                                            # the page is what today renders
+    with open(os.path.join(hub.root, "manifest.json"), "w") as f:
+        json.dump(manifest, f)
+    with open(os.path.join(hub.root, "README.md"), "a") as f:
+        f.write("\nan older closing line\n")
+    with pytest.raises(pub.CardEditedByHand, match="edited by hand or written by an older version"):
+        pub.publish(pack, REPO, hub=hub)
+
+
+@pytest.mark.parametrize("note", ["two\nlines", ""])
+def test_a_note_is_one_line(pack, hub, note):
+    with pytest.raises(ValueError, match="a note is one line"):
+        pub.publish(pack, REPO, hub=hub, notes=[note])
+    assert not hub.exists("manifest.json")
