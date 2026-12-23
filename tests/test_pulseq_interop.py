@@ -6,6 +6,7 @@ the bridge.
 """
 import os
 import tempfile
+from dataclasses import replace
 
 import warnings
 
@@ -90,9 +91,11 @@ def test_from_pulseq_native_file():
     trap = pp.make_trapezoid('x', amplitude=g_T * sysd.gamma, flat_time=delta, system=sysd)
     seq.add_block(pp.make_block_pulse(np.pi / 2, duration=1e-3, system=sysd))
     seq.add_block(trap)
-    seq.add_block(pp.make_delay(Delta - delta - pp.calc_duration(trap) + 1e-3))
+    gap = Delta - delta - pp.calc_duration(trap) + 1e-3
+    seq.add_block(pp.make_delay(gap))
     seq.add_block(pp.make_block_pulse(np.pi, duration=1e-3, system=sysd, use='refocusing'))
     seq.add_block(trap)
+    seq.add_block(pp.make_delay(gap + 0.5e-3))               # to the spin echo: as far after the 180 as the 90's centre before it
     seq.add_block(pp.make_adc(num_samples=1, duration=1e-5, system=sysd))
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "native.seq")
@@ -293,9 +296,14 @@ def test_a_coarse_grid_plays_as_ramps_on_a_real_scanner_or_is_refused():
     assert ok, err
     back = from_pulseq(seq)
     assert abs(_b(back) - _b(on)) <= 0.05 * _b(on)                 # ramps, not steps: a few percent
-    off = pgse(BVEC, 8e-3, 30e-3, gradient_strengths=0.04, TE=0.08, n_t=100, timing=tm)        # dt = 808 us
-    with pytest.raises(ValueError, match=r"not a whole number of the 10 us gradient raster.*n_t = \[81, 101\]"):
-        to_pulseq(off, system=make_system("siemens_prisma"))
+    for t_prep in (0.0, 1e-3):                          # the grids are those of the echo time asked for, preparation or not
+        timing = replace(tm, t_prep=t_prep)
+        off = pgse(BVEC, 8e-3, 30e-3, gradient_strengths=0.04, TE=0.08, n_t=100, timing=timing)    # dt = 808 us
+        with pytest.raises(ValueError, match=r"not a whole number of the 10 us gradient raster.*TE = 80.00 ms.*n_t = \[81, 101\]"):
+            to_pulseq(off, system=make_system("siemens_prisma"))
+        for n_t in (81, 101):
+            fits = pgse(BVEC, 8e-3, 30e-3, gradient_strengths=0.04, TE=0.08, n_t=n_t, timing=timing)
+            assert to_pulseq(fits, system=make_system("siemens_prisma")).check_timing()[0]
 
 
 def test_the_prescription_travels_through_pulseq(tmp_path):

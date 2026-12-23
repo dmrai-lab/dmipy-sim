@@ -3,7 +3,8 @@
     python tools/gpu_tier.py budget            # exit 0 if this month's recorded spend is under the limit, 3 if not
     python tools/gpu_tier.py run [--gpu T4]    # one container, a hard timeout, the card-seconds recorded
 
-``run`` builds an image from this checkout (CUDA JAX + the package + pytest), runs ``pytest -m gpu`` inside a single
+``run`` uses the host build tools in ``ci/locks/publish.lock`` to build pinned dependency wheels. It builds an
+image from the wheels and this checkout (CUDA JAX + the package + pytest), runs ``pytest -m gpu`` inside a single
 Modal function whose ``timeout`` is the cost ceiling (``TIMEOUT_S`` of card time), and writes ``gpu-ledger.txt`` with
 one line ``<UTC date> <card> <seconds> <usd> <basis>`` (``seconds`` are the card seconds the function measured; ``basis``
 says what they are: ``card``, ``upper-bound`` when the function never returned, ``none`` when no container started)
@@ -22,6 +23,7 @@ import shlex
 import subprocess
 import sys
 import re
+import tempfile
 import threading
 import time
 import zipfile
@@ -38,6 +40,7 @@ START_S = 300                                          # no container this long 
 POLL_S = 15
 LEDGER = "gpu-ledger.txt"
 WORKFLOW = "gpu-tier.yml"
+WHEEL_CHECK = ROOT / "ci" / "check_pinned_installs.py"
 
 
 def have_credentials():
@@ -139,14 +142,14 @@ def pinned_stack():
     (``DMIPY_ANALYTIC_REF``, ``DMIPY_REPLAY_REF``): the one place the stack's commits are stated, so the GPU tier tests
     the same stack as the CPU tier. Refused when tests.yml states either ref no more."""
     wf = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
-    refs = {k: re.search(rf"^\s*{k}:\s*([0-9a-f]{{40}})\s*$", wf, re.M) for k in ("DMIPY_ANALYTIC_REF", "DMIPY_REPLAY_REF")}
-    missing = [k for k, m in refs.items() if m is None]
-    if missing:
-        raise SystemExit(f"gpu tier: tests.yml states no {', '.join(missing)}")
-    return {
-        "dmipy-analytic": refs["DMIPY_ANALYTIC_REF"].group(1),
-        "dmipy-replay": refs["DMIPY_REPLAY_REF"].group(1),
-    }
+    pins = {}
+    for name in ("dmipy-analytic", "dmipy-replay"):
+        key = name.upper().replace("-", "_") + "_REF"
+        match = re.search(rf"^  {key}:\s*([0-9a-f]{{40}})\s*$", wf, re.M)
+        if match is None:
+            raise SystemExit(f"gpu tier: tests.yml states no {key}")
+        pins[name] = match.group(1)
+    return pins
 
 
 try:
@@ -157,27 +160,19 @@ except ImportError:                                   # `budget` needs no Modal
 if modal is not None:
     app = modal.App("dmipy-sim-gpu-tier")
     gpu_lock = "/tmp/dmipy-sim-gpu.lock"
-    # The container imports this module without a checkout of the workflows.
-    pins = pinned_stack() if modal.is_local() else {}
-    extras = {"dmipy-analytic": "special,jax", "dmipy-replay": "torch"}
-    requirements = [
-        f"{name}[{extras[name]}] @ git+https://github.com/dmrai-lab/{name}@{commit}"
-        for name, commit in pins.items()
-    ]
     image = (modal.Image.debian_slim(python_version="3.12")
-             .apt_install("git")
              .add_local_file(str(ROOT / "ci/locks/gpu.lock"), gpu_lock, copy=True)
              .run_commands(f"pip install --require-hashes -r {gpu_lock}")
-             .add_local_dir(str(ROOT), "/repo", copy=True, ignore=[".git", "**/__pycache__", ".jax_cache", "docs"])
-             .run_commands('pip install --no-deps --no-build-isolation -e "/repo[dev,interop]"'))
-    if requirements:
-        image = image.run_commands(shlex.join([
-            "pip", "install", "--no-deps", "--no-build-isolation", *requirements,
-        ]))
-        image = image.run_commands(shlex.join([
-            "python", "-I", "/repo/ci/check_pinned_installs.py",
-            *(f"{name}={commit}" for name, commit in pins.items()),
-        ]))
+             .add_local_dir(str(ROOT), "/repo", copy=True, ignore=[".git", "**/__pycache__", ".jax_cache", "docs"]))
+    bundle = os.environ.get("DMIPY_PINNED_WHEELS") if modal.is_local() else None
+    if bundle is not None:
+        wheel_dir = "/pinned-wheels"
+        check = ["python", "-I", "/repo/ci/check_pinned_installs.py"]
+        pins = [f"{name}={commit}" for name, commit in pinned_stack().items()]
+        image = (image.add_local_dir(bundle, wheel_dir, copy=True)
+                 .run_commands(shlex.join([*check, "install", wheel_dir, *pins]))
+                 .run_commands('pip install --no-deps --no-build-isolation -e "/repo[dev,interop]"')
+                 .run_commands(shlex.join([*check, "verify", wheel_dir, *pins])))
 
     @app.function(image=image, gpu="T4", timeout=TIMEOUT_S, retries=0)
     def gpu_tests(beacon):
@@ -196,6 +191,15 @@ def cmd_run(a):
     if not have_credentials():
         print("no Modal credentials: GPU tier skipped")
         return 0
+    if "DMIPY_PINNED_WHEELS" not in os.environ:
+        with tempfile.TemporaryDirectory(prefix="gpu-pinned-wheels-") as directory:
+            sources = [f"{name}=https://github.com/dmrai-lab/{name}.git@{commit}"
+                       for name, commit in pinned_stack().items()]
+            subprocess.run([sys.executable, "-I", str(WHEEL_CHECK), "build", directory, *sources], check=True)
+            return subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "run", "--gpu", a.gpu],
+                env={**os.environ, "DMIPY_PINNED_WHEELS": directory},
+            ).returncode
     t0 = time.time()
     res, card_s, basis = dict(rc=1, tail="the run did not start"), 0.0, "none"
     try:

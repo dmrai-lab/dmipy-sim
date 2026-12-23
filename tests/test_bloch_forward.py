@@ -252,6 +252,52 @@ def test_a_pulse_starts_on_its_own_step_however_its_centre_is_written(length, st
         assert np.flatnonzero(flips).tolist() == list(range(start, start + length))
 
 
+@pytest.mark.parametrize('offset', [0.0, 731.0])
+@pytest.mark.parametrize('centre', [0.0, 2e-4, 5.9e-4])
+def test_a_pulse_that_begins_before_the_sequence_is_refused_with_the_nearest_valid_one(centre, offset):
+    """A finite pulse is stated by its centre, so one centred earlier than half its length begins before step 0. It is
+    neither started at step 0 nor cut: it is refused by name, and the message states the same pulse centred at half
+    its length."""
+    from dmipy_sim.engine.bloch import _build_rf_schedule
+
+    dt, length = 1e-5, 1.2e-3
+    pulse = RFEvent(centre, 60.0, axis_deg=13.0, duration_s=length, offset_hz=offset)
+    for play in (lambda: _build_rf_schedule([pulse], dt, 400),
+                 lambda: _simulate_bloch(1, D, replace(_zero_waveform(400, dt), rf=[pulse]), FreeDiffusion())):
+        with pytest.raises(ValueError, match='rf_pulse_starts_before_sequence') as refused:
+            play()
+        assert f't_s = {length / 2:.6g} s (half its length)' in str(refused.value)
+        assert f'SequenceTiming, state t_prep = {length / 2:.6g} s or more' in str(refused.value)
+        assert f'begins at {centre - length / 2:.6g} s' in str(refused.value)
+
+
+def test_a_hard_pulse_at_zero_is_not_refused():
+    from dmipy_sim.engine.bloch import _build_rf_schedule
+
+    flips, *_ = _build_rf_schedule([RFEvent(0.0, 90.0)], 1e-5, 40)
+    assert np.flatnonzero(flips).tolist() == [0]
+
+
+@pytest.mark.parametrize('offset', [0.0, 731.0])
+@pytest.mark.parametrize('written', ['centre', 'half-length', 'just-before'])
+def test_the_nearest_valid_pulse_and_a_pulse_that_begins_at_zero_match_the_water_frame_in_both_engines(written, offset):
+    """The pulse the refusal names, centred at half its length, begins at 0 and is played by the forward engine and
+    read by the reader, each to its own step error against the water frame (the forward engine turns by the pulse and then
+    by the field in each step, a first-order error; the reader takes both at once). A centre one rounding below half the
+    length is within the tolerance (1e-9 of the step) and is played too."""
+    dt, steps, field, length = 1e-5, 400, 113.0, 1.2e-3
+    centre = {'centre': 6e-4, 'half-length': length / 2.0, 'just-before': np.nextafter(length / 2.0, 0.0)}[written]
+    rf = [RFEvent(centre, 60.0, axis_deg=13.0, duration_s=length, offset_hz=offset)]
+    expected = _water_frame(rf, steps * dt, field)
+    actual = _forward_state(replace(_zero_waveform(steps, dt), rf=rf), FreeDiffusion(), off_resonance_hz=field)
+    extra = np.full((1, steps + 1), 2 * np.pi * field * dt)
+    replayed, _ = replay_bloch(np.zeros((1, steps + 1, 3)), dt, np.zeros((1, steps + 1, 3)),
+                               dt, rf, extra_phase_per_step=extra, return_state=True)
+    np.testing.assert_allclose(actual, expected, atol=0.02, rtol=0)
+    np.testing.assert_allclose(replayed[0, :, 0], expected, atol=0.001, rtol=0)
+    np.testing.assert_allclose(actual, replayed[0, :, 0], atol=0.02, rtol=0)
+
+
 @pytest.mark.parametrize('binding', [False, True], ids=['plain', 'binding'])
 def test_an_echo_inside_a_carrier_pulse_uses_the_water_frame(binding):
     from dmipy_sim import Sphere
@@ -299,3 +345,45 @@ def test_a_pulse_that_begins_after_the_sequence_is_refused():
     for duration in (0.0, 40e-5):
         with pytest.raises(ValueError, match="after the sequence's end"):
             _build_rf_schedule([RFEvent(130e-5, 60.0, duration_s=duration)], 1e-5, 100)
+
+
+
+def test_prepared_builder_echo_is_coherent_in_the_forward_and_replay_engines():
+    from dmipy_replay import SequenceTiming
+    from dmipy_sim.replay.trajectories import replay_bloch as read_trajectories
+
+    dt, te, length = 20e-6, 40e-3, 2e-3
+    budget = SequenceTiming(length, 0.12e-3, 2e-3, t_prep=length / 2)
+    seq = pgse([1, 0, 0], 4e-3, 20e-3, bvalues=0, TE=te, n_t=2001, timing=budget)
+    hard = replace(seq, rf=[replace(event, duration_s=0.0) for event in seq.rf])
+    fields = np.linspace(-100.0, 100.0, 5)
+    extra = np.broadcast_to(2 * np.pi * dt * fields[:, None], (len(fields), seq.n_t))
+    walk = np.zeros((*extra.shape, 3))
+    def forward(wf):
+        return np.array([_simulate_bloch(1, D, wf, FreeDiffusion(), off_resonance_hz=f, seed=0)[0] for f in fields])
+
+    def replay(wf):
+        return read_trajectories(walk, dt, wf.G, wf.dt, wf.rf, extra_phase_per_step=extra,
+                                 echo_steps=wf.readout, echo_per_walker=True)[0, 0]
+
+    delay = (2 / np.pi - 0.5) * length + budget.t_refocus / 2 + dt
+    floor = np.mean(np.cos(2 * np.pi * fields * delay))
+    for engine in (forward, replay):
+        hard_xy = engine(hard)
+        unit = hard_xy / np.abs(hard_xy)
+        np.testing.assert_allclose(unit, np.full(fields.size, unit[2]), atol=2e-5, rtol=0)
+        relative = engine(seq) / hard_xy
+        coherence = abs(relative.mean()) / np.abs(relative).mean()
+        print(f"{engine.__name__}: finite coherence {coherence:.8f}, bound {floor:.8f}")
+        assert coherence >= floor
+
+
+def test_the_forward_t2_clock_stops_at_the_prepared_readout():
+    from dmipy_replay import SequenceTiming
+
+    dt, te, t2 = 1e-4, 40e-3, 50e-3
+    budget = SequenceTiming(0.0, 0.0, 0.0, t_prep=4e-3)
+    seq = pgse([1, 0, 0], 4e-3, 20e-3, bvalues=0, TE=te, n_t=401, timing=budget)
+    signal = _simulate_bloch(1, D, seq, FreeDiffusion(), T2=t2, seed=0)
+    # The forward scan compounds a float32 exponential at every step.
+    np.testing.assert_allclose(abs(signal), [np.exp(-te / t2)], atol=2e-5, rtol=0)

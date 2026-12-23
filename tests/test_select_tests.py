@@ -246,10 +246,13 @@ def test_the_matrix_runs_on_the_merge_commit_the_queue_pushes_and_not_on_a_push_
 
 
 def test_the_matrix_and_recorded_bits_run_for_every_event_but_a_light_pull_request():
-    condition = "if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.select.outputs.mode != 'light') }}"
+    condition = (
+        "if: ${{ !cancelled() && needs.pinned-wheels.result == 'success' "
+        "&& (github.event_name != 'pull_request' || needs.select.outputs.mode != 'light') }}"
+    )
     for name in ("test", "recorded-bits"):
         block = job_block(name)
-        assert "needs: select" in block and condition in block, name
+        assert "needs: [select, pinned-wheels]" in block and condition in block, name
     light = job_block("light")
     assert "github.event_name == 'pull_request' && needs.select.outputs.mode == 'light'" in light
 
@@ -262,6 +265,33 @@ def test_the_selected_paths_reach_pytest_through_the_environment_not_the_script_
 
 def test_tests_passed_states_either_mode_and_depends_on_every_job_of_the_tests():
     block = job_block("tests-passed")
-    assert "needs: [select, light, test, recorded-bits]" in block and "if: ${{ !cancelled() }}" in block
+    assert "needs: [select, pinned-wheels, light, test, recorded-bits]" in block and "if: ${{ !cancelled() }}" in block
     assert "actions/checkout" in block                      # a verifier ties the job to the tree from its checkout
     assert '"$MODE" = light' in block and '"$TEST" = skipped' in block and '"$TEST" = success' in block
+
+
+def test_all_cpu_consumers_download_the_same_run_wheels():
+    builder = job_block("pinned-wheels")
+    assert "    if:" not in builder and "    needs:" not in builder
+    assert "check_pinned_installs.py build" in builder
+    assert "actions/upload-artifact@" in builder and "name: pinned-wheels" in builder
+    for name in ("light", "test", "recorded-bits", "latest"):
+        block = job_block(name)
+        assert "actions/download-artifact@" in block and "name: pinned-wheels" in block
+        assert "run-id:" not in block and "github-token:" not in block
+        assert "check_pinned_installs.py install" in block
+        assert "check_pinned_installs.py verify" in block
+
+
+@pytest.mark.parametrize(("wheels", "expected"), [("success", 0), ("failure", 1), ("skipped", 1)])
+def test_tests_passed_requires_a_successful_wheel_build(wheels, expected):
+    block = job_block("tests-passed")
+    script = block.partition("        run: |\n")[2]
+    assert 'WHEELS: ${{ needs.pinned-wheels.result }}' in block
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={"WHEELS": wheels, "SELECT": "success", "MODE": "light", "LIGHT": "success",
+             "TEST": "skipped", "BITS": "skipped"},
+        check=False,
+    )
+    assert result.returncode == expected
