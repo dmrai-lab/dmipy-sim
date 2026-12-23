@@ -541,6 +541,11 @@ class Geometry(ABC):
     #: empty when the geometry was given none. The ONE spelling of per-compartment D/T2/T1/rho.
     compartments = Compartments()
 
+    @property
+    def rectangular_periodic_cell(self) -> bool:
+        """Whether this geometry has a periodic packed cell with unequal side lengths."""
+        return False
+
     #: The spec this geometry was built from by `spec.geometry_from_spec`, or None for a constructed one. A spec
     #: can say more than a geometry knows (nominal chi, the calibration field, request / realisation /
     #: provenance), so the geometry hands back the spec it came from rather than a regenerated one.

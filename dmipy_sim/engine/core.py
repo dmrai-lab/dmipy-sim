@@ -636,6 +636,7 @@ def _resolve_walk(geometry, diffusivity, T_max, block_h=None, *, tiers="all", su
     # MT binding at a walled geometry's walls (the "mt" kind) is a request a backend that declares MT_BINDING walks; the
     # myelinated substrates' binding is their own kernel's, and a mesh's binds through its own reflect_with_binding
     jax_only = [what for what, on in (
+        ("a rectangular periodic packed cell", geometry.rectangular_periodic_cell),
         ("the myelinated substrates", geometry._is_packed_myelinated or geometry._is_myelinated),
         ("MT binding on a mesh's binding side (reflect_with_binding)", kappa_MT > 0.0 and hasattr(geometry, "reflect_with_binding")),
         ("MT binding without the recorded channels (tiers=())", kappa_MT > 0.0 and not record),
