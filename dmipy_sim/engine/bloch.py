@@ -622,8 +622,9 @@ def _simulate_bloch_mt(n_walkers, diffusivity, waveform, geometry, *,
                        T1_bound, off_resonance_bound, sub_steps, return_bound_frac,
                        equilibrate_binding="burnin", susceptibility=None):
     """MT forward path (see ``_simulate_bloch``).  Returns ``signals`` then, in order,
-    ``mz`` (if ``return_mz``) and the walker-mean ``bound_frac`` time series (n_t,)
-    (if ``return_bound_frac``)."""
+    ``mz`` (if ``return_mz``) and the walker-mean ``bound_frac`` time series (n_t - 1,)
+    (if ``return_bound_frac``).  Entry ``j`` of ``bound_frac`` is the state after played step ``j``, at sample
+    ``j + 1`` of the grid."""
     if dwell_time <= 0.0:
         raise ValueError("dwell_time must be > 0 when kappa_MT > 0 (MT on).")
     from .mt import refuse_unsupported_permeable_mt
@@ -726,5 +727,5 @@ def _simulate_bloch_mt(n_walkers, diffusivity, waveform, geometry, *,
         # the exact saturation; no occupancy blend).
         out.append(np.asarray(jnp.mean(M_final[:, :, 2], axis=0)))
     if return_bound_frac:
-        out.append(np.asarray(jnp.mean(bf_seq, axis=0)))    # (n_t,)
+        out.append(np.asarray(jnp.mean(bf_seq, axis=0)))    # (n_t - 1,)
     return out[0] if len(out) == 1 else tuple(out)
