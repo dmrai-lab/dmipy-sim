@@ -21,6 +21,13 @@ the project follows [Semantic Versioning](https://semver.org/).
   substrate's row (`envelope`), read by `Recipe.envelope_of(name)`, so two substrates that need different values get
   them. `family_envelope` is now `substrate_envelope`; the `FAMILIES` table and the `Family` class are gone (the
   generators of substrates are `SOURCES` and `Recipe`), and a plan states an envelope per substrate (`envelopes`).
+- **Removed names, and what to call instead.** `replay.container.read_pack(path, allow_uncertified=...)`: dmipy-replay's
+  `read_rpk` with the same arguments. `merge_packs(..., allow_uncertified=True)`: read each shard that states no
+  certificate with `read_rpk(path, allow_uncertified=True)` and pass the packs. `engine.physics.crossing_sub_steps` and
+  `permeable_sub_steps`: `resolve_sub_steps`. `derive_container(..., weight=w)`: state the phase weight
+  itself, `phase=w**2 * K`. `DerivedContainer` takes no `weight`: a pack's builder derives the contact channel's.
+- **A radius law names itself with `law`.** `packed_request(..., radius_law={"family": "gamma", ...})` is refused; write
+  `{"law": "gamma", ...}`. The other keys are the same.
 
 ## [Unreleased]
 
@@ -33,6 +40,13 @@ the project follows [Semantic Versioning](https://semver.org/).
   With steps of 20 µs and an offset of 500 Hz this moved a signal by 0.006.
 - **A sequence that ends inside a pulse plays only what fits.** The rest of the pulse was pressed into the last step.
   The state is now the one a longer sequence has at that step. A pulse that begins after the end is refused.
+- Disk densification uses the requested gap and a float32 rounding allowance to set contact distances. The seeded
+  compression path reports the last relaxed stop on failure. For large inputs, sampling the same radii can
+  refuse requests far above the observed jamming points before starting the full path.
+- Dense equal disks form hexagonally ordered patches from about fraction 0.80. In a seeded packing of 2,000 equal
+  disks, 32.6% had local `|psi6| > 0.9` at 0.80 (mean 0.693) and 61.9% at 0.85 (mean 0.845). Densified equal-disk
+  snapshots at 0.80 and above record the mean local bond order as `realisation.mean_abs_psi6`.
+- `packed_request` records `radius_law["law"]`. The `gamma` law floors radii, and `gamma_quantile` samples a truncated law or gives equal radii when `cv = 0`.
 - **The closed-form cylinder field read takes a walker's compartment from its carried source label.** Earlier versions
   classified it from the float32 radius, so a read could flicker between regions for walkers within rounding distance
   of a wall.

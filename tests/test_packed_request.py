@@ -3,17 +3,20 @@
 What was asked and what came out are two records, the same request gives the same spec, an infeasible
 fraction is refused by name before anything is placed, and a hand-drawn `PackedSpheres`/`PackedCylinders`
 (radii the caller drew itself) still has a spec -- it simply carries no `request`."""
-import time
-
 import numpy as np
 import pytest
 
 from dmipy_sim.spec import packed_request, geometry_from_spec, RSA_LIMIT, DENSIFY_LIMIT
 from dmipy_sim.geometry.densify import DENSIFY_START
+from dmipy_sim.geometry.packing import pack_cylinders
 from dmipy_replay.spec.substrate import SubstrateSpec
 from dmipy_sim.geometry import PackedSpheres, PackedCylinders
 
-LAW = {"family": "gamma", "shape": 4.0, "scale": 0.5e-6, "r_min": 0.2e-6}
+LAW = {"law": "gamma", "shape": 4.0, "scale": 0.5e-6, "r_min": 0.2e-6}
+
+
+def _no_placement(*args, **kwargs):
+    pytest.fail("a refused request was placed")
 
 
 @pytest.mark.parametrize("kind", ["sphere", "cylinder"])
@@ -21,7 +24,7 @@ def test_request_records_request_and_realisation_separately(kind):
     spec = packed_request(kind, 20, LAW, 0.3, seed=0)
     assert isinstance(spec, SubstrateSpec)
     assert spec.request["n_objects"] == 20 and spec.request["packing_fraction"] == pytest.approx(0.3)
-    assert spec.request["radius_law"] == {"family": "gamma", "shape": 4.0, "scale": 0.5e-6, "r_min": 0.2e-6}
+    assert spec.request["radius_law"] == {"law": "gamma", "shape": 4.0, "scale": 0.5e-6, "r_min": 0.2e-6}
     assert spec.request["seed"] == 0 and spec.request["min_gap"] is None
     r = spec.realisation
     assert r["n_objects"] == 20 and r["packing_fraction"] == pytest.approx(0.3, rel=1e-9)
@@ -46,11 +49,10 @@ def test_geometry_from_spec_round_trips_a_produced_spec(kind, geom_cls):
 
 
 @pytest.mark.parametrize("kind,bad_fraction", [("sphere", 0.5), ("cylinder", 0.8)])
-def test_an_infeasible_fraction_is_refused_by_name_before_any_placement(kind, bad_fraction):
-    t0 = time.perf_counter()
+def test_an_infeasible_fraction_is_refused_by_name_before_any_placement(kind, bad_fraction, monkeypatch):
+    monkeypatch.setattr("dmipy_sim.spec.producers._PACKERS", {kind: (_no_placement, None)})
     with pytest.raises(ValueError, match="saturation"):
         packed_request(kind, 500, LAW, bad_fraction, seed=0)
-    assert time.perf_counter() - t0 < 1.0
     with pytest.raises(ValueError, match=str(RSA_LIMIT[kind])):
         packed_request(kind, 500, LAW, bad_fraction, seed=0)
 
@@ -62,9 +64,19 @@ def test_a_min_gap_violation_and_a_placement_failure_are_both_refused_by_name():
         packed_request("sphere", 200, LAW, 0.39, seed=0, max_attempts=10)
 
 
-def test_an_unsupported_radius_law_family_is_refused():
-    with pytest.raises(ValueError, match="radius_law family"):
-        packed_request("sphere", 10, {"family": "lognormal", "shape": 1.0, "scale": 1.0}, 0.3)
+def test_an_unsupported_radius_law_name_is_refused():
+    with pytest.raises(ValueError, match="radius_law law"):
+        packed_request("sphere", 10, {"law": "lognormal", "shape": 1.0, "scale": 1.0}, 0.3)
+
+
+@pytest.mark.parametrize("method", ["rsa", "densify"])
+@pytest.mark.parametrize("include_law", [False, True])
+def test_an_unsupported_radius_law_family_is_refused(method, include_law):
+    legacy = dict(LAW, family="gamma")
+    if not include_law:
+        del legacy["law"]
+    with pytest.raises(ValueError, match="radius_law key 'family'"):
+        packed_request("cylinder", 10, legacy, 0.1, method=method, min_gap=1e-9)
 
 
 def test_an_unknown_kind_is_refused():
@@ -96,20 +108,20 @@ def _digests(spec):
             hashlib.sha256(json.dumps(record, sort_keys=True, default=str).encode()).hexdigest())
 
 
-# the radii, centres and spec of three RSA requests, recorded on main (48c4fe2) before the densification path existed
+# The original RSA geometry digests and the spec digests after the radius_law key rename.
 RSA_RECORDED = [
     ("sphere", 20, 0.3, 0, "1ac9a4c952db5d575d5df0429f77a2ba337e514d67fd7eef9c36177e1a08e147",
-     "f89cfc2cbd7f0b9c1ccd400575d89fa7acecb888d6ed268ded9206638ec5df5f"),
+     "00faabbb482425625f7394c0e62fc52a19924a168a67bbbd9f1fe8f92cfb20c4"),
     ("cylinder", 200, 0.55, 3, "9f4b152022b7e583e49fc7ff04d1f7ecddf06d40392ee79435df98c7d6884ea2",
-     "952aa94b9d522d94f8886df4a3d75f537b20c6f97a02ee50308a703a1e4fa061"),
+     "e3cf6009b19309b173865798778e60ff3667dd542e2ff02b02c6bfc3c9493fa8"),
     ("sphere", 300, 0.38, 5, "0ff4e13d65a8cf0bef6145b8061199e0f8329415a91f412327268e82c173b370",
-     "3b2be0750ff6e1fede656d2468567166e4e257ca1b0fb3b6ed7e07dfdfb8635a"),
+     "cb7fd169d33b9ab6ccd1335993e9f2f8c71552a0ef1113d852701d9d46b0ba6b"),
 ]
 
 
 @pytest.mark.parametrize("kind,n,fraction,seed,geometry_sha,spec_sha", RSA_RECORDED)
-def test_an_rsa_request_below_the_limit_gives_the_spec_it_gave_before(kind, n, fraction, seed, geometry_sha,
-                                                                       spec_sha):
+def test_an_rsa_request_preserves_geometry_and_records_the_renamed_law(kind, n, fraction, seed, geometry_sha,
+                                                                      spec_sha):
     assert _digests(packed_request(kind, n, LAW, fraction, seed=seed)) == (geometry_sha, spec_sha)
 
 
@@ -124,7 +136,7 @@ def test_rsa_beyond_its_limit_points_to_the_densification_path():
 
 # ── radii by quantile ─────────────────────────────────────────────────────────────────────────────────────────────
 def _quantile_law(cv, r_mean=1e-6):
-    return {"family": "gamma_quantile", "cv": cv, "r_mean": r_mean, "water_floor": 0.01}
+    return {"law": "gamma_quantile", "cv": cv, "r_mean": r_mean, "water_floor": 0.01}
 
 
 def _radii(spec):
@@ -148,7 +160,7 @@ def test_quantile_radii_are_the_truncated_gamma_laws_quantiles_of_one_uniform_pe
     expected = 1e-6 * law.ppf(p_floor + u * (1.0 - p_floor))
     spec = packed_request(kind, n, _quantile_law(cv), 0.2, seed=seed)
     assert np.allclose(_radii(spec), expected, rtol=1e-10, atol=0)
-    assert spec.request["radius_law"] == {"family": "gamma_quantile", "cv": 0.45, "r_mean": 1e-6, "water_floor": 0.01}
+    assert spec.request["radius_law"] == {"law": "gamma_quantile", "cv": 0.45, "r_mean": 1e-6, "water_floor": 0.01}
 
 
 @pytest.mark.parametrize("cv,cylinders,spheres", [(0.25, 0.60, 0.65), (0.45, 0.46, 0.58), (0.65, 0.42, 0.62)])
@@ -191,14 +203,13 @@ def test_a_densified_request_is_one_path_of_the_same_objects(kind, top):
     assert alone.to_dict() == specs[1].to_dict()                         # a snapshot is the path's, whoever asks
 
 
-def test_a_densified_request_states_its_gap_and_its_reach_or_is_refused_by_name():
+def test_a_densified_request_states_its_gap_and_its_reach_or_is_refused_by_name(monkeypatch):
     law = _quantile_law(0.25)
-    t0 = time.perf_counter()
+    monkeypatch.setattr("dmipy_sim.geometry.densify._start", _no_placement)
     with pytest.raises(ValueError, match="needs min_gap"):
         packed_request("cylinder", 2000, law, 0.7, method="densify", seed=0)
-    with pytest.raises(ValueError, match="DENSIFY_LIMIT"):
-        packed_request("cylinder", 2000, law, DENSIFY_LIMIT["cylinder"] + 0.01, method="densify", seed=0,
-                       min_gap=1e-9)
+    with pytest.raises(ValueError, match="disk packing upper bound"):
+        packed_request("cylinder", 2000, law, 0.9, method="densify", seed=0, min_gap=0.3e-6)
     with pytest.raises(ValueError, match="DENSIFY_LIMIT"):
         packed_request("sphere", 2000, law, (0.3, DENSIFY_LIMIT["sphere"] + 0.01), method="densify", seed=0,
                        min_gap=1e-9)
@@ -208,4 +219,49 @@ def test_a_densified_request_states_its_gap_and_its_reach_or_is_refused_by_name(
         packed_request("sphere", 20, law, (0.1, 0.2), method="densify", seed=0, min_gap=1e-9, id="one")
     with pytest.raises(ValueError, match="repeats"):
         packed_request("sphere", 20, law, (0.1, 0.1), method="densify", seed=0, min_gap=1e-9)
-    assert time.perf_counter() - t0 < 1.0
+
+
+def test_ten_thousand_disks_well_above_sampled_jamming_are_refused_from_the_samples_alone(monkeypatch):
+    n = 10_000
+    law = dict(LAW, scale=0.25e-6)
+    sample_sizes = []
+
+    def sample_only(radii, *args, **kwargs):
+        assert len(radii) < n, "the full compression path started before the above-jamming refusal"
+        sample_sizes.append(len(radii))
+        return pack_cylinders(radii, *args, **kwargs)
+
+    monkeypatch.setattr("dmipy_sim.geometry.densify.pack_cylinders", sample_only)
+    with pytest.raises(ValueError, match=r"disk packing fraction 0\.9000 .*sampled jamming fraction 0\.\d+"):
+        packed_request("cylinder", n, law, 0.90, method="densify", seed=0, min_gap=1e-9)
+    assert len(sample_sizes) == 3
+
+
+def test_316_equal_cylinders_hold_the_micron_gap_at_every_snapshot():
+    fractions = (0.25, 0.62, 0.6201)
+    law = _quantile_law(0.0, 5e-6)
+    specs = packed_request("cylinder", 316, law, fractions, method="densify", seed=0, min_gap=1e-6)
+    for spec, fraction in zip(specs, fractions, strict=True):
+        assert spec.request["radius_law"] == law
+        assert SubstrateSpec.from_dict(spec.to_dict()).request["radius_law"] == law
+        assert np.all(_radii(spec) == 5e-6)
+        assert spec.realisation["packing_fraction"] == pytest.approx(fraction, rel=1e-12)
+        assert spec.realisation["min_gap"] >= 1e-6
+
+
+def test_a_dense_equal_disk_spec_records_mean_local_hexagonal_order():
+    radius = 1e-6
+    spec = packed_request("cylinder", 316, _quantile_law(0.0, radius), 0.83,
+                          method="densify", seed=0, min_gap=1e-9)
+    realised = SubstrateSpec.from_dict(spec.to_dict()).realisation
+    side = realised["cell_side"]
+    centers = np.asarray(spec.wall("objects").surface.instances["centers"], dtype=np.float64)[:, :2]
+    bonds = centers[:, None] - centers[None, :]
+    bonds -= side * np.round(bonds / side)
+    distances = np.linalg.norm(bonds, axis=-1)
+    neighbours = (distances > 0) & (distances <= 2.3 * radius)
+    harmonic = np.exp(6j * np.arctan2(bonds[..., 1], bonds[..., 0]))
+    count = neighbours.sum(axis=1)
+    expected = np.divide((neighbours * harmonic).sum(axis=1), count,
+                         out=np.zeros(len(count), dtype=complex), where=count > 0)
+    assert realised["mean_abs_psi6"] == pytest.approx(np.mean(np.abs(expected)), abs=1e-6)
