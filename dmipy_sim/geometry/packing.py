@@ -1,4 +1,7 @@
 """Packing helpers -- generate non-overlapping object positions for the packed geometries."""
+from typing import NamedTuple
+import warnings
+
 import numpy as np
 
 
@@ -34,57 +37,123 @@ def _rsa_place(radii_s, L, dim, rng, max_attempts, what):
     return centers
 
 
-def periodic_min_gap(centers, radii, L):
-    """Smallest clear gap between any two object surfaces, and between each object and its own
-    periodic image (at distance ``L``); ``inf`` for a single object in a box wider than itself.
+class GapReport(NamedTuple):
+    """Count and minimum of the clear gaps below the cell's float32 coordinate resolution (an overlap below it, the
+    rounding of a contact, counts as a gap of zero; an exact contact is not counted)."""
 
-    O(n) via a periodic neighbour search (:class:`scipy.spatial.cKDTree`, ``boxsize=L``) rather
-    than the full O(n^2) pairwise distance matrix (50,000 objects is a ~60 GB array, the OOM this
-    replaces, dmrai-lab/dmipy-sim#697), but exact regardless of how the objects are arranged: a
-    pair outside a search radius ``R`` has gap >= ``R - 2 * r_max``, so once the smallest gap
-    found WITHIN ``R`` is no larger than that bound, no uncaptured pair can beat it and growing
-    ``R`` further is pointless; otherwise ``R`` grows toward the radius that bound requires, at most
-    doubling per pass, and the tree is re-queried. ``R`` starts at ``2 * r_max``; a pass that
-    finds no pair within it (equal radii that do not overlap: every centre distance exceeds
-    ``2 r_max``) knows only the self-image gap, and growing ``R`` to that bound would search half the
-    box, every pair of the packing, so ``R`` doubles instead and meets the nearest neighbours on the
-    next pass. A configuration sparse enough to need ``R`` past half the box falls back to the
-    exhaustive pairwise matrix, correct by construction, over whatever's left (this only ever
-    triggers on a handful of objects in practice).
-    """
+    resolution: float  #: Longest cell side times 2**-24, in metres.
+    n_below: int
+    narrowest: float | None  #: Metres, or None when no gap is below resolution.
+
+
+def _periodic_gaps(centers, radii, L, *, below: float,
+                   find_minimum: bool) -> tuple[float, np.ndarray, np.ndarray]:
+    """Search one periodic tree for gaps below a threshold and optionally for the exact minimum."""
+    from scipy.spatial import cKDTree
+
     c = np.asarray(centers, np.float64)
     r = np.asarray(radii, np.float64)
-    n = len(r)
-    gap = float(np.min(L - 2.0 * r)) if n else float("inf")
-    if n > 1:
-        from scipy.spatial import cKDTree
-        r_max = float(r.max())
+    L = np.asarray(L, np.float64)
+    shortest = float(np.min(L))
+    self_gaps = shortest - 2.0 * r
+    minimum = float(self_gaps.min(initial=np.inf))
+    ids = np.flatnonzero(self_gaps < below)
+    rows = [np.column_stack((ids, ids))]
+    gaps = [self_gaps[ids]]
+    if len(r) > 1:
         wrapped = np.mod(c + L / 2.0, L)
-        tree = cKDTree(wrapped, boxsize=L)
-        R = 2.0 * r_max
+        tree = cKDTree(np.where(wrapped == L, 0.0, wrapped), boxsize=L)
+        diameter = 2.0 * float(r.max())
+        reach = diameter + max(0.0, below)
+        # Allow for rounding in the tree's wrapped coordinates. A pair's actual gap is
+        # evaluated below in the original coordinates using its minimum-image displacement.
+        margin = 8.0 * np.finfo(np.float64).eps * float(np.max(L))
+        limit = float(np.linalg.norm(np.broadcast_to(L, (c.shape[1],)))) / 2.0
+        first = True
         while True:
-            R_eff = min(R, 0.49 * L)
-            pairs = tree.query_pairs(r=R_eff, output_type="ndarray")
-            if len(pairs):
-                i, j = pairs[:, 0], pairs[:, 1]
+            radius = reach + margin if (first and below > 0) or reach >= limit else reach
+            pairs = tree.query_pairs(radius, output_type="ndarray")
+            if pairs.size:
+                i, j = pairs.T
                 dq = c[i] - c[j]
                 dq -= L * np.round(dq / L)
                 dist = np.sqrt(np.einsum("ij,ij->i", dq, dq))
-                gap = min(gap, float((dist - r[i] - r[j]).min()))
-            if R_eff - 2.0 * r_max >= gap:
+                gap = dist - r[i] - r[j]
+                minimum = min(minimum, float(gap.min()))
+                if first:
+                    near = gap < below
+                    rows.append(pairs[near])
+                    gaps.append(gap[near])
+            if not find_minimum or radius - margin - diameter >= minimum or reach >= limit:
                 break
-            if R_eff >= 0.49 * L:
-                # the periodic box is too small relative to r_max to prove the bound by search;
-                # finish exactly over the (necessarily few) objects this can still happen with.
-                dq = c[:, None, :] - c[None, :, :]
-                dq -= L * np.round(dq / L)
-                dist = np.sqrt(np.einsum("ijk,ijk->ij", dq, dq)) - r[:, None] - r[None, :]
-                iu = np.triu_indices(n, 1)
-                gap = min(gap, float(dist[iu].min()))
-                break
-            # the margin keeps the bound test above from landing a rounding error short
-            R = min((gap + 2.0 * r_max) * (1.0 + 1e-9), 2.0 * R_eff)
-    return gap
+            first = False
+            reach = min((minimum + diameter) * (1.0 + 1e-9) + 2.0 * margin, 2.0 * reach, limit)
+    pairs = np.concatenate(rows)
+    gap = np.concatenate(gaps)
+    order = np.lexsort((pairs[:, 1], pairs[:, 0]))
+    return minimum, pairs[order], gap[order]
+
+
+def periodic_min_gap(centers, radii, L):
+    """Smallest clear gap in metres, including each object's nearest periodic image.
+
+    The periodic neighbour search expands until the distance to every omitted
+    pair exceeds the smallest gap found plus twice the largest radius.
+    """
+    minimum, _, _ = _periodic_gaps(centers, radii, L, below=-np.inf, find_minimum=True)
+    return minimum
+
+
+def _checked_gaps(what, centers, radii, L, *, find_minimum: bool,
+                  names: list[str] | None = None, hint: str = "") -> tuple[float, GapReport]:
+    resolution = float(np.max(L)) * 2.0 ** -24
+    minimum, pairs, gaps = _periodic_gaps(centers, radii, L, below=resolution, find_minimum=find_minimum)
+    # The walk reads float32 centres, and a spec records them so: float32 rounding of a contact moves it by up to
+    # the resolution. An overlap below it is that rounding of a valid cell, not an overlap; it counts as contact.
+    limit = -resolution
+    overlaps = int(np.count_nonzero(gaps < limit))
+    if overlaps:
+        parts = []
+        negative = np.flatnonzero(gaps < limit)
+        for k in negative[:10]:
+            i, j = pairs[k]
+            if names is not None:
+                name = (f"{names[i]} against its own periodic image" if i == j
+                        else f"{names[i]} and {names[j]}")
+            else:
+                name = f"object {i} against its own periodic image" if i == j else f"objects {i} and {j}"
+            parts.append(f"{name}, overlap {-gaps[k]:.3e} m")
+        listing = "; ".join(parts)
+        if overlaps > 10:
+            listing = f"first ten: {listing}; and {overlaps - 10} more"
+        count = "1 object pair overlaps" if overlaps == 1 else f"{overlaps} object pairs overlap"
+        raise ValueError(f"{what}: {count} (periodic images included); {listing}." + (f" {hint}" if hint else ""))
+    near = np.maximum(gaps[(gaps != 0) & (gaps < resolution)], 0.0)
+    return max(minimum, 0.0) if minimum > limit else minimum, GapReport(
+        resolution, int(near.size), float(near.min()) if near.size else None)
+
+
+def check_packed_gaps(what, centers, radii, L, *, names: list[str] | None = None, hint: str = "") -> GapReport:
+    """Refuse overlaps and report positive gaps below float32 resolution.
+
+    Centres, radii and the periodic cell side lengths are in metres. Each object is
+    checked against its own nearest periodic image. Optional names identify
+    objects by their wall and row in a spec.
+    """
+    _, report = _checked_gaps(what, centers, radii, L, find_minimum=False, names=names, hint=hint)
+    return report
+
+
+def packed_clearance(what, centers, radii, L, *, hint="") -> tuple[float, GapReport]:
+    """Return the minimum clear gap in metres and warn about sub-resolution gaps."""
+    minimum, report = _checked_gaps(what, centers, radii, L, find_minimum=True, hint=hint)
+    if report.narrowest is not None:
+        count = "1 object pair has" if report.n_below == 1 else f"{report.n_below} object pairs have"
+        warnings.warn(
+            f"{what}: {count} a clear gap below what float32 coordinates resolve "
+            f"in this cell ({report.resolution:.3e} m). The narrowest is {report.narrowest:.3e} m.",
+            UserWarning, stacklevel=3)
+    return minimum, report
 
 
 def pack_cylinders(radii, target_vf=None, L=None, seed=0, max_attempts=100_000):

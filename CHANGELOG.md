@@ -5,6 +5,16 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **Packed cells refuse overlapping objects.** `PackedCylinders`, `PackedSpheres` and `PackedMyelinatedCylinders`,
+  and a stored spec of any of them (`geometry_from_spec`, `walk`, the drivers, `packed_request`), now raise on a cell
+  whose objects overlap; before, two cylinders overlapping by 3 µm built and walked without a word. The error names
+  the first ten overlapping pairs and the count, each overlap in metres (periodic images included, and an object
+  against its own image), and says what to change: move the centres apart, or build the cell with `pack_cylinders`,
+  `pack_spheres`, `pack_myelinated_cylinders` or `packed_request`. Myelinated and plain cylinders are checked together
+  at their outer walls. Touching objects and gaps of any positive size are still accepted. A gap, or an overlap, below
+  `L × 2⁻²⁴` metres (what float32 coordinates resolve; the rounding of a contact) is read as contact and gives a
+  warning, and `gap_report` states how many pairs and the narrowest. A packed cell must be periodic. Sphere unions and curved tubes still allow overlap. If you hold a cell that overlaps, re-pack it; its signals were not those of the stated
+  substrate. The walk of a cell without overlap is unchanged.
 - **A dataset page keeps its notes and is not overwritten in silence.** The manifest takes `notes`, short texts the
   card shows under "Notes" right after its opening paragraph; `publish(..., notes=[...])` adds them, a publish that
   states none keeps those there, and `remove_note` removes one. Before a publish replaces the README it compares the

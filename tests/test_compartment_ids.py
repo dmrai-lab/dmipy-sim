@@ -6,6 +6,8 @@ via `pool_of` -- agrees with it. The slow test at the end is what the convention
 permeable mesh with per-compartment T2 replays to the fused engine's answer, because the
 occupancy channel and the T2 array are indexed by the same id.
 """
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -14,6 +16,8 @@ import dmipy_sim as d
 import dmipy_replay as dr
 from dmipy_sim.engine.core import _walk_geometry
 from dmipy_sim.engine._fused import simulate_fused
+from dmipy_sim.spec import geometry_from_spec
+from dmipy_replay.spec.substrate import Seeding
 
 D = 2e-9
 EXTRA, INTRA, MYELIN = 0, 1, 2
@@ -71,8 +75,7 @@ def test_the_remaining_geometries_follow_the_same_convention():
         g = G[name]
         ids = np.asarray(jax.vmap(g.classify_position)(g.init_positions(512, jax.random.PRNGKey(0))))
         assert (ids == EXTRA).any() and (ids > 0).any()        # both pools seeded by default
-        centers = np.asarray(g._centers_jax) if name == "PackedCylinders" else g._centers_np
-        g_extra = type(g)(g._radii_np, centers, g._L_float, pool="extra")
+        g_extra = geometry_from_spec(replace(g.spec, seeding=Seeding([EXTRA])))
         assert (np.asarray(jax.vmap(g_extra.classify_position)(g_extra.init_positions(64, jax.random.PRNGKey(0)))) == EXTRA).all()
         assert int(g.classify_position(jnp.asarray(np.r_[g._centers_jax[0], 0.0][:3], jnp.float32))) == 1
     assert int(d.FreeDiffusion().classify_position(z)) == EXTRA

@@ -99,7 +99,7 @@ def _simple_geometry(n_cyl=4, radius=3e-6, target_vf=0.20, seed=0):
 
 
 def _inside_any(pos_xy, geom):
-    centers, radii, L = np.array(geom._centers_jax), geom._radii_np, geom._L_float
+    centers, radii, L = np.array(geom._centers_jax), geom._radii_np, geom.cell_sides[0]
     inside = np.zeros(len(pos_xy), bool)
     for k in range(len(radii)):
         dxy = pos_xy - centers[k]
@@ -159,7 +159,7 @@ def test_packed_cylinders_init_outside():
     pos_xy  = pos[:, :2]   # (N, 2)
     centers = np.array(geom._centers_jax)
     radii   = geom._radii_np
-    L       = geom._L_float
+    L       = geom.cell_sides[0]
 
     for k in range(len(radii)):
         dxy  = pos_xy - centers[k]
@@ -205,7 +205,7 @@ def test_packed_cylinders_walkers_stay_outside():
 
     centers = np.array(geom._centers_jax)
     radii   = geom._radii_np
-    L       = geom._L_float
+    L       = geom.cell_sides[0]
     tol     = 3e-4 * float(np.min(radii))
 
     # Project final positions to cross-section (orientation=[0,0,1] → xy plane)

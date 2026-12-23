@@ -312,6 +312,28 @@ Mesh(V, F, pool="extra", compartments=Compartments(extra=Pool(T2=0.08, D=1.7e-9)
 every geometry and for `Substrate`. A `Mesh` also declares which pool a driver seeds (`pool=`) and is
 placed in the bore by an acquisition rotation (`orientation=`), so the walk stays in the mesh frame.
 
+### Stated periodic cells
+
+```python
+from dmipy_sim.spec import cylinder_lattice, stated_pack
+
+cell = stated_pack("cylinder", [[0.0, 0.0]], [1e-6], [3e-6, 4e-6],
+                   source="Measured cell")
+sphere_cell = stated_pack("sphere", [[0.0, 0.0, 0.0]], [2.4e-6], [5.2e-6, 6e-6, 7e-6],
+                          source="Measured sphere cell")
+hex_cell = cylinder_lattice("hexagonal", radius=1e-6, spacing=2.1e-6,
+                            repeats=(3, 2), pool="extra")
+```
+
+The cylinder centres are in the cross-section plane. The periodic bounds are
+centred at zero and the cylinder axis is open. A sphere cell is periodic on
+all three axes. A hexagonal repeat has two
+cylinders and side lengths equal to the nearest-neighbour spacing and
+`sqrt(3)` times that spacing. A square repeat has one cylinder. Supply
+`area_fraction` in place of `spacing` to derive the spacing from the radius.
+Stated packs record the minimum clearance, including across periodic seams,
+and refuse overlaps. Rectangular packed cells use the JAX backend.
+
 ### Meshes
 
 ```python
