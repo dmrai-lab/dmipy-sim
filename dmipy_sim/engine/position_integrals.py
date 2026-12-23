@@ -151,7 +151,7 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
         raise RuntimeError("position_integrals: a GPU was required")
     spec.validate()
     geometry = geometry_from_spec(spec)
-    if not hasattr(geometry, "path_step"):
+    if not geometry.supports_path_step:
         raise ValueError(f"position_integrals: {type(geometry).__name__} cannot report reflected path pieces")
     if (any(float(v) != 0.0 for wall in spec.to_dict()["walls"] for v in wall["permeability"].values())
             or any(pool.susceptibility is not None for pool in spec.pools)):

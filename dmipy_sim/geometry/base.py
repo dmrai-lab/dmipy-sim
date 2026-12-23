@@ -462,6 +462,13 @@ class Geometry(ABC):
     #: geometry, never inferred from its class name.
     replay_parity = False
 
+    #: The sealed step can return its unwrapped end and time-averaged displacement.
+    supports_path_step = False
+
+    def path_step(self, r, step, key, label):
+        """Return the unwrapped end, mean displacement in metres, and bounce exhaustion for a sealed step."""
+        raise NotImplementedError(f"{type(self).__name__} cannot report reflected path pieces")
+
     #: `classify_position` returns an OBJECT id (0 = extra, 1..N = the object the walker is
     #: in) rather than a pool id. `core._walk_geometry` collapses it to two pools.
     classify_returns_object_id = False
@@ -690,6 +697,7 @@ class FreeDiffusion(Geometry):
     """Unbounded free diffusion — walkers move without any reflection."""
     replay_parity = True
     has_walls = False
+    supports_path_step = True
 
     @property
     def length_scales(self):

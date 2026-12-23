@@ -498,6 +498,7 @@ class PackedCylinders(_PackedCell):
     records the unwrapped path, and only the wall queries fold it into the cell.
     """
     replay_parity = True
+    supports_path_step = True
 
     supports_permeability = True   #: has a membrane a walker can cross
     carries_side = True            #: `permeate` accepts the walker's own side
@@ -720,6 +721,7 @@ class PackedSpheres(_PackedCell):
         images), metres. It sizes the bounce budget of the wall kernel.
     """
     replay_parity = True
+    supports_path_step = True
 
     supports_permeability = True   #: has a membrane a walker can cross
 
@@ -801,6 +803,14 @@ class PackedSpheres(_PackedCell):
         q_all = q_all - self._L_jax * jnp.floor(q_all / self._L_jax + jnp.float32(0.5))
         inside0 = jnp.any(jnp.sum(q_all * q_all, axis=1) < self._radii_jax ** 2)
         return self._kernel(r, d_hat, step_l, inside0, jnp.float32(kappa_over_D), jnp.float32(rho_over_D), perm_key)
+
+    def path_step(self, r, step, key, label):
+        length = jnp.linalg.norm(step)
+        direction = jnp.where(length > 0, step / jnp.maximum(length, self._eps_detect),
+                              jnp.zeros(3, jnp.float32))
+        hit, average = self._kernel(r, direction, length, label != 0, jnp.float32(0), jnp.float32(0),
+                                    key, integrate_path=True)
+        return hit.r, average, hit.exhausted
 
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:
         """Compartment ID: 0=extra-axonal, 1..N = inside sphere k (1-indexed)."""
