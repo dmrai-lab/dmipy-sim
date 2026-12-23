@@ -337,3 +337,39 @@ def test_the_first_publish_of_a_dataset_with_no_page_is_not_concerned(pack, hub)
     assert not hub.exists("README.md")
     pub.publish(pack, REPO, hub=hub)
     assert hub.exists("README.md")
+
+
+def test_a_changed_template_is_no_edit_and_a_hand_written_line_still_is(pack, hub, monkeypatch):
+    pub.publish(pack, REPO, hub=hub)
+    path = os.path.join(hub.root, "README.md")
+    assert _manifest(hub)["card_sha256"] == sha256_of(path)
+    render = pub.render_readme
+    monkeypatch.setattr(pub, "render_readme", lambda manifest, repo: render(manifest, repo) + "\nA new closing line.\n")
+    pub.publish(_pack(id="test/other"), REPO, hub=hub)
+    assert "A new closing line." in _readme(hub) and _manifest(hub)["card_sha256"] == sha256_of(path)
+    with open(path, "a") as f:
+        f.write("\nhand-written\n")
+    with pytest.raises(pub.CardEditedByHand, match="was edited by hand;"):
+        pub.publish(pack, REPO, hub=hub)
+
+
+def test_a_manifest_that_states_no_page_is_compared_with_todays_rendering(pack, hub):
+    pub.publish(pack, REPO, hub=hub)
+    manifest = _manifest(hub)
+    del manifest["card_sha256"]
+    with open(os.path.join(hub.root, "manifest.json"), "w") as f:
+        json.dump(manifest, f)
+    pub.publish(pack, REPO, hub=hub)                                            # the page is what today renders
+    with open(os.path.join(hub.root, "manifest.json"), "w") as f:
+        json.dump(manifest, f)
+    with open(os.path.join(hub.root, "README.md"), "a") as f:
+        f.write("\nan older closing line\n")
+    with pytest.raises(pub.CardEditedByHand, match="edited by hand or written by an older version"):
+        pub.publish(pack, REPO, hub=hub)
+
+
+@pytest.mark.parametrize("note", ["two\nlines", ""])
+def test_a_note_is_one_line(pack, hub, note):
+    with pytest.raises(ValueError, match="a note is one line"):
+        pub.publish(pack, REPO, hub=hub, notes=[note])
+    assert not hub.exists("manifest.json")

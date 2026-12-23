@@ -42,8 +42,8 @@ __all__ = ["publish", "remove_note", "manifest_row", "render_readme", "CardEdite
 
 
 class CardEditedByHand(RuntimeError):
-    """``card_edited_by_hand``: the dataset's live README is not what its live manifest renders, so a publish would
-    overwrite text somebody wrote on the page."""
+    """``card_edited_by_hand``: the dataset's live README is not the page last written from its manifest, so a publish
+    would overwrite text somebody wrote on it."""
 
 
 
@@ -360,17 +360,27 @@ def publish(pack_or_path, repo, *, path=None, hub=None, message=None, published_
                          published_commit=published_commit, notes=notes, replace_card=replace_card)
 
 
+def _page_files(manifest, repo):
+    """The manifest and the page it renders, as one commit writes them; the manifest states the page's sha256."""
+    readme = render_readme(manifest, repo).encode()
+    manifest["card_sha256"] = hashlib.sha256(readme).hexdigest()
+    return {MANIFEST: json.dumps(manifest, indent=1).encode(), README: readme}
+
+
 def _check_card(hub, head, manifest, repo, replace_card):
-    """Refuse to replace a live README that is not what the live ``manifest`` renders (a dataset with no card yet is
-    not concerned). ``replace_card`` is the sha256 of the live page, given to replace it knowingly."""
+    """Refuse to replace a live README that is not the page last written here: the one whose sha256 the live ``manifest``
+    states (``card_sha256``), so that a changed template is no edit. A manifest without it is compared with what it
+    renders today. A dataset with no card yet is not concerned. ``replace_card`` is the sha256 of the live page, given to
+    replace it knowingly."""
     if not hub.exists(README):
         return
     with open(hub.get_at(README, head), "rb") as f:
         live = f.read()
-    expected = render_readme(manifest, repo).encode()
-    if live == expected:
-        return
     live_sha = hashlib.sha256(live).hexdigest()
+    written = manifest.get("card_sha256")
+    expected = render_readme(manifest, repo).encode()
+    if live_sha == written or (written is None and live == expected):
+        return
     if replace_card == live_sha:
         log.warning("publish: replacing the card edited by hand (sha256 %s)", live_sha)
         return
@@ -380,8 +390,9 @@ def _check_card(hub, head, manifest, repo, replace_card):
             if not l.startswith("@@")]
     shown = "\n".join(diff[:40]) + (f"\n... ({len(diff) - 40} more lines)" if len(diff) > 40 else "")
     raise CardEditedByHand(
-        f"card_edited_by_hand: {repo}'s README.md is not what its manifest renders; publishing would overwrite it. "
-        f"Differing lines:\n{shown}\n"
+        f"card_edited_by_hand: {repo}'s README.md was edited by hand"
+        f"{' or written by an older version' if written is None else ''}; publishing would overwrite it. "
+        f"Lines that differ from what its manifest renders:\n{shown}\n"
         f"Either put the text into the manifest's `notes` (publish(..., notes=[...])), or replace the page knowingly "
         f"with publish(..., replace_card=\"{live_sha}\") (the live page's sha256).")
 
@@ -410,8 +421,8 @@ def remove_note(repo, note, *, hub=None, message=None, replace_card=None):
         if not notes:
             del manifest["notes"]
         try:
-            hub.commit({MANIFEST: json.dumps(manifest, indent=1).encode(), README: render_readme(manifest, repo).encode()},
-                       [], message or "remove a note from the card", parent=head)
+            hub.commit(_page_files(manifest, repo), [],
+                       message or "remove a note from the card", parent=head)
             return
         except StaleParent:
             continue
@@ -432,6 +443,9 @@ def _publish_file(local, meta, repo, *, path, hub, message, published_commit=Non
             published_commit = None
     sha, nbytes = sha256_of(local), os.path.getsize(local)
     row = manifest_row(meta, path, sha, nbytes, local=local, published_commit=published_commit)
+    for note in notes or ():
+        if len(str(note).splitlines()) != 1:
+            raise ValueError(f"publish: a note is one line of the page, not {str(note)!r}: write one note per line")
     from .hub import StaleParent
     for attempt in range(MANIFEST_TRIES):
         # the manifest is read at the head and the commit declares that head as its parent: two publishers of one
@@ -447,9 +461,8 @@ def _publish_file(local, meta, repo, *, path, hub, message, published_commit=Non
         manifest["packs"] = [r for r in manifest.get("packs") or [] if r.get("path") != path] + [row]
         if not manifest.get("substrate"):
             manifest["substrate"] = _substrate_summary(meta.get("substrate"))
-        readme = render_readme(manifest, repo)
         try:
-            hub.commit({path: local, MANIFEST: json.dumps(manifest, indent=1).encode(), README: readme.encode()}, [],
+            hub.commit({path: local, **_page_files(manifest, repo)}, [],
                        message or f"publish {meta['id']} ({path})", parent=head)
             break
         except StaleParent:
