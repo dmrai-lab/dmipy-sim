@@ -236,7 +236,7 @@ def test_the_field_law_is_a_sum_of_solid_harmonics_and_nothing_else():
     h = 2e-4
     for p in ([0.012, -0.019, 0.021], [-0.03, 0.01, 0.04], [0.0, 0.0, 0.0]):
         p = np.asarray([p])
-        lap = sum(float(s.b0_offset(p + h * e)) - 2 * float(s.b0_offset(p)) + float(s.b0_offset(p - h * e))
+        lap = sum(s.b0_offset(p + h * e).item() - 2 * s.b0_offset(p).item() + s.b0_offset(p - h * e).item()
                   for e in np.eye(3)) / h ** 2
         assert abs(lap) < 1e-9, f"the field is not harmonic at {p}: laplacian {lap:.2e}"
         # and the gradient of a harmonic field is divergence-free -- the bowl's was not
@@ -320,8 +320,8 @@ def test_the_field_offset_is_zero_at_isocentre_and_refused_beyond_its_anchor():
     u = rng.normal(size=(60000, 3)); u /= np.linalg.norm(u, axis=1, keepdims=True)
     P = u * (0.999 * s.b0_validity_radius * rng.random(60000) ** (1 / 3))[:, None]
     assert np.ptp(s.b0_offset(P) / s.field_T * 1e6) == pytest.approx(1100.0, rel=0.03)
-    hi = float(s.b0_offset(np.array([[0.0755, 0, 0]])))
-    lo = float(s.b0_offset(np.array([[-0.0755, 0, 0]])))
+    hi = s.b0_offset([[0.0755, 0, 0]]).item()
+    lo = s.b0_offset([[-0.0755, 0, 0]]).item()
     assert abs(hi - lo) > 0.2 * max(abs(hi), abs(lo))   # the odd harmonic, doing its job
     with pytest.raises(ValueError, match="anchored at 8 cm"):
         s.b0_offset([[0.0, 0.0, 0.12]])

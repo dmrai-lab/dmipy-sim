@@ -83,7 +83,7 @@ def workflow_problem(statement, source):
             return "third-party install must enforce lock hashes"
     if "--require-hashes" in statement and filenames:
         args = statement[install.end():].partition(" #")[0].strip()
-        if re.fullmatch(r"(?:--quiet )?--require-hashes(?: -r ci/locks/[\w.-]+\.lock)+", args):
+        if re.fullmatch(r"(?:--quiet )?(?:--no-deps )?--require-hashes(?: -r ci/locks/[\w.-]+\.lock)+", args):
             return None
         return "install adds arguments outside the tree lock"
     # VCS, local projects and verified wheels have no index dependencies at this step.
