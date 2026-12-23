@@ -21,6 +21,10 @@ the project follows [Semantic Versioning](https://semver.org/).
   substrate's row (`envelope`), read by `Recipe.envelope_of(name)`, so two substrates that need different values get
   them. `family_envelope` is now `substrate_envelope`; the `FAMILIES` table and the `Family` class are gone (the
   generators of substrates are `SOURCES` and `Recipe`), and a plan states an envelope per substrate (`envelopes`).
+- **Removed names, and what to call instead.** `replay.container.read_pack(path, allow_uncertified=...)`: dmipy-replay's
+  `read_rpk` with the same arguments. `merge_packs(..., allow_uncertified=True)`: read each shard that states no
+  certificate with `read_rpk(path, allow_uncertified=True)` and pass the packs. `engine.physics.crossing_sub_steps` and
+  `permeable_sub_steps`: `resolve_sub_steps`.
 
 ## [Unreleased]
 
