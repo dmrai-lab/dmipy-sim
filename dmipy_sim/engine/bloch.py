@@ -88,8 +88,8 @@ def _build_rf_schedule(rf_events, dt, n_t):
             raise ValueError(
                 f"rf_pulse_starts_before_sequence: the finite pulse {e.label!r} centred at t_s = {e.t_s:.6g} s with "
                 f"duration_s = {e.duration_s:.6g} s begins at {e.t_s - e.duration_s / 2.0:.6g} s, before the sequence "
-                f"starts at 0. Centre it at t_s = {e.duration_s / 2.0:.6g} s (half its length) or later; for the excitation "
-                f"of a sequence built from a SequenceTiming, state t_prep = {e.duration_s / 2.0:.6g} s or more")
+                f"starts at 0. Centre it at t_s = {e.duration_s / 2.0:.6g} s (half its length) or later, "
+                f"and move what follows it by as much")
         if e.duration_s > 0.0:
             # The first step comes from the pulse's start. The centre of a pulse of odd length lies on half a step, where
             # rounding it would move the pulse by a whole step with the last digit of ``t_s``. A tie takes the later step.

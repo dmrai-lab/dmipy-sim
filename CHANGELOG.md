@@ -532,8 +532,8 @@ the project follows [Semantic Versioning](https://semver.org/).
   before `t = 0`. The forward engines started it at step 0 and played all of it, where dmipy-replay's reader pressed
   its first half into `t = 0` and ended it at half its length; the two gave different states. Both now refuse it by
   name, `rf_pulse_starts_before_sequence`, and the message states the earliest valid centre, `duration_s / 2`. Nothing is shifted or clipped. A hard pulse (`duration_s = 0`) at `t = 0` and a pulse that begins
-  exactly at 0 play as before. To keep what the forward engine played, move the pulse's centre to half its length; for a sequence built with
-  `SequenceTiming(t_excite=...)`, state a `t_prep` of at least `t_excite / 2`.
+  exactly at 0 play as before. To keep what the forward engine played, move the pulse's centre to half its length, and what
+  follows it by the same time, so that the echo stays an echo.
 
 ## [3.0.2] - 2026-12-22
 
