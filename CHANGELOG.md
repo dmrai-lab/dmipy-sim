@@ -13,8 +13,7 @@ the project follows [Semantic Versioning](https://semver.org/).
   `pack_spheres`, `pack_myelinated_cylinders` or `packed_request`. Myelinated and plain cylinders are checked together
   at their outer walls. Touching objects and gaps of any positive size are still accepted. A gap, or an overlap, below
   `L × 2⁻²⁴` metres (what float32 coordinates resolve; the rounding of a contact) is read as contact and gives a
-  warning, and `gap_report` states how many pairs and the narrowest. A spec whose in-plane faces are not periodic is
-  checked without images. Sphere unions and curved tubes still allow overlap. If you hold a cell that overlaps, re-pack it; its signals were not those of the stated
+  warning, and `gap_report` states how many pairs and the narrowest. A packed cell must be periodic. Sphere unions and curved tubes still allow overlap. If you hold a cell that overlaps, re-pack it; its signals were not those of the stated
   substrate. The walk of a cell without overlap is unchanged.
 - **The forward engine plays a sequence with preparation time.** A sequence built with `SequenceTiming(t_prep=...)`
   begins `t_prep` before its excitation and states its echo time from the centre of the excitation. The signal is read
