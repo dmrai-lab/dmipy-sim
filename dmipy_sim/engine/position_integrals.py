@@ -61,6 +61,10 @@ def _time(value, name):
 
 
 def _entries(plan, end):
+    unsupported = plan.keys() - {"anchor_s", "entries", "step_s", "q_rad_per_m_max",
+                                 "gradient_t_per_m_max", "rounding_budget"}
+    if unsupported:
+        raise ValueError(f"position_integrals: unsupported parameters {', '.join(sorted(unsupported))}")
     anchor = _time(plan["anchor_s"], "anchor_s")
     entries = []
     for row in plan["entries"]:
@@ -150,6 +154,7 @@ def _advance(geometry, starts, keys, labels, schedule, diffusion, step, steps, b
 
         initial = (start, key, jnp.bool_(False), jnp.zeros((instant_steps.size, 3), dtype=jnp.float64),
                    jnp.zeros((stretch_left.size, 3), dtype=jnp.float64))
+        bands: tuple = ()
         if band_count:
             state, projected, _, _, _, _, qv, _ = ring_scan(
                 interval, initial, steps, band_count, order, has_blt=False, dtype=jnp.float64)
@@ -157,7 +162,6 @@ def _advance(geometry, starts, keys, labels, schedule, diffusion, step, steps, b
             bands = (coeffs, residual, qv[0])
         else:
             state = jax.lax.fori_loop(0, steps, lambda i, carry: interval(carry, i)[0], initial)
-            bands = ()
         return state[3], state[4], state[2], bands
 
     return jax.vmap(one)(starts, keys, labels)
@@ -219,7 +223,8 @@ def _precision(plan, kind):
 
 def _round_row(values, number_step, entry, seed, first_walker):
     """Stochastic rounding on the declared lattice, independent of walk keys and row selection."""
-    counter = np.random.PCG64(np.random.SeedSequence([seed, *repr(entry).encode("ascii")]))
+    identity = f"{entry.kind}:{entry.left}:{entry.right}".encode("ascii")
+    counter = np.random.PCG64(np.random.SeedSequence([seed, *identity]))
     counter.advance(first_walker * 3)
     scaled = values / number_step
     lower = np.floor(scaled)
@@ -232,6 +237,8 @@ def _round_row(values, number_step, entry, seed, first_walker):
 def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, require_gpu, batch_size, bounce_budget, envelope,
                    run):
     """Walk a sealed substrate and store anchored rows on its exact clock."""
+    from dmipy_replay.replay.codec import MAX_BITS, lane_dtype
+
     if require_gpu and jax.devices()[0].platform != "gpu":
         raise RuntimeError("position_integrals: a GPU was required")
     if n_walkers is None or n_walkers <= 0 or batch_size <= 0 or first_walker < 0:
@@ -257,6 +264,7 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     anchor, entries = _entries(plan, end)
     step, indices, rules = _clock(geometry, diffusion, end, entries, plan.get("step_s"))
     record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=indices[end],
+                  diffusivity_m2_per_s=str(_time(diffusion, "diffusivity")), clock="seconds from walk start",
                   frame="substrate", unwrapped=True, notice=NOTICE, entries=[])
     bands = _band_count(end, step, envelope)
     record["bands_per_window"] = bands
@@ -308,10 +316,17 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
         item.update(anchor_s=str(anchor), rounding_max=float(rounding[i]))
         if parts[i]:
             number_step, sensitivity = precisions[entry.kind]
-            item.update(number_step=number_step, rounding_phase_max=sensitivity * rounding[i], zero=False)
-            rows.append(np.concatenate(parts[i]))
+            values = np.concatenate(parts[i])
+            # Signed two's-complement depth, including the asymmetric negative limit.
+            magnitude = max(int(values.max()), -1 - int(values.min()))
+            bits = 1 + max(0, magnitude).bit_length()
+            if bits > MAX_BITS:
+                raise ValueError(f"position_integrals.rounding_budget: entry {i} requires {bits} bits; "
+                                 f"the position codec holds at most {MAX_BITS}")
+            item.update(number_step=number_step, rounding_phase_max=sensitivity * rounding[i], zero=False, bits=bits)
+            rows.append(values.astype(lane_dtype(bits)))
         else:
-            item.update(number_step=None, rounding_phase_max=0.0, zero=True)
+            item.update(number_step=None, rounding_phase_max=0.0, zero=True, bits=0)
         record["entries"].append(item)
     labels = np.asarray(labels, dtype=np.int8)
     coefficients = (_coefficients(storage, record, geometry, spec, diffusion, float(end), labels, envelope,
@@ -324,7 +339,7 @@ def pack_integrals(walk, *, id, license, citation, out_path, provenance, pack_li
                    codec, chunk_walkers):
     """Write the position column as lossless chunks of the walk's rounded integers."""
     from dmipy_replay import ReplayPack
-    from dmipy_replay.replay.codec import CODEC, MAX_BITS, encode_chunks, lane_dtype
+    from dmipy_replay.replay.codec import CODEC, encode_chunks
     from ..replay.bank import build_replay_pack, cell_grid
     from ..replay.container import write_rpk
 
@@ -337,19 +352,13 @@ def pack_integrals(walk, *, id, license, citation, out_path, provenance, pack_li
               "reserved": ["local_time_instants", "field_instants"]}
     part = iter(walk.rows)
     for index, entry in enumerate(walk.plan["entries"]):
-        item = dict(entry, bits=0, stream=None, chunks=None)
+        item = dict(entry, stream=None, chunks=None)
         if not entry["zero"]:
             values = next(part)
-            # Signed two's-complement depth, including the asymmetric negative limit.
-            magnitude = max(int(values.max()), -1 - int(values.min()))
-            bits = 1 + max(0, magnitude).bit_length()
-            if bits > MAX_BITS:
-                raise ValueError(f"position_integrals.rounding_budget: entry {index} requires {bits} bits; "
-                                 f"{codec} holds at most {MAX_BITS}")
             stream, chunks = f"position_integrals_{index}", f"position_integrals_{index}_chunks"
-            arrays[stream], arrays[chunks] = encode_chunks(values.astype(lane_dtype(bits)), bits, chunk_walkers,
+            arrays[stream], arrays[chunks] = encode_chunks(values, entry["bits"], chunk_walkers,
                                                            codec=codec)
-            item.update(bits=bits, stream=stream, chunks=chunks)
+            item.update(stream=stream, chunks=chunks)
         record["entries"].append(item)
     roundoff = float(sum(e["rounding_phase_max"] for e in record["entries"]))
     record["rounding_signal_bound"] = roundoff

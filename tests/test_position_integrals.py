@@ -58,7 +58,13 @@ def _decoded(pack):
     ]
 
 
-def test_position_times_require_exact_grid():
+def test_integral_edges_are_on_the_physics_grid():
+    from fractions import Fraction
+
+    times = (Fraction(0), Fraction("0.0025"), Fraction("0.08"))
+    walk = _walk([_instant(str(t)) for t in times], step="1/232400", duration="0.1", n=4)
+    step = Fraction(walk.plan["step_s"])
+    assert [time / step for time in times] == [0, 581, 18592]
     with pytest.raises(ValueError, match=r"11/100000 s.*nearest 1/10000 and 1/5000 s"):
         _walk([_instant("0"), _instant("0.00011")], step="0.0001")
 
@@ -104,8 +110,10 @@ def test_periodic_path_step_keeps_the_unwrapped_endpoint():
     np.testing.assert_allclose(mean, displacement / 2, rtol=2e-7)
 
 
-def test_mixed_entries_and_optional_bands_share_the_walk(tmp_path):
+def test_requested_bands_share_the_walk_with_integrals(tmp_path):
+    from dmipy_analytic.constants import GAMMA
     from dmipy_replay import Envelope
+    from scipy.stats import norm
 
     zero = _instant("0")
     instant = _instant("0.0025")
@@ -121,9 +129,32 @@ def test_mixed_entries_and_optional_bands_share_the_walk(tmp_path):
         np.testing.assert_array_equal(both, banded)
     pack = _pack(hybrid, tmp_path / "hybrid.rpk")
     assert pack.K == 16
+    assert np.stack(_decoded(pack)[1:], axis=1).shape == (32, 3, 3)
     assert pack.meta["walk_params"]["position_integrals"]["band_hz"] == 400.0
     for rounded, entry, decoded in zip(hybrid.rows, hybrid.plan["entries"][1:], _decoded(pack)[1:], strict=True):
         np.testing.assert_array_equal(rounded * entry["number_step"], decoded)
+    _, first, last = _decoded(pack)[1:]
+    strength = 1.2
+    square = GAMMA * strength * (first[:, 0] - last[:, 0])
+    duration, width, gap = hybrid.T, 0.0025, 0.01
+    modes = np.arange(1, 16385)
+    omega = np.pi * modes / duration
+    weights = np.sqrt(2 / duration) * (1 - np.cos(omega * width) - np.cos(omega * gap)
+                                        + np.cos(omega * (gap + width))) / omega
+    coeff = hybrid.bands.position_coeffs[:, 0, :, 0]
+    band = GAMMA * strength * (coeff[:, 2:] @ weights[:pack.K] - coeff[:, 1] * width * gap / duration)
+    # The free piecewise-linear path has the covariance of the conditional
+    # mean of a Brownian path on the step grid, so its discarded phase variance
+    # is bounded by the continuum bridge series. The final tail is bounded by
+    # the integral of k^-4 using |cos(a)-cos(b)-cos(c)+cos(d)| <= 4.
+    tail = slice(pack.K, None)
+    tail_variance = np.sum(2 * hybrid.diffusivity * (weights[tail] / omega[tail])**2)
+    tail_variance += 64 * hybrid.diffusivity * duration**3 / (3 * np.pi**4 * modes[-1]**3)
+    path_error = GAMMA * strength * np.sqrt(tail_variance) + pack.meta["fidelity"]["err_max"]
+    phase_errors = np.abs(square - band)
+    sampling_error = norm.isf(0.001) * phase_errors.std(ddof=1) / np.sqrt(len(phase_errors))
+    rounding_error = pack.meta["walk_params"]["position_integrals"]["rounding_signal_bound"]
+    assert phase_errors.mean() <= path_error + rounding_error + sampling_error
 
 
 @pytest.mark.parametrize(("kwargs", "refusal"), [
