@@ -73,6 +73,9 @@ def _build_rf_schedule(rf_events, dt, n_t):
     steps with the flip split evenly, or by its envelope (the excitation at ``t_s = 0`` runs
     forward from step 0); ``duration_s = 0`` is the instantaneous hard-pulse limit (one step).  Distinct
     pulses are not expected to overlap a step.
+
+    Of a finite pulse that runs past the last step only the steps on the grid are played, and the frame returns at the
+    last of them: the state is the one a longer sequence has at that step. A pulse that begins after the end is refused.
     """
     dflip = np.zeros(n_t, dtype=np.float64)
     axis = np.zeros(n_t, dtype=np.float64)
@@ -86,20 +89,23 @@ def _build_rf_schedule(rf_events, dt, n_t):
             i_start = max(0, int(np.floor(e.t_s / dt - nsub / 2 + 0.5 + 1e-6)))
         else:
             i_start = int(round(e.t_s / dt))
+        if i_start > n_t:
+            raise ValueError(f"RF event at t = {e.t_s:.6g} s begins after the sequence's end at {n_t * dt:.6g} s")
         dflips, axes = e.flip_split(nsub)                      # even, or by the pulse's envelope
-        for j in range(nsub):
+        played = min(nsub, n_t - i_start) if e.duration_s > 0.0 else 1
+        for j in range(played):
             i = min(i_start + j, n_t - 1)
             dflip[i] += dflips[j]
             axis[i] = axes[j]
-        if e.duration_s > 0.0 and e.offset_hz != 0.0:
+        if played > 0 and e.duration_s > 0.0 and e.offset_hz != 0.0:
             end = e.duration_s
             edges = np.linspace(0.0, end, nsub + 1)
             # Keep the last in-pulse interval separate from the endpoint jump:
             # MT applies RF and rotating-frame precession together on sub-steps.
             edges[-1] = np.nextafter(end, 0.0)
-            steps = np.minimum(i_start + np.arange(nsub), n_t - 1)
-            np.add.at(carrier, steps, rf_carrier_phase(e.offset_hz, 0.0, end, edges[:-1], edges[1:]))
-            unwind[steps[-1]] += rf_carrier_phase(e.offset_hz, 0.0, end, edges[-1], end)
+            steps = i_start + np.arange(played)
+            carrier[steps] += rf_carrier_phase(e.offset_hz, 0.0, end, edges[:played], edges[1:played + 1])
+            unwind[steps[-1]] += rf_carrier_phase(e.offset_hz, 0.0, end, edges[played], end)
     return dflip, axis, carrier, unwind
 
 

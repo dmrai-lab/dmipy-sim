@@ -270,3 +270,32 @@ def test_an_echo_inside_a_carrier_pulse_uses_the_water_frame(binding):
     signal = _simulate_bloch(1, 1e-16, seq, Sphere(radius=0.01), r0=np.zeros((1, 3)),
                              T1=T1, T2=T2, off_resonance_hz=field, sub_steps=2, **opts)
     np.testing.assert_allclose(signal[0], expected[:, 0] + 1j * expected[:, 1], atol=1e-3 if binding else 0.035, rtol=0)
+
+
+@pytest.mark.parametrize('offsets', [(0.0, 0.0), (500.0, 1000.0)], ids=['on-resonance', 'offset'])
+@pytest.mark.parametrize('binding', [False, True], ids=['plain', 'binding'])
+def test_a_sequence_that_ends_inside_a_pulse_is_the_longer_one_read_there(binding, offsets):
+    from dmipy_sim import Sphere
+
+    dt = 2e-5
+    rf = [RFEvent(47.5 * dt, 60.0, axis_deg=23.0, duration_s=75 * dt, offset_hz=offsets[0]),
+          RFEvent(149 * dt, 60.0, axis_deg=54.0, duration_s=38 * dt, offset_hz=offsets[1])]
+    opts = dict(kappa_MT=1e-5, dwell_time=0.005, T1_bound=0.09, T2_bound=0.025, off_resonance_bound=0.0,
+                equilibrate_binding='off') if binding else {}
+
+    def play(steps, readout):
+        seq = ScannerSequence(G=np.zeros((1, steps, 3)), dt=dt, rf=rf, readout=readout)
+        return _simulate_bloch(1, 1e-16, seq, Sphere(radius=0.01), r0=np.zeros((1, 3)), T1=0.09, T2=0.025,
+                               off_resonance_hz=113.0, sub_steps=2, **opts)[0]
+
+    ends = (131, 149, 157, 168, 169)                       # the second pulse plays steps 130 to 167
+    longer = play(190, tuple(end - 1 for end in ends))
+    np.testing.assert_allclose([np.ravel(play(end, (end - 1,)))[0] for end in ends], longer, atol=1e-6, rtol=0)
+
+
+def test_a_pulse_that_begins_after_the_sequence_is_refused():
+    from dmipy_sim.engine.bloch import _build_rf_schedule
+
+    for duration in (0.0, 40e-5):
+        with pytest.raises(ValueError, match="after the sequence's end"):
+            _build_rf_schedule([RFEvent(130e-5, 60.0, duration_s=duration)], 1e-5, 100)

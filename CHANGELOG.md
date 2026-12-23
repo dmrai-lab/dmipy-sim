@@ -31,6 +31,8 @@ the project follows [Semantic Versioning](https://semver.org/).
 - **A finite pulse of an odd number of time steps starts on its own step.** Its centre lies on half a step, and the
   rounding could start it one step late, depending on how the centre was written (`47.5 * dt` or `start + length / 2`).
   With steps of 20 µs and an offset of 500 Hz this moved a signal by 0.006.
+- **A sequence that ends inside a pulse plays only what fits.** The rest of the pulse was pressed into the last step.
+  The state is now the one a longer sequence has at that step. A pulse that begins after the end is refused.
 - **The closed-form cylinder field read takes a walker's compartment from its carried source label.** Earlier versions
   classified it from the float32 radius, so a read could flicker between regions for walkers within rounding distance
   of a wall.
