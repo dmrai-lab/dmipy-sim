@@ -36,7 +36,13 @@ margin below 0.838 measured for 1,000 bidisperse disks of diameter ratio 1.4. Th
 large-system peak for that mixture (O'Hern et al., Phys. Rev. Lett. 88, 075507, 2002). Finite systems
 have a distribution of thresholds, dependent on the packing protocol. For large inputs, coarse FIRE
 paths on small samples of the same radii screen requests far above the sampled jamming points. The
-full seeded path decides requests near those points.
+full seeded path decides requests near those points. Measured over eight radius laws (equal; Gamma
+with CV 0.2, 0.5, 0.65 and 1.0; a 50:50 two-size mixture with diameter ratio 1.4; log-normal with CV
+0.5; and 5% of disks at four times the small radius), six seeds each at 256 disks, two seeds at
+1,000 disks for the five laws with the smallest distances, and a second gap of 1e-8 m beside 1e-9 m
+for two laws, all at a mean radius of 1e-6 m, none of the 70 full paths reached the lowest density
+the screen refuses for the same radii and gap. The smallest distance was 0.008, for equal disks at
+256 disks with seed 5: the path's last relaxed stop 0.887 against a refusal at 0.895.
 
 Equal disks form hexagonally ordered patches. For 2,000 disks of radius 1e-6 m with seed 0 and a gap of 1e-9 m,
 order was already visible at fraction 0.80 (32.6% had local `|psi6| > 0.9`, mean 0.693) and stronger at 0.85
