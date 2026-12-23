@@ -12,7 +12,7 @@ from ..math.step_law import LONGEST_STEP
 from ._boundary import (keep_side_radial, keep_side_radial_host, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
                         BounceLoop, WallHit, TrialLog, bounce_budget, wall_push)
 from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
-from .packing import periodic_min_gap
+from .packing import packed_clearance
 
 _TINY = 1e-30
 
@@ -363,7 +363,8 @@ class PackedCylinders(Geometry):
         Cylinder radii in metres.
     centers : np.ndarray, shape (N, 2)
         Cylinder centre positions in the cross-section plane, metres.
-        Must come from ``pack_cylinders()`` (or otherwise be non-overlapping).
+        Must come from ``pack_cylinders()`` (or otherwise be non-overlapping): a negative clear gap,
+        periodic images included, is refused by name at construction, listing the overlapping pairs.
     L : float
         Side-length of the periodic square domain in metres.
     permeability : float, array-like (N,) or PermeabilitySchedule, optional
@@ -383,6 +384,9 @@ class PackedCylinders(Geometry):
     min_gap : float
         Minimum clear gap between any two cylinder surfaces (including periodic
         images), metres. It sizes the bounce budget of the wall kernel.
+    gap_report : GapReport
+        The float32 resolution of the cell in metres, the count of positive gaps below it,
+        and the narrowest of those gaps in metres.
 
     Notes
     -----
@@ -434,6 +438,8 @@ class PackedCylinders(Geometry):
             if surface_relaxivity_t2 is not None else None
         )
         self.permeability, self.permeability_table = permeability_of(permeability, len(radii), "PackedCylinders")
+        self.min_gap, self.gap_report = packed_clearance(
+            "PackedCylinders", centers, radii, float(L), hint="Place the cylinders with pack_cylinders or move the centres apart.")
 
         self._L_float  = float(L)
         self._radii_np = radii.copy()
@@ -451,7 +457,6 @@ class PackedCylinders(Geometry):
         self._eps_detect = jnp.float32(1e-7 * min_r)
         self._nudge      = jnp.float32(1e-4 * min_r)
 
-        self.min_gap = self._compute_min_gap(centers, radii, float(L))
         # the wall kernel, built here (outside any trace) at the worst-case step the sub-step
         # rule allows, R_min / 6
         self._build_kernel = lambda count, budget, trials=False, nodes=None: packed_wall_kernel(
@@ -463,10 +468,10 @@ class PackedCylinders(Geometry):
     def length_scales(self):
         return LengthScales(min_feature=float(np.min(self._radii_np)), min_gap=self.min_gap)
 
-    @staticmethod
-    def _compute_min_gap(centers, radii, L):
-        """Minimum clear gap between any two cylinder surfaces (periodic)."""
-        return periodic_min_gap(centers, radii, L)
+    def packed_objects(self):
+        """Return the cylinder centres as the walk holds them (float32 values) and the stated radii, in metres, as
+        float64 arrays: what a spec of this cell records."""
+        return np.asarray(self.device_host("_centers_jax"), float), self._radii_np.copy()
 
     def init_positions(self, n_walkers, key):
         """Uniform placement in the periodic box: over the whole cell (``pool=None``, so the lumens hold their
@@ -617,7 +622,8 @@ class PackedSpheres(Geometry):
         Sphere radii in metres.
     centers : np.ndarray, shape (N, 3)
         Sphere centre positions in metres.
-        Must come from ``pack_spheres()`` (or otherwise be non-overlapping).
+        Must come from ``pack_spheres()`` (or otherwise be non-overlapping): a negative clear gap,
+        periodic images included, is refused by name at construction, listing the overlapping pairs.
     L : float
         Side-length of the periodic cubic domain in metres.
     surface_relaxivity_t2 : float, optional
@@ -634,6 +640,9 @@ class PackedSpheres(Geometry):
     min_gap : float
         Minimum clear gap between any two sphere surfaces (including periodic
         images), metres. It sizes the bounce budget of the wall kernel.
+    gap_report : GapReport
+        The float32 resolution of the cell in metres, the count of positive gaps below it,
+        and the narrowest of those gaps in metres.
     """
     replay_parity = True
 
@@ -669,6 +678,8 @@ class PackedSpheres(Geometry):
             if surface_relaxivity_t2 is not None else None
         )
         self.permeability, self.permeability_table = permeability_of(permeability, len(radii), "PackedSpheres")
+        self.min_gap, self.gap_report = packed_clearance(
+            "PackedSpheres", centers, radii, float(L), hint="Place the spheres with pack_spheres or move the centres apart.")
 
         self._L_float   = float(L)
         self._radii_np  = radii.copy()
@@ -682,7 +693,6 @@ class PackedSpheres(Geometry):
         self._eps_detect = jnp.float32(1e-7 * min_r)
         self._nudge      = jnp.float32(1e-4 * min_r)
 
-        self.min_gap = self._compute_min_gap(centers, radii, float(L))
         # the wall kernel, built here (outside any trace) at the worst-case step the sub-step
         # rule allows, R_min / 6
         self._build_kernel = lambda count, budget, trials=False: packed_wall_kernel(
@@ -694,10 +704,9 @@ class PackedSpheres(Geometry):
     def length_scales(self):
         return LengthScales(min_feature=float(np.min(self._radii_np)), min_gap=self.min_gap)
 
-    @staticmethod
-    def _compute_min_gap(centers, radii, L):
-        """Minimum clear gap between any two sphere surfaces (periodic, 3D)."""
-        return periodic_min_gap(centers, radii, L)
+    def packed_objects(self):
+        """Return the stated sphere centres and radii in metres as float64 arrays."""
+        return self._centers_np.copy(), self._radii_np.copy()
 
     def init_positions(self, n_walkers, key):
         """Uniform placement in the periodic cube: over the whole cell (``pool=None``, so the spheres hold their

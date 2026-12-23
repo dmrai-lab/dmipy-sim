@@ -13,6 +13,7 @@ from ._boundary import (vdot, keep_side_radial, keep_side_radial_host, specular,
                         BounceLoop, TrialLog, wall_push, bounce_budget)
 
 from .base import Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows, _is_host_key
+from .packing import packed_clearance
 from ..compartments import Compartments, Pool
 
 _TINY = 1e-30
@@ -265,8 +266,10 @@ def concentric_bounce_budget(inner, outer, nudge, min_gap, step_max):
     derived = 0
     if np.any(sheath_np):
         thick_min = float(np.min((outer_np - inner_np)[sheath_np]))
-        passage = min(float(min_gap), thick_min, chord_floor)
+        passage = min(thick_min, chord_floor) if min_gap == 0.0 else min(float(min_gap), thick_min, chord_floor)
         derived = int(max(2.0, np.ceil(float(step_max) / passage) + 1))
+        if min_gap == 0.0:
+            derived = max(derived, bounce_budget(R_in_min, nudge, min_gap, step_max))
     if np.any(plain_np):
         derived = max(derived, bounce_budget(float(np.min(outer_np[real_np])), nudge, min_gap, step_max))
     return derived
@@ -1051,7 +1054,8 @@ class PackedMyelinatedCylinders(Geometry):
         outside that range, and a myelinated cylinder whose sheath has no positive thickness in float32, are
         refused by name.
     centers : np.ndarray, shape (N_actual, 2)
-        Cylinder centre positions in metres, [-L/2, L/2) convention.
+        Cylinder centre positions in metres, [-L/2, L/2) convention. Sheathed and plain cylinders
+        share one clearance check at their outer walls, including periodic images.
     cell_size : float
         Side-length of the periodic square cell in metres.
     N_max : int, optional
@@ -1298,6 +1302,9 @@ class PackedMyelinatedCylinders(Geometry):
                              f"thickness; cylinders {np.flatnonzero(thin).tolist()} have inner radii "
                              f"{inner_radii[thin].tolist()} m and outer radii {outer_radii[thin].tolist()} m, which do not "
                              f"differ in float32 (a cylinder without a sheath has g-ratio 1)")
+        self.min_gap, self.gap_report = packed_clearance(
+            "PackedMyelinatedCylinders", centers, outer_radii, float(cell_size),
+            hint="Place the axons with pack_myelinated_cylinders, which packs the outer radii.")
         self.N_actual = N_actual
         self.N_max = N_max
         self._cell_size = float(cell_size)
@@ -1416,14 +1423,6 @@ class PackedMyelinatedCylinders(Geometry):
         self.defer_device("_eps", 1e-7 * ref_r, scalar=True)
         self.defer_device("_nudge", 1e-4 * ref_r, scalar=True)
 
-        # Minimum gap (diagnostic, uses outer radii)
-        self.min_gap = self._compute_min_gap()
-        if self.min_gap < 0.0:
-            raise ValueError(
-                f"PackedMyelinatedCylinders: sheaths overlap (closest outer walls are {-self.min_gap:.3g} m "
-                "inside each other). Place the axons with pack_myelinated_cylinders(inner_radii, g_ratios, "
-                "...), which packs the OUTER radii, rather than pack_cylinders on the inner radii.")
-
     def permeability_factor_gap(self):
         """``None`` when the cell holds a plain cylinder stated permeable (``kappa_outer > 0``): a walker's factor
         scales the plain cylinders' ``kappa_outer`` (a sealed one stays sealed) and leaves the sheathed cylinders'
@@ -1523,12 +1522,6 @@ class PackedMyelinatedCylinders(Geometry):
     def sheathed(self):
         """``(N_actual,)`` bool: the myelinated cylinders (g-ratio below 1), the sources of the sheath's field."""
         return ~self.plain_mask[:self.N_actual]
-
-    def _compute_min_gap(self):
-        """Minimum clear gap between outer boundaries (actual cylinders only)."""
-        from .packing import periodic_min_gap
-        N = self.N_actual
-        return periodic_min_gap(self._centers_np[:N], self._outer_radii_np[:N], self._L_float)
 
     def volume_fraction(self, compartment: str) -> float:
         """Volume fraction of a named compartment within the periodic cell.
