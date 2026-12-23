@@ -5,6 +5,10 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **Install with dmipy-replay 0.4.** Both the core simulator and its `torch` extra require dmipy-replay
+  `>=0.4.0,<0.5`. The `examples` extra requires dmipy-fit 4, and the simulator still uses dmipy-analytic 3.
+- **Oversized mesh grids are refused before bucketing.** `Mesh(max_grid_bytes=...)` defaults to 2 GiB and
+  reports the cell count, triangle-cell pair count and estimated bytes when the dense grid exceeds the budget.
 - **Packed cells refuse overlapping objects.** `PackedCylinders`, `PackedSpheres` and `PackedMyelinatedCylinders`,
   and a stored spec of any of them (`geometry_from_spec`, `walk`, the drivers, `packed_request`), now raise on a cell
   whose objects overlap; before, two cylinders overlapping by 3 µm built and walked without a word. The error names
