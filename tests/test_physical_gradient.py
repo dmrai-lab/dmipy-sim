@@ -128,8 +128,10 @@ def test_a_train_is_carr_purcell_at_either_polarity():
 def test_the_btensor_waveform_declares_its_180():
     # a physical same-sign pair with its 180 at TE/2 is a spin echo; an off-centre 180 is refused, not allowed
     G = np.zeros((1, 200, 3), np.float32); G[0, 20:60, 2] = 0.05; G[0, 140:180, 2] = 0.05
-    seq = S.from_btensor_waveform(G, 1e-4)
-    assert seq.rf.refocus_time == pytest.approx(100 * 1e-4) and seq.refocusing_residual < 1e-6
+    seq = S.from_btensor_waveform(G, 1e-4)                      # 200 samples are 199 steps: TE/2 lies in the middle of one
+    assert seq.rf.refocus_time == pytest.approx(99.5 * 1e-4) and seq.refocusing_residual < 1e-6
+    on_a_sample = S.from_btensor_waveform(G, 1e-4, echo_idx=100)
+    assert on_a_sample.rf.refocus_time == pytest.approx(100 * 1e-4) and on_a_sample.refocusing_residual < 1e-6
     assert seq.encoding.bvalues[0] > 0 and np.sign(np.asarray(seq.G_eff)[0, 30, 2]) == -np.sign(np.asarray(seq.G_eff)[0, 150, 2])
     with pytest.raises(ValueError, match="disagrees with the schedule's echoes"):
         replace(seq, readout=(60,))
