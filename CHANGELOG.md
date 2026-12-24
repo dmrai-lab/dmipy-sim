@@ -16,9 +16,9 @@ the project follows [Semantic Versioning](https://semver.org/).
   walks are byte-identical to the dense layout.
   A round body with 20 long thin branches in a big box (r 4 µm, L 50 µm, 1 µm cells: 1.1 M cells of
   which 5.7 k hold a wall) drops from a 0.25 GB dense table to 0.006 GB of occupied rows plus index,
-  and builds under the default `max_grid_bytes` at any cell size. `Mesh.memory_estimate` and
-  `quality_report` state the new sizes. The budget check prices the occupied rows, the index and the
-  workspace, all counted exactly from the triangle-cell pairs. Meshes, curved-cylinder packs and
+  and builds under the default `max_grid_bytes`. `Mesh.memory_estimate` and `quality_report` report
+  the new sizes. The budget checks the occupied rows, the index and the workspace estimated from
+  the triangle-cell pairs. Meshes, curved-cylinder packs and
   strand fields store occupied rows in `_OCCUPIED_ROWS`. A backend that still expects a dense
   `_CELL` on these objects gets an attribute error and needs to be updated.
 - **The mesh grid budget counts what is stored.** `Mesh(max_grid_bytes=...)` defaults to 2 GiB and refuses a
