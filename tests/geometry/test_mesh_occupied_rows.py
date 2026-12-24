@@ -6,7 +6,7 @@ empty cell reads the empty row, so the candidates and their order are the dense 
 same bytes over either form. These tests pin that equivalence and the sizes the form buys:
 
 - the candidates of 10,000 random points, dense against indexed, equal as lists;
-- a whole walk -- every step endpoint and the signal -- over the indexed form against the dense form;
+- a whole walk -- every step endpoint -- over the indexed form against the dense form;
 - a long thin closed tube along the diagonal of a 700 um box builds under the default limit (CPU), and
   its signal along the axis equals the exact one between two plates at the tube's length (gpu tier);
 - the refusal still comes, with the true sizes, when even the index does not fit.
@@ -20,7 +20,6 @@ import dmipy_sim as d
 from dmipy_sim.geometry._grid import gather, gather_dense
 from tests.geometry._meshes import capped_tube, icosphere
 
-UM = 1e-6
 D = 2e-9
 
 

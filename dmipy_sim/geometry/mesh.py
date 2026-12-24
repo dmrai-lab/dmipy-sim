@@ -1730,9 +1730,9 @@ class Mesh(Geometry):
             print(f"  edge/feature ratio    : {ratio:.3f}  (permeability needs <~ {_PERM_EDGE_RATIO_MAX})")
             print(f"  grid dims / max-occ   : {rep['grid_dims']} / {rep['grid_max_occupancy']}"
                   + (f"  OVERFLOW={rep['grid_overflow']}" if self.overflow else ""))
-            print(f"  grid storage          : {rep['grid_occupied_rows']:,} rows "
-                  f"({rep['grid_row_bytes'] / 1e6:.1f} MB) + cell index ({rep['grid_index_bytes'] / 1e6:.1f} MB)"
-                  f" over {rep['grid_cells']:,} cells")
+            print(f"  grid storage          : {self._CELL.shape[0]:,} rows "
+                  f"({self.grid_row_bytes / 1e6:.1f} MB) + cell index ({self.grid_index_bytes / 1e6:.1f} MB)"
+                  f" over {int(np.prod(self.dims)):,} cells")
             print(f"  gather per walker     : 27 x {self.C} triangles = "
                   f"{self.gather_bytes_per_walker / 1e6:.2f} MB  "
                   f"(~{self.memory_estimate(10_000) / 1e9:.1f} GB for 10k walkers)")
