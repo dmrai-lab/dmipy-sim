@@ -1715,11 +1715,14 @@ def charge_field_read(meta, records):
 
 def _spec_identity(spec):
     """What makes two embedded specs the same substrate: the spec without its ``provenance`` (who wrote it, when,
-    with which software, from which local path), plus the sha256 of every file it cites (the tracks ARE the
-    substrate). Two shards of one fill embed one spec written by two workers."""
+    with which software, from which local path) and without its ``limits`` block (the supported limits are not part
+    of the walk's identity -- two specs that differ only in a limit are the same tissue, walked by the same walkers
+    at the same seeds; what a limit changes, the envelope a pack states, is compared separately), plus the sha256
+    of every file it cites (the tracks ARE the substrate). Two shards of one fill embed one spec written by two
+    workers."""
     if not isinstance(spec, dict):
         return spec
-    out = {k: v for k, v in spec.items() if k != "provenance"}
+    out = {k: v for k, v in spec.items() if k not in ("provenance", "limits")}
     files = (spec.get("provenance") or {}).get("files") or []
     out["cited_sha256"] = sorted(str(f.get("sha256")) for f in files if isinstance(f, dict))
     return out
@@ -3744,6 +3747,11 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                          "from walk(spec, ..., envelope=...) carries its envelope, the engine primitive's does not); a "
                          "replay refuses a pack that states none. A pack built for one acquisition states that "
                          "acquisition's own (compression.acquisition_envelope).")
+    if cw.spec is not None:
+        # the pack's stated envelope equals the spec's limits: an envelope given here that differs in the part the
+        # limits state is refused by name, as walk() refuses it
+        from ..spec.walk import _envelope_with_spec_limits
+        envelope = _envelope_with_spec_limits(cw.spec, envelope)
     _cx.certificate_settings(envelope, battery)                 # an Envelope, and a battery of battery keys only
     if fidelity is None:
         fidelity = "derived"

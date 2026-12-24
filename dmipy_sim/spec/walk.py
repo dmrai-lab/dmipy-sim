@@ -13,6 +13,7 @@ not exchange, so a bundle with a permeable wall is refused (:func:`_refuse_perme
 basis of a field-source pool is computed on the domain grid (or the strands' closed form) and READ by the walk.
 """
 import logging
+import math
 from typing import NamedTuple
 
 import numpy as np
@@ -53,7 +54,12 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
     walked for and what a pack built from it is certified for: :func:`dmipy_replay.envelope_of` of a scanner class, or
     an ``Envelope`` stated directly. The walk carries it (``CoefficientWalk.envelope``). A spec with a susceptibility
-    field needs the envelope's ``chi_max`` and its one maximum field strength (``B0_list`` of one entry), which the field tier is certified at. ``battery`` is where
+    field needs the envelope's ``chi_max`` and its one maximum field strength (``B0_list`` of one entry), which the field tier is certified at. A spec that states a ``limits`` block
+    (:class:`~dmipy_replay.spec.substrate.Limits`) takes that part of its envelope from them
+    (:func:`dmipy_replay.replay.envelope.envelope_part_of`): the field limit as the one maximum field strength with
+    the pools' largest susceptibility, the relaxivity limit as ``rho2_max`` -- and an envelope given separately that
+    differs in that part is refused by name, one that agrees accepted. The limits are not part of the walk's
+    identity: two specs that differ only in a limit give the same walkers at the same seeds. ``battery`` is where
     the field pilot and a pack's certificate read their floors (:func:`~dmipy_sim.replay.compression.default_battery`
     when None).
 
@@ -365,6 +371,44 @@ def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed,
                           _measure_read=True, _measure_pilot_walkers=count if spread else None, **walk_settings)
 
 
+def _bound_agrees(a, b):
+    """Whether two stated bound values agree: floats to rounding (a pack header states ``rho2_over_D_max`` and reads
+    it back times the walk's diffusivity, which is not bit-exact), a missing bound only equal to a missing one."""
+    if a is None or b is None:
+        return a is b
+    return math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=0.0)
+
+
+def _envelope_with_spec_limits(spec, envelope):
+    """The walk's envelope when the spec states a ``limits`` block: the part that follows from the spec
+    (:func:`dmipy_replay.replay.envelope.envelope_part_of` -- the field limit as the one maximum field strength with
+    the pools' largest susceptibility, the relaxivity limit) is taken from the spec, and an envelope given
+    separately that differs in that part is refused by name; one that agrees (to rounding) is accepted. A spec
+    without the block keeps the envelope it was given, as before."""
+    from dmipy_replay.replay.envelope import envelope_part_of
+    limits = spec.get("limits") if isinstance(spec, dict) else getattr(spec, "limits", None)
+    if limits is None:
+        return envelope
+    part = envelope_part_of(spec)
+    sid = spec.get("id") if isinstance(spec, dict) else spec.id
+    if part.B0_list:
+        if not (_bound_agrees(envelope.B0_max, part.B0_list[0]) and _bound_agrees(envelope.chi_max, part.chi_max)):
+            raise SpecError(f"spec {sid!r} states limits.max_field_T = {part.B0_list[0]!r} T with its pools' "
+                            f"largest susceptibility chi_max = {part.chi_max!r}, and the envelope given states "
+                            f"B0_list = {tuple(float(b) for b in envelope.B0_list)!r} and chi_max = "
+                            f"{envelope.chi_max!r}: an envelope given separately must agree in the part the spec's "
+                            "limits state (the walk takes that part from the spec)")
+        envelope = envelope.replace(B0_list=part.B0_list, chi_max=part.chi_max)
+    if part.rho2_max is not None:
+        if not _bound_agrees(envelope.rho2_max, part.rho2_max):
+            raise SpecError(f"spec {sid!r} states limits.max_surface_relaxivity_m_per_s = {part.rho2_max!r} m/s "
+                            f"and the envelope given states rho2_max = {envelope.rho2_max!r}: an envelope given "
+                            "separately must agree in the part the spec's limits state (the walk takes that part "
+                            "from the spec)")
+        envelope = envelope.replace(rho2_max=part.rho2_max)
+    return envelope
+
+
 def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivity=None,
               seed=0, n_probe=200_000, field_res=None, field_budget=None, field_cutoff_m=25e-6,
               field_cutoff_tol=0.02, field_cutoff_max_m=50e-6, require_gpu=None, walker_batch_size=50_000, tiers="all",
@@ -386,9 +430,10 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
     if not isinstance(envelope, Envelope):
         raise TypeError(f"walk(spec, ..., envelope=) takes an Envelope: dmipy_replay.envelope_of(scanner, ...) for a "
                         f"scanner class, or dmipy_replay.Envelope(...); got {type(envelope).__name__}")
-    settings = certificate_settings(envelope, battery)
     spec = _spec_of_door(spec)
     validate(spec)
+    envelope = _envelope_with_spec_limits(spec, envelope)
+    settings = certificate_settings(envelope, battery)
     _refuse_permeable_bundle(spec)
     if events_capacity is not None:
         if _needs_bundle_walk(spec):

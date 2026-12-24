@@ -23,10 +23,13 @@ _GROUPS = ("iso_local", "iso_P", "aniso_G")
 
 
 def _spec_identity(spec):
-    """The spec's dict without what the raster does not depend on: the provenance, and the path of every surface file
-    the spec cites by sha256 (the content names it; the path is where this machine keeps it)."""
+    """The spec's dict without what the raster does not depend on: the provenance, the path of every surface file
+    the spec cites by sha256 (the content names it; the path is where this machine keeps it), and the ``limits``
+    block -- the supported limits change what is recorded and certified, not the field the raster samples, so they
+    are not part of the walk's identity (two specs that differ only in a limit give the same key)."""
     d = spec.to_dict()
     d.pop("provenance", None)
+    d.pop("limits", None)
     for w in d.get("walls", []):
         surf = w.get("surface") or {}
         if surf.get("file") is not None and surf.get("sha256"):
