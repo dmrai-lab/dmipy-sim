@@ -631,7 +631,7 @@ class Geometry(ABC):
         return jnp.concatenate([f(jnp.asarray(pts[i:i + chunk])) for i in range(0, pts.shape[0], chunk)])
 
     def interact(self, r, step, *, kappa_over_D=0.0, rho_over_D=0.0,
-                 key=None, side=None, node_key=None, node_on=None):
+                 key=None, side=None, node_key=None, node_on=None, **coin):
         """One wall interaction, for every geometry: reflect, or cross if granted.
 
         The single entry point the engine uses. `reflect`, `reflect_with_log_weight` and
@@ -664,8 +664,8 @@ class Geometry(ABC):
                 raise NotImplementedError(
                     f"{type(self).__name__} carries no side: a position exactly on its wall "
                     f"cannot be resolved from a label alone. Omit `side`.")
-            return self._wall(r, step, kappa_over_D, rho_over_D, k, side, **nodes)
-        return self._wall(r, step, kappa_over_D, rho_over_D, k, **nodes)
+            return self._wall(r, step, kappa_over_D, rho_over_D, k, side, **nodes, **coin)
+        return self._wall(r, step, kappa_over_D, rho_over_D, k, **nodes, **coin)
 
     def _node_operands(self, node_key, node_on):
         """The keyword operands of ``_wall`` for a walker's object nodes; refused on a geometry that takes none."""
@@ -697,13 +697,13 @@ class Geometry(ABC):
         h = self._wall(r, step, jnp.float32(0.0), rho_over_D, seed_key(0))
         return h.r, h.dlog_w
 
-    def permeate(self, r, step, kappa_over_D, rho_over_D, key, side=None, node_key=None, node_on=None):
+    def permeate(self, r, step, kappa_over_D, rho_over_D, key, side=None, node_key=None, node_on=None, **coin):
         """Wall interaction with the membrane's permeability: `_wall` itself (``node_key`` / ``node_on`` as for
         :meth:`interact`). Returns the :class:`WallHit`."""
         nodes = {} if node_key is None else self._node_operands(node_key, node_on)
         if side is not None:
-            return self._wall(r, step, kappa_over_D, rho_over_D, key, side, **nodes)
-        return self._wall(r, step, kappa_over_D, rho_over_D, key, **nodes)
+            return self._wall(r, step, kappa_over_D, rho_over_D, key, side, **nodes, **coin)
+        return self._wall(r, step, kappa_over_D, rho_over_D, key, **nodes, **coin)
 
 
 class FreeDiffusion(Geometry):

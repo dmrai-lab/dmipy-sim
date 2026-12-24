@@ -11,6 +11,7 @@ import numpy as np
 
 from ..math.step_law import LONGEST_STEP
 from ._boundary import (keep_side_radial, keep_side_radial_host, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
+                        trial_granted64, trial_tie_word, trial_k,
                         BounceLoop, WallHit, TrialLog, bounce_budget, wall_push, path_piece_moment)
 from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
 from .packing import ExteriorNeck, packed_clearance, periodic_min_neck
@@ -113,7 +114,7 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     def _wrap(q):
         return q - L * jnp.floor(q / L + f32(0.5))
 
-    def wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key, node_key=None, node_on=None, *, integrate_path=False):
+    def wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key, node_key=None, node_on=None, *, integrate_path=False, coin=None, factor=None, coin_radii=None):
         if node_key is not None and nodes is None:
             raise ValueError("a node key is read against the kernel's node table; this kernel was built without one")
         words = jax.random.bits(key, (loop.budget,), dtype=jnp.uint32)      # one 32-bit word per encounter
@@ -129,7 +130,9 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
         per_object = jnp.ndim(kappa_over_D) == 1                               # static: one kappa per object
         k_c = kappa_over_D[idx] if per_object else kappa_over_D
         if node_key is not None:                                               # the walker's node factor per candidate
-            k_n = k_c * nodes.factors[nodes.node_of(node_key, idx)]            # (n_cand,)
+            node_factors = nodes.factors[nodes.node_of(node_key, idx)]
+            if coin is None:
+                k_n = k_c * node_factors            # (n_cand,)
 
         def rule(pp, d, rem, state, i):
             q = _wrap(pp[None, :] - c_c)
@@ -154,9 +157,18 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
             stay_in = in_own & (kh == kc)
             obj = image_rows[kh] if n_images > 1 else kh
             k_hit = k_c[obj] if per_object else k_c
-            if node_key is not None:
-                k_hit = k_n[obj] if node_on is None else jnp.where(node_on, k_n[obj], k_hit)
-            transmit = any_hit & trial_granted(words[i], transmit_probability(k_hit, d_perp))
+            if coin is None:
+                if node_key is not None:
+                    k_hit = k_n[obj] if node_on is None else jnp.where(node_on, k_n[obj], k_hit)
+                granted = trial_granted(words[i], transmit_probability(k_hit, d_perp))
+            else:
+                scale = 1.0 if factor is None else factor
+                if node_key is not None:
+                    scale = node_factors[obj] if node_on is None else jnp.where(node_on, node_factors[obj], scale)
+                overshoot = f32(2.0) * d_perp / R_hit
+                granted = trial_granted64(words[i], overshoot, trial_k(k_hit, coin_radii[idx[obj]], scale),
+                                          lambda: trial_tie_word(coin[0], coin[1], coin[2], i))
+            transmit = any_hit & granted
             d_refl = specular(d, n_out)
             d_refl = d_refl / jnp.maximum(jnp.linalg.norm(d_refl), _TINY)
             q_off = off_wall(R_hit * n_out, n_out, stay_in, nudge)
@@ -171,7 +183,9 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
                 nudge_length = jnp.where(reflecting, rem_a - rem_new, f32(0))
                 state = path_piece_moment(state, p, pp, d, rem, t_safe, p_new, reflecting, nudge_length)
             if trials:
-                entry = TrialLog(any_hit, idx[obj].astype(jnp.int32), f32(2.0) * d_perp / R_hit, transmit)
+                if coin is None:
+                    overshoot = f32(2.0) * d_perp / R_hit
+                entry = TrialLog(any_hit, idx[obj].astype(jnp.int32), overshoot, transmit)
                 return p_new, d_new, rem_new, state, dlw, transmit, reflecting, entry
             return p_new, d_new, rem_new, state, dlw, transmit, reflecting
 
@@ -393,6 +407,9 @@ def _packed_inputs(L, radii, centers, dim):
 class _PackedCell(Geometry):
     """The periodic data and length scales shared by plain cylinder and sphere packs."""
 
+    def trial_coin_geometry(self):
+        return self._radii_np.copy()
+
     def _init_cell(self, L, radii, centers, dim):
         """Check the periodic cell and return its periods, radii and centres in metres."""
         L, radii, centers = _packed_inputs(L, radii, centers, dim)
@@ -603,7 +620,7 @@ class PackedCylinders(_PackedCell):
                     "not walked")
         return None
 
-    def _wall(self, r, step, kappa_over_D, rho_over_D, perm_key, side=None, node_key=None, node_on=None):
+    def _wall(self, r, step, kappa_over_D, rho_over_D, perm_key, side=None, node_key=None, node_on=None, *, coin=None, factor=None):
         """Wall interaction in the pack: reflect off the cylinders the step meets, or cross one
         where its membrane grants it (a Powles trial at every encounter). Multi-bounce, so a step longer than the gap
         between two cylinders zig-zags across it instead of ending inside the neighbour.
@@ -623,8 +640,10 @@ class PackedCylinders(_PackedCell):
             q_all = r2[None, :] - self._centers_jax
             q_all = q_all - self._L_jax * jnp.floor(q_all / self._L_jax + jnp.float32(0.5))
             inside0 = jnp.any(jnp.sum(q_all * q_all, axis=1) < self._radii_jax ** 2)
-        h = self._kernel(r2, d_hat_xy, step_l_xy, inside0, jnp.float32(kappa_over_D), jnp.float32(rho_over_D),
-                         perm_key, **({} if node_key is None else dict(node_key=node_key, node_on=node_on)))
+        rung = jnp.float32(kappa_over_D) if coin is None else kappa_over_D
+        h = self._kernel(r2, d_hat_xy, step_l_xy, inside0, rung, jnp.float32(rho_over_D),
+                         perm_key, node_key=node_key, node_on=node_on, coin=coin, factor=factor,
+                         coin_radii=None if coin is None else jnp.asarray(self.trial_coin_geometry()))
         return h._replace(r=jnp.stack([h.r[0], h.r[1], r_c[2] + step_z]))
 
     def path_step(self, r, step, key, label):
@@ -797,7 +816,7 @@ class PackedSpheres(_PackedCell):
         """Every object's wall is plain: ``(radii, D)`` with the walk's one diffusivity (both pools step at it)."""
         return self._radii_np.copy(), np.full(len(self._radii_np), float(diffusivity))
 
-    def _wall(self, r, step, kappa_over_D, rho_over_D, perm_key):
+    def _wall(self, r, step, kappa_over_D, rho_over_D, perm_key, *, coin=None, factor=None):
         """Wall interaction in the pack: reflect off the spheres the step meets, or cross one where
         its membrane grants it (a Powles trial at every encounter). Multi-bounce, so a step longer than the gap
         between two spheres zig-zags across it instead of ending inside the neighbour. The side at
@@ -809,7 +828,9 @@ class PackedSpheres(_PackedCell):
         q_all = r[None, :] - self._centers_jax
         q_all = q_all - self._L_jax * jnp.floor(q_all / self._L_jax + jnp.float32(0.5))
         inside0 = jnp.any(jnp.sum(q_all * q_all, axis=1) < self._radii_jax ** 2)
-        return self._kernel(r, d_hat, step_l, inside0, jnp.float32(kappa_over_D), jnp.float32(rho_over_D), perm_key)
+        rung = jnp.float32(kappa_over_D) if coin is None else kappa_over_D
+        return self._kernel(r, d_hat, step_l, inside0, rung, jnp.float32(rho_over_D), perm_key, coin=coin, factor=factor,
+                            coin_radii=None if coin is None else jnp.asarray(self.trial_coin_geometry()))
 
     def path_step(self, r, step, key, label):
         length = jnp.linalg.norm(step)

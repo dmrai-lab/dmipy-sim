@@ -224,6 +224,7 @@ class WalkRequest(NamedTuple):
     #: Map the geometry's carried compartment IDs to signed, one-based field source labels
     #: (positive lumen, negative sheath, zero exterior to the field sources). None when no map exists.
     field_source_labels: Optional[tuple[int, ...]] = None
+    coin_bits: int = 32           #: membrane coin of the walk, including when its trials are not recorded
 
     @property
     def T(self):

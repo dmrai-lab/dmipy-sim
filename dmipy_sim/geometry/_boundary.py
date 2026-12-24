@@ -278,6 +278,65 @@ def trial_granted(word, p):
     return always | (inside & (jnp.asarray(word, jnp.uint32) < t))
 
 
+COIN64_DOMAIN = 0xA0761D6478BD642F
+
+def require_coin64():
+    if not jax.config.x64_enabled:
+        raise ValueError("coin_bits=64 requires JAX float64 (jax_enable_x64)")
+
+
+def trial_k(rung_per_m, radius, factor):
+    """The dimensionless permeability, in binary64, in the order used by the walk."""
+    require_coin64()
+    return (jnp.float64(rung_per_m) * jnp.float64(radius)) * jnp.float64(factor)
+
+
+def trial_probability64(u, k):
+    """Powles probability from the recorded binary32 overshoot and a binary64 k."""
+    require_coin64()
+    u = jnp.float32(u)
+    # Some XLA targets flush a subnormal in a float32-to-float64 conversion.
+    bits = jax.lax.bitcast_convert_type(u, jnp.uint32)
+    depth = jnp.where(bits < jnp.uint32(0x00800000), bits.astype(jnp.float64) * 2.0 ** -149, u.astype(jnp.float64))
+    k = jnp.float64(k)
+    x = k * depth
+    p = x / (jnp.float64(1.0) + x)
+    return jnp.where((depth > 0) & (k > 0), jnp.where(jnp.isposinf(x), jnp.float64(1), p), jnp.float64(0))
+
+
+def trial_tie_word(seed, walker, step, encounter):
+    """The crossing coin's counter word, in its own domain."""
+    require_coin64()
+    def mix(x):
+        x = (x ^ (x >> jnp.uint64(30))) * jnp.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> jnp.uint64(27))) * jnp.uint64(0x94D049BB133111EB)
+        return x ^ (x >> jnp.uint64(31))
+
+    w = mix(jnp.uint64(seed) * jnp.uint64(0x9E3779B97F4A7C15) + jnp.uint64(walker))
+    s = mix(w + jnp.uint64(step) * jnp.uint64(0xD1B54A32D192ED03))
+    return (mix((s + jnp.uint64(encounter)) ^ jnp.uint64(COIN64_DOMAIN)) >> jnp.uint64(32)).astype(jnp.uint32)
+
+
+def trial_coin_key(seed, key, step):
+    words = jax.random.key_data(key)
+    walker = (jnp.uint64(words[0]) << jnp.uint64(32)) | jnp.uint64(words[1])
+    return seed, walker, step
+
+
+def trial_granted64(word, u, k, tie_word):
+    """Compare the first word and consult the supplied second word on a threshold tie."""
+    p = trial_probability64(u, k)
+    scaled = jnp.where((p > 0) & (p < 1), p * 2.0 ** 32, jnp.float64(0))
+    hi = scaled.astype(jnp.uint32)
+
+    def tie():
+        lo = ((scaled - hi.astype(jnp.float64)) * 2.0 ** 32).astype(jnp.uint32)
+        return tie_word() < lo
+
+    below = jax.lax.cond((word == hi) & (p > 0) & (p < 1), tie, lambda: word < hi)
+    return (p >= 1) | below
+
+
 def realised_acceptance(kappa_over_D, d_perp, dtype=np.float32):
     """The realised acceptance of a membrane trial as the integer threshold ``t`` in ``[0, 2^32]``: a 32-bit word ``w``
     is granted if and only if ``w < t`` (``t = 2^32``: every word), so the realised probability of the trial is

@@ -44,7 +44,7 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
               run_dir=None, spool=False, context=None, bounce_budget=None, backend="jax", K=None, block_order=None,
               window_T=None, raw_subset=0, battery=None, field_calibration=None, calibration_floor=None, query_scope=None,
               field_target_floor=None, field_cache=None, drop_pool_changes=None, pool_checkpoint=None,
-              field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
+              field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None, coin_bits=32,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
               field_source_read=None, field_sketch=None, field_sketch_table=None, position_integrals=None):
@@ -187,6 +187,9 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     multi-surface spec's pools are each accumulated in it and joined in it, and the adaptive walk refuses
     ``"float64"`` by name.
 
+    ``coin_bits`` selects the membrane coin of the walk (32 by default, or 64 for packed and plain myelinated walls).
+    The finer coin requires JAX float64 when JAX walks it and applies whether or not the trials are recorded.
+
     ``record_trials`` (a :class:`~dmipy_sim.trial_record.TrialRecordSpec`, or None) records the membrane trials of a
     spec of one geometry with plain walls (:func:`~dmipy_sim.engine.core._walk_geometry`'s ``record_trials``); a
     multi-surface bundle refuses it by name.
@@ -245,6 +248,8 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     the same steps. See the README for the limits and precision parameters.
     """
     if position_integrals is not None:
+        if coin_bits != 32:
+            raise ValueError("coin_bits is unavailable with position_integrals")
         from ..engine.position_integrals import walk_integrals
         if backend != "jax" or adaptive_steps or seeding is not None or raw_subset:
             raise ValueError("position_integrals: this walk requires fixed JAX steps and the substrate's own seeding")
@@ -269,7 +274,8 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     settings.pop("position_integrals")
     settings.pop("run_dir")
     with Run("walk", params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
-                                 adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker), run_dir=run_dir):
+                                 adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker,
+                                 **({} if coin_bits == 32 else dict(coin_bits=coin_bits))), run_dir=run_dir):
         return _walk_spec(**settings)
 
 
@@ -372,7 +378,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               spool=False, context=None, bounce_budget=None, backend="jax", K=None, block_order=None,
               window_T=None, raw_subset=0, battery=None, field_calibration=None, calibration_floor=None, query_scope=None,
               field_target_floor=None, field_cache=None, drop_pool_changes=None, pool_checkpoint=None,
-              field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
+              field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None, coin_bits=32,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
               field_source_read=None, field_sketch=None, field_sketch_table=None, _measure_read=False,
@@ -508,6 +514,12 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             raise SpecError("field_pilot is the engine the fixed-step walk's field pilot walks on; the adaptive walk "
                             "calibrates its field reads on its own backend")
         walk_kw["field_pilot"] = field_pilot
+    if isinstance(coin_bits, (bool, np.bool_)) or not isinstance(coin_bits, (int, np.integer)) or coin_bits not in (32, 64):
+        raise ValueError("coin_bits must be 32 or 64")
+    if coin_bits == 64:
+        if adaptive_steps or _needs_bundle_walk(spec):
+            raise ValueError("coin_bits=64 requires a fixed-step walk of one geometry with plain walls")
+        walk_kw["coin_bits"] = coin_bits
     if record_trials is not None:
         if _needs_bundle_walk(spec):
             raise ValueError("trial_record: the membrane trials are recorded on a spec of one geometry with plain "

@@ -97,3 +97,17 @@ def test_the_coin_samples_its_probability(p):
     frac = float(_granted(np.asarray(words).ravel(), p32).mean())
     se = np.sqrt(q * (1.0 - q) / n)
     assert abs(frac - q) <= 4.0 * se, (frac, q, se)
+
+
+def test_coin64_accepts_the_binary32_subnormal_and_checks_the_second_word(x64):
+    from fractions import Fraction
+    from dmipy_sim.geometry._boundary import trial_granted64, trial_probability64
+
+    u = np.nextafter(np.float32(0), np.float32(1))
+    k = 2.0 ** 117
+    p = float(trial_probability64(u, k))
+    assert p == float(Fraction(1, 2 ** 32 + 1))
+    threshold = int(Fraction(p) * 2 ** 64)
+    hi, lo = divmod(threshold, 2 ** 32)
+    assert bool(trial_granted64(jnp.uint32(hi), u, k, lambda: jnp.uint32(lo - 1)))
+    assert not bool(trial_granted64(jnp.uint32(hi), u, k, lambda: jnp.uint32(lo)))

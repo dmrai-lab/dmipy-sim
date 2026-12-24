@@ -458,6 +458,9 @@ class CoefficientWalk:
         run = self.run
         fb = self.field_basis
         header = {k: getattr(self, k) for k in self._FILE_SCALARS}
+        from .trial_record import TrialRecord
+        if isinstance(self.trial_record, TrialRecord) and self.trial_record.coin_bits == 64:
+            header["work"] = dict(header["work"] or {}, coin_bits=64)
         header.update(envelope=(None if self.envelope is None else self.envelope.to_dict()), spec=(None if self.spec is None else self.spec.to_dict()),
                       field=(None if fb is None else dict(kind=("grid" if hasattr(fb, "basis") else "hollow_cylinder"
                                                                 if fb.meta.get("kind") == "hollow_cylinder" else "strands"), meta=fb.meta)),
@@ -541,7 +544,10 @@ class CoefficientWalk:
                   K_c3=(None if h.get("K_c3") is None else int(h["K_c3"])), spec=spec, field_basis=basis, run=h.get("run"),
                   segments=h.get("segments"), **events)
         from .trial_record import TrialRecord
-        kw["trial_record"] = TrialRecord.from_arrays(arrays)
+        work = h.get("work") or {}
+        # Earlier coefficient-walk files used the original membrane coin.
+        bits = work["coin_bits"] if "coin_bits" in work else 32
+        kw["trial_record"] = TrialRecord.from_arrays(arrays, coin_bits=bits)
         if "object_nodes_factors" in arrays:
             from .engine.physics import ObjectNodes
             if h.get("object_nodes_seed") is None:

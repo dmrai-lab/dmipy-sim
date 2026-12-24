@@ -35,7 +35,7 @@ from .field_roundoff import (BACKEND_ROUNDOFF_VERSION, FIELD_ROUNDOFF_VERSION, b
                              WEIGHTED_COLUMN_ABSENT_NEAR_FAR)
 from .physics import (make_myelin_traj_step_fn, make_packed_myelin_traj_step_fn,
                       seed_walkers, pair_step, start_record as _start_record, transient_error as _transient_error)
-from ..geometry._boundary import LOCAL_TIME_RULE
+from ..geometry._boundary import LOCAL_TIME_RULE, require_coin64, trial_coin_key
 from ..run import Run
 from dmipy_replay.acquisition.rf import RFSchedule
 from dmipy_replay.acquisition.scanner_sequence import Protocol
@@ -1288,7 +1288,7 @@ def _jax_field_pilot_for_request(request, checks, r0=None, keys=None, *, call=No
         block_order=request.m, window_T=request.T_window, field_basis=request.field,
         seed=request.seed, r0=r0, require_gpu=False, walker_batch_size=len(r0),
         kappa_MT=request.kappa_MT_over_D * request.diffusivity, dwell_time=request.dwell_time,
-        permeability_factor=request.permeability_factor, object_nodes=request.object_nodes,
+        permeability_factor=request.permeability_factor, object_nodes=request.object_nodes, coin_bits=request.coin_bits,
         _pilot_only=(request, keys, checks),
     )
     return dict(fs=got["fs"].astype(np.float32), qv_d=got["qv_d"].astype(np.float64),
@@ -1505,6 +1505,7 @@ def _walk_geometry(
     first_walker: int = 0,
     accumulation_dtype: str = "float32",
     record_trials=None,
+    coin_bits=32,
     segments=None,
     permeability_factor=None,
     object_nodes=None,
@@ -1737,6 +1738,9 @@ def _walk_geometry(
         the dtype the projection product of a ring is formed in
         (:func:`~dmipy_sim.engine.accumulate.projection_precision`); a consumer reads the precision of the projection
         from it, not from ``accumulation``.
+    coin_bits : int
+        Membrane coin width, 32 by default or 64 for the packed and plain myelinated walls.
+        JAX requires float64 for 64. The coin is independent of whether trial recording is enabled.
     record_trials : TrialRecordSpec, optional
         Record the walk's membrane trials at its plain walls (:mod:`dmipy_sim.trial_record`): per walker and per
         (object, time band) pair it met the trials, the granted trials and ``modes`` Chebyshev sums of the trials'
@@ -1860,6 +1864,15 @@ def _walk_geometry(
     if drop_pool_changes and _backend is None:
         raise ValueError("drop_pool_changes asks a backend for the walkers of an impermeable walk that changed pool; the "
                          "JAX kernels carry each walker's label and report deviations (work['label_deviations']) instead")
+    if isinstance(coin_bits, (bool, np.bool_)) or not isinstance(coin_bits, (int, np.integer)) or coin_bits not in (32, 64):
+        raise ValueError("coin_bits must be 32 or 64")
+    if coin_bits == 64:
+        if _backend is None or _pilot_name == JAX:
+            require_coin64()
+        if kappa_MT > 0.0:
+            raise ValueError("coin_bits=64 is unavailable with magnetisation transfer")
+        if _backend is not None and "membrane_coin64" not in getattr(_backend, "capabilities", ()):
+            raise ValueError(f"coin_bits=64 is unavailable on backend {_backend_name!r}")
     _trial_objects = None
     # the record's item size, held once for the whole walk and read before any batch
     _trial_dtype = _trial_record_dtype(record_trials, _acc, _backend, _backend_name)
@@ -1874,6 +1887,8 @@ def _walk_geometry(
     with Run("_walk_geometry", params=dict(n_walkers=n_walkers, diffusivity=diffusivity, geometry=type(geometry).__name__, T_max=T_max, block_h=block_h, backend=_backend_name, K=K)) as run, _bounce_budget_override(geometry, bounce_budget), contextlib.ExitStack() as _flags:
         from ..spec.build import as_geometry
         geometry = as_geometry(geometry)  # a SubstrateSpec or a Geometry
+        if coin_bits == 64 and geometry.trial_objects(diffusivity) is None:
+            raise ValueError(f"coin_bits=64 requires plain recorded walls, got {type(geometry).__name__}")
         _caps = JAX_CAPABILITIES if _backend is None else getattr(_backend, "capabilities", ())
         _fac_all, _fac_record = _permeability_factor(permeability_factor, n_walkers, geometry, kappa_MT, _backend_name,
                                                       _caps)
@@ -2217,7 +2232,15 @@ def _walk_geometry(
         # the permeability each step reads: one number, one per object, or the schedule's at the step's midpoint
         # (physics.membrane_kappa); the walk records a stated table in its work record
         from .physics import membrane_kappa, walker_kappa_over_D
-        kappa_at, _perm_record = membrane_kappa(geometry, diffusivity, dt_sim)
+        bits = coin_bits if _jax_needed else 32
+        if bits == 64:
+            require_coin64()
+        kappa_at, _perm_record = membrane_kappa(geometry, diffusivity, dt_sim, coin_bits=bits)
+
+        def coin_operands(walker, step, factor):
+            return {} if walker is None else dict(
+                coin=trial_coin_key(np.uint64(int(seed) & 0xFFFFFFFFFFFFFFFF), walker, step), factor=factor)
+
         if has_permeability:
             permeate = geometry.permeate
 
@@ -2232,23 +2255,24 @@ def _walk_geometry(
             _carries_side = geometry.carries_side
             interact = geometry.interact
 
-            def inner_step(carry, step_index, factor=None, node=None):
+            def inner_step(carry, step_index, factor=None, node=None, *, walker=None):
                 r, key, side, bad, work = carry
                 kappa_over_D = kappa_at(step_index)
-                if factor is not None:                  # the walker's own permeability (permeability_factor)
+                if factor is not None and walker is None:                  # the walker's own permeability (permeability_factor)
                     kappa_over_D = walker_kappa_over_D(kappa_over_D, factor)
                 nodes = {} if node is None else dict(node_key=node[0], node_on=node[1])   # its object nodes
+                coin = coin_operands(walker, step_index, factor)
                 key, step_key, perm_key = jax.random.split(key, 3)
                 unit_noise = pair_step(step_key)
                 step = unit_noise * step_l_sim
                 if _carries_side:
-                    hit = permeate(r, step, kappa_over_D, jnp.float32(0.0), perm_key, side, **nodes)
+                    hit = permeate(r, step, kappa_over_D, jnp.float32(0.0), perm_key, side, **nodes, **coin)
                     # a granted crossing is the ONLY thing that flips the carried side
                     side = jnp.where(hit.crossed, -side, side)
                 else:
                     # `interact`, not `permeate`: a geometry that reports its own refusal returns it on the
                     # WallHit, and a mesh does (#479), so a step held still is counted here rather than lost.
-                    hit = interact(r, step, kappa_over_D=kappa_over_D, key=perm_key, **nodes)
+                    hit = interact(r, step, kappa_over_D=kappa_over_D, key=perm_key, **nodes, **coin)
                 bad = bad + hit.illegal.astype(jnp.int32)
                 return (hit.r, key, side, bad, _work_add(work, hit, step_index)), None
         else:
@@ -2350,14 +2374,17 @@ def _walk_geometry(
             else:
                 step_fn_traj_pm = (make_packed_myelin_traj_step_fn(
                                        geometry, dt_sim, kappa_MT=kappa_MT, dwell_time=dwell_time,
-                                       trial_add=(None if _trial is None else _trial_add))
+                                       trial_add=(None if _trial is None else _trial_add), coin_bits=bits)
                                    if is_packed_myelin_geom else make_myelin_traj_step_fn(geometry, dt_sim))
 
             def _compress_comp_pm(comp_id):
                 pool = geometry.pool_of(comp_id)
                 return pool.astype(np.int8 if isinstance(pool, np.ndarray) else jnp.int8)
 
-            def _inner_pm(carry, step_index, factor=None, node=None):
+            def _inner_pm(carry, step_index, factor=None, node=None, *, walker=None):
+                if walker is not None:
+                    coin = trial_coin_key(np.uint64(int(seed) & 0xFFFFFFFFFFFFFFFF), walker, step_index)
+                    return step_fn_traj_pm(carry, step_index, factor, node, coin=coin)
                 if factor is None and node is None:
                     return step_fn_traj_pm(carry, step_index)
                 return step_fn_traj_pm(carry, step_index, factor, node)
@@ -2367,17 +2394,18 @@ def _walk_geometry(
                 permeate_relax = geometry.permeate
                 interact_relax = geometry.interact
 
-                def inner_step_relax(carry, step_index, factor=None, node=None):
+                def inner_step_relax(carry, step_index, factor=None, node=None, *, walker=None):
                     r, key, dlog_cum, side, bad, comp, work = carry
                     kappa_over_D_relax = kappa_at(step_index)
-                    if factor is not None:              # the walker's own permeability (permeability_factor)
+                    if factor is not None and walker is None:              # the walker's own permeability (permeability_factor)
                         kappa_over_D_relax = walker_kappa_over_D(kappa_over_D_relax, factor)
                     nodes = {} if node is None else dict(node_key=node[0], node_on=node[1])   # its object nodes
+                    coin = coin_operands(walker, step_index, factor)
                     key, step_key, perm_key = jax.random.split(key, 3)
                     unit_noise = pair_step(step_key)
                     step = unit_noise * step_l_sim
                     if _carries_side:
-                        hit = permeate_relax(r, step, kappa_over_D_relax, jnp.float32(1.0), perm_key, side, **nodes)
+                        hit = permeate_relax(r, step, kappa_over_D_relax, jnp.float32(1.0), perm_key, side, **nodes, **coin)
                         r_new, dlog_w_unit = hit.r, hit.dlog_w
                         side = jnp.where(hit.crossed, -side, side)
                         bad = bad + hit.illegal.astype(jnp.int32)
@@ -2388,7 +2416,7 @@ def _walk_geometry(
                         comp = jnp.where(side < 0, jnp.int32(1), jnp.int32(0))
                     else:
                         hit = interact_relax(r, step, kappa_over_D=kappa_over_D_relax,
-                                             rho_over_D=jnp.float32(1.0), key=perm_key, **nodes)
+                                             rho_over_D=jnp.float32(1.0), key=perm_key, **nodes, **coin)
                         r_new, dlog_w_unit = hit.r, hit.dlog_w
                         bad = bad + hit.illegal.astype(jnp.int32)
                         comp = geometry.classify_position_carry(r_new, comp)
@@ -2566,7 +2594,7 @@ def _walk_geometry(
             # resolved trial record (a backend that declares TRIAL_RECORD)
             res = res._replace(request=res.request._replace(
                 field=field_basis,
-                field_source_labels=source_labels,
+                field_source_labels=source_labels, coin_bits=coin_bits,
                 **({} if _nodes is None else dict(
                     object_nodes=_nodes.echo,
                     object_node_index=np.int64(first_walker) + np.arange(int(n_walkers), dtype=np.int64))),
@@ -2748,6 +2776,8 @@ def _walk_geometry(
                         exhausted_steps=(int(_work[2]) if _work[3] else None))
             if _backend is None:
                 work["platform"] = jax.default_backend()
+            if coin_bits == 64:
+                work["coin_bits"] = 64
             if _fac_record is not None:           # the walkers' own permeability: the rule (the values are a walker array)
                 work["permeability_factor"] = _fac_record
             if _nodes is not None:                # the object nodes: the rule, the seed and the counts
@@ -2843,7 +2873,9 @@ def _walk_geometry(
                         if sketch_grouped:                     # The source quartile mask must hold every source too.
                             unit_sketch = unit_sketch & w_arrays[-2]
                         unit_columns = unit_columns | unit_sketch
-                if fac_w is None and node_w is None:
+                if bits == 64 and (kind_name == "pm" or has_permeability):
+                    kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w, node_w, walker=key_w)))
+                elif fac_w is None and node_w is None:
                     kind_w = kind
                 else:
                     kind_w = kind._replace(inner=(lambda c, s: kind.inner(c, s, fac_w, node_w)))
@@ -2970,7 +3002,7 @@ def _walk_geometry(
         def _batch_fn(raw, cap, K_c3, rd, width, reference, weighted_read, weighted_key, sketch):
             return cached_batch(geometry, ("coefficient walk", kind_name, raw, cap, K_c3, crossing, binding, n_blocks, n_win,
                                            sub_steps, float(dt_sim), diffusivity, K, m, kappa_MT, dwell_time, _counting,
-                                           _f_key, rd, _acc.name) + (() if _trial is None else (("trial record", _trial["slots"]) + _trial["key"],))
+                                           _f_key, rd, _acc.name) + (() if bits == 32 else (bits, int(seed))) + (() if _trial is None else (("trial record", _trial["slots"]) + _trial["key"],))
                                 + (() if _seg is None else (("segments", tuple(int(x) for x in _seg[0]), tuple(int(x) for x in _seg[1])),))
                                 + (() if _fac_all is None else (("permeability factor",),))
                                 + (("exact constant checks",) if exact_constant_checks else ())
@@ -3647,7 +3679,7 @@ def _walk_geometry(
                 rows["tr_key"].array(), rows["tr_n"].array(), rows["tr_N"].array(), rows["tr_S"].array(),
                 rows["tr_c"].array(), u_max=np.asarray(_trial["u_max"], np.float64),
                 band_edges=tuple(record_trials.band_edges), modes=int(record_trials.modes),
-                object_radii=np.asarray(_trial["radii"], np.float64))
+                object_radii=np.asarray(_trial["radii"], np.float64), coin_bits=coin_bits)
             work["trial_slots"] = dict(trial_slots_record)
         resid = rows["resid"].array()
         n_dev = int(dev[0])
