@@ -741,6 +741,22 @@ _populated_batch = lazy_program(lambda: jax.jit(jax.vmap(_gather_is_populated, i
 _label_batch = lazy_program(lambda: jax.jit(jax.vmap(_label_arr, in_axes=(None, 0))))
 
 
+def _onwall_arr(A, r, tie2):
+    """Whether the walk treats ``r`` as ON the wall: a triangle of its 27-cell gather lies within the tie
+    band ``sqrt(tie2)`` -- the perpendicular distance below which the float32 side test cannot resolve a
+    side and the collision search takes a path's end as ON the facet plane (:attr:`Mesh._TIE`). Built on
+    the walk's own gather and point-triangle distance, so the band the check exempts is the band the walk
+    itself resolves, not a second inside test."""
+    r_w = _wrap_arr(A, r)
+    ci, valid = _gather_arr(A, r_w)
+    d2, _c = _closest_on_triangles(A.TRIS[ci], r_w)
+    d2 = jnp.where(valid, d2, jnp.inf)
+    return valid.any() & (jnp.min(d2) <= tie2)
+
+
+_onwall_batch = lazy_program(lambda: jax.jit(jax.vmap(_onwall_arr, in_axes=(None, 0, None))))
+
+
 
 
 def _seed_pool(pool):
@@ -1624,6 +1640,77 @@ class Mesh(Geometry):
                                    np.asarray(self.faces, np.int64), pts[undecided])
             lab[undecided] = np.where(inside, 1, 0)
         return jnp.asarray(lab, jnp.int32)
+
+    def _pool_check(self):
+        """``(ids, route)`` for the start check: the declared pool ids and the inside-test route (``"closed"``,
+        ``"prism"``), or ``(None, None)`` when the surface has no inside -- open for a reason periodicity
+        does not close, where the seeding itself refuses and explicit starts are the documented escape.
+        Cached on the instance in a dict, which the walk's scalar-state key does not read: the check runs
+        on the host, outside any trace."""
+        cached = self.__dict__.get("_pool_check_cache")
+        if cached is None:
+            V = np.asarray(self.vertices, float)
+            F = np.asarray(self.faces, np.int64)
+            if surface_topology(V, F)["boundary_edges"] == 0:
+                cached = ((int(_seed_pool(self.pool)),), "closed")
+            elif self._prism_route() is not None:
+                cached = ((int(_seed_pool(self.pool)),), "prism")
+            else:
+                cached = (None, None)
+            self.__dict__["_pool_check_cache"] = cached
+        return cached
+
+    def seeded_pool_ids(self):
+        """The pool this mesh declares, where its own seeding has an inside test for arbitrary points: a
+        closed surface (exact ray parity) or a periodic extrusion (the prism route). An open surface has
+        no inside -- ray parity through a rim periodicity does not close is undefined, the seeding refuses
+        it by name, and explicit starts are the documented escape -- so it declares nothing to contradict."""
+        return self._pool_check()[0]
+
+    def start_pool_ids(self, pts):
+        """Pool id of each host-side start, by this mesh's own exact containment test -- the one its
+        seeding uses: ray parity on a closed surface (:func:`mesh_contains_fast`, NumPy, needing no
+        optional package), the 2-D loop test on a periodic extrusion (:func:`prism_periodic_contains`).
+        Starts are wrapped into the voxel box on the periodic axes first, as the walk wraps them."""
+        from ..fields.susceptibility_field import mesh_contains_fast
+        ids, route = self._pool_check()
+        pts = np.asarray(pts, np.float64)
+        w = pts.copy()
+        for a in range(3):
+            if self.periodic[a]:
+                w[:, a] = self.vmin[a] + np.mod(w[:, a] - self.vmin[a], self.L[a])
+        V = np.asarray(self.vertices, float)
+        F = np.asarray(self.faces, np.int64)
+        inside = np.empty(len(w), bool)
+        chunk = 50_000
+        for lo in range(0, len(w), chunk):
+            rows = w[lo:lo + chunk]
+            if route == "closed":
+                inside[lo:lo + chunk] = mesh_contains_fast(V, F, rows)
+            elif route == "prism":
+                axis, loops = self._prism_route()
+                inside[lo:lo + chunk] = prism_periodic_contains(loops, axis, self.periodic,
+                                                                 self.vmin, self.vmax, rows)
+            else:                    # unreachable: no declaration, so the check never calls this
+                raise ValueError(f"{type(self).__name__} has no inside test for arbitrary starts")
+        return np.where(inside, 1, 0)
+
+    def starts_on_wall(self, pts):
+        """Starts within the walk's own tie band of a facet: ``_TIE`` = 4·_EPS, the perpendicular distance
+        below which the float32 side test cannot resolve a side and the collision search takes a path's
+        end as ON the plane (reflected, nudged off) -- so a start there is not a contradiction of the
+        declared pool, and a walk continued from its own end is not refused by rounding. Computed with the
+        walk's own gather and point-triangle distance (:func:`_onwall_arr`)."""
+        pts = np.asarray(pts, np.float32)
+        if len(pts) == 0:
+            return np.zeros(0, bool)
+        tie2 = np.float32(float(self._TIE) ** 2)
+        out = np.empty(len(pts), bool)
+        chunk = 20_000
+        for lo in range(0, len(pts), chunk):
+            rows = jnp.asarray(pts[lo:lo + chunk])
+            out[lo:lo + chunk] = np.asarray(_onwall_batch(self._A, rows, tie2))
+        return out
 
     @property
     def gather_bytes_per_walker(self):

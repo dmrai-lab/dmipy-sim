@@ -101,11 +101,12 @@ def simulate_fused(
           (point 0 the initial compartment, point ``i`` the ID after step ``i - 1``).
 
     r0 : array-like of shape (n_walkers, 3), optional
-        Custom initial walker positions in metres (lab frame, float32).
-        When provided, ``geometry.init_positions()`` is skipped and these
-        positions are used directly.  Useful for mixed initial conditions
-        (e.g., f·N walkers inside cylinders, (1-f)·N walkers outside)
-        required for Karger-model validation.  Default None (use geometry
+        Custom initial walker positions in metres, float32, in the geometry's own frame (not the lab
+        frame). When provided, ``geometry.init_positions()`` is skipped and these
+        positions are used directly; starts that contradict the pool the geometry declares are refused
+        by name before the walk (see :func:`dmipy_sim.engine.core.simulate`'s ``r0``). Useful for mixed
+        initial conditions (e.g., f·N walkers inside cylinders, (1-f)·N walkers outside) on a geometry
+        that declares no single pool, as Karger-model validation requires.  Default None (use geometry
         default positions).
 
         Compartment ids follow one convention: 0 is the extra-cellular / free pool and
