@@ -5,6 +5,7 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- Idealised position walks accept an explicit step above the step-law limit with `step_above_law: true` and record the limit, factor, and limiting rule in the pack.
 - Idealised pulse walks store losslessly coded positions at declared instants and displacement integrals over declared stretches, with optional sine bands. Ordinary and idealised packs report the estimated long-time diffusivity loss for exterior water in the measured narrow-neck regime.
 - **The time-segment writer refuses a sequence that carries a pathway's own gate**, by name. Its files state a partition
   by the RF schedule, so the gate was dropped without a word and the rows were read under the schedule's gate.

@@ -32,7 +32,8 @@ def _stretch(left, right):
     return dict(kind="stretch", from_s=left, to_s=right)
 
 
-def _walk(entries, *, geometry=None, duration="0.02", anchor="0", n=32, envelope=None, step=None, bounce_budget=None):
+def _walk(entries, *, geometry=None, duration="0.02", anchor="0", n=32, envelope=None, step=None, bounce_budget=None,
+          **declaration):
     from dmipy_sim import FreeDiffusion, walk
 
     geometry = FreeDiffusion() if geometry is None else geometry
@@ -40,6 +41,7 @@ def _walk(entries, *, geometry=None, duration="0.02", anchor="0", n=32, envelope
     return walk(spec, n, duration, seed=2831, envelope=envelope, bounce_budget=bounce_budget, position_integrals={
         "entries": entries, "anchor_s": anchor, "step_s": step,
         "gradient_t_per_m_max": 1.2, "q_rad_per_m_max": 1e6, "rounding_budget": 0.001,
+        **declaration,
     })
 
 
@@ -338,6 +340,157 @@ def test_step_law_rejects_an_on_grid_but_coarse_step():
     walk = _walk(entries, n=4)
     assert walk.plan["shortest_interval_s"] == "1/1000"
     assert walk.plan["step_rule_substeps"]["declared times"] > 1
+
+
+def test_coarse_step_refusal_names_the_opt_in():
+    with pytest.raises(ValueError, match=r"exceeds the step law limit .*Set position_integrals.step_above_law"):
+        _walk([_instant("0"), _instant("0.001")], step="0.001")
+
+
+@pytest.mark.parametrize("value", [False, 1, "true", None])
+def test_step_above_law_requires_literal_true(value):
+    with pytest.raises(ValueError, match=r"position_integrals.step_above_law: state true or omit"):
+        _walk([_instant("0"), _instant("0.001")], step_above_law=value)
+
+
+@pytest.mark.parametrize(("step", "reason"), [
+    (None, "requires a stated step_s"),
+    ("1/2000", "must exceed the step law limit"),
+    ("1/4000", "must exceed the step law limit"),
+])
+def test_step_above_law_requires_an_explicit_coarser_step(step, reason):
+    with pytest.raises(ValueError, match=rf"position_integrals.step_above_law: .*{reason}"):
+        _walk([_instant("0"), _instant("0.001")], step=step, step_above_law=True)
+
+
+def test_coarse_clock_still_requires_grid_alignment():
+    with pytest.raises(ValueError, match=r"position_integrals.step_s: .*off the step grid"):
+        _walk([_instant("0"), _instant("0.001")], step="0.0011", step_above_law=True)
+
+
+def test_coarse_clock_can_exceed_the_law_substep_cap():
+    from dmipy_sim import plan_position_integrals
+    from dmipy_sim.engine.physics import MAX_SUB_STEPS
+
+    radius = 3e-6
+    geometry = PackedCylinders([radius], [[0, 0]], (2 * radius + 5.4e-9, 4 * radius))
+    spec = geometry.spec.replace(D={"extra": 2e-9, "intra": 2e-9})
+    duration = "1"
+    declaration = dict(anchor_s="0", entries=[_instant("0"), _instant(duration)], step_s="1/10000")
+    with pytest.raises(ValueError, match="the shortest interval needs too many sub-steps"):
+        plan_position_integrals(spec, duration, declaration)
+    plan = plan_position_integrals(spec, duration, {**declaration, "step_above_law": True})
+    assert max(plan["step_rule_substeps"].values()) > MAX_SUB_STEPS
+    assert plan["steps"] == 10_000
+
+
+def _narrow_gap_cell(gap, *, pool=None):
+    radius = 3e-6
+    center = radius + gap / 2
+    return PackedCylinders([radius, radius], [[-center, 0], [center, 0]], (5 * radius, 4 * radius), pool=pool)
+
+
+@pytest.mark.parametrize("factor", [4, 16])
+def test_coarse_packed_walk_records_and_saves_both_pools(factor, tmp_path):
+    import json
+    from fractions import Fraction
+
+    from safetensors import safe_open
+    from dmipy_sim import plan_position_integrals
+
+    gap = 5.4e-9
+    geometry = _narrow_gap_cell(gap)
+    spec = geometry.spec.replace(D={"extra": 2e-9, "intra": 2e-9})
+    duration = "0.000096"
+    entries = [_instant("0"), _instant(duration), _stretch("0", duration)]
+    declaration = dict(anchor_s="0", entries=entries)
+    fine = plan_position_integrals(spec, duration, declaration)
+    assert fine["steps"] == 16
+    step = str(factor * Fraction(fine["step_s"]))
+    coarse = _walk(entries, geometry=geometry, duration=duration, step=step, step_above_law=True)
+    assert coarse.plan["steps"] == 16 // factor
+    assert coarse.work["exhausted_steps"] == 0
+    assert coarse.work["bounce_budget"] > 32
+    path = tmp_path / "coarse.rpk"
+    pack = _pack(coarse, path)
+    with safe_open(path, framework="numpy") as file:
+        meta = json.loads(file.metadata()["rpk"])
+        for key in file.keys():
+            np.testing.assert_array_equal(file.get_tensor(key), pack.arrays[key])
+    record = meta["compression"]["channels"]["position_integrals"]
+    assert meta["walk_params"]["position_integrals"] == record
+    assert record["step_above_law"] == {
+        "limit_s": fine["step_s"], "factor": factor, "rule": "step law",
+        "min_gap_m": pytest.approx(gap, rel=1e-10), "pools": [0, 1],
+    }
+    assert record["exterior_pools"] == [0]
+    assert meta["fidelity"]["exterior_step_error"] == "unmeasured"
+    np.testing.assert_array_equal(np.unique(pack.arrays["comp_static"]), [0, 1])
+    for row, descriptor, decoded in zip(coarse.rows, record["entries"][1:], _decoded(pack)[1:], strict=True):
+        np.testing.assert_array_equal(row * descriptor["number_step"], decoded)
+
+
+def test_default_packed_walk_matches_the_law_step_byte_for_byte(tmp_path):
+    radius = 3e-6
+    geometry = PackedCylinders([radius], [[0, 0]], (2 * radius + 5.4e-9, 4 * radius))
+    duration = "0.000096"
+    entries = [_instant("0"), _instant(duration), _stretch("0", duration)]
+    default = _walk(entries, geometry=geometry, duration=duration)
+    explicit = _walk(entries, geometry=geometry, duration=duration, step="3/500000")
+    default_path, explicit_path = tmp_path / "default.rpk", tmp_path / "explicit.rpk"
+    pack = _pack(default, default_path)
+    _pack(explicit, explicit_path)
+    assert "step_above_law" not in pack.meta["walk_params"]["position_integrals"]
+    assert default_path.read_bytes() == explicit_path.read_bytes()
+
+
+def test_coarse_step_reflects_off_the_next_periodic_image(monkeypatch):
+    from dmipy_sim.engine import position_integrals
+    from dmipy_sim.math.step_law import LONGEST_STEP
+
+    radius, gap, side = 3e-6, 5.4e-9, 8.4e-6
+    geometry = PackedCylinders([radius], [[0, 0]], (side, 2 * radius + gap), pool="extra")
+    start = np.float32(4.15e-6)
+    seed_walkers = position_integrals.seed_walkers
+
+    def seed_at_bisector(geometry, n, seed, *, first_walker):
+        r0 = np.broadcast_to(np.array([start, 0, 0], np.float32), (n, 3))
+        return seed_walkers(geometry, n, seed, r0=r0, first_walker=first_walker)
+
+    monkeypatch.setattr(position_integrals, "seed_walkers", seed_at_bisector)
+    monkeypatch.setattr(position_integrals, "pair_step",
+                        lambda key: jnp.array([LONGEST_STEP, 0, 0], dtype=jnp.float32))
+    duration = "0.000096"
+    entries = [_instant("0"), _instant(duration)]
+    coarse = _walk(entries, geometry=geometry, duration=duration, step=duration, step_above_law=True, n=1)
+    length = LONGEST_STEP * np.sqrt(6 * coarse.diffusivity * coarse.T)
+    expected = 2 * (side - radius - start) - length
+    _, displacement = _decoded(_pack(coarse))
+    rounding = coarse.plan["entries"][1]["rounding_max"]
+    np.testing.assert_allclose(displacement[0], [expected, 0, 0], rtol=0, atol=rounding + 4 * np.spacing(start))
+
+
+def test_coarse_step_refuses_an_exhausted_bounce_loop(monkeypatch):
+    from dmipy_sim.engine import position_integrals
+    from dmipy_sim.math.step_law import LONGEST_STEP
+
+    geometry = _narrow_gap_cell(5.4e-9, pool="extra")
+    seed_walkers = position_integrals.seed_walkers
+
+    def seed_in_gap(geometry, n, seed, *, first_walker):
+        r0 = np.zeros((n, 3), dtype=np.float32)
+        return seed_walkers(geometry, n, seed, r0=r0, first_walker=first_walker)
+
+    monkeypatch.setattr(position_integrals, "seed_walkers", seed_in_gap)
+    monkeypatch.setattr(position_integrals, "pair_step",
+                        lambda key: jnp.array([LONGEST_STEP, 0, 0], dtype=jnp.float32))
+    duration = "0.000096"
+    entries = [_instant("0"), _instant(duration)]
+    args = dict(geometry=geometry, duration=duration, step=duration, step_above_law=True, n=1)
+    coarse = _walk(entries, **args)
+    assert coarse.work["exhausted_steps"] == 0
+    with pytest.raises(ValueError, match="1 walker-steps exhausted bounce_budget=32"):
+        _walk(entries, bounce_budget=32, **args)
 
 
 def _compare_moments(displacement, diffusivity_time, exact, q):

@@ -478,6 +478,9 @@ class Geometry(ABC):
         """Return the loop budget for sealed exterior paths at the longest step, in metres."""
         return None
 
+    def prepare_path_step(self, longest_step_m: float, budget: int | None) -> None:
+        """Size the sealed path lookup for a longest displacement in metres and the resolved bounce budget."""
+
     def path_step(self, r, step, key, label):
         """Return the unwrapped end, mean displacement in metres, and bounce exhaustion for a sealed step."""
         raise NotImplementedError(f"{type(self).__name__} cannot report reflected path pieces")
