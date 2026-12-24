@@ -22,6 +22,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpy.testing as npt
 import pytest
 
 trimesh = pytest.importorskip("trimesh")
@@ -87,11 +88,13 @@ def test_the_mt_driver_walks_the_pool_its_seeds_name():
     walk was wrong (MT local time tracked a plain walk to 0.97x) but because the walkers were in the wrong
     compartment.
 
-    Asserted on the pool the walkers occupy rather than on a bound fraction: `intra=False` seeds are the
-    same `mesh_contains` rejection sampling the intra seeds use, so this pins the plumbing without also
-    depending on the binding physics. `kappa_MT=0` skips the bound-pool burn-in (which would advance the
-    ensemble before the first saved step) and `block_h` is set so one step displaces ~0.035 um against
-    R=2 um, i.e. containment cannot flip by diffusion alone.
+    The plumbing is now pinned on the starts themselves: explicit starts must reach the walk bit-exactly
+    (a driver that ignored `r0` would hand back its own default draw), and the default seeding must still
+    land inside (self-guard). The old pool-contrast assertion -- outside starts walked on an intra-declared
+    impermeable mesh -- is the pattern the start check now refuses by name, and this test says so.
+    `kappa_MT=0` skips the bound-pool burn-in (which would advance the ensemble before the first saved
+    step) and `block_h` is set so one step displaces ~0.035 um against R=2 um, i.e. containment cannot
+    flip by diffusion alone.
     """
     from dmipy_sim.fields.susceptibility_field import mesh_contains
     import jax
@@ -104,23 +107,30 @@ def test_the_mt_driver_walks_the_pool_its_seeds_name():
     def frac_inside(p):
         return float(np.asarray(mesh_contains(V64, F64, np.asarray(p, np.float64))).mean())
 
-    r0_out = np.asarray(mesh.init_positions(n, jax.random.PRNGKey(3), pool="extra"), np.float64)
-    assert frac_inside(r0_out) < 0.01, "the outside seeds are not outside; test cannot conclude anything"
-
-    def first_step_pool(r0):
+    def first_positions(r0):
         out = simulate_mt_trajectories(n, D, mesh, n_t * block_h, block_h, kappa_MT=0.0,
                                        dwell_time=1.0 / K_R, seed=11, r0=r0,
                                        sub_steps=collision_sub_steps(mesh, D, block_h),
                                        require_gpu=False, raw_subset=n)
-        return frac_inside(np.asarray(out.raw_positions)[:, 0, :])
+        return np.asarray(out.raw_positions)[:, 0, :], np.asarray(out.position_coeffs)[:, 0, 0, :]
 
     # Self-guard: the default must still land inside, or an unrelated change could make this vacuous.
-    default_in = first_step_pool(None)
+    default_raw, _ = first_positions(None)
+    default_in = frac_inside(default_raw)
     assert default_in > 0.95, (
         f"default seeding put only {default_in:.3f} inside -- `init_positions` no longer defaults to "
         f"intra=True, so this test no longer guards the bug it was written for")
 
-    explicit_in = first_step_pool(r0_out)
-    assert explicit_in < 0.02, (
-        f"explicit outside seeds gave {explicit_in:.3f} inside the surface: `r0` is being ignored or "
-        f"overwritten (default seeding gives {default_in:.3f})")
+    # Explicit starts reach the walk bit-exactly, and differ from the default draw (not vacuous).
+    r0_in = np.asarray(mesh.init_positions(n, jax.random.PRNGKey(77)), np.float64)
+    assert frac_inside(r0_in) > 0.99, "the explicit inside seeds are not inside; test cannot conclude"
+    got_raw, got_start = first_positions(r0_in)
+    npt.assert_array_equal(got_start, r0_in.astype(np.float32))
+    assert not np.array_equal(got_raw, default_raw), "the explicit draw equals the default draw"
+
+    # The old pattern -- outside starts on an intra-declared impermeable mesh, walked silently as free
+    # water -- is refused by name before the walk, with the count, the first index and the frame.
+    r0_out = np.asarray(mesh.init_positions(n, jax.random.PRNGKey(3), pool="extra"), np.float64)
+    assert frac_inside(r0_out) < 0.01, "the outside seeds are not outside; test cannot conclude anything"
+    with pytest.raises(ValueError, match=r"r0: \d+ of \d+ starting positions contradict the pool 'intra'"):
+        first_positions(r0_out)

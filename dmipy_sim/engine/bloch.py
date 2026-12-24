@@ -327,10 +327,11 @@ def _simulate_bloch(n_walkers, diffusivity, waveform, geometry, *,
         triangles that were never gathered as candidates, and the runtime guard warns when the
         resulting step outruns the lookup.
     r0 : array-like of shape (n_walkers, 3), optional
-        Explicit start positions in metres.  Default: ``geometry.init_positions(n, key)``,
-        which on a mesh means ``intra=True`` -- INSIDE the surface.  Pass this whenever the
-        pool you want is not the geometry's inside; a fibre bundle's extra-axonal pool is
-        the case that occurs, and getting it wrong silently walks the intra pool instead.
+        Explicit start positions in metres, in the geometry's own frame.  Default:
+        ``geometry.init_positions(n, key)``, which seeds the pool the geometry declares. Starts that
+        contradict the declared pool are refused by name before the walk (see :func:`simulate`'s ``r0``);
+        a fibre bundle's extra-axonal water is the OUTER surface built with ``pool="extra"``, not an
+        intra-declared surface given outside starts.
         See :func:`dmipy_sim.geometry.initial_positions`.
 
     Returns

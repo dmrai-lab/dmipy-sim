@@ -63,8 +63,9 @@ def simulate_mt_trajectories(
     Parameters
     ----------
     n_walkers, diffusivity, geometry, T_max, block_h, seed, r0, walker_batch_size, sub_steps, require_gpu :
-        As in :func:`dmipy_sim.engine.core._walk_geometry`. ``r0`` seeds the pool wanted when it is not the
-        geometry's inside (a bundle's extra-axonal pool, whose geometry is the OUTER surface).
+        As in :func:`dmipy_sim.engine.core._walk_geometry`. ``r0`` gives explicit starts in the geometry's
+        own frame; starts that contradict the pool the geometry declares are refused by name before the
+        walk (a bundle's extra-axonal water is the OUTER surface built with ``pool="extra"``).
     kappa_MT : float
         MT surface reactivity (m/s).  0 disables binding (pure diffusion walk).
     dwell_time : float
