@@ -6,6 +6,7 @@ it meets first, and keeps going until the path is spent.
 """
 from __future__ import annotations
 from functools import cached_property
+from math import ceil, prod
 from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
@@ -49,7 +50,7 @@ OBJECT_NODES_RULE = ("PackedCylinders: a walker w under the object nodes' mask r
 
 
 def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=False, budget=None, trials=False,
-                       nodes=None):
+                       nodes=None, *, full_reach=False):
     """The wall interaction of a periodic pack of disjoint objects, in ``centers``' space.
 
     ``centers`` is ``(N, 2)`` for parallel cylinders (the cross-section plane) or ``(N, 3)`` for
@@ -73,6 +74,8 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
 
     The bounce budget and the candidate count come from the worst case a step of ``step_max``
     can meet (:func:`bounce_budget`, :func:`packed_candidate_count`).
+    With ``full_reach``, ``step_max`` is the longest displacement in metres for the sealed path
+    and the lookup includes every candidate and periodic image that can intersect a path of that length.
 
     ``kappa_over_D`` is one number for every object or an array of one per object (``(N,)``, the order of
     ``centers``): the trial of an encounter reads the permeability of the object the ray meets.
@@ -96,15 +99,26 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     R_min = float(np.min(np.asarray(radii)))
     loop = BounceLoop(bounce_budget(R_min, nudge, min_gap, step_max) if budget is None else budget,
                       count=count, log=trials)
-    n_cand = packed_candidate_count(N, R_min, step_max, dim)
+    if full_reach:
+        # Every reachable object contains a disjoint ball of radius R_min
+        # within step_max + 2 R_min of the start, even in a periodic image.
+        n_cand = min(N, ceil(min(N, 2 + step_max / R_min) ** dim))
+    else:
+        n_cand = packed_candidate_count(N, R_min, step_max, dim)
     f32 = jnp.float32
     ar = jnp.arange(n_cand)
     L = jnp.asarray(L)
     periods = np.broadcast_to(np.asarray(L), (dim,))
     r_max = float(np.max(np.asarray(radii)))
-    # An image other than the nearest one can be hit when a wall comes within
-    # one step of the minimum-image bisector. Include both neighbours on those axes.
-    offsets = [(-side, 0.0, side) if side / 2.0 - r_max < step_max else (0.0,) for side in periods]
+    offsets: list[np.ndarray | tuple[float, ...]]
+    if full_reach:
+        # Each axis starts within half a period of its nearest image.
+        reach = [max(0, ceil((step_max + r_max) / side - 0.5)) for side in periods]
+        if n_cand * prod(2 * n + 1 for n in reach) > np.iinfo(np.int32).max:
+            raise ValueError("position_integrals.step_s: periodic wall lookup exceeds the image index range")
+        offsets = [side * np.arange(-n, n + 1) for side, n in zip(periods, reach, strict=True)]
+    else:
+        offsets = [(-side, 0.0, side) if side / 2.0 - r_max < step_max else (0.0,) for side in periods]
     shifts = np.stack(np.meshgrid(*offsets, indexing="ij"), axis=-1).reshape(-1, dim)
     n_images = len(shifts)
     image_shifts = jnp.asarray(shifts, f32)
@@ -407,6 +421,12 @@ def _packed_inputs(L, radii, centers, dim):
 class _PackedCell(Geometry):
     """The periodic data and length scales shared by plain cylinder and sphere packs."""
 
+    _centers_jax: jnp.ndarray
+    _radii_jax: jnp.ndarray
+    _L_jax: jnp.ndarray
+    _eps_detect: jnp.ndarray
+    _nudge: jnp.ndarray
+
     def trial_coin_geometry(self):
         return self._radii_np.copy()
 
@@ -420,6 +440,7 @@ class _PackedCell(Geometry):
         self._periods = L
         self._radii_np = radii.copy()
         self._centers_np = centers.copy()
+        self._path_kernel = None
         return L, radii, centers
 
     @property
@@ -435,6 +456,12 @@ class _PackedCell(Geometry):
     def exterior_path_bounce_budget(self, longest_step_m: float) -> int:
         """Size the sealed exterior loop from the cell clearance and the actual longest step."""
         return bounce_budget(float(np.min(self._radii_np)), self._nudge, self.min_gap, longest_step_m, cap=None)
+
+    def prepare_path_step(self, longest_step_m: float, budget: int | None) -> None:
+        """Size the sealed path lookup for the longest step in metres and its bounce budget."""
+        self._path_kernel = packed_wall_kernel(
+            self._centers_jax, self._radii_jax, self._L_jax, self._eps_detect, self._nudge,
+            longest_step_m, self.min_gap, budget=budget, full_reach=True)
 
     @property
     def cell_sides(self) -> tuple[float, ...]:
@@ -461,6 +488,41 @@ class _PackedCell(Geometry):
     def radii(self) -> np.ndarray:
         """The stated radii in metres, in object order."""
         return self._radii_np.copy()
+
+    # ---- the declared pool, and the check explicit starts are held to -------------------------------------
+
+    def seeded_pool_ids(self):
+        """The pool this cell declares: ``pool="intra"`` -> (1,), ``pool="extra"`` -> (0,), and ``None``
+        for the default ``pool=None``, which seeds both pools by volume and so declares no single pool to
+        contradict (a mixed start -- the Kärger initial condition -- is legitimate there). ``None`` as well where a
+        wall lets water through: a walker of either pool may be on either side."""
+        return None if self.pool is None or self._water_crosses() else ((1,) if self.pool == "intra" else (0,))
+
+    def start_pool_ids(self, pts):
+        """Pool id of each host-side start by the cell's own seeding test (:func:`_inside_any`, the
+        NumPy float64 accept test :func:`_seed_periodic` keeps): inside any object -> 1 (the lumen pool),
+        outside every object -> 0. Cylinders are tested on their cross-section (z is free along the
+        axis); spheres on all three coordinates."""
+        pts = np.asarray(pts, np.float64)
+        dim = self._periodic_dim
+        inside = _inside_any(pts[:, :dim], self._periods, self._radii_np, self._centers_np)
+        return np.where(inside, 1, 0).astype(np.int64)
+
+    def starts_on_wall(self, pts):
+        """Starts within the walk's own nudge of an object wall -- ``self._nudge`` = 1e-4·min(radii), the
+        push :func:`keep_side_radial` gives a walker off the wall it hit, and the margin the seeding itself
+        keeps (:func:`_seed_keep_side`) -- by the cell's own host nearest-wall search (:func:`_nearest_wall`),
+        so a walk continued from its own end is not refused by rounding. Called only for the starts that
+        contradict the declared pool."""
+        pts = np.asarray(pts, np.float32)
+        if len(pts) == 0:
+            return np.zeros(0, bool)
+        dim = self._periodic_dim
+        k, q = _nearest_wall(pts[:, :dim], np.asarray(self._centers_np, np.float32),
+                             np.asarray(self._radii_np, np.float32),
+                             np.asarray(self._periods, np.float32))
+        gap = np.linalg.norm(q, axis=1) - np.asarray(self._radii_np, np.float32)[k]
+        return np.abs(gap) <= float(self._nudge)
 
 
 class PackedCylinders(_PackedCell):
@@ -652,8 +714,9 @@ class PackedCylinders(_PackedCell):
         length = jnp.linalg.norm(xy)
         direction = jnp.where(length > 0, xy / jnp.maximum(length, self._eps_detect),
                               jnp.zeros(2, jnp.float32))
-        hit, average = self._kernel(r[:2], direction, length, label != 0, jnp.float32(0), jnp.float32(0),
-                                    key, integrate_path=True)
+        kernel = self._kernel if self._path_kernel is None else self._path_kernel
+        hit, average = kernel(r[:2], direction, length, label != 0, jnp.float32(0), jnp.float32(0),
+                              key, integrate_path=True)
         return jnp.append(hit.r, r[2] + step[2]), jnp.append(average, step[2] / 2), hit.exhausted
 
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:
@@ -836,8 +899,9 @@ class PackedSpheres(_PackedCell):
         length = jnp.linalg.norm(step)
         direction = jnp.where(length > 0, step / jnp.maximum(length, self._eps_detect),
                               jnp.zeros(3, jnp.float32))
-        hit, average = self._kernel(r, direction, length, label != 0, jnp.float32(0), jnp.float32(0),
-                                    key, integrate_path=True)
+        kernel = self._kernel if self._path_kernel is None else self._path_kernel
+        hit, average = kernel(r, direction, length, label != 0, jnp.float32(0), jnp.float32(0),
+                              key, integrate_path=True)
         return hit.r, average, hit.exhausted
 
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:

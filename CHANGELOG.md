@@ -5,6 +5,23 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- Idealised position walks accept an explicit step above the step-law limit with `step_above_law: true` and record the limit, factor, and limiting rule in the pack.
+- **Starting positions that contradict a geometry's declared pool are refused by name, before the walk.**
+  `simulate(..., geometry=mesh, r0=...)` with `Mesh(pool="intra")` walked starts lying outside the closed mesh
+  without a word -- the signal was that of free water. Every driver routes explicit starts through one check
+  (`dmipy_sim.geometry.initial_positions`): a start whose pool, read by the geometry's own inside test,
+  contradicts the pool the geometry declares is refused with how many of how many, the first one's index and
+  position, and the frame `r0` is read in. That frame is the geometry's own, which the `r0` docstrings now
+  say (they said "lab frame"; `orientation=`/`R=` rotate the acquisition into the geometry's frame, never the
+  starts). `pool="extra"` with starts inside is refused the same way. A start on the wall within the
+  tolerance the walk itself uses -- a mesh's tie band, a packed cell's or curved strand's nudge -- is not a
+  contradiction, so a walk continued from its own end is not refused by rounding. A geometry whose wall lets water
+  through declares nothing to contradict: its walkers end on both sides, and a mixed start is the ordinary exchange
+  experiment. Geometries that declare no
+  single pool check nothing: the analytic closed shapes, a packed cell at `pool=None`, and the myelinated
+  families that seed every pool -- where a mixed start (the Kärger initial condition) lives. A mesh whose
+  surface is open and no periodic axis closes it declares nothing either; its seeding already refuses, and
+  explicit starts remain the documented escape.
 - Idealised pulse walks store losslessly coded positions at declared instants and displacement integrals over declared stretches, with optional sine bands. Ordinary and idealised packs report the estimated long-time diffusivity loss for exterior water in the measured narrow-neck regime.
 - **A finer coin at permeable walls, on request.** `walk(coin_bits=64)` decides each crossing in double precision with a
   64-bit cut-off: the realised chance is within 3.34e-16 of the exact one, against a grid of 2⁻³² before. The default

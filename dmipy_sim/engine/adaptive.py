@@ -126,7 +126,9 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
     """A :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` of ``geometry`` with adaptive stepping (module
     docstring). ``geometry`` must offer ``wall_scales``, ``reflect_with_log_weight`` and ``classify_positions_exact``
     and be impermeable (so the occupancy is one static label per walker).
-    Optional ``start_voxel`` gives one nonnegative C-order start voxel label per walker.
+    Optional ``start_voxel`` gives one nonnegative C-order start voxel label per walker. ``r0`` gives explicit
+    starts in the geometry's own frame; starts that contradict the pool the geometry declares are refused by
+    name before the walk (:func:`dmipy_sim.geometry.initial_positions`).
 
     The walk accumulates what the fused producer accumulates (:mod:`dmipy_sim.engine.accumulate`), per ROUND: a
     block of ``h`` (the band's own, :func:`~dmipy_sim.engine.accumulate.block_length`, unless ``block_h`` gives one)

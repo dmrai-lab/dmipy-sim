@@ -43,6 +43,25 @@ from .base import Geometry, LengthScales, placement_seed
 _BIG = np.float32(1e30)
 
 
+def _polyline_distance(pts, cl, chunk=1024):
+    """Distance from each host-side point of ``pts`` (n, 3) to the centerline polyline ``cl`` (m+1, 3),
+    in NumPy float64: the minimum over segments of the point-to-segment distance. Used by the start
+    check's wall tolerance (:meth:`CurvedMyelinatedCylinder.starts_on_wall`), which needs the distance
+    and not a side -- the side test itself stays the walk's own classifier."""
+    pts = np.asarray(pts, np.float64)
+    A = np.asarray(cl[:-1], np.float64)
+    AB = np.asarray(cl[1:], np.float64) - A
+    AB2 = np.maximum((AB * AB).sum(1), 1e-300)
+    out = np.empty(len(pts), np.float64)
+    for lo in range(0, len(pts), chunk):
+        p = pts[lo:lo + chunk]
+        rA = p[:, None, :] - A[None, :, :]
+        t = np.clip((rA * AB[None, :, :]).sum(2) / AB2[None, :], 0.0, 1.0)
+        Q = A[None, :, :] + t[:, :, None] * AB[None, :, :]
+        out[lo:lo + len(p)] = np.sqrt(((p[:, None, :] - Q) ** 2).sum(2).min(1))
+    return out
+
+
 def _capsule_spans(r, step, A, AB, AB2, rr, valid):
     """``(tau_in, tau_out, hit)`` per candidate segment: the interval of the ray ``r + tau * step`` inside the
     capsule of radius ``rr`` swept along the segment ``(A, AB)``. A capsule is convex, so the ray is inside it on
@@ -309,6 +328,21 @@ class CurvedMyelinatedCylinder(CurvedCylinder):
         _, d = self._nearest(r)
         return jnp.where(d < jnp.float32(self.r_in), jnp.int32(1),
                          jnp.where(d < jnp.float32(self.r_out), jnp.int32(2), jnp.int32(0)))
+
+    def seeded_pool_ids(self):
+        """The shell this strand declares: ``pool="intra"`` -> (1,), ``"myelin"`` -> (2,),
+        ``"extra"`` -> (0,). The shells are band-confined (impermeable), so a start in another shell
+        never samples the declared one -- the walk keeps every walker in the shell it started in,
+        silently."""
+        return {"intra": (1,), "myelin": (2,), "extra": (0,)}[self.pool]
+
+    def starts_on_wall(self, pts):
+        """Starts within the walk's own nudge of a shell wall -- ``self.nudge_m``, the push the
+        band-confined mirror gives a walker off the wall it hit, and the margin the seeding itself keeps
+        inside each shell -- by distance to the strand's own centerline, so a walk continued from its own
+        end is not refused by rounding. Called only for the starts that contradict the declared pool."""
+        d = _polyline_distance(np.asarray(pts, np.float64), np.asarray(self.centerline, np.float64))
+        return (np.abs(d - self.r_in) <= self.nudge_m) | (np.abs(d - self.r_out) <= self.nudge_m)
 
     def _reflect_contact(self, r, step):
         r_in = jnp.float32(self.r_in); r_out = jnp.float32(self.r_out)

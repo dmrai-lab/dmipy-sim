@@ -11,8 +11,8 @@ from .._lazy_jax import jax, jnp
 from ..coefficient_walk import CoefficientWalk
 from ..math.step_law import LONGEST_STEP, band_step
 from ..spec.build import geometry_from_spec
-from .physics import (EXTERIOR_STEP_ERROR, EXTERIOR_STEP_MODEL, MAX_SUB_STEPS, STEP_TOLERANCE, packed_exterior_step,
-                      pair_step, seed_walkers, sub_step_rules)
+from .physics import (EXTERIOR_STEP_ERROR, EXTERIOR_STEP_MODEL, MAX_SUB_STEPS, STEP_TOLERANCE, length_scales_of,
+                      packed_exterior_step, pair_step, seed_walkers, sub_step_rules)
 
 NOTICE = "Idealised pulses, not playable on a scanner"
 
@@ -62,7 +62,7 @@ def _time(value, name):
 
 
 def _entries(plan, end):
-    unsupported = plan.keys() - {"anchor_s", "entries", "step_s", "q_rad_per_m_max",
+    unsupported = plan.keys() - {"anchor_s", "entries", "step_s", "step_above_law", "q_rad_per_m_max",
                                  "gradient_t_per_m_max", "rounding_budget"}
     if unsupported:
         raise ValueError(f"position_integrals: unsupported parameters {', '.join(sorted(unsupported))}")
@@ -99,7 +99,7 @@ def _step_index(time, step):
     return ratio.numerator
 
 
-def _clock(geometry, diffusion, end, entries, given_step, *, has_exterior):
+def _clock(geometry, diffusion, end, entries, given_step, *, has_exterior, step_above_law):
     times = sorted({Fraction(0), end, *(e.left for e in entries), *(e.right for e in entries)})
     shortest = min(b - a for a, b in zip(times, times[1:]))
     denom = shortest.denominator
@@ -110,20 +110,24 @@ def _clock(geometry, diffusion, end, entries, given_step, *, has_exterior):
     rules = sub_step_rules(geometry, diffusion, gap_s, f_band=0.0)
     # The bulk mode decaying on the shortest time scale has rate 1 / gap_s.
     rules["declared times"] = ceil(gap_s / band_step(1 / (2 * pi * gap_s), STEP_TOLERANCE))
-    count = max(rules.values())
-    if count > MAX_SUB_STEPS:
+    rule = max(rules, key=rules.__getitem__)
+    count = rules[rule]
+    if count > MAX_SUB_STEPS and not step_above_law:
         raise ValueError("position_integrals.step_s: the shortest interval needs too many sub-steps")
     limit = shortest / count
     step = tick / ceil(tick / limit) if given_step is None else _time(given_step, "step_s")
     if step <= 0:
         raise ValueError("position_integrals.step_s: state a positive step")
+    if step_above_law and step <= limit:
+        raise ValueError(f"position_integrals.step_above_law: step_s must exceed the step law limit {limit} s")
     indices = {t: _step_index(t, step) for t in times}
-    if step > limit:
-        raise ValueError(f"position_integrals.step_s: {step} s exceeds the step law limit {limit} s")
+    if not step_above_law and step > limit:
+        raise ValueError(f"position_integrals.step_s: {step} s exceeds the step law limit {limit} s. "
+                         "Set position_integrals.step_above_law to true to walk this step.")
     if indices[end] > np.iinfo(np.int32).max:
         raise ValueError("position_integrals.step_s: the common grid exceeds the fixed-step index range")
     proposal = _half_neck(geometry, diffusion, end, tick, limit, indices[end]) if has_exterior else None
-    return step, rules, shortest, proposal
+    return step, rules, shortest, proposal, limit, rule
 
 
 def _half_neck(geometry, diffusion, end, tick, limit, selected_steps):
@@ -273,14 +277,28 @@ def _prepare_clock(spec, duration, plan):
     if diffusion is None or not isfinite(diffusion) or diffusion <= 0 or any(pool.D != diffusion for pool in spec.pools):
         raise ValueError("position_integrals: state a common positive pool diffusivity")
     anchor, entries = _entries(plan, end)
-    step, rules, shortest, proposal = _clock(geometry, diffusion, end, entries, plan.get("step_s"),
-                                            has_exterior=0 in spec.seeding.pools)
+    step_above_law = "step_above_law" in plan
+    given_step = plan.get("step_s")
+    if step_above_law:
+        if plan["step_above_law"] is not True:
+            raise ValueError("position_integrals.step_above_law: state true or omit the key")
+        if given_step is None:
+            raise ValueError("position_integrals.step_above_law: this option requires a stated step_s")
+    step, rules, shortest, proposal, limit, rule = _clock(
+        geometry, diffusion, end, entries, given_step, has_exterior=0 in spec.seeding.pools,
+        step_above_law=step_above_law)
     record = dict(anchor_s=str(anchor), duration_s=str(end), step_s=str(step), steps=_step_index(end, step),
                   diffusivity_m2_per_s=str(_time(diffusion, "diffusivity")), clock="seconds from walk start",
                   shortest_interval_s=str(shortest), step_rule_substeps=rules,
                   frame="substrate", unwrapped=True, notice=NOTICE, entries=[])
     if proposal is not None:
         record["half_neck"] = proposal
+    if step_above_law:
+        statement = dict(limit_s=str(limit), factor=float(step / limit), rule=rule, pools=list(spec.seeding.pools))
+        min_gap = length_scales_of(geometry).min_gap
+        if min_gap is not None and isfinite(min_gap):
+            statement["min_gap_m"] = min_gap
+        record["step_above_law"] = statement
     return geometry, diffusion, end, anchor, entries, step, record
 
 
@@ -305,6 +323,9 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
     if n_walkers is None or n_walkers <= 0 or batch_size <= 0 or first_walker < 0:
         raise ValueError("position_integrals: state positive n_walkers and walker_batch_size and nonnegative first_walker")
     geometry, diffusion, end, anchor, entries, step, record = _prepare_clock(spec, duration, plan)
+    above_law = "step_above_law" in record
+    step_s = float(step)
+    longest_step = LONGEST_STEP * float(np.sqrt(6 * diffusion * step_s))
     if bounce_budget is not None:
         if (isinstance(bounce_budget, (bool, np.bool_))
                 or not isinstance(bounce_budget, (int, np.integer)) or bounce_budget < 1):
@@ -313,11 +334,15 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
             raise ValueError("bounce_budget does not apply to a geometry without a bounce loop")
         geometry.bounce_budget = int(bounce_budget)
     elif 0 in spec.seeding.pools:
-        longest_step = LONGEST_STEP * float(np.sqrt(6 * diffusion * float(step)))
         geometry.bounce_budget = geometry.exterior_path_bounce_budget(longest_step)
     # Construct the selected kernel outside the JAX trace.
     loop = geometry.bounce_loop
     budget = None if loop is None else int(loop.budget)
+    if above_law:
+        if budget is not None and budget > np.iinfo(np.int32).max:
+            raise ValueError(f"position_integrals.bounce_budget: {budget} exceeds the bounce index range; "
+                             "use a shorter step_s or state a smaller bounce_budget")
+        geometry.prepare_path_step(longest_step, budget)
     record["bounce_budget"] = budget
 
     layout = _band_layout(end, step, envelope)
@@ -344,7 +369,7 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
             [_step_index(e.right, step) for e in stretches]))
         _, starts, keys, _ = seed_walkers(geometry, n_walkers, seed, first_walker=first_walker)
         labels = jax.jit(jax.vmap(lambda r: geometry.pool_of(geometry.classify_position(r))))(starts)
-        advance = jax.jit(lambda r, k, label: _advance(geometry, r, k, label, schedule, diffusion, float(step), layout))
+        advance = jax.jit(lambda r, k, label: _advance(geometry, r, k, label, schedule, diffusion, step_s, layout))
         for first, last in run.batches(n_walkers, batch_size, what="idealised positions"):
             batch = slice(first, last)
             points, areas, exhausted, projected = advance(starts[batch], keys[batch], labels[batch])
@@ -391,7 +416,7 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
                                   seed, first_walker) if storage else None)
     work = dict(backend="jax", step_rule=record["step_rule_substeps"], bounce_budget=budget,
                 walker_steps=n_walkers * record["steps"], exhausted_steps=0)
-    exterior = packed_exterior_step(geometry, diffusion, float(step), has_exterior=bool(np.any(labels == 0)),
+    exterior = packed_exterior_step(geometry, diffusion, step_s, has_exterior=bool(np.any(labels == 0)),
                                     sealed_fixed=True)
     if exterior is not None:
         record["exterior_pools"] = [0]
