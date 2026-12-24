@@ -21,7 +21,7 @@ from dmipy_sim.geometry.base import acquisition_rotation, initial_positions
 from dmipy_sim.geometry.curved_cylinder import CurvedMyelinatedCylinder
 from dmipy_sim.geometry.packed import PackedCylinders, PackedSpheres
 from dmipy_sim.geometry.sphere_union import SphereUnion
-from dmipy_replay import pgse
+from dmipy_replay import Envelope, pgse
 
 D = 2e-9
 R_TUBE = 0.5e-6
@@ -163,6 +163,35 @@ def test_a_walk_continued_from_its_own_end_is_not_refused():
     w = _walk_geometry(n, D, pc, 1e-3, 1e-4, seed=3, r0=r0, require_gpu=False, raw_subset=n)
     r_end = np.asarray(w.raw_positions[:, -1, :], np.float32)
     _walk_geometry(n, D, pc, 1e-3, 1e-4, seed=4, r0=r_end, require_gpu=False, raw_subset=n)
+
+
+@pytest.mark.parametrize("name", ["mesh", "packed"])
+def test_a_wall_that_lets_water_through_declares_nothing(name):
+    """Behind a permeable wall a walker of the named pool may end in the other water. A walk continued from there, and
+    a start in the other water, are both right; behind the same wall made impermeable the start is refused."""
+    from dmipy_sim.replay.bank import build_replay_pack
+    from dmipy_sim.replay.continuation import continue_walk, end_state
+
+    def cell(permeability):
+        if name == "mesh":
+            trimesh = pytest.importorskip("trimesh")
+            ball = trimesh.creation.icosphere(subdivisions=2, radius=2e-6)
+            return Mesh(np.asarray(ball.vertices), np.asarray(ball.faces, np.int64), pool="intra", feature_radius=2e-6,
+                        permeability=permeability)
+        return PackedCylinders(np.array([1.5e-6]), np.array([[0.0, 0.0]]), 10e-6, pool="intra", permeability=permeability)
+
+    n = 200
+    first = _walk_geometry(n, D, cell(2e-4), 1e-3, 1e-4, seed=3, require_gpu=False, K=4, window_T=1e-3,
+                           bounce_budget=64)
+    pack = build_replay_pack(first, id=name, license="CC0-1.0", citation="test",
+                             envelope=Envelope(name="test", band_hz=2000.0, G_max=0.3, B0_list=(), chi_max=None,
+                                               rho2_max=None, max_refocusing_pulses=None))
+    end = end_state(pack)[0].astype(np.float32)
+    outside = np.asarray(cell(None).start_pool_ids(end)) == 0
+    assert 0 < outside.sum() < n                                   # some have crossed, so the question is a real one
+    assert continue_walk(pack, 1e-3, seed=4, require_gpu=False).n_walkers == n
+    with pytest.raises(ValueError, match="contradict the pool 'intra'"):
+        _walk_geometry(n, D, cell(None), 1e-3, 1e-4, seed=4, r0=end, require_gpu=False)
 
 
 def test_each_declaring_geometry_refuses_its_wrong_water():

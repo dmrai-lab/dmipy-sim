@@ -122,16 +122,14 @@ def _geom_sphere():
     return Sphere(radius=R)
 
 
-def _geom_packed(kappa_surf=None, pool="extra"):
-    """Periodic packed sphere.  kappa_surf=None → fully impermeable exterior.  ``pool`` declares the
-    seeded pool; the mixed-start legs pass ``pool=None`` -- they walk both pools by explicit r0, so the
-    geometry declares no single pool (a cell that declares one refuses starts in the other water)."""
+def _geom_packed(kappa_surf=None):
+    """Periodic packed sphere.  kappa_surf=None → fully impermeable exterior."""
     return PackedSpheres(
         radii=np.array([R]),
         centers=np.array([[0., 0., 0.]]),
         L=L_BOX,
         permeability=kappa_surf,
-        pool=pool,
+        pool="extra",
     )
 
 
@@ -166,7 +164,7 @@ def test_pgse_no_exchange_is_mixture():
 
     geom_sphere = _geom_sphere()
     geom_packed = _geom_packed()
-    geom_zero   = _geom_packed(kappa_surf=KAPPA_SURF_ZERO, pool=None)   # mixed r0: no single pool declared
+    geom_zero   = _geom_packed(kappa_surf=KAPPA_SURF_ZERO)
 
     n_intra = int(round(F * N))
     n_extra = N - n_intra
@@ -221,7 +219,7 @@ def _run_pgse_karger_test(kappa_surf, b_values, n_walkers, atol):
     wf = _pgse_waveform(b_values)
     geom_sphere = _geom_sphere()
     geom_packed = _geom_packed()
-    geom_perm   = _geom_packed(kappa_surf=kappa_surf, pool=None)   # mixed r0: no single pool declared
+    geom_perm   = _geom_packed(kappa_surf=kappa_surf)
     kappa = _karger_rate(kappa_surf)
     t_d   = DELTA_PGSE - DELTA_SHORT / 3.0
 
@@ -295,7 +293,7 @@ def _run_pgste_karger_test(kappa_surf, b_values, n_walkers, atol):
     wf = _pgste_waveform(b_values)
     geom_sphere = _geom_sphere()
     geom_packed = _geom_packed()
-    geom_perm   = _geom_packed(kappa_surf=kappa_surf, pool=None)   # mixed r0: no single pool declared
+    geom_perm   = _geom_packed(kappa_surf=kappa_surf)
     kappa = _karger_rate(kappa_surf)
     t_d   = TM_STE + 2.0 * DELTA_SHORT / 3.0   # t_d_pgste = TM + 2δ/3
 

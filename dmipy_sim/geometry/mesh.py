@@ -1664,8 +1664,9 @@ class Mesh(Geometry):
         """The pool this mesh declares, where its own seeding has an inside test for arbitrary points: a
         closed surface (exact ray parity) or a periodic extrusion (the prism route). An open surface has
         no inside -- ray parity through a rim periodicity does not close is undefined, the seeding refuses
-        it by name, and explicit starts are the documented escape -- so it declares nothing to contradict."""
-        return self._pool_check()[0]
+        it by name, and explicit starts are the documented escape -- so it declares nothing to contradict. Nor does a
+        mesh whose wall lets water through."""
+        return None if self._water_crosses() else self._pool_check()[0]
 
     def start_pool_ids(self, pts):
         """Pool id of each host-side start, by this mesh's own exact containment test -- the one its

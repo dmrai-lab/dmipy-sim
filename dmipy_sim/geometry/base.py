@@ -689,6 +689,14 @@ class Geometry(ABC):
         treats as on the wall (:meth:`starts_on_wall`) is not a contradiction."""
         return None
 
+    def _water_crosses(self):
+        """Whether a wall of this geometry lets water through (a permeability above zero, in either direction, on any
+        object, at any time). Then the pool a walker started in does not hold it: it may end in the other water, a walk
+        continued from there is right, and a start in either pool is legitimate, so nothing is declared to contradict."""
+        table = getattr(self, "permeability_table", None)
+        kappa = getattr(self, "permeability", None)
+        return table is not None or (kappa is not None and float(kappa) > 0.0)
+
     def start_pool_ids(self, pts):
         """The pool id of each host-side start ``pts`` (n, 3), by this geometry's own inside test: the exact
         start labelling (:meth:`classify_positions_exact`) mapped through :meth:`pool_of`, so an object id

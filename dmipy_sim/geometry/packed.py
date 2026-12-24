@@ -450,8 +450,9 @@ class _PackedCell(Geometry):
     def seeded_pool_ids(self):
         """The pool this cell declares: ``pool="intra"`` -> (1,), ``pool="extra"`` -> (0,), and ``None``
         for the default ``pool=None``, which seeds both pools by volume and so declares no single pool to
-        contradict (a mixed start -- the Kärger initial condition -- is legitimate there)."""
-        return None if self.pool is None else ((1,) if self.pool == "intra" else (0,))
+        contradict (a mixed start -- the Kärger initial condition -- is legitimate there). ``None`` as well where a
+        wall lets water through: a walker of either pool may be on either side."""
+        return None if self.pool is None or self._water_crosses() else ((1,) if self.pool == "intra" else (0,))
 
     def start_pool_ids(self, pts):
         """Pool id of each host-side start by the cell's own seeding test (:func:`_inside_any`, the

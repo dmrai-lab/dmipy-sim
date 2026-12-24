@@ -29,9 +29,10 @@ def _small_pack(R_um=0.5, n=8, seed=0, permeability=None):
     a walker's compartment genuinely ambiguous, which is a different problem from #78."""
     radii = np.full(n, R_um * UM)
     centers, L, _vf = pack_cylinders(radii, target_vf=0.35, seed=seed)
-    # No pool declared (the default pool=None): every walker here is placed by hand below, in both
-    # pools, and a cell that declares one pool refuses starts in the other water.
-    return PackedCylinders(radii=radii, centers=centers, L=L, permeability=permeability)
+    # The walkers of both pools are placed by hand below. Behind a wall that lets nothing through, a cell that declares
+    # one pool refuses starts in the other, so it declares none there.
+    return PackedCylinders(radii=radii, centers=centers, L=L,
+                           permeability=permeability, pool="extra" if permeability else None)
 
 
 # ---------------------------------------------------------------- storage dtype
@@ -64,8 +65,8 @@ def test_f16_in_metres_is_subnormal_and_ejects_confined_walkers_one_way():
 # ---------------------------------------------------------------- comp_traj
 
 def _intra_r0(geom, n, seed=0):
-    """Seed inside the pack's cylinders, at chosen counts (both pools' walkers are placed by hand, so
-    the intra count of a mixed walk is exact)."""
+    """Seed inside the pack's cylinders, at chosen counts (the pack above seeds the extra space
+    only, so the intra count of a mixed walk is exact)."""
     rng = np.random.default_rng(seed)
     C = np.asarray(geom._centers_jax)
     Rk = np.asarray(geom._radii_jax)
@@ -77,31 +78,11 @@ def _intra_r0(geom, n, seed=0):
                      np.zeros(n)], 1).astype(np.float32)
 
 
-def _extra_r0(geom, n, seed=0):
-    """Seed outside every cylinder, at chosen counts: uniform over the periodic cross-section, kept
-    outside every object in the minimum image by the walk's own nudge margin (1e-4·min radius), so no
-    float32 rounding pulls a start onto a wall -- the guarantee :func:`_seed_keep_side` gave the old
-    draw. The cell declares no pool, so its own seeding (which with pool=None covers both pools) is
-    not used here."""
-    rng = np.random.default_rng(seed)
-    C = np.asarray(geom._centers_jax, np.float64)
-    Rk = np.asarray(geom._radii_jax, np.float64)
-    L = np.asarray(geom._periods, np.float64)
-    margin = 1e-4 * float(np.min(Rk))
-    out = []
-    while sum(len(a) for a in out) < n:
-        m = max(4 * n, 1024)
-        p = rng.uniform(-L / 2.0, L / 2.0, (m, 2))
-        dq = p[:, None, :] - C[None, :, :]
-        dq -= L * np.round(dq / L)                      # minimum image
-        outside = (np.sum(dq ** 2, axis=2) > (Rk[None, :] + margin) ** 2).all(axis=1)
-        out.append(p[outside])
-    xy = np.concatenate(out)[:n]
-    return np.column_stack([xy, np.zeros(n)]).astype(np.float32)
-
-
 def _mixed_r0(geom, n_intra, n_extra, seed=0):
-    extra = _extra_r0(geom, n_extra, seed)
+    import jax
+    only_extra = PackedCylinders(radii=np.asarray(geom._radii_jax), centers=np.asarray(geom._centers_jax),
+                                 L=np.asarray(geom._periods), pool="extra")
+    extra = np.asarray(only_extra.init_positions(n_extra, jax.random.PRNGKey(seed)))
     return np.concatenate([_intra_r0(geom, n_intra, seed), extra]).astype(np.float32)
 
 
