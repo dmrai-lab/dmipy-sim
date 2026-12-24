@@ -191,7 +191,7 @@ def test_the_request_names_the_walk_and_nothing_of_a_save_grid():
                                             "permeability_factor", "object_nodes", "object_node_index", "dwell0",
                                             # the carried-compartment map a backend reads the field's source labels with;
                                             # None unless the geometry carries compartments over a cylinder field
-                                            "field_source_labels")
+                                            "field_source_labels", "coin_bits")
     still = _Still()
     w = _walk(d.Sphere(R), backend=still, K=8, block_order=2, raw_subset=10, walker_batch_size=32)
     reqs = still.requests
