@@ -1501,11 +1501,13 @@ class _PoolCheckpoint:
     """One walked pool of a bundle walk kept on disk the moment it is walked: ``<dir>/pool-<name>.safetensors`` (the
     pool's :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`, after its pool-change exclusion) and
     ``pool-<name>.json`` (its weights, its exclusion record and the key it was walked under: the sha256 of the spec
-    without its provenance or local paths (the raster cache's identity), the pool's seed, walker count, duration and exclusion bound). A later run of the same walk reads the pool back instead
+    without its provenance or local paths (the raster cache's identity), the pool's seed, walker count, duration and
+    exclusion bound, and the largest field, susceptibility and relaxivity of the walk's envelope: the walkers do not
+    depend on these, but the field's read rule and band do). A later run of the same walk reads the pool back instead
     of walking it; a file whose key differs, or whose pool was accumulated in another dtype than the walk asks for, is
     refused by name, never reused."""
 
-    def __init__(self, directory, name, spec, seed, n, T_max, drop_bound, positions_sha256=None):
+    def __init__(self, directory, name, spec, seed, n, T_max, drop_bound, envelope, positions_sha256=None):
         import hashlib, json, os
         self.dir, self.name = str(directory), str(name)
         self.path = os.path.join(self.dir, f"pool-{self.name}.safetensors")
@@ -1513,7 +1515,8 @@ class _PoolCheckpoint:
         from ..fields.raster_cache import _spec_identity              # the spec without its provenance or local paths
         spec_sha = hashlib.sha256(json.dumps(_spec_identity(spec), sort_keys=True, default=str).encode()).hexdigest()
         self.key = dict(spec_sha256=spec_sha, seed=int(seed), n_walkers=int(n), T_max=float(T_max),
-                        drop_pool_changes=(None if drop_bound is None else float(drop_bound)))
+                        drop_pool_changes=(None if drop_bound is None else float(drop_bound)),
+                        limits=[max(envelope.B0_list, default=None), envelope.chi_max, envelope.rho2_max])
         if positions_sha256 is not None:
             self.key["positions_sha256"] = positions_sha256
 
@@ -1647,7 +1650,7 @@ def _walk_bundle(spec, n_walkers, T_max, block_h, seed, n_probe, field_res, *, f
             raise SpecError(f"pool {pool.name!r} diffuses between two surfaces; a diffusing shell pool is not "
                             f"implemented (set D = 0 for a stuck pool)")
         ck = None if pool_checkpoint is None else _PoolCheckpoint(
-            pool_checkpoint, pool.name, spec, seed + 13 * pid, n, T_max, drop_pool_changes,
+            pool_checkpoint, pool.name, spec, seed + 13 * pid, n, T_max, drop_pool_changes, envelope,
             None if seeding_record is None else seeding_record["positions_sha256"])
         held = None if ck is None else ck.load()
         if held is not None:                                       # this pool was walked by an earlier run of the same walk

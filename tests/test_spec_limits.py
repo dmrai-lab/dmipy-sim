@@ -92,6 +92,22 @@ def test_a_walk_takes_the_field_limit_from_the_spec(field_walk):
     assert field_walk.has_field
 
 
+def test_a_pool_kept_under_one_field_limit_is_refused_under_another(tmp_path):
+    """The walkers are the same; the field's read rule and band are not. A walk of several surfaces keeps its pools."""
+    from dmipy_sim.engine.accumulate import FIELD_RULE_CHI
+    from tests.test_bundle_raw_subset import H, K, N_PROBE, T_MAX, _spec
+
+    spec, kept = _spec(tmp_path), str(tmp_path / "pools")
+
+    def at(B0):
+        return walk(spec, 12, T_max=T_MAX, block_h=H, K=K, seed=3, require_gpu=False, n_probe=N_PROBE,
+                    envelope=walk_envelope(B0_max=B0, chi_max=FIELD_RULE_CHI), pool_checkpoint=kept)
+    first = at(3.0)
+    np.testing.assert_array_equal(at(3.0).position_coeffs, first.position_coeffs)      # the same walk reads them back
+    with pytest.raises(SpecError, match=r"was walked under .*'limits': \[3.0.*not this walk's .*'limits': \[7.0"):
+        at(7.0)
+
+
 def test_an_envelope_that_says_nothing_of_the_limited_part_is_completed_from_the_spec():
     """A scanner's envelope says nothing of field and relaxivity: the spec states them, once."""
     silent = walk_envelope(rho2_max=None).replace(B0_list=(), chi_max=None)
@@ -169,9 +185,6 @@ def test_two_specs_differing_only_in_a_limit_give_the_same_identity(tmp_path):
         assert raster_spec_identity(a) == raster_spec_identity(b)
         assert bank_spec_identity(a.to_dict()) == bank_spec_identity(b.to_dict())
         assert field_raster_key(a, 1e-6) == field_raster_key(b, 1e-6)
-        ka = _PoolCheckpoint(str(tmp_path), "extra", a, 0, 32, 1e-3, None).key
-        kb = _PoolCheckpoint(str(tmp_path), "extra", b, 0, 32, 1e-3, None).key
-        assert ka == kb
     # and the identity still moves when the physics moves
     other = dataclasses.replace(_plain_base(), walls=[dataclasses.replace(
         _plain_base().walls[0], surface_relaxivity=Sided(3e-5, 3e-5))]).validate()
