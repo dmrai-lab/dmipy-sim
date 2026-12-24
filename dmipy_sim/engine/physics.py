@@ -18,6 +18,47 @@ from .._threefry import available as _threefry_available, fold_in_many as _fold_
 from ..math.step_law import PAIR_SHORT, PAIR_LONG, PAIR_P_LONG, LONGEST_STEP
 
 
+EXTERIOR_STEP_ERROR = "exterior_step_error"
+EXTERIOR_STEP_MODEL = "exterior_step_model"
+_EXTERIOR_RATIOS = (1.0, 1.095, 1.45, 1.58, 1.61, 2.24, 2.89, 3.2)
+_EXTERIOR_LOSSES_PERCENT = (6.0, 6.75, 11.0, 11.9, 12.4, 20.4, 26.0, 28.5)
+
+
+def packed_exterior_step(geometry, diffusivity, step_s, *, has_exterior, sealed_fixed):
+    """Estimate the transverse long-time diffusivity loss for exterior water, in percent.
+
+    A fixed pair step has length scale sqrt(6 D dt) in metres. The square-lattice
+    measurements apply to sealed parallel cylinders. The returned row describes the
+    calibration and gives an estimate or 'unmeasured'; no row applies to an inside-only walk.
+    """
+    if not has_exterior or geometry is None or length_scales_of(geometry).min_gap is None:
+        return None
+    neck = geometry.exterior_neck
+    step_m = float(np.sqrt(6 * diffusivity * step_s)) if step_s is not None and diffusivity is not None else None
+    ratio = step_m / neck.length if step_m is not None and neck is not None and neck.length > 0 else None
+    loss: float | str = "unmeasured"
+    if (sealed_fixed and geometry.supports_exterior_neck_curve and neck is not None
+            and 3e-9 - 1e-20 <= neck.gap <= 45e-9 + 1e-20
+            and ratio is not None and ratio <= 3.2):
+        loss = 6 * ratio**2 if ratio <= 1 else float(np.interp(ratio, _EXTERIOR_RATIOS, _EXTERIOR_LOSSES_PERCENT))
+    model = dict(
+        pool=0, step_m=step_m, neck_m=None if neck is None else neck.length,
+        gap_m=None if neck is None else neck.gap, step_over_neck=ratio,
+        units="percent", measured_step_over_neck=[0.4, 3.2], measured_gap_m=[3e-9, 45e-9],
+        scatter_percentage_points=1.0,
+        note="Estimated loss of long-time diffusivity across the cylinders for water outside. "
+             "The bias is toward slower diffusion. Signal error is unmeasured by this estimate. "
+             "Measured on square lattices of sealed parallel cylinders of radii 0.5 and 1.03 micrometres; a walk on a "
+             "hexagonal lattice of radius 3 micrometres agrees within its error of 2 percentage points. "
+             "The neck uses the leading term of the thin-gap profile. The quadratic curve is extended below 0.4. "
+             "Scatter is about one percentage point and the 3 nm gap lies about two points higher at 0.72. "
+             "Other parallel cylinder arrangements use the lattice curve as an estimate. "
+             "In a cell with many different gaps the curve speaks for the narrowest neck, so the whole cell loses less. "
+             "A fixed step and sealed walls are needed for a number."
+    )
+    return {EXTERIOR_STEP_ERROR: loss, EXTERIOR_STEP_MODEL: model}
+
+
 def length_scales_of(geometry):
     """The geometry's :class:`~dmipy_sim.geometry.base.LengthScales`: what it declares as ``length_scales``.
     Every geometry the engine walks declares them; there is no other way to read them."""

@@ -14,18 +14,19 @@ from ..math.step_law import LONGEST_STEP, SPHERE_K1, SPHERE_WALL_COEFFICIENT, CY
 #: 0.65 to 0.83 over ``delta_0 / a`` 0.1 to 0.5, the cylinder's 0.41 to 0.51).
 from ._boundary import (vdot, bounce_budget, BounceLoop, WallHit, wall_hit, keep_side_radial, keep_side_planar, keep_side_quadric,
                         ray_sphere_t, ray_quadric_t, specular,
-                        transmit_probability, off_wall, step_off_wall, wall_push)
+                        transmit_probability, off_wall, step_off_wall, wall_push, path_piece_moment)
 from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed
 
 
-def _radial_rule(R, EPS, NUDGE, u, kappa_over_D, rho_over_D):
+def _radial_rule(R, EPS, NUDGE, u, kappa_over_D, rho_over_D, path_start=None):
     """The single-collision rule of a wall at radius ``R`` about the origin, in the plane or in space: the ray
     ``r + t d`` is tested against the sphere of that radius (the circle when ``r`` and ``d`` are 2-vectors), the
     walker reflects specularly and is set ``NUDGE`` off the wall on its own side, and the FIRST hit of the step
     may cross with the membrane's probability at the one draw ``u``. The rule a :class:`BounceLoop` runs to
     exhaustion; its state is the crossing decision.
     """
-    def rule(rr, dd, remaining, decided, i):
+    def rule(rr, dd, remaining, state, i):
+        decided = state if path_start is None else state[0]
         t_entry, t_exit, disc = ray_sphere_t(rr, dd, R)
         disc_s = jnp.maximum(disc, jnp.float32(0.0))
         inside = vdot(rr, rr) < R * R
@@ -50,7 +51,12 @@ def _radial_rule(R, EPS, NUDGE, u, kappa_over_D, rho_over_D):
         rem_n  = jnp.where(reflecting, jnp.maximum(rem - NUDGE, jnp.float32(0.0)), jnp.float32(0.0))
         # the encounter's local time, reflected or transmitted (_boundary.wall_push)
         dlw = jnp.where(any_hit, -rho_over_D * wall_push(transmit, d_perp, NUDGE, cos_a, rem), jnp.float32(0.0))
-        return r_new, d_new, rem_n, decided | first, dlw, transmit, reflecting
+        decision = decided | first
+        if path_start is not None:
+            nudge_length = jnp.where(reflecting, rem - rem_n, jnp.float32(0))
+            decision = (decision, path_piece_moment(state[1], path_start, rr, dd, remaining,
+                                                    t_safe, r_new, reflecting, nudge_length))
+        return r_new, d_new, rem_n, decision, dlw, transmit, reflecting
     return rule
 
 
@@ -59,6 +65,19 @@ def _radial_loop(self):
     R/6 rule (:func:`bounce_budget`), as a :class:`BounceLoop`."""
     R = self.length_scales.min_feature
     return BounceLoop(self.bounce_budget or bounce_budget(R, 1e-4 * R, float('inf'), LONGEST_STEP * R / 6.0), count=self.count_walls)
+
+
+def _radial_path(loop, radius, r, step, key):
+    """The ordinary sealed radial walk with the time-averaged displacement of its flights."""
+    R, eps, nudge = (jnp.float32(radius * scale) for scale in (1, 1e-7, 1e-4))
+    length = jnp.linalg.norm(step)
+    direction = step / jnp.maximum(length, eps)
+    zero = jnp.float32(0)
+    rule = _radial_rule(R, eps, nudge, jax.random.uniform(key, dtype=jnp.float32), zero, zero, path_start=r)
+    b = loop(rule, r, direction, length, state_init=(jnp.bool_(False), jnp.zeros_like(r)))
+    end, _ = keep_side_radial(b.r, b.r, R, vdot(r, r) < R * R, nudge)
+    mean = jnp.where(length > 0, b.state[1] / jnp.maximum(length, jnp.float32(1e-30)), jnp.zeros_like(r))
+    return end, mean, b.exhausted
 
 
 class Sphere(Geometry):
@@ -82,6 +101,10 @@ class Sphere(Geometry):
         reflecting wall).  Exchange time τ = R / (3κ).
     """
     replay_parity = True
+    supports_path_step = True
+
+    def path_step(self, r, step, key, label):
+        return _radial_path(self.bounce_loop, self.radius, r, step, key)
 
     bounce_loop = property(_radial_loop)
 
@@ -190,6 +213,11 @@ class Cylinder(Geometry):
         the cylinder at any time.  Default None (fully reflecting wall).
     """
     replay_parity = True
+    supports_path_step = True
+
+    def path_step(self, r, step, key, label):
+        end, mean, exhausted = _radial_path(self.bounce_loop, self.radius, r[:2], step[:2], key)
+        return jnp.append(end, r[2] + step[2]), jnp.append(mean, step[2] / 2), exhausted
 
     bounce_loop = property(_radial_loop)
 

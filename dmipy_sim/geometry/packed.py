@@ -5,14 +5,15 @@ sphere (3-D) packs: it ray-traces the step against the walls within reach, refle
 it meets first, and keeps going until the path is spent.
 """
 from __future__ import annotations
+from functools import cached_property
 from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from ..math.step_law import LONGEST_STEP
 from ._boundary import (keep_side_radial, keep_side_radial_host, ray_sphere_t, specular, transmit_probability, trial_granted, off_wall,
-                        BounceLoop, WallHit, TrialLog, bounce_budget, wall_push)
+                        BounceLoop, WallHit, TrialLog, bounce_budget, wall_push, path_piece_moment)
 from .base import permeability_of, Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows
-from .packing import packed_clearance
+from .packing import ExteriorNeck, packed_clearance, periodic_min_neck
 
 _TINY = 1e-30
 
@@ -92,7 +93,8 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     """
     N, dim = int(centers.shape[0]), int(centers.shape[1])
     R_min = float(np.min(np.asarray(radii)))
-    loop = BounceLoop(budget or bounce_budget(R_min, nudge, min_gap, step_max), count=count, log=trials)
+    loop = BounceLoop(bounce_budget(R_min, nudge, min_gap, step_max) if budget is None else budget,
+                      count=count, log=trials)
     n_cand = packed_candidate_count(N, R_min, step_max, dim)
     f32 = jnp.float32
     ar = jnp.arange(n_cand)
@@ -111,7 +113,7 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
     def _wrap(q):
         return q - L * jnp.floor(q / L + f32(0.5))
 
-    def wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key, node_key=None, node_on=None):
+    def wall(p, d_hat, step_l, inside0, kappa_over_D, rho_over_D, key, node_key=None, node_on=None, *, integrate_path=False):
         if node_key is not None and nodes is None:
             raise ValueError("a node key is read against the kernel's node table; this kernel was built without one")
         words = jax.random.bits(key, (loop.budget,), dtype=jnp.uint32)      # one 32-bit word per encounter
@@ -165,12 +167,16 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
             rem_new = jnp.where(reflecting, jnp.maximum(rem_a - nudge, f32(0.0)), f32(0.0))
             dlw = jnp.stack([jnp.where(any_hit, -rho_over_D * wall_push(transmit, d_perp, nudge, cos_a, rem_a), f32(0.0)),
                              transmit.astype(f32)])
+            if integrate_path:
+                nudge_length = jnp.where(reflecting, rem_a - rem_new, f32(0))
+                state = path_piece_moment(state, p, pp, d, rem, t_safe, p_new, reflecting, nudge_length)
             if trials:
                 entry = TrialLog(any_hit, idx[obj].astype(jnp.int32), f32(2.0) * d_perp / R_hit, transmit)
                 return p_new, d_new, rem_new, state, dlw, transmit, reflecting, entry
             return p_new, d_new, rem_new, state, dlw, transmit, reflecting
 
-        b = loop(rule, p, d_hat, step_l, dlog_init=jnp.zeros(2, f32))
+        state_init = jnp.zeros_like(p) if integrate_path else None
+        b = loop(rule, p, d_hat, step_l, dlog_init=jnp.zeros(2, f32), state_init=state_init)
         p_f, dlw = b.r, b.dlog_w
         dlog_w = dlw[0]
         # The side is the one at the START of the step, flipped once per granted crossing.
@@ -180,7 +186,11 @@ def packed_wall_kernel(centers, radii, L, eps, nudge, step_max, min_gap, count=F
         k_f = jnp.argmin(jnp.sqrt(jnp.sum(q_f * q_f, -1)) - radii)               # nearest wall
         p_f, illegal = keep_side_radial(p_f, q_f[k_f], radii[k_f], want_in, nudge)
         n_hits = None if b.n_reflections is None else b.n_reflections + jnp.round(dlw[1]).astype(jnp.int32)
-        return WallHit(p_f, dlog_w, crossed, illegal, n_hits, b.exhausted, b.log)
+        hit = WallHit(p_f, dlog_w, crossed, illegal, n_hits, b.exhausted, b.log)
+        if integrate_path:
+            average = jnp.where(step_l > 0, b.state / jnp.maximum(step_l, _TINY), jnp.zeros_like(p))
+            return hit, average
+        return hit
 
     wall.bounce_loop = loop
     wall.n_cand = n_cand
@@ -400,6 +410,15 @@ class _PackedCell(Geometry):
         """Smallest radius and minimum periodic wall clearance in metres."""
         return LengthScales(min_feature=float(np.min(self._radii_np)), min_gap=self.min_gap)
 
+    @cached_property
+    def exterior_neck(self) -> ExteriorNeck:
+        """Return the narrowest neck and its gap over the periodic cell, in metres."""
+        return periodic_min_neck(self._centers_np, self._radii_np, self._periods, self.min_gap)
+
+    def exterior_path_bounce_budget(self, longest_step_m: float) -> int:
+        """Size the sealed exterior loop from the cell clearance and the actual longest step."""
+        return bounce_budget(float(np.min(self._radii_np)), self._nudge, self.min_gap, longest_step_m, cap=None)
+
     @property
     def cell_sides(self) -> tuple[float, ...]:
         """The periodic side lengths in metres, in axis order."""
@@ -484,6 +503,8 @@ class PackedCylinders(_PackedCell):
     records the unwrapped path, and only the wall queries fold it into the cell.
     """
     replay_parity = True
+    supports_path_step = True
+    supports_exterior_neck_curve = True
 
     supports_permeability = True   #: has a membrane a walker can cross
     carries_side = True            #: `permeate` accepts the walker's own side
@@ -606,6 +627,16 @@ class PackedCylinders(_PackedCell):
                          perm_key, **({} if node_key is None else dict(node_key=node_key, node_on=node_on)))
         return h._replace(r=jnp.stack([h.r[0], h.r[1], r_c[2] + step_z]))
 
+    def path_step(self, r, step, key, label):
+        """End, mean displacement along the step, and whether the bounce budget was exhausted."""
+        xy = step[:2]
+        length = jnp.linalg.norm(xy)
+        direction = jnp.where(length > 0, xy / jnp.maximum(length, self._eps_detect),
+                              jnp.zeros(2, jnp.float32))
+        hit, average = self._kernel(r[:2], direction, length, label != 0, jnp.float32(0), jnp.float32(0),
+                                    key, integrate_path=True)
+        return jnp.append(hit.r, r[2] + step[2]), jnp.append(average, step[2] / 2), hit.exhausted
+
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:
         """Compartment ID: 0=extra-axonal, 1..N = intra_k (inside cylinder k).
 
@@ -697,6 +728,7 @@ class PackedSpheres(_PackedCell):
         images), metres. It sizes the bounce budget of the wall kernel.
     """
     replay_parity = True
+    supports_path_step = True
 
     supports_permeability = True   #: has a membrane a walker can cross
 
@@ -778,6 +810,14 @@ class PackedSpheres(_PackedCell):
         q_all = q_all - self._L_jax * jnp.floor(q_all / self._L_jax + jnp.float32(0.5))
         inside0 = jnp.any(jnp.sum(q_all * q_all, axis=1) < self._radii_jax ** 2)
         return self._kernel(r, d_hat, step_l, inside0, jnp.float32(kappa_over_D), jnp.float32(rho_over_D), perm_key)
+
+    def path_step(self, r, step, key, label):
+        length = jnp.linalg.norm(step)
+        direction = jnp.where(length > 0, step / jnp.maximum(length, self._eps_detect),
+                              jnp.zeros(3, jnp.float32))
+        hit, average = self._kernel(r, direction, length, label != 0, jnp.float32(0), jnp.float32(0),
+                                    key, integrate_path=True)
+        return hit.r, average, hit.exhausted
 
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:
         """Compartment ID: 0=extra-axonal, 1..N = inside sphere k (1-indexed)."""

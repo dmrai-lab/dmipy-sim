@@ -37,7 +37,7 @@ def _spec_of_door(substrate):
     return as_geometry(substrate).spec
 
 
-def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivity=None,
+def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffusivity=None,
               seed=0, n_probe=200_000, field_res=None, field_budget=None, field_cutoff_m=25e-6,
               field_cutoff_tol=0.02, field_cutoff_max_m=50e-6, require_gpu=None, walker_batch_size=50_000, tiers="all",
               seeding=None, adaptive_steps=False, field_read_interval=None, K_c3=None, field_far=None, field_gather_every=4,
@@ -47,7 +47,7 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, field_sketch=None, field_sketch_table=None):
+              field_source_read=None, field_sketch=None, field_sketch_table=None, position_integrals=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
@@ -239,12 +239,51 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivit
     in progress, not the walk.
 
     :func:`walk_cost` estimates or profiles this walk's resolved fixed-step request on a single geometry.
+
+    ``position_integrals`` declares idealised reads on a sealed substrate. Its ``entries`` contain instant times or
+    stretch edges in seconds, and one instant is the declared ``anchor_s``. An explicit ``envelope`` adds bands on
+    the same steps. See the README for the limits and precision parameters.
     """
+    if position_integrals is not None:
+        from ..engine.position_integrals import walk_integrals
+        if backend != "jax" or adaptive_steps or seeding is not None or raw_subset:
+            raise ValueError("position_integrals: this walk requires fixed JAX steps and the substrate's own seeding")
+        if field_read_interval is not None or K_c3 is not None or field_weights is not None or field_far is not None:
+            raise ValueError("field_instants: magnetic fields with idealised reads are unavailable")
+        for name, value in (("block_h", block_h), ("sub_steps", sub_steps), ("K", K), ("window_T", window_T),
+                            ("diffusivity", diffusivity), ("permeability_factor", permeability_factor),
+                            ("object_nodes", object_nodes), ("record_trials", record_trials), ("context", context)):
+            if value is not None:
+                raise ValueError(f"position_integrals: {name} is unavailable on this route")
+        if spool:
+            raise ValueError("position_integrals: spool is unavailable on this route")
+        stated = _spec_of_door(spec)
+        params = dict(spec=stated.id, n_walkers=n_walkers, T_max=str(T_max), seed=seed,
+                      first_walker=first_walker, position_integrals=position_integrals, bounce_budget=bounce_budget,
+                      band_hz=envelope.band_hz if envelope is not None else None)
+        with Run("walk", params=params, run_dir=run_dir) as run:
+            return walk_integrals(stated, n_walkers, T_max, position_integrals, seed=seed,
+                                  first_walker=first_walker, require_gpu=require_gpu, batch_size=walker_batch_size,
+                                  bounce_budget=bounce_budget, envelope=envelope, run=run)
     settings = locals().copy()
+    settings.pop("position_integrals")
     settings.pop("run_dir")
     with Run("walk", params=dict(spec=getattr(spec, "id", None), n_walkers=n_walkers, T_max=T_max, block_h=block_h,
                                  adaptive_steps=adaptive_steps, seed=seed, first_walker=first_walker), run_dir=run_dir):
         return _walk_spec(**settings)
+
+
+def plan_position_integrals(spec, T_max, position_integrals):
+    """Plan a sealed idealised walk without stepping walkers.
+
+    Give the substrate, duration in seconds and the same position declaration as for
+    :func:`walk`. The plan states the exact step and its count per walker. For water
+    outside packed objects it also proposes an exact grid at half a neck or finer,
+    gives the step cost, and states the estimated exterior diffusivity loss where measured.
+    """
+    from ..engine.position_integrals import plan_integral_clock
+
+    return plan_integral_clock(_spec_of_door(spec), T_max, position_integrals)
 
 
 def walk_cost(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, measure=False, **walk_settings):

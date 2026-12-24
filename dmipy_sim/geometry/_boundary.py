@@ -472,13 +472,14 @@ def wall_hit(b, r=None, illegal=None):
     return WallHit(b.r if r is None else r, b.dlog_w, b.crossed, zero_b if illegal is None else illegal, n, b.exhausted)
 
 
-def bounce_budget(R_min, nudge, min_gap, step_max):
+def bounce_budget(R_min, nudge, min_gap, step_max, *, cap: int | None = 32):
     """Reflections one step of length ``step_max`` can need: ``step / passage + 1``.
 
     The passage is the narrowest thing the step can zig-zag across -- the smallest clear gap
     between two walls, or the shortest chord a ray nudged ``nudge`` off the smallest object can
     make when it grazes it, ``2 sqrt(2 nudge R_min)`` (a grazing reflection keeps its angle, so
-    every following chord is that long too). Clipped to ``[2, 32]``.
+    every following chord is that long too). The default cap is 32. Without a cap,
+    the timed nudge also bounds the count, including at a contact.
 
     This is the loop's cap for the worst lane, not a tuning constant: a fixed-length scan costs
     every lane the same, so the budget is spent on the most adversarial walker and the average
@@ -494,11 +495,13 @@ def bounce_budget(R_min, nudge, min_gap, step_max):
     gap = float(min_gap)
     if not gap >= 0.0:
         raise ValueError(f"bounce_budget: min_gap must be non-negative, got {gap!r} m")
-    if gap == 0.0:
-        return 32
+    if gap == 0.0 and cap is not None:
+        return cap
     chord_floor = 2.0 * _np.sqrt(2.0 * float(nudge) * float(R_min))
     passage = min(gap, chord_floor)
-    return int(_np.clip(_np.ceil(float(step_max) / passage) + 1, 2, 32))
+    if cap is not None:
+        return int(_np.clip(_np.ceil(float(step_max) / passage) + 1, 2, cap))
+    return max(2, int(_np.ceil(float(step_max) / max(passage, float(nudge)))) + 1)
 
 
 class Bounces(NamedTuple):
@@ -510,6 +513,15 @@ class Bounces(NamedTuple):
     exhausted: jnp.ndarray      #: bool -- the budget ran out with path left untested
     state: object               #: the rule's state after its last iteration
     log: object = None          #: the rule's per-iteration log stacked over the budget; None unless the loop logs
+
+
+def path_piece_moment(total, start, before, direction, length, contact_length, after, reflecting, nudge_length):
+    """Accumulate the midpoint moment of a flight and its timed wall displacement."""
+    flight = jnp.where(reflecting, contact_length, length)
+    before = before - start
+    contact = before + flight * direction
+    return (total + flight * ((before + contact) / 2)
+            + nudge_length * ((contact + (after - start)) / 2))
 
 
 class BounceLoop:
