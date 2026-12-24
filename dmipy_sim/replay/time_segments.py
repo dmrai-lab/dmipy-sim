@@ -697,6 +697,10 @@ def segment_rows(source, partitions, out_dir, *, grid=None, pack=None, floor_tar
     from dmipy_replay.phantom.grid import Grid
     from dmipy_replay import ReplayPack
     parts = _partitions(partitions)
+    for name, partition in parts.items():
+        if partition.template is not None and partition.template.gate is not None:
+            raise ValueError(f"partition {name!r} has an explicit pathway gate: the time-segment layout states a "
+                             "partition by its RF schedule and cannot record it")
     if isinstance(source, CoefficientWalk):
         if not isinstance(pack, ReplayPack):
             raise ValueError("a walk's segment rows are the sibling of its pack: give pack= (the pack built from this walk), "
