@@ -5,6 +5,7 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- A walk built from a spec that states a `limits` block takes that part of its envelope from them: the field limit as the one maximum field strength with the pools' largest susceptibility, the relaxivity limit as `rho2_max`. An envelope given separately that differs in that part is refused by name, one that agrees accepted, and the pack built from the walk states an envelope that equals the limits. The limits are not part of the walk's identity — two specs that differ only in a limit give the same walkers at the same seeds (the field-raster, pool-checkpoint and pack-merge identities all exclude the block).
 - Idealised pulse walks store losslessly coded positions at declared instants and displacement integrals over declared stretches, with optional sine bands. Ordinary and idealised packs report the estimated long-time diffusivity loss for exterior water in the measured narrow-neck regime.
 - **The time-segment writer refuses a sequence that carries a pathway's own gate**, by name. Its files state a partition
   by the RF schedule, so the gate was dropped without a word and the rows were read under the schedule's gate.
