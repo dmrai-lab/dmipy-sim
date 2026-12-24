@@ -12,15 +12,15 @@ the project follows [Semantic Versioning](https://semver.org/).
   is now the position at sample `i`; it was one step later. A hard pulse on the last sample of the grid is refused by
   name. Reading a pack was already exact and gives the same bytes.
 - **The mesh grid keeps only the rows that hold a wall.** The grid table stores one row per cell that
-  holds a triangle plus one empty row, with an int32 index from grid cell to row, and the gather reads
-  `CELL[ROW[cids]]`; the candidates and their order are the dense table's, so a walk is the same bytes.
+  holds a triangle plus one empty row, with an int32 index from grid cell to row. Candidate order and
+  walks are byte-identical to the dense layout.
   A round body with 20 long thin branches in a big box (r 4 µm, L 50 µm, 1 µm cells: 1.1 M cells of
   which 5.7 k hold a wall) drops from a 0.25 GB dense table to 0.006 GB of occupied rows plus index,
   and builds under the default `max_grid_bytes` at any cell size. `Mesh.memory_estimate` and
   `quality_report` state the new sizes. The budget check prices the occupied rows, the index and the
-  workspace, all counted exactly from the triangle-cell pairs. The sphere union's levels, the myelin
-  wall search and the hollow-cylinder near list keep their dense tables (their layouts are priced on
-  the dense bytes or pinned by frozen references) and read them through `gather_dense`.
+  workspace, all counted exactly from the triangle-cell pairs. Meshes, curved-cylinder packs and
+  strand fields store occupied rows in `_OCCUPIED_ROWS`. A backend that still expects a dense
+  `_CELL` on these objects gets an attribute error and needs to be updated.
 - **The mesh grid budget counts what is stored.** `Mesh(max_grid_bytes=...)` defaults to 2 GiB and refuses a
   grid whose table and bucketing workspace exceed it, before the table is allocated. The estimate now
   enumerates the triangle-cell pairs and prices the fullest cell's true count and the true number of cells

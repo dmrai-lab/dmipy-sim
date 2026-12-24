@@ -1,7 +1,7 @@
 """The mesh grid keeps only the rows that hold a wall: the same walk over a fraction of the table.
 
 The grid stores one row per cell that holds a triangle plus one empty row, with an int32 index from grid
-cell to row, and the gather reads ``CELL[ROW[cids]]``. Row ``ROW[c]`` is cell ``c``'s old dense row and an
+cell to row, and the gather reads ``ROWS[ROW[cids]]``. Row ``ROW[c]`` is cell ``c``'s old dense row and an
 empty cell reads the empty row, so the candidates and their order are the dense table's and a walk is the
 same bytes over either form. These tests pin that equivalence and the sizes the form buys:
 
@@ -17,10 +17,46 @@ import numpy as np
 import pytest
 
 import dmipy_sim as d
-from dmipy_sim.geometry._grid import gather, gather_dense
+from dmipy_sim.geometry._grid import bucket_by_bbox, gather, gather_dense
 from tests.geometry._meshes import capped_tube, icosphere
 
 D = 2e-9
+
+
+@pytest.mark.parametrize("kind", ["mesh", "curved_pack", "strand_field"])
+def test_occupied_rows_match_dense_table_and_hide_old_attribute(kind):
+    """A dense reader fails by attribute name, and the indexed rows recover the dense table."""
+    if kind == "mesh":
+        vertices, faces = icosphere(1, r=2e-6)
+        obj = d.Mesh(vertices, faces, feature_radius=1e-6, cap=3)
+        triangles = vertices[faces]
+        lo, hi = triangles.min(axis=1), triangles.max(axis=1)
+        origin, size, dims, cap = obj.grid_min, obj.cell_size, obj.dims, 3
+    else:
+        from dmipy_sim.fields.strand_field import StrandFieldBasis
+
+        line = np.array([[0, 0, 0], [1, 0, 2], [1, 1, 4]]) * 1e-6
+        lines = [line, line + [4e-6, 0, 0]]
+        start = np.concatenate([cl[:-1] for cl in lines])
+        end = np.concatenate([cl[1:] for cl in lines])
+        lo, hi = np.minimum(start, end), np.maximum(start, end)
+        cap = None
+        if kind == "curved_pack":
+            radii = [1e-6, 1.5e-6]
+            obj = d.PackedCurvedCylinders(lines, radii)
+            lo, hi = lo - max(radii), hi + max(radii)
+            origin, size, dims = obj.gmin, obj.cell_size, obj.dims
+        else:
+            obj = StrandFieldBasis(lines, [0.8e-6, 1e-6], [1e-6, 1.5e-6], cutoff_m=2e-6)
+            origin, size, dims = obj._gmin, 1.01 * obj.gather_radius_m, np.asarray(obj._dims)
+
+    assert not hasattr(obj, "_CELL")
+    loc = np.clip(np.floor((lo - origin) / size).astype(int), 0, dims - 1)
+    hic = np.clip(np.floor((hi - origin) / size).astype(int), 0, dims - 1)
+    dense, _, _, _ = bucket_by_bbox(loc, hic, dims, cap)
+    rows, index = np.asarray(obj._OCCUPIED_ROWS), np.asarray(obj._ROW)
+    assert rows.dtype == index.dtype == np.int32
+    np.testing.assert_array_equal(rows[index], dense, strict=True)
 
 
 def _points(rng, lo, hi, n):
@@ -32,7 +68,7 @@ def _candidates(mesh, pts):
     import jax
     import jax.numpy as jnp
 
-    f = jax.jit(jax.vmap(lambda r: gather(mesh._CELL, mesh._ROW, mesh._OFF, mesh._GMIN, mesh._CS,
+    f = jax.jit(jax.vmap(lambda r: gather(mesh._OCCUPIED_ROWS, mesh._ROW, mesh._OFF, mesh._GMIN, mesh._CS,
                                          mesh._dims_arr, r)))
     cand, valid = f(jnp.asarray(pts))
     return np.asarray(cand), np.asarray(valid)
@@ -43,7 +79,7 @@ def _candidates_dense(mesh, pts):
     import jax
     import jax.numpy as jnp
 
-    dense = jnp.asarray(np.asarray(mesh._CELL)[np.asarray(mesh._ROW)])
+    dense = jnp.asarray(np.asarray(mesh._OCCUPIED_ROWS)[np.asarray(mesh._ROW)])
     f = jax.jit(jax.vmap(lambda r: gather_dense(dense, mesh._OFF, mesh._GMIN, mesh._CS,
                                                  mesh._dims_arr, r)))
     cand, valid = f(jnp.asarray(pts))
@@ -78,10 +114,10 @@ def _dense_twin(V, F, kwargs):
 
     mesh = d.Mesh(V, F, **kwargs)
     twin = d.Mesh(V, F, **kwargs)
-    dense = np.asarray(mesh._CELL)[np.asarray(mesh._ROW)]
-    twin._CELL = jnp.asarray(dense, jnp.int32)
+    dense = np.asarray(mesh._OCCUPIED_ROWS)[np.asarray(mesh._ROW)]
+    twin._OCCUPIED_ROWS = jnp.asarray(dense, jnp.int32)
     twin._ROW = jnp.arange(dense.shape[0], dtype=jnp.int32)
-    twin._A = twin._A._replace(CELL=twin._CELL, ROW=twin._ROW)
+    twin._A = twin._A._replace(ROWS=twin._OCCUPIED_ROWS, ROW=twin._ROW)
     return mesh, twin
 
 
@@ -138,7 +174,7 @@ def test_long_thin_tube_in_a_big_box_builds_under_the_default_limit():
     assert cells * mesh.C * 4 > 2 * 1024 ** 3, "the dense table would not fit the default limit"
     assert mesh.grid_bytes < 2 * 1024 ** 3, "the occupied rows and index fit the default limit"
     assert mesh.grid_index_bytes == cells * 4
-    assert mesh._CELL.shape[0] < cells // 1000, "almost every cell of the box holds no wall"
+    assert mesh._OCCUPIED_ROWS.shape[0] < cells // 1000, "almost every cell of the box holds no wall"
 
 
 @pytest.mark.gpu

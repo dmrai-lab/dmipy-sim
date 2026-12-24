@@ -42,7 +42,7 @@ def test_mesh_grid_budget_refuses_before_bucketing(monkeypatch):
     def unexpected_bucketing(*args, **kwargs):
         pytest.fail("the grid was bucketed before its budget was checked")
 
-    monkeypatch.setattr(mesh, "bucket_by_bbox", unexpected_bucketing)
+    monkeypatch.setattr(mesh, "bucket_occupied_by_bbox", unexpected_bucketing)
     vertices = 1e-6 * np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
     faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
     # 3^3 cells including the margin. The sloped face spans eight cells and
@@ -100,4 +100,4 @@ def test_the_budget_counts_what_is_stored_not_an_axis_bound():
         assert m.max_occ == m.C and m.overflow == 0
         # the index is one int32 per cell and the rows are one per occupied cell plus the empty row
         assert m.grid_index_bytes == cells * 4
-        assert m.grid_row_bytes == (m._CELL.shape[0]) * m.C * 4
+        assert m.grid_row_bytes == (m._OCCUPIED_ROWS.shape[0]) * m.C * 4

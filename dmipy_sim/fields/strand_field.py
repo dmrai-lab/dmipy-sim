@@ -59,7 +59,7 @@ from functools import cached_property
 
 import numpy as np
 
-from ..geometry._grid import NEIGHBOUR_OFFSETS, bucket_by_bbox, gather
+from ..geometry._grid import NEIGHBOUR_OFFSETS, bucket_occupied_by_bbox, gather
 from dmipy_sim._lazy_jax import jax, jnp
 
 from dmipy_analytic.fields import annulus_mean_log
@@ -238,8 +238,9 @@ class StrandFieldBasis:
         dims = np.maximum(1, np.ceil((hi.max(0) + cs - self._gmin) / cs).astype(int))
         loc = np.clip(np.floor((lo - self._gmin) / cs).astype(int), 0, dims - 1)
         hic = np.clip(np.floor((hi - self._gmin) / cs).astype(int), 0, dims - 1)
-        cell, ROW, self._cap, _, _ = bucket_by_bbox(loc, hic, dims, None)
-        self._CELL = jnp.asarray(cell, jnp.int32); self._ROW = jnp.asarray(ROW, jnp.int32)
+        cell, ROW, self._cap, _, _ = bucket_occupied_by_bbox(loc, hic, dims, None)
+        self._OCCUPIED_ROWS = jnp.asarray(cell, jnp.int32)
+        self._ROW = jnp.asarray(ROW, jnp.int32)
         self._dims = tuple(int(x) for x in dims)
         self._dims_arr = jnp.asarray(self._dims, jnp.int32); self._GMIN = jnp.asarray(self._gmin, jnp.float32)
         self._CS = jnp.float32(cs)
@@ -249,7 +250,7 @@ class StrandFieldBasis:
         #: the device tables every jitted program reads, passed as arguments at every call (never captured: a
         #: program per shape that embedded them held a copy each on the host and in the runtime; the 1.7 GB far
         #: grid as a captured constant made a walk with the grid slower than one without)
-        self.TABLES = ("_A", "_AB", "_AB2", "_a", "_b", "_sid", "_CELL", "_ROW") + (("_FAR",) if far is not None else ())
+        self.TABLES = ("_A", "_AB", "_AB2", "_a", "_b", "_sid", "_OCCUPIED_ROWS", "_ROW") + (("_FAR",) if far is not None else ())
         if far is not None:                                      # the far grid on the device as STORED (float16 halves the
             self._FAR = jnp.asarray(np.asarray(far.values))      # traffic of the 64-tap read)
             self._FAR_O = jnp.asarray(np.asarray(far.origin_m, np.float32)); self._FAR_H = jnp.float32(far.spacing_m)
@@ -319,8 +320,8 @@ class StrandFieldBasis:
             cutoff = jnp.float32(radius)
 
             def one(p):
-                A, AB, AB2, CELL, ROW = self._A, self._AB, self._AB2, self._CELL, self._ROW  # read at the trace: arguments
-                cand, valid = gather(CELL, ROW, OFF, GMIN, CS, dims_arr, p)
+                A, AB, AB2, ROWS, ROW = self._A, self._AB, self._AB2, self._OCCUPIED_ROWS, self._ROW  # read at the trace: arguments
+                cand, valid = gather(ROWS, ROW, OFF, GMIN, CS, dims_arr, p)
                 raw = jnp.where(valid, cand, -1)
                 # a segment crossing several of the 27 cells is gathered once per cell: keep one copy (the padding,
                 # -1, sorts first and is never valid, so a real segment is never taken for its duplicate)

@@ -6,9 +6,9 @@ spheres; on a periodic square (:func:`bucket_periodic_plane`) the concentric wal
 hollow-cylinder field bucket their cylinders. The (primitive, cell) pairs are generated with numpy and sorted once:
 primitive ids ascending within each cell, ``-1`` padding, and a fixed overflow rule when a cap is given.
 
-Two table forms exist, and each reader states which it keeps. :func:`bucket_by_bbox` stores only the rows of cells
+Two table forms exist, and each reader states which it keeps. :func:`bucket_occupied_by_bbox` stores only the rows of cells
 that hold a primitive, plus one empty row, with an int32 index from grid cell to row (:func:`gather` reads
-``CELL[ROW[cids]]``): a long thin substrate in a big box then pays for its occupied cells, not for the box. The
+``ROWS[ROW[cids]]``): a long thin substrate in a big box then pays for its occupied cells, not for the box. The
 dense form -- one row per grid cell, read by :func:`gather_dense` -- is kept by the readers whose layout is priced
 on the dense table's bytes or whose tables are pinned by frozen references (the sphere union's levels, the myelin
 wall search, the hollow-cylinder near list, and :func:`bucket_periodic_plane` which feeds them); their grids are
@@ -22,10 +22,10 @@ NEIGHBOUR_OFFSETS = np.array([[dx, dy, dz] for dx in (-1, 0, 1) for dy in (-1, 0
 """``(27, 3)`` cell offsets of a point's own cell and its 26 neighbours, x-major."""
 
 
-def gather(CELL, ROW, OFF, GMIN, CS, dims, r):
+def gather(ROWS, ROW, OFF, GMIN, CS, dims, r):
     """The primitive ids in the 27 cells around the point ``r`` and their validity, over the occupied-rows table.
 
-    ``CELL`` is the ``(n_rows, C)`` table of :func:`bucket_by_bbox` -- one row per cell that holds a primitive
+    ``ROWS`` is the ``(n_rows, C)`` table of :func:`bucket_occupied_by_bbox` -- one row per cell that holds a primitive
     plus row 0, the empty row -- and ``ROW`` the ``(n_cells,)`` int32 index from grid cell to row (0 for a cell
     that holds nothing). ``OFF`` the ``(27, 3)`` offsets, ``GMIN`` the grid origin, ``CS`` the cell size and
     ``dims`` the ``(3,)`` grid dimensions, all device arrays. Returns ``(cand, valid)`` of length ``27 C``: the
@@ -35,7 +35,7 @@ def gather(CELL, ROW, OFF, GMIN, CS, dims, r):
     c = cell_index(GMIN, CS, dims, r)
     nb = jnp.clip(c[None, :] + OFF, 0, dims - 1)
     cids = (nb[:, 0] * dims[1] + nb[:, 1]) * dims[2] + nb[:, 2]
-    cand = CELL[ROW[cids]].reshape(-1)
+    cand = ROWS[ROW[cids]].reshape(-1)
     valid = cand >= 0
     return jnp.where(valid, cand, 0), valid
 
@@ -104,6 +104,18 @@ def cell_pairs(lo, hi, dims):
 
 
 def bucket_by_bbox(lo, hi, dims, cap=None):
+    """Dense int32 cell table of primitive ids from inclusive, clipped cell-index boxes.
+
+    Returns ``(table, C, max_occ, overflow)``. The table has one row per grid cell in
+    x-major order, with ascending primitive ids and ``-1`` padding. ``C`` is the row
+    width, ``max_occ`` the largest uncapped count, and ``overflow`` the number of ids
+    dropped by the cap.
+    """
+    table, _, width, max_occ, overflow = _bucket(lo, hi, dims, cap, occupied=False)
+    return table, width, max_occ, overflow
+
+
+def bucket_occupied_by_bbox(lo, hi, dims, cap=None):
     """Occupied-rows cell table and cell-to-row index from primitive cell-index bounding boxes.
 
     ``lo``/``hi`` are ``(n, 3)`` integer cell indices (inclusive) already clipped to ``dims``. Returns
@@ -116,28 +128,32 @@ def bucket_by_bbox(lo, hi, dims, cap=None):
     row. No per-cell temporary is allocated beyond ``ROW`` itself -- the counts come from the sorted pairs --
     so a big mostly-empty grid costs its pairs, not its cells.
     """
-    lo = np.asarray(lo, np.int64)
-    hi = np.asarray(hi, np.int64)
-    dims = np.asarray(dims, np.int64)
-    n = lo.shape[0]
-    n_cells = int(np.prod(dims))
-    if n == 0:
-        C = 1 if cap is None else int(cap)
-        return np.full((1, C), -1, np.int32), np.zeros(n_cells, np.int32), C, 0, 0
+    return _bucket(lo, hi, dims, cap, occupied=True)
+
+
+def _bucket(lo, hi, dims, cap, *, occupied):
+    n_cells = int(np.prod(dims, dtype=np.int64))
     cid_s, prim_s = cell_pairs(lo, hi, dims)
-    cells, counts = np.unique(cid_s, return_counts=True)   # occupied cells ascending, their counts
-    max_occ = int(counts.max())
-    C = max_occ if cap is None else int(cap)
-    C = max(C, 1)
+    cells, counts = np.unique(cid_s, return_counts=True)
+    max_occ = int(counts.max()) if counts.size else 0
+    width = max_occ if cap is None else int(cap)
+    if np.asarray(lo).shape[0] or cap is None:
+        width = max(width, 1)
     starts = np.repeat(np.cumsum(counts) - counts, counts)
-    rank = np.arange(cid_s.size) - starts                         # position within the cell
-    keep = rank < C
+    rank = np.arange(cid_s.size) - starts
+    keep = rank < width
     overflow = int((~keep).sum())
-    ROW = np.zeros(n_cells, np.int32)
-    ROW[cells] = np.arange(1, cells.size + 1, dtype=np.int32)
-    table = np.full((cells.size + 1, C), -1, np.int32)
-    table[ROW[cid_s[keep]], rank[keep]] = prim_s[keep].astype(np.int32)
-    return table, ROW, C, max_occ, overflow
+    cell_ids = cid_s[keep]
+    index = None
+    n_rows = n_cells
+    if occupied:
+        index = np.zeros(n_cells, np.int32)
+        index[cells] = np.arange(1, cells.size + 1, dtype=np.int32)
+        cell_ids = index[cell_ids]
+        n_rows = cells.size + 1
+    table = np.full((n_rows, width), -1, np.int32)
+    table[cell_ids, rank[keep]] = prim_s[keep].astype(np.int32)
+    return table, index, width, max_occ, overflow
 
 
 def periodic_spans(lo, hi, G):
@@ -167,8 +183,6 @@ def bucket_periodic_plane(c, half, L, G):
     The DENSE form is returned, one row per cell: the readers of this table (the myelin wall search and the
     hollow-cylinder near list) price their layout on the dense table's bytes and read every cell's row in their
     construction rules, and the near list is pinned bit-for-bit by a frozen reference -- see :func:`gather_dense`.
-    The bucketing itself is the shared occupied-rows rule; the dense view is ``table[ROW]``, which is exactly the
-    table the dense rule wrote.
     """
     c = np.asarray(c, np.float64)
     half = np.asarray(half, np.float64)
@@ -188,7 +202,6 @@ def bucket_periodic_plane(c, half, L, G):
     own = np.concatenate(own)
     order = np.argsort(own, kind="stable")                # rows by object: ids ascend within a cell
     own = own[order]
-    table, ROW, _, _, _ = bucket_by_bbox(np.concatenate(LO)[order], np.concatenate(HI)[order], (G, G, 1))
+    table, _, _, _ = bucket_by_bbox(np.concatenate(LO)[order], np.concatenate(HI)[order], (G, G, 1))
     valid = table >= 0
-    mapped = np.where(valid, own[np.where(valid, table, 0)], -1).astype(np.int32)
-    return mapped[ROW]
+    return np.where(valid, own[np.where(valid, table, 0)], -1).astype(np.int32)

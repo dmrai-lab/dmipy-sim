@@ -15,7 +15,7 @@ Design
   ``O(n_triangles)`` into ``O(candidates)`` — the difference between "intractable"
   and "seconds" on a 10^6-triangle mesh.  This is exact provided the grid cell size
   is at least the maximum single step (guaranteed by the ``cell_size`` default,
-  which is tied to the diffusion step).  The gather reads ``CELL[ROW[cids]]``; the candidates and
+  which is tied to the diffusion step).  The gather reads ``ROWS[ROW[cids]]``; the candidates and
   their order are the dense table's, so the walk is the same bytes over either form.
 * **3D periodicity** (``periodic=True``).  Triangles within one cell of a periodic
   face are replicated ("ghosts") across to the opposite side, so a walker crossing
@@ -49,7 +49,7 @@ import warnings
 from typing import NamedTuple
 
 from dmipy_sim._lazy_jax import jax, jnp, lazy_program
-from ._grid import bucket_by_bbox, cell_pairs, NEIGHBOUR_OFFSETS, gather, wrap_periodic
+from ._grid import bucket_occupied_by_bbox, cell_pairs, NEIGHBOUR_OFFSETS, gather, wrap_periodic
 from ._boundary import vdot, BounceLoop, wall_hit, specular, transmit_probability, off_wall, wall_push
 import numpy as np
 
@@ -637,13 +637,13 @@ class _MeshArrays(NamedTuple):
 
     Passing this bundle as an *argument* to a jitted function makes jax treat the arrays as runtime device
     buffers rather than baking them into the compiled executable as constants. For a large-bounding-box mesh
-    the grid tables (CELL and its ROW index) alone can be gigabytes, which as a captured constant blows up
+    the grid tables (ROWS and its ROW index) alone can be gigabytes, which as a captured constant blows up
     the executable and exhausts memory on load; as arguments they are just data living in device memory.
     """
     TRIS: jnp.ndarray
     NRM: jnp.ndarray
     CENT: jnp.ndarray
-    CELL: jnp.ndarray
+    ROWS: jnp.ndarray
     ROW: jnp.ndarray
     dims_arr: jnp.ndarray
     GMIN: jnp.ndarray
@@ -659,7 +659,7 @@ def _wrap_arr(A, r):
 
 
 def _gather_arr(A, r_w):
-    return gather(A.CELL, A.ROW, A.OFF, A.GMIN, A.CS, A.dims_arr, r_w)
+    return gather(A.ROWS, A.ROW, A.OFF, A.GMIN, A.CS, A.dims_arr, r_w)
 
 
 def _gather_is_populated(A, r):
@@ -1170,7 +1170,7 @@ class Mesh(Geometry):
         nrm_all = np.cross(tri_all[:, 1] - tri_all[:, 0], tri_all[:, 2] - tri_all[:, 0])
         nrm_all /= np.maximum(np.linalg.norm(nrm_all, axis=1, keepdims=True), 1e-30)
 
-        cell_tri, ROW, C, self.max_occ, self.overflow = bucket_by_bbox(lo, hi, self.dims, cap)
+        cell_tri, ROW, C, self.max_occ, self.overflow = bucket_occupied_by_bbox(lo, hi, self.dims, cap)
         self.C = C
         #: the grid's storage on the device: the occupied rows and the int32 cell-to-row index
         self.grid_row_bytes = int(cell_tri.nbytes)
@@ -1180,7 +1180,7 @@ class Mesh(Geometry):
         self._VN = jnp.asarray(vn_all, jnp.float32)
         self._NRM = jnp.asarray(nrm_all, jnp.float32)
         self._CENT = jnp.asarray(tri_all.mean(1), jnp.float32)
-        self._CELL = jnp.asarray(cell_tri, jnp.int32)
+        self._OCCUPIED_ROWS = jnp.asarray(cell_tri, jnp.int32)
         self._ROW = jnp.asarray(ROW, jnp.int32)
         self._DIMS = tuple(int(x) for x in self.dims)
         self._dims_arr = jnp.asarray(self._DIMS, jnp.int32)
@@ -1241,7 +1241,7 @@ class Mesh(Geometry):
             max_bounces = max(10, int(np.ceil(0.9 * float(self.cell_size) / chord_floor)) + 2)
         self._bounce_budget = int(max_bounces)
         self._OFF = jnp.asarray(NEIGHBOUR_OFFSETS)
-        self._A = _MeshArrays(TRIS=self._TRIS, NRM=self._NRM, CENT=self._CENT, CELL=self._CELL, ROW=self._ROW,
+        self._A = _MeshArrays(TRIS=self._TRIS, NRM=self._NRM, CENT=self._CENT, ROWS=self._OCCUPIED_ROWS, ROW=self._ROW,
                               dims_arr=self._dims_arr, GMIN=self._GMIN, CS=self._CS,
                               VMIN=self._VMIN, L=self._L, PER=self._PER, OFF=self._OFF)
 
@@ -1256,7 +1256,7 @@ class Mesh(Geometry):
         return wrap_periodic(self._VMIN, self._L, self._PER, r)
 
     def _gather(self, r_w):
-        return gather(self._CELL, self._ROW, self._OFF, self._GMIN, self._CS, self._dims_arr, r_w)
+        return gather(self._OCCUPIED_ROWS, self._ROW, self._OFF, self._GMIN, self._CS, self._dims_arr, r_w)
 
     def _hit_floor(self, bouncing):
         """Lower bound on an accepted hit distance, conditioned on whether the walker is MID-BOUNCE.
@@ -1697,7 +1697,7 @@ class Mesh(Geometry):
             "edge_feature_ratio": ratio,
             "grid_dims": tuple(int(x) for x in self.dims),
             "grid_cells": int(np.prod(self.dims)),
-            "grid_occupied_rows": int(self._CELL.shape[0]),
+            "grid_occupied_rows": int(self._OCCUPIED_ROWS.shape[0]),
             "grid_row_bytes": int(self.grid_row_bytes),
             "grid_index_bytes": int(self.grid_index_bytes),
             "grid_max_occupancy": int(self.max_occ),
@@ -1730,7 +1730,7 @@ class Mesh(Geometry):
             print(f"  edge/feature ratio    : {ratio:.3f}  (permeability needs <~ {_PERM_EDGE_RATIO_MAX})")
             print(f"  grid dims / max-occ   : {rep['grid_dims']} / {rep['grid_max_occupancy']}"
                   + (f"  OVERFLOW={rep['grid_overflow']}" if self.overflow else ""))
-            print(f"  grid storage          : {self._CELL.shape[0]:,} rows "
+            print(f"  grid storage          : {self._OCCUPIED_ROWS.shape[0]:,} rows "
                   f"({self.grid_row_bytes / 1e6:.1f} MB) + cell index ({self.grid_index_bytes / 1e6:.1f} MB)"
                   f" over {int(np.prod(self.dims)):,} cells")
             print(f"  gather per walker     : 27 x {self.C} triangles = "
