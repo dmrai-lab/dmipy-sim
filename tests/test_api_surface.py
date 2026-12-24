@@ -434,7 +434,7 @@ def _every_builder():
     }
     G = np.zeros((1, 200, 3), np.float32); G[0, :50, 0] = 0.05; G[0, 50:100, 0] = -0.05
     out["sequences.from_waveform"] = _seqmod.from_waveform(G, 1e-4, bv)
-    out["sequences.from_btensor_waveform"] = _seqmod.from_btensor_waveform(G, 1e-4)
+    out["sequences.from_btensor_waveform"] = _seqmod.from_btensor_waveform(G, 1e-4, echo_idx=100)     # the lobes meet at sample 100
     return out
 
 

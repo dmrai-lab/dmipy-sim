@@ -72,8 +72,9 @@ def test_a_finite_pulse_echo_refocuses_a_magnets_gradient(make):
     lambda: sequences.cpmg(4, 10e-3, n_t_per_echo=100),
 ], ids=["pgse", "pgste", "gre", "cpmg"])
 def test_hard_pulses_keep_their_gate(make):
-    """A hard-pulse schedule's transverse gate is its chi_perp: the effective gate is the sign times chi_perp."""
+    """A hard-pulse schedule's transverse gate is its chi_perp: the effective gate is each step's sign times chi_perp. The PGSE
+    has 999 steps, so its 180 lies in the middle of one and that step counts for zero, half on each side of the pulse."""
     seq = make()
-    s = seq.rf.sign(np.arange(seq.n_t) * seq.dt)
+    s = seq.rf.step_sign(np.arange(seq.n_t) * seq.dt)
     expect = s if seq.chi_perp is None else s * np.asarray(seq.chi_perp, np.float32)
     np.testing.assert_array_equal(seq.effective_gate, expect)
