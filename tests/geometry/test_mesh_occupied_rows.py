@@ -195,12 +195,11 @@ def test_tube_signal_along_the_axis_matches_two_plates():
     rng = np.random.default_rng(3)
     n = 2000
     t = rng.uniform(0, L_tube, n)
-    rho = r_tube * np.sqrt(rng.uniform(0, 1, n))
+    rho = 0.95 * np.cos(np.pi / 6) * r_tube * np.sqrt(rng.uniform(0, 1, n))
     th = rng.uniform(0, 2 * np.pi, n)
-    e1 = np.cross(axis, [0.0, 0.0, 1.0]); e1 /= np.linalg.norm(e1)
-    e2 = np.cross(axis, e1)
-    r0 = (t[:, None] * axis + rho[:, None] * (np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2))
-    r0 = (r0 - L_tube / 2 * axis).astype(np.float32)
+    # The walk plays in the mesh's own frame, where the tube lies along z: ``orientation`` turns the waveform.
+    # The radius is the inscribed circle's of the six-sided tube, so every walker starts inside the wall.
+    r0 = np.column_stack([rho * np.cos(th), rho * np.sin(th), t - L_tube / 2]).astype(np.float32)
 
     # delta << d^2/D = 0.2 s (short-gradient-pulse regime) and the lobes well sampled (n_t=500 gives
     # dt=50 us against the 5 ms lobe), so the walked signal answers to sgp at tau = Delta - delta/3.
