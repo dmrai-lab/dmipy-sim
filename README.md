@@ -110,7 +110,8 @@ the squared ratio in percent up to one neck, with the same curve extended below 
 Above one neck the estimate interpolates the measurements. The scatter is about one
 percentage point, with the 3 nm gap about two points higher at a ratio of 0.72. The
 neck formula uses the leading term for thin gaps. For other sealed parallel cylinder
-arrangements this is a lattice-based estimate. Ratios above 3.2, gaps outside 3 to 45 nm,
+arrangements this is a lattice-based estimate; a walk on a hexagonal lattice of 3 µm
+cylinders agrees within its error of 2 percentage points. Ratios above 3.2, gaps outside 3 to 45 nm,
 and other packed wall shapes or permeable cells are marked `unmeasured`.
 
 Call `plan_position_integrals(spec, T_max, position_integrals)` to see the clock before

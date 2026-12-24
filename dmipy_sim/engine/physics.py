@@ -20,8 +20,8 @@ from ..math.step_law import PAIR_SHORT, PAIR_LONG, PAIR_P_LONG, LONGEST_STEP
 
 EXTERIOR_STEP_ERROR = "exterior_step_error"
 EXTERIOR_STEP_MODEL = "exterior_step_model"
-_EXTERIOR_RATIOS = (1.0, 1.07, 1.12, 1.45, 1.58, 1.61, 2.24, 2.89, 3.2)
-_EXTERIOR_LOSSES_PERCENT = (6.0, 6.8, 6.7, 11.0, 11.9, 12.4, 20.4, 26.0, 28.5)
+_EXTERIOR_RATIOS = (1.0, 1.095, 1.45, 1.58, 1.61, 2.24, 2.89, 3.2)
+_EXTERIOR_LOSSES_PERCENT = (6.0, 6.75, 11.0, 11.9, 12.4, 20.4, 26.0, 28.5)
 
 
 def packed_exterior_step(geometry, diffusivity, step_s, *, has_exterior, sealed_fixed):
@@ -48,7 +48,8 @@ def packed_exterior_step(geometry, diffusivity, step_s, *, has_exterior, sealed_
         scatter_percentage_points=1.0,
         note="Estimated loss of long-time diffusivity across the cylinders for water outside. "
              "The bias is toward slower diffusion. Signal error is unmeasured by this estimate. "
-             "Measured on square lattices of sealed parallel cylinders of radii 0.5 and 1.03 micrometres. "
+             "Measured on square lattices of sealed parallel cylinders of radii 0.5 and 1.03 micrometres; a walk on a "
+             "hexagonal lattice of radius 3 micrometres agrees within its error of 2 percentage points. "
              "The neck uses the leading term of the thin-gap profile. The quadratic curve is extended below 0.4. "
              "Scatter is about one percentage point and the 3 nm gap lies about two points higher at 0.72. "
              "Other parallel cylinder arrangements use the lattice curve as an estimate. "

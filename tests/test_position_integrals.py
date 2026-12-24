@@ -218,7 +218,7 @@ def _lattice_walk(ratio, *, pool="extra"):
 
 @pytest.mark.parametrize(("ratio", "loss", "scatter"), [
     (0.56, 1.9, 0.2),
-    (1.07, 6.8, 0.2),
+    (1.095, 6.75, 0.2),
     (2.24, 20.4, 0.8),
 ])
 def test_exterior_step_loss_follows_the_measured_neck_curve(ratio, loss, scatter):
