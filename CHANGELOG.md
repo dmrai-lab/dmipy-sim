@@ -6,6 +6,8 @@ the project follows [Semantic Versioning](https://semver.org/).
 ## Unreleased (next major)
 
 - Idealised pulse walks store losslessly coded positions at declared instants and displacement integrals over declared stretches, with optional sine bands. Ordinary and idealised packs report the estimated long-time diffusivity loss for exterior water in the measured narrow-neck regime.
+- **The time-segment writer refuses a sequence that carries a pathway's own gate**, by name. Its files state a partition
+  by the RF schedule, so the gate was dropped without a word and the rows were read under the schedule's gate.
 - **A bounce budget of 0 in `packed_wall_kernel` now means 0.** It used to mean "size it from the cell"; leave `budget` out for
   that. Nothing in the package passed 0.
 - **The direct simulation stops at the echo.** `simulate` and the Bloch and exchange engines played one time step

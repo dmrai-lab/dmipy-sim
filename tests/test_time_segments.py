@@ -304,6 +304,18 @@ def test_a_sequence_beyond_the_envelope_and_a_foreign_pack_are_refused(myelin):
         segment_rows(M["walk"], M["parts"], str(M["tmp"] / "nopack"), grid=M["grid"], g_max=G_MAX)
 
 
+def test_a_partition_of_one_gated_pathway_is_refused_by_name(myelin, tmp_path):
+    """The rows group and state their partitions by the RF schedule: a pathway's own gate has no place in it, and rows
+    without it would be read under the schedule's gate instead."""
+    from dataclasses import replace
+    seq = _sequences()[0]
+    gated = replace(seq, gate=np.asarray(seq.effective_gate), rf=())
+    with pytest.raises(ValueError, match="'gated' has an explicit pathway gate"):
+        segment_rows(myelin["pack"], {"gated": Partition.of("gated", gated)}, str(tmp_path / "gated"),
+                     grid=myelin["grid"], g_max=G_MAX)
+    assert not (tmp_path / "gated").exists()
+
+
 def test_a_layout_of_another_format_is_refused_by_name(myelin, tmp_path):
     """A ``time_segments/1`` manifest (one vector per shape) is not read: it is written again from its walk's rows."""
     import shutil
