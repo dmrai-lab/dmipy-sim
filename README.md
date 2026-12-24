@@ -94,8 +94,11 @@ entry.
 The shortest interval between adjacent times on the clock sets the temporal resolution. The wall,
 regime, and collision rules and the bulk rule for a mode with that interval as its decay time set the
 maximum step. The common rational clock is subdivided until it meets that limit. An explicit
-`step_s` must meet the same limit and land on every time, including the walk end. A grid refusal
-names the two nearest steps. Ordinary and idealised packs with water outside packed objects
+`step_s` must land on every time, including the walk end. A grid refusal names the two nearest
+steps. To measure how the signal changes on a coarser clock, set `step_above_law: true` and give
+a `step_s` strictly above the limit. The position record states the limit in seconds, the factor
+above it, the limiting rule, the pools to which the step applies, and the cell's narrowest gap
+in metres when available. Ordinary and idealised packs with water outside packed objects
 state `fidelity.exterior_step_error`. This is the estimated percentage loss in long-time
 diffusivity across sealed parallel cylinders. The bias is toward slower diffusion, and the
 estimate leaves signal error unmeasured. The adjacent `exterior_step_model` states the

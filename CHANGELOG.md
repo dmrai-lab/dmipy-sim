@@ -5,6 +5,7 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- Idealised position walks accept an explicit step above the step-law limit with `step_above_law: true` and record the limit, factor, and limiting rule in the pack.
 - **Starting positions that contradict a geometry's declared pool are refused by name, before the walk.**
   `simulate(..., geometry=mesh, r0=...)` with `Mesh(pool="intra")` walked starts lying outside the closed mesh
   without a word -- the signal was that of free water. Every driver routes explicit starts through one check
