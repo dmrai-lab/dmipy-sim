@@ -42,6 +42,7 @@ from ..math.portable import (
 )
 from ..coefficient_walk import _window_t0
 from ..engine.accumulate import field_read_term, field_read_limit_B0_chi, field_rule_scale
+from ..engine.physics import packed_exterior_step
 
 from . import compression as _cx
 from dmipy_replay.acquisition.rf import RFEvent
@@ -3703,6 +3704,21 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             raise ValueError(f"codec={codec!r} needs chunk_walkers= (a power of two; 4096 is recommended)")
         if int(chunk_walkers) < 1 or int(chunk_walkers) & (int(chunk_walkers) - 1):
             raise ValueError(f"chunk_walkers must be a power of two, got {chunk_walkers}")
+    from ..engine.position_integrals import IntegralWalk, pack_integrals
+    if isinstance(walk, IntegralWalk):
+        for name, value in (("weights", weights), ("envelope", envelope), ("battery", battery), ("K", K),
+                            ("temporal_bandwidth_hz", temporal_bandwidth_hz), ("diffusivity", diffusivity),
+                            ("substrate_frame", substrate_frame), ("fidelity", fidelity), ("window_T", window_T),
+                            ("sigma_star", sigma_star), ("planned_floor", planned_floor)):
+            if value is not None:
+                raise ValueError(f"position_integrals: {name} is unavailable when assembling idealised rows")
+        if weighted_field_plan is not None or susc_path_K is not None or link_field:
+            raise ValueError("field_instants: magnetic fields with idealised reads are unavailable")
+        if blt_temporal_K is not None:
+            raise ValueError("local_time_instants: surface relaxation with idealised reads is unavailable")
+        return pack_integrals(walk, id=id, license=license, citation=citation, out_path=out_path,
+                              provenance=provenance, pack_license=pack_license, pack_license_url=pack_license_url,
+                              codec=codec, chunk_walkers=chunk_walkers)
     from ..coefficient_walk import CoefficientWalk
     if (sigma_star is None) != (planned_floor is None):
         raise ValueError("sigma_star (the numerical cap the codec is built for) and planned_floor (the Monte-Carlo floor "
@@ -3877,6 +3893,9 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
         dropped = (_work or {}).get("dropped_pool_change")
         if dropped is not None:                       # the walkers the walk excluded, stated in the certificate
             pack.meta["fidelity"]["dropped_pool_change"] = dropped
+        exterior = _coefficient_exterior_step(cw)
+        if exterior is not None:
+            pack.meta["fidelity"].update(exterior)
         stored = {k: v for k, v in pack.arrays.items() if v is not None}
         stored_meta = pack.meta
         validate_field_roundoff(stored_meta)
@@ -3893,6 +3912,24 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
             log.info(f"[pack] {id} K={pack.K} windows={n} err={pack.meta['fidelity']['err_max']:.4g} "
                      f"floor={pack.meta['fidelity']['floor_max']:.4g}")
         return pack
+
+
+def _coefficient_exterior_step(cw):
+    """Report the walk's exterior pool where a packed geometry defines a clearance."""
+    labels, events = cw.compartment, cw.comp_events
+    if not ((labels is not None and np.any(labels == 0)) or (events is not None and np.any(events.label == 0))):
+        return None
+    geometry = cw.geometry
+    walls = cw.spec.walls
+    if geometry is None and len(walls) == 1:
+        surface = walls[0].surface
+        if surface.instances and surface.kind in ("cylinder", "sphere"):
+            from ..spec.build import geometry_from_spec
+
+            geometry = geometry_from_spec(cw.spec)
+    sealed = not any(w.permeability.in_to_out or w.permeability.out_to_in for w in walls)
+    fixed_step = cw.dt_sim if cw.stepping is None else None
+    return packed_exterior_step(geometry, cw.diffusivity, fixed_step, has_exterior=True, sealed_fixed=sealed)
 
 
 def _target_statements(fid, sigma_star, planned_floor):

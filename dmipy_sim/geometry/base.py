@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from typing import NamedTuple, Optional
 
 from ._boundary import WallHit, no_hit
+from .packing import ExteriorNeck
 from .._random import seed_key
 from .._threefry import available as _threefry_available, fold_in as _fold_in, permutation as _permutation, randint_int32 as _randint_int32
 from ..compartments import Compartments
@@ -462,6 +463,25 @@ class Geometry(ABC):
     #: geometry, never inferred from its class name.
     replay_parity = False
 
+    #: The sealed step can return its unwrapped end and time-averaged displacement.
+    supports_path_step = False
+
+    #: The exterior neck curve was measured for parallel cylinder cross-sections.
+    supports_exterior_neck_curve = False
+
+    @property
+    def exterior_neck(self) -> ExteriorNeck | None:
+        """Return the narrowest periodic neck and its gap in metres, when defined."""
+        return None
+
+    def exterior_path_bounce_budget(self, longest_step_m: float) -> int | None:
+        """Return the loop budget for sealed exterior paths at the longest step, in metres."""
+        return None
+
+    def path_step(self, r, step, key, label):
+        """Return the unwrapped end, mean displacement in metres, and bounce exhaustion for a sealed step."""
+        raise NotImplementedError(f"{type(self).__name__} cannot report reflected path pieces")
+
     #: `classify_position` returns an OBJECT id (0 = extra, 1..N = the object the walker is
     #: in) rather than a pool id. `core._walk_geometry` collapses it to two pools.
     classify_returns_object_id = False
@@ -690,6 +710,7 @@ class FreeDiffusion(Geometry):
     """Unbounded free diffusion — walkers move without any reflection."""
     replay_parity = True
     has_walls = False
+    supports_path_step = True
 
     @property
     def length_scales(self):
@@ -700,6 +721,10 @@ class FreeDiffusion(Geometry):
 
     def _wall(self, r, step, kappa_over_D, rho_over_D, key):
         return no_hit(r + step, counting=self.count_walls)
+
+    def path_step(self, r, step, key, label):
+        """End and mean displacement along a free straight step."""
+        return r + step, step / 2, jnp.bool_(False)
 
     def classify_position(self, r: jnp.ndarray) -> jnp.ndarray:
         """Compartment ID: always 0 (single compartment)."""

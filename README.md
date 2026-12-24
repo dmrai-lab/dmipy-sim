@@ -56,6 +56,116 @@ at it, and the same pack serves a fitting framework, an acquisition designer and
 
 ## Two ways to get a signal
 
+### Walk for idealised pulses
+
+Pass `position_integrals` to `walk` to declare instantaneous pulses and finite square lobes. The
+walk stores unwrapped displacements from one named anchor in the substrate frame. A stretch
+integrates that same displacement in metre seconds, using the midpoint and duration of each
+straight piece of a step, including the timed wall nudge. Both kinds are idealised and are
+not playable on a scanner.
+
+```python
+from dmipy_sim import FreeDiffusion, walk
+
+spec = FreeDiffusion().spec.replace(D={"extra": 2e-9})
+result = walk(spec, 4096, "1/10", seed=2831, position_integrals={
+    "anchor_s": "1/100",
+    "entries": [
+        {"kind": "instant", "time_s": "0"},
+        {"kind": "instant", "time_s": "1/100"},
+        {"kind": "instant", "time_s": "1/10"},
+        {"kind": "stretch", "from_s": "0", "to_s": "1/100"},
+        {"kind": "stretch", "from_s": "9/100", "to_s": "1/10"},
+    ],
+    "q_rad_per_m_max": 1e6,
+    "gradient_t_per_m_max": 1.2,
+    "rounding_budget": 3**0.5 * 1e-3,
+})
+```
+
+Declare the start and anchor instants. The anchor holds an implicit zero vector. An unbalanced
+read recovers the absolute anchor from the saved starting position and the displacement at time
+zero. The initial pool label applies at every stored instant because the supported walls are sealed.
+Per-water T1 and T2 reads can use that label throughout a sealed walk. The producer refuses permeable
+walls, surface relaxation (`local_time_instants`), magnetic fields (`field_instants`), and
+magnetisation transfer. A permeability-weighted read needs a weight column that ends at its last
+entry.
+
+The shortest interval between adjacent times on the clock sets the temporal resolution. The wall,
+regime, and collision rules and the bulk rule for a mode with that interval as its decay time set the
+maximum step. The common rational clock is subdivided until it meets that limit. An explicit
+`step_s` must meet the same limit and land on every time, including the walk end. A grid refusal
+names the two nearest steps. Ordinary and idealised packs with water outside packed objects
+state `fidelity.exterior_step_error`. This is the estimated percentage loss in long-time
+diffusivity across sealed parallel cylinders. The bias is toward slower diffusion, and the
+estimate leaves signal error unmeasured. The adjacent `exterior_step_model` states the
+scope and scatter. The idealised position record lists the applicable `exterior_pools`.
+The estimate uses the step scale `sqrt(6 D dt)` divided by the
+narrowest neck in the cell, including periodic neighbours. The neck length `sqrt(R g)`
+uses the local wall gap `g` and the harmonic mean radius `R` of the facing walls.
+
+The estimate comes from square lattices of cylinders with radii of 0.5 and 1.03 µm,
+gaps of 3 to 45 nm, and step-to-neck ratios of 0.4 to 3.2. The loss is about six times
+the squared ratio in percent up to one neck, with the same curve extended below 0.4.
+Above one neck the estimate interpolates the measurements. The scatter is about one
+percentage point, with the 3 nm gap about two points higher at a ratio of 0.72. The
+neck formula uses the leading term for thin gaps. For other sealed parallel cylinder
+arrangements this is a lattice-based estimate; a walk on a hexagonal lattice of 3 µm
+cylinders agrees within its error of 2 percentage points. Ratios above 3.2, gaps outside 3 to 45 nm,
+and other packed wall shapes or permeable cells are marked `unmeasured`.
+
+Call `plan_position_integrals(spec, T_max, position_integrals)` to see the clock before
+walking. For water outside packed objects, its `half_neck` proposal gives a step that
+lands on the declared times, the step count per walker, and the difference and factor
+relative to the selected clock. At half a neck the estimated diffusivity loss is 1.5 to
+2 percent within the calibration. Copy the proposal's `step_s` into `position_integrals`
+to use it. A wider step that meets the clock and pore rules remains available.
+
+For an idealised walk with exterior water, the packed-cell bounce budget follows the
+longest step and the wall clearance. The walk records the budget it used. Pass
+`bounce_budget` to set it explicitly. If a batch runs out of bounces, the error names
+the parameter and counts the walker-steps that exhausted it.
+
+Only a caller-supplied `envelope` adds bands. The optional band projection uses the same physics
+steps. Every storage-window edge must land on the step grid, and a band too high for the chosen
+projection blocks is refused. Use the same clock when comparing walks with different entry lists.
+
+The `position_integrals/2` channel records decimal or rational seconds from the walk start.
+Each nonzero row descriptor names its payload and chunk offsets. The payload is the standard
+bitshuffle codec's signed values with three consecutive coordinates per walker. Decode a row's
+chunks using its stated bit depth and multiply each integer by `number_step` in the row's units.
+The anchor has no payload. `comp_static` is shared by the start and all instants. The exact starting
+position is held in `position_start` (float32) or in the first existing band window's start.
+
+The rounding budget is in radians per entry. The number step is that budget divided by
+`sqrt(3) q_max` for instants or `sqrt(3) gamma G_max` for stretches. The descriptor also
+records the largest observed norm of the rounding error in each row's units. The sum of the
+observed per-row phase bounds applies when every effective row coefficient stays within its
+declared limit. The writer measures that bound for the stored steps.
+
+The example's 4,096 walkers give these sizes per entry and walker. The coded sizes include
+chunk offsets and exclude the shared starts, labels and file header. The float32 column gives
+a bound for stochastic rounding on the same value range. Its size excludes the implicit zero.
+
+| Entry | Float32 bytes | Float32 phase bound (rad) | Signed bits per coordinate | Uncoded integer lane bytes | Coded bytes | Measured integer phase error (rad) |
+|---|---:|---:|---:|---:|---:|---:|
+| Instant at 0 ms | 12 | 0.00000631 | 16 | 6 | 5.720 | 0.001365 |
+| Anchor at 10 ms | 0 | 0 | 0 | 0 | 0 | 0 |
+| Instant at 100 ms | 12 | 0.0000253 | 18 | 12 | 6.348 | 0.001411 |
+| Stretch from 0 to 10 ms | 12 | 0.00000791 | 17 | 12 | 6.061 | 0.001420 |
+| Stretch from 90 to 100 ms | 12 | 0.0000317 | 19 | 12 | 6.946 | 0.001479 |
+
+Tightly packing the uncoded depths would take three times the stated depth divided by eight
+bytes per walker. The coded payload uses the codec's supported integer lanes.
+
+For views, multiply lengths by the length scale and all times by the time scale. Stretch values
+and their rounding bounds scale by the product of those two factors. A change from diffusivity
+`D` to `D'` at fixed lengths moves every time by the exact rational factor `D/D'`. A prefix
+keeps only entries it contains, with the anchor required. Reads address the moved times directly
+and an off-table time is refused with its nearest stored time.
+
+### Simulate an acquisition
+
 **In one call**: `simulate` walks the substrate to coefficients (the producer, at the band the acquisition reads) and
 contracts them with the acquisition (the replay), and returns the signal.
 
