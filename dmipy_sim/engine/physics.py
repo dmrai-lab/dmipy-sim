@@ -53,6 +53,7 @@ def packed_exterior_step(geometry, diffusivity, step_s, *, has_exterior, sealed_
              "The neck uses the leading term of the thin-gap profile. The quadratic curve is extended below 0.4. "
              "Scatter is about one percentage point and the 3 nm gap lies about two points higher at 0.72. "
              "Other parallel cylinder arrangements use the lattice curve as an estimate. "
+             "In a cell with many different gaps the curve speaks for the narrowest neck, so the whole cell loses less. "
              "A fixed step and sealed walls are needed for a number."
     )
     return {EXTERIOR_STEP_ERROR: loss, EXTERIOR_STEP_MODEL: model}
