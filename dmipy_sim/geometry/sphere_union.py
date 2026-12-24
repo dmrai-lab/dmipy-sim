@@ -36,7 +36,7 @@ from dmipy_sim._lazy_jax import jax, jnp
 from ._boundary import vdot, BounceLoop, WallHit, nudge_push
 import numpy as np
 
-from ._grid import NEIGHBOUR_OFFSETS, gather
+from ._grid import NEIGHBOUR_OFFSETS, gather_dense
 from .base import Geometry, LengthScales
 
 # Plain numpy constants only at module scope: a module-level jnp scalar is a live DEVICE buffer, and
@@ -63,8 +63,13 @@ class _Level(NamedTuple):
 # --------------------------------------------------------------------------- kernels
 
 def _gather(L, r):
-    """Candidate sphere ids in the walker's 27-cell neighbourhood of one level + validity."""
-    return gather(L.CELL, L.OFF, L.GMIN, L.CS, L.DIMS, r)
+    """Candidate sphere ids in the walker's 27-cell neighbourhood of one level + validity.
+
+    The level keeps the DENSE table (one row per cell): its layout is priced on the dense table's
+    bytes against ``max_bytes`` and chosen by ``(C, bytes)``, so the stored form is part of that
+    recorded choice -- see :func:`~dmipy_sim.geometry._grid.gather_dense`.
+    """
+    return gather_dense(L.CELL, L.OFF, L.GMIN, L.CS, L.DIMS, r)
 
 
 def _inside(levels, r):

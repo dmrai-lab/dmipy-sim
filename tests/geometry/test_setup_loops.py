@@ -145,12 +145,21 @@ def test_grid_bucketing_equals_the_triple_loop(cap):
     dims = np.array([5, 4, 6])
     lo = rng.integers(0, 4, (60, 3))
     hi = np.minimum(lo + rng.integers(0, 3, (60, 3)), dims - 1)
-    cell, C, occ, over = bucket_by_bbox(lo, hi, dims, cap)
+    table, ROW, C, occ, over = bucket_by_bbox(lo, hi, dims, cap)
     ref_cell, ref_C, ref_occ, ref_over = _bucket_reference(lo, hi, dims, cap)
     assert (C, occ, over) == (ref_C, ref_occ, ref_over)
-    np.testing.assert_array_equal(cell, ref_cell)
-    empty, C0, occ0, over0 = bucket_by_bbox(np.zeros((0, 3), int), np.zeros((0, 3), int), dims, None)
-    assert empty.shape == (int(np.prod(dims)), 1) and (empty == -1).all() and (occ0, over0) == (0, 0)
+    # the occupied rows densified through the index are the loop's dense table, cell for cell
+    np.testing.assert_array_equal(table[ROW], ref_cell)
+    # row 0 is the empty row every empty cell reads, and each occupied cell reads its own row
+    assert (table[0] == -1).all()
+    n_cells = int(np.prod(dims))
+    assert ROW.shape == (n_cells,) and ROW.dtype == np.int32
+    occupied = np.flatnonzero((ref_cell >= 0).any(1))
+    np.testing.assert_array_equal(ROW[occupied], np.arange(1, len(occupied) + 1, dtype=np.int32))
+    assert (ROW[np.setdiff1d(np.arange(n_cells), occupied)] == 0).all()
+    empty, ROW0, C0, occ0, over0 = bucket_by_bbox(np.zeros((0, 3), int), np.zeros((0, 3), int), dims, None)
+    assert empty.shape == (1, 1) and (empty == -1).all() and (occ0, over0) == (0, 0)
+    assert ROW0.shape == (n_cells,) and (ROW0 == 0).all()
 
 
 def test_mesh_and_curved_pack_tables_are_unchanged():
@@ -163,8 +172,10 @@ def test_mesh_and_curved_pack_tables_are_unchanged():
     lo = np.clip(np.floor((tri.min(1) - m.grid_min) / cs).astype(int), 0, m.dims - 1)
     hi = np.clip(np.floor((tri.max(1) - m.grid_min) / cs).astype(int), 0, m.dims - 1)
     ref_cell, ref_C, ref_occ, ref_over = _bucket_reference(lo, hi, m.dims, None)
-    np.testing.assert_array_equal(np.asarray(m._CELL), ref_cell)
+    # the occupied rows densified through the cell-to-row index are the reference's dense table
+    np.testing.assert_array_equal(np.asarray(m._CELL)[np.asarray(m._ROW)], ref_cell)
     assert (m.C, m.max_occ, m.overflow) == (ref_C, ref_occ, ref_over)
     cl = np.stack([np.zeros(6), np.linspace(0, 8e-6, 6) ** 2 / 8e-6, np.linspace(0, 8e-6, 6)], axis=1)
     pk = d.PackedCurvedCylinders([cl, cl + np.array([4e-6, 0, 0])], [1e-6, 1.5e-6])
     assert np.asarray(pk._CELL).shape[1] == pk.C and (np.asarray(pk._CELL) >= -1).all()
+    assert np.asarray(pk._ROW).shape == (int(np.prod(pk.dims)),)

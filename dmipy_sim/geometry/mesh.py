@@ -8,12 +8,15 @@ relaxivity (Brownstein–Tarr) and membrane permeability (Powles).
 Design
 ------
 * **Spatial acceleration.** A static uniform grid buckets every triangle by the
-  cells its axis-aligned bounding box overlaps.  Each step only tests the triangles
+  cells its axis-aligned bounding box overlaps, and keeps only the rows of cells that hold a
+  triangle -- one empty row plus an int32 index from grid cell to row -- so a long thin substrate
+  in a big box pays for its occupied cells, not for the box.  Each step only tests the triangles
   in the walker's 27-cell neighbourhood, turning the per-step cost from
   ``O(n_triangles)`` into ``O(candidates)`` — the difference between "intractable"
   and "seconds" on a 10^6-triangle mesh.  This is exact provided the grid cell size
   is at least the maximum single step (guaranteed by the ``cell_size`` default,
-  which is tied to the diffusion step).
+  which is tied to the diffusion step).  The gather reads ``CELL[ROW[cids]]``; the candidates and
+  their order are the dense table's, so the walk is the same bytes over either form.
 * **3D periodicity** (``periodic=True``).  Triangles within one cell of a periodic
   face are replicated ("ghosts") across to the opposite side, so a walker crossing
   the box sees the continuing structure.  Geometry queries use the *wrapped*
@@ -64,17 +67,15 @@ _DEFAULT_MAX_GRID_BYTES = 2 * 1024**3
 
 
 def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
-    """Refuse a grid whose table and bucketing workspace exceed the byte limit, counting what is really stored.
+    """Refuse a grid whose tables and bucketing workspace exceed the byte limit, counting what is really stored.
 
-    The triangle-cell pairs are enumerated exactly -- cheap next to the table they index -- so the table
-    is priced at the fullest cell's TRUE count and the true number of cells that hold a triangle, not at
-    an upper bound on the row width along one axis. That bound counts every triangle whose coordinate
-    interval overlaps a point on an axis, so a round body with long thin branches in a big box -- most
-    cells empty, a few triangles per occupied cell -- is priced orders of magnitude above what its table
-    stores and turned away under the default limit. The workspace is priced first and refused
+    The table keeps only the rows of cells that hold a triangle, plus one empty row, with an int32 index from
+    grid cell to row, so what is stored is the occupied rows and the index -- not one row per cell of the box.
+    The triangle-cell pairs are enumerated exactly (cheap next to the tables they index), so the price counts
+    the true occupied-cell count and the fullest cell's true count. The workspace is priced first and refused
     before the enumeration runs, so a grid that cannot fit is refused without allocating its pairs; the
-    cell-count refusal comes before that, since the pairs' cell ids are int64 and a grid past int32
-    cells cannot be indexed at all.
+    cell-count refusal comes before that, since the pairs' cell ids are int64 and a grid past int32 cells
+    cannot be indexed at all.
     """
     cells = math.prod(dims)
     # Python integer arithmetic keeps products and totals exact even for a refused grid.
@@ -86,11 +87,11 @@ def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
             "Use shorter triangles to reduce bounding-box overlap, or increase feature_radius "
             "where appropriate to allow larger default grid cells."
         )
-    # Reserve 20 int64 slots per pair for enumeration, sorting and indexing temporaries, and three int64
-    # slots per cell for occupancy and prefix sums in bucket_by_bbox. Priced before the pairs are
-    # enumerated: the enumeration itself is that workspace, and a grid whose workspace alone exceeds the
-    # limit is refused without allocating it.
-    workspace_bytes = (20 * pairs + 3 * cells) * np.dtype(np.int64).itemsize
+    # Reserve 20 int64 slots per pair for enumeration, sorting and indexing temporaries. Priced before the
+    # pairs are enumerated: the enumeration itself is that workspace, and a grid whose workspace alone
+    # exceeds the limit is refused without allocating it. The bucketing allocates no per-cell temporary
+    # beyond the ROW index itself, which is storage and priced below.
+    workspace_bytes = 20 * pairs * np.dtype(np.int64).itemsize
     if workspace_bytes > max_grid_bytes:
         raise ValueError(
             f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; the bucketing "
@@ -102,15 +103,17 @@ def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
     occupied = int(counts.size)
     max_occ = int(counts.max()) if counts.size else 0
     C = max(1, max_occ) if cap is None else max(1, int(cap))
-    table_bytes = cells * C * np.dtype(np.int32).itemsize
-    required = table_bytes + workspace_bytes
+    rows_bytes = (occupied + 1) * C * np.dtype(np.int32).itemsize
+    index_bytes = cells * np.dtype(np.int32).itemsize
+    required = rows_bytes + index_bytes + workspace_bytes
     if required > max_grid_bytes:
         raise ValueError(
             f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; {occupied:,} cells "
-            f"hold a triangle and the fullest holds {max_occ:,}; dense table {table_bytes:,} bytes and "
-            f"bucketing workspace estimate {workspace_bytes:,} bytes ({required:,} bytes total). "
-            f"max_grid_bytes={max_grid_bytes:,}. Use shorter triangles to reduce bounding-box overlap, "
-            "or increase feature_radius where appropriate to allow larger default grid cells."
+            f"hold a triangle and the fullest holds {max_occ:,}; occupied rows {rows_bytes:,} bytes, cell "
+            f"index {index_bytes:,} bytes and bucketing workspace estimate {workspace_bytes:,} bytes "
+            f"({required:,} bytes total). max_grid_bytes={max_grid_bytes:,}. Use shorter triangles to reduce "
+            "bounding-box overlap, or increase feature_radius where appropriate to allow larger default "
+            "grid cells."
         )
 
 
@@ -634,13 +637,14 @@ class _MeshArrays(NamedTuple):
 
     Passing this bundle as an *argument* to a jitted function makes jax treat the arrays as runtime device
     buffers rather than baking them into the compiled executable as constants. For a large-bounding-box mesh
-    the grid array (CELL) alone can be gigabytes, which as a captured constant blows up the executable and
-    exhausts memory on load; as an argument it is just data living in device memory.
+    the grid tables (CELL and its ROW index) alone can be gigabytes, which as a captured constant blows up
+    the executable and exhausts memory on load; as arguments they are just data living in device memory.
     """
     TRIS: jnp.ndarray
     NRM: jnp.ndarray
     CENT: jnp.ndarray
     CELL: jnp.ndarray
+    ROW: jnp.ndarray
     dims_arr: jnp.ndarray
     GMIN: jnp.ndarray
     CS: jnp.ndarray
@@ -655,7 +659,7 @@ def _wrap_arr(A, r):
 
 
 def _gather_arr(A, r_w):
-    return gather(A.CELL, A.OFF, A.GMIN, A.CS, A.dims_arr, r_w)
+    return gather(A.CELL, A.ROW, A.OFF, A.GMIN, A.CS, A.dims_arr, r_w)
 
 
 def _gather_is_populated(A, r):
@@ -836,11 +840,11 @@ class Mesh(Geometry):
         still holds a triangle is the right one. ``quality_report()`` and
         :meth:`memory_estimate` show the consequence.
     max_grid_bytes : int, optional
-        Limit in bytes for the dense grid and its estimated bucketing workspace,
-        default 2 GiB (2,147,483,648 bytes). The estimate counts what is really stored: the
-        triangle-cell pairs are enumerated exactly, so an uncapped table is priced at the fullest
-        cell's true count rather than an upper bound on the row width. Setup refuses a grid over
-        this limit before allocating the table.
+        Limit in bytes for the grid's tables and their estimated bucketing workspace,
+        default 2 GiB (2,147,483,648 bytes). The table keeps only the rows of cells that hold a
+        triangle plus one empty row, with an int32 index from grid cell to row; the estimate
+        enumerates the triangle-cell pairs exactly and prices those occupied rows, the index and
+        the workspace. Setup refuses a grid over this limit before allocating the tables.
     """
     replay_parity = True
 
@@ -1166,14 +1170,18 @@ class Mesh(Geometry):
         nrm_all = np.cross(tri_all[:, 1] - tri_all[:, 0], tri_all[:, 2] - tri_all[:, 0])
         nrm_all /= np.maximum(np.linalg.norm(nrm_all, axis=1, keepdims=True), 1e-30)
 
-        cell_tri, C, self.max_occ, self.overflow = bucket_by_bbox(lo, hi, self.dims, cap)
+        cell_tri, ROW, C, self.max_occ, self.overflow = bucket_by_bbox(lo, hi, self.dims, cap)
         self.C = C
+        #: the grid's storage on the device: the occupied rows and the int32 cell-to-row index
+        self.grid_row_bytes = int(cell_tri.nbytes)
+        self.grid_index_bytes = int(ROW.nbytes)
 
         self._TRIS = jnp.asarray(tri_all, jnp.float32)
         self._VN = jnp.asarray(vn_all, jnp.float32)
         self._NRM = jnp.asarray(nrm_all, jnp.float32)
         self._CENT = jnp.asarray(tri_all.mean(1), jnp.float32)
         self._CELL = jnp.asarray(cell_tri, jnp.int32)
+        self._ROW = jnp.asarray(ROW, jnp.int32)
         self._DIMS = tuple(int(x) for x in self.dims)
         self._dims_arr = jnp.asarray(self._DIMS, jnp.int32)
         self._GMIN = jnp.asarray(self.grid_min, jnp.float32)
@@ -1233,7 +1241,7 @@ class Mesh(Geometry):
             max_bounces = max(10, int(np.ceil(0.9 * float(self.cell_size) / chord_floor)) + 2)
         self._bounce_budget = int(max_bounces)
         self._OFF = jnp.asarray(NEIGHBOUR_OFFSETS)
-        self._A = _MeshArrays(TRIS=self._TRIS, NRM=self._NRM, CENT=self._CENT, CELL=self._CELL,
+        self._A = _MeshArrays(TRIS=self._TRIS, NRM=self._NRM, CENT=self._CENT, CELL=self._CELL, ROW=self._ROW,
                               dims_arr=self._dims_arr, GMIN=self._GMIN, CS=self._CS,
                               VMIN=self._VMIN, L=self._L, PER=self._PER, OFF=self._OFF)
 
@@ -1248,7 +1256,7 @@ class Mesh(Geometry):
         return wrap_periodic(self._VMIN, self._L, self._PER, r)
 
     def _gather(self, r_w):
-        return gather(self._CELL, self._OFF, self._GMIN, self._CS, self._dims_arr, r_w)
+        return gather(self._CELL, self._ROW, self._OFF, self._GMIN, self._CS, self._dims_arr, r_w)
 
     def _hit_floor(self, bouncing):
         """Lower bound on an accepted hit distance, conditioned on whether the walker is MID-BOUNCE.
@@ -1650,11 +1658,18 @@ class Mesh(Geometry):
         vertex normals and face normals of ``27 C`` triangles in float32."""
         return int(27 * self.C * (9 + 9 + 3) * 4)
 
+    @property
+    def grid_bytes(self):
+        """Bytes the grid's tables hold on the device, once per mesh: the occupied rows (one per cell
+        that holds a triangle, plus the empty row) and the int32 index from grid cell to row."""
+        return int(self.grid_row_bytes + self.grid_index_bytes)
+
     def memory_estimate(self, n_walkers):
         """Rough peak device memory (bytes) of a walk with ``n_walkers``: two live copies of the
-        gather (the gather and the segment-test intermediates), plus the positions. Compare with
+        gather (the gather and the segment-test intermediates), plus the positions, plus the grid's
+        own tables -- the occupied rows and the cell-to-row index, held once per mesh. Compare with
         the device's memory before choosing ``walker_batch_size``."""
-        return int(2 * n_walkers * self.gather_bytes_per_walker + n_walkers * 3 * 4 * 8)
+        return int(2 * n_walkers * self.gather_bytes_per_walker + n_walkers * 3 * 4 * 8 + self.grid_bytes)
 
     def quality_report(self, verbose=True):
         """Surface-resolution diagnostics + per-effect accuracy verdict.
@@ -1681,6 +1696,10 @@ class Mesh(Geometry):
             "edge_p90": self.edge_p90,
             "edge_feature_ratio": ratio,
             "grid_dims": tuple(int(x) for x in self.dims),
+            "grid_cells": int(np.prod(self.dims)),
+            "grid_occupied_rows": int(self._CELL.shape[0]),
+            "grid_row_bytes": int(self.grid_row_bytes),
+            "grid_index_bytes": int(self.grid_index_bytes),
             "grid_max_occupancy": int(self.max_occ),
             "grid_overflow": int(self.overflow),
             "candidates_per_cell": int(self.C),
@@ -1711,6 +1730,9 @@ class Mesh(Geometry):
             print(f"  edge/feature ratio    : {ratio:.3f}  (permeability needs <~ {_PERM_EDGE_RATIO_MAX})")
             print(f"  grid dims / max-occ   : {rep['grid_dims']} / {rep['grid_max_occupancy']}"
                   + (f"  OVERFLOW={rep['grid_overflow']}" if self.overflow else ""))
+            print(f"  grid storage          : {rep['grid_occupied_rows']:,} rows "
+                  f"({rep['grid_row_bytes'] / 1e6:.1f} MB) + cell index ({rep['grid_index_bytes'] / 1e6:.1f} MB)"
+                  f" over {rep['grid_cells']:,} cells")
             print(f"  gather per walker     : 27 x {self.C} triangles = "
                   f"{self.gather_bytes_per_walker / 1e6:.2f} MB  "
                   f"(~{self.memory_estimate(10_000) / 1e9:.1f} GB for 10k walkers)")
