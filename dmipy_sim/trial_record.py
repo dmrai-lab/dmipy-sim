@@ -321,8 +321,13 @@ class TrialRecord:
     band_edges: tuple
     modes: int
     object_radii: np.ndarray = field(repr=False)
+    coin_bits: int = 32
 
     def __post_init__(self):
+        bits = self.coin_bits
+        if isinstance(bits, (bool, np.bool_)) or not isinstance(bits, (int, np.integer)) or bits not in (32, 64):
+            raise ValueError("coin_bits must be 32 or 64")
+        object.__setattr__(self, "coin_bits", int(bits))
         rows = np.asarray(self.rows, np.int32)
         width = int(rows.max()) if rows.size else 0
         obj = np.asarray(self.obj, np.int32)
@@ -336,7 +341,7 @@ class TrialRecord:
         object.__setattr__(self, "S", np.asarray(self.S)[:, :width])
 
     @classmethod
-    def from_slots(cls, key, n, N, S, count, *, u_max, band_edges, modes, object_radii):
+    def from_slots(cls, key, n, N, S, count, *, u_max, band_edges, modes, object_radii, coin_bits=32):
         """The record from the slots a walk carried per walker (:func:`device_record`: ``key`` ``object * n_bands +
         band`` or -1, ``n``, ``N``, ``S`` and the ``count`` of pairs met, at most the slots)."""
         key = np.asarray(key, np.int64)
@@ -350,7 +355,7 @@ class TrialRecord:
                    n=np.asarray(n, np.int32), N=np.asarray(N, np.int32), S=np.asarray(S),
                    rows=count.astype(np.int32), u_max=np.asarray(u_max, np.float64),
                    band_edges=tuple(float(e) for e in band_edges), modes=int(modes),
-                   object_radii=np.asarray(object_radii, np.float64))
+                   object_radii=np.asarray(object_radii, np.float64), coin_bits=coin_bits)
 
     @property
     def n_walkers(self):
@@ -408,7 +413,7 @@ class TrialRecord:
 
     def same_layout(self, other):
         """Whether ``other`` records the same objects, bands and modes."""
-        return (self.band_edges == other.band_edges and self.modes == other.modes
+        return (self.band_edges == other.band_edges and self.modes == other.modes and self.coin_bits == other.coin_bits
                 and np.array_equal(self.u_max, other.u_max) and np.array_equal(self.object_radii, other.object_radii))
 
     @staticmethod
@@ -418,7 +423,7 @@ class TrialRecord:
         r0 = records[0]
         for j, r in enumerate(records[1:], 1):
             if not r0.same_layout(r):
-                raise ValueError(f"trial_record: walk {j} records other objects, bands or modes than walk 0")
+                raise ValueError(f"trial_record: walk {j} records other objects, bands, modes or coin_bits than walk 0")
         width = max(r.obj.shape[1] for r in records)
 
         def cat(name, fill):
@@ -455,7 +460,7 @@ class TrialRecord:
                 "trial_band_edges": np.asarray(self.band_edges, np.float64), "trial_object_radii": self.object_radii}
 
     @classmethod
-    def from_arrays(cls, arrays):
+    def from_arrays(cls, arrays, *, coin_bits=32):
         """The record from :meth:`to_arrays`, or None when the file holds none. A file that holds the record as one
         cell per (object, band) pair (:data:`DENSE_FILE_TENSORS`) is refused by name."""
         dense = [k for k in DENSE_FILE_TENSORS if k in arrays]
@@ -469,4 +474,4 @@ class TrialRecord:
         return cls(obj=arrays["trial_row_obj"], band=arrays["trial_row_band"], n=arrays["trial_row_n"],
                    N=arrays["trial_row_N"], S=S, rows=arrays["trial_rows"], u_max=arrays["trial_u_max"],
                    band_edges=tuple(float(e) for e in arrays["trial_band_edges"]), modes=int(S.shape[-1]),
-                   object_radii=arrays["trial_object_radii"])
+                   object_radii=arrays["trial_object_radii"], coin_bits=coin_bits)

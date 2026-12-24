@@ -188,7 +188,7 @@ The term bounds the slowest mode, which is all the exchange of a walk whose walk
 From a start out of it the fast modes add :data:`TRANSIENT_COEFFICIENT`'s term while they decay."""
 
 
-def membrane_kappa(geometry, diffusivity, dt_step):
+def membrane_kappa(geometry, diffusivity, dt_step, *, coin_bits=32):
     """``(kappa_at, record)``: the membrane permeability over ``D`` that each step of a walk reads, from the geometry's
     ``permeability`` and ``permeability_table`` (:func:`~dmipy_sim.geometry.base.permeability_of`); ``(None, None)``
     for walls that never let a walker cross.
@@ -213,13 +213,14 @@ def membrane_kappa(geometry, diffusivity, dt_step):
     if k is None or not float(k) > 0.0:
         return None, None
     D = float(diffusivity)
+    dtype = jnp.float64 if coin_bits == 64 else jnp.float32
     table = geometry.permeability_table
     if table is None:
-        c = jnp.float32(float(k) / D)
+        c = dtype(float(k) / D)
         return (lambda step: c), None
     vals = np.asarray(table.values, np.float64)
     n = int(vals.shape[1])
-    rows = jnp.asarray(vals / D if n > 1 else vals[:, 0] / D, jnp.float32)          # (P, n) or (P,)
+    rows = jnp.asarray(vals / D if n > 1 else vals[:, 0] / D, dtype)          # (P, n) or (P,)
     brk = np.asarray(table.breakpoints, np.float64)
     dt = float(dt_step)
     first = np.ceil(brk / dt - 0.5).astype(np.int64)        # the first step whose midpoint is at or past the breakpoint
@@ -1249,7 +1250,7 @@ def _add_step_work(work, w, step_index, trial_add, keep=None):
     return _add_work(work[:3], w[:3], keep=keep) + (trial_add(work[3], w[3], step_index, keep),)
 
 
-def make_myelin_substep(geometry, dt: float, rho_weights=None, f_band: float = None):
+def make_myelin_substep(geometry, dt: float, rho_weights=None, f_band: float = None, *, coin_bits=32):
     """The one displacement-and-wall rule for the concentric-cylinder substrates.
 
     Serves :class:`MyelinatedCylinder` (one axon, open extra-axonal space) and
@@ -1292,10 +1293,11 @@ def make_myelin_substep(geometry, dt: float, rho_weights=None, f_band: float = N
         geometry._eps, geometry._nudge, step_max, geometry.min_gap, count=geometry.count_walls,
         budget=geometry.bounce_budget, trials=bool(geometry.log_trials),
         search=geometry.wall_search if geometry._is_packed_myelinated else None,
-        nodes=geometry.object_node_table)
+        nodes=geometry.object_node_table,
+        coin_geometry=jnp.asarray(geometry.trial_coin_geometry()) if coin_bits == 64 else None)
     budget = wall.bounce_loop.budget
 
-    def move(r, s_c, comp_id, u, words, factor=None, node=None):
+    def move(r, s_c, comp_id, u, words, factor=None, node=None, *, coin=None):
         """The step ``s_c`` (a 3-vector) of the walker at ``r`` in the encoded compartment ``comp_id``, through the
         walls: the in-plane part meets the walls, the axial part is free; ``factor`` the walker's permeability factor
         on the plain walls (None: their stated permeability)."""
@@ -1305,7 +1307,7 @@ def make_myelin_substep(geometry, dt: float, rho_weights=None, f_band: float = N
         d_hat = jnp.where(l_xy > 0, s_c[:2] / jnp.maximum(l_xy, jnp.float32(1e-30)),
                           jnp.zeros(2, jnp.float32))
         h = wall(r_c[:2], d_hat, l_xy, pool, k, u, words, factor,
-                 *(() if node is None else node))
+                 *(() if node is None else node), coin=coin)
         xy_new = h.xy
         if L is not None:
             xy_new = xy_new - L * jnp.floor(xy_new / L + jnp.float32(0.5))      # stay in the cell
@@ -1316,13 +1318,13 @@ def make_myelin_substep(geometry, dt: float, rho_weights=None, f_band: float = N
             work = work + (h.trials,)
         return r_new, _encode_compartment(geometry, h.pool, h.k), h.chan, h.dlog_rho, work
 
-    def sub(r, step_key, u, comp_id, perm_key, factor=None, node=None):
+    def sub(r, step_key, u, comp_id, perm_key, factor=None, node=None, *, coin=None):
         pool, k = _pool_and_axon(geometry, comp_id)
         unit = pair_step(step_key)
         step_l = jnp.where(pool == 1, step_i[k], jnp.where(pool == 2, step_m[k], step_e[k]))
         words = (jax.random.bits(perm_key, (budget,), dtype=jnp.uint32)
               if wall.has_plain else None)
-        return move(r, unit * step_l, comp_id, u, words, factor, node)
+        return move(r, unit * step_l, comp_id, u, words, factor, node, coin=coin)
 
     sub.bounce_loop = wall.bounce_loop
     sub.n_cand = wall.n_cand
@@ -1418,7 +1420,7 @@ def _unwrapped_step(r_unwrapped, r_incell, r_incell_new, L):
 
 def make_packed_myelin_traj_step_fn(geometry, dt: float,
                                     kappa_MT: float = 0.0, dwell_time: float = 0.0,
-                                    mt_side_intra: float = 1.0, mt_side_extra: float = 1.0, trial_add=None):
+                                    mt_side_intra: float = 1.0, mt_side_extra: float = 1.0, trial_add=None, *, coin_bits=32):
     """Trajectory step for PackedMyelinatedCylinders: geometry + permeability, no relaxation.
 
     Carry ``(r_incell, r_unwrapped, key, dlog_accum, comp_id, work)`` -- or ``(r_incell, r_unwrapped, key,
@@ -1444,12 +1446,12 @@ def make_packed_myelin_traj_step_fn(geometry, dt: float,
     kappa_intra_f = jnp.float32(kappa_MT * mt_side_intra)
     kappa_extra_f = jnp.float32(kappa_MT * mt_side_extra)
     dwell_steps_mean = jnp.float32(dwell_time / dt) if dwell_time > 0 else jnp.float32(0.0)
-    sub = make_myelin_substep(geometry, dt)
+    sub = make_myelin_substep(geometry, dt, coin_bits=coin_bits)
     D_intra, D_extra = geometry._D_intra_jax, geometry._D_extra_jax
 
     L = jnp.float32(geometry._cell_size)
 
-    def step_fn(carry, step_index, factor=None, node=None):
+    def step_fn(carry, step_index, factor=None, node=None, *, coin=None):
         if mt_on:
             r, r_uw, key, dlog_accum, comp_id, bound_rem, bound_acc, work = carry
             key, k_step, k_perm, stick_key, dwell_key = jax.random.split(key, 5)
@@ -1457,7 +1459,7 @@ def make_packed_myelin_traj_step_fn(geometry, dt: float,
             r, r_uw, key, dlog_accum, comp_id, work = carry
             key, k_step, k_perm = jax.random.split(key, 3)
         u = jax.random.uniform(k_perm, dtype=jnp.float32)
-        r_new, comp_new, chan, _, w = sub(r, k_step, u, comp_id, k_perm, factor, node)
+        r_new, comp_new, chan, _, w = sub(r, k_step, u, comp_id, k_perm, factor, node, coin=coin)
         r_uw_new = _unwrapped_step(r_uw, r, r_new, L)
         dlog_boundary = jnp.sum(chan)
         if not mt_on:

@@ -992,3 +992,42 @@ def test_a_cell_of_ten_thousand_objects_is_recorded_in_bounded_slots():
     assert dense_bytes_per_walker(n, 4, 4, 4) == 960_000 > MAX_DENSE_BYTES_PER_WALKER
     with pytest.raises(ValueError, match=r"^trial_record: the dense form of 10000 objects and 4 bands is 960000 bytes"):
         r.to_dense()
+
+
+@pytest.mark.parametrize("geometry", [_dense, _mixed])
+def test_coin64_record_changes_no_walk_bytes(geometry, tmp_path, x64):
+    from dmipy_sim.coefficient_walk import CoefficientWalk
+
+    duration = 2 * BLOCK
+    spec = TrialRecordSpec(modes=3, band_edges=(0.0, duration), slots=8)
+    bare = geometry()
+    bare.count_walls = True
+    args = dict(n=16, T_max=duration, coin_bits=64, raw_subset=16, events_capacity=32,
+                accumulation_dtype="float64")
+    unlogged = _walk(bare, **args)
+    logged = _walk(geometry(), record_trials=spec, **args)
+    _assert_same_walk(unlogged, logged)
+    np.testing.assert_array_equal(unlogged.raw_positions, logged.raw_positions)
+    rec = logged.trial_record
+    assert rec.coin_bits == logged.work["coin_bits"] == 64
+    assert rec.n.sum() > 0
+    assert rec.N.sum() > 0
+    assert logged.work["exhausted_steps"] == 0
+    if geometry is _dense:
+        assert rec.n.sum() == logged.work["n_hits"]
+        assert rec.N.sum() == logged.work["n_crossings"]
+    path = tmp_path / "walk.safetensors"
+    logged.save(path)
+    restored = CoefficientWalk.load(path)
+    assert restored.trial_record.coin_bits == 64
+    np.testing.assert_array_equal(rec.S, restored.trial_record.S)
+
+
+def test_coin64_is_refused_by_name_without_float64():
+    saved = jax.config.x64_enabled
+    jax.config.update("jax_enable_x64", False)
+    try:
+        with pytest.raises(ValueError, match=r"coin_bits=64 requires JAX float64"):
+            _walk(_dense(), coin_bits=64)
+    finally:
+        jax.config.update("jax_enable_x64", saved)

@@ -10,7 +10,7 @@ from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
 from ._boundary import (vdot, keep_side_radial, keep_side_radial_host, specular, off_wall, ray_sphere_t, transmit_probability, trial_granted,
-                        BounceLoop, TrialLog, wall_push, bounce_budget)
+                        BounceLoop, TrialLog, wall_push, bounce_budget, trial_granted64, trial_k, trial_tie_word)
 
 from .base import Geometry, LengthScales, acquisition_rotation, placement_seed, seed_rows, pad_rows, _is_host_key
 from .packing import packed_clearance
@@ -277,7 +277,7 @@ def concentric_bounce_budget(inner, outer, nudge, min_gap, step_max):
 
 def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
                            kappa_inner, kappa_outer, rho_weights, eps, nudge, step_max, min_gap, count=False, budget=None,
-                           trials=False, search=None, nodes=None):
+                           trials=False, search=None, nodes=None, coin_geometry=None):
     """The wall interaction of a concentric-cylinder substrate, in its cross-section plane.
 
     Cylinder ``k`` is the pair of coaxial circles ``|q - c_k| = inner_k`` (the axon membrane) and
@@ -444,7 +444,7 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
         dist_f = jnp.where(real, jnp.sqrt(jnp.sum(q_all_f * q_all_f, -1)) - outer, jnp.inf)
         return jnp.argmin(dist_f).astype(jnp.int32)
 
-    def wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None, node_key=None, node_on=None):
+    def wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None, node_key=None, node_on=None, *, coin=None):
         if factor is not None and not any_plain:
             raise ValueError("a permeability factor scales the plain cylinders' walls; this cell has no plain cylinder")
         if node_key is not None and (nodes is None or not any_plain):
@@ -462,10 +462,11 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
         plain_c = plain[idx]
         ki_c, ko_c = kappa_inner[idx], kappa_outer[idx]
         ko_stated = ko_c
+        node_factors = None if node_key is None else nodes.factors[nodes.node_of(node_key, idx)]
         if factor is not None:                                                 # the walker's own plain-wall permeability
             ko_c = jnp.where(plain_c, ko_c * factor, ko_c)
         if node_key is not None:                                               # the walker's node factor per candidate
-            ko_n = jnp.where(plain_c, ko_stated * nodes.factors[nodes.node_of(node_key, idx)], ko_stated)
+            ko_n = jnp.where(plain_c, ko_stated * node_factors, ko_stated)
             ko_c = ko_n if node_on is None else jnp.where(node_on, ko_n, ko_c)
         Di_c, Dm_c, De_c = D_intra[idx], D_myelin[idx], D_extra[idx]
         w_c = rho_weights[idx]                                                 # (n_cand, 4)
@@ -518,7 +519,20 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
             transmit = first & (u < p_cross)
             if any_plain:                                                      # a plain wall: a trial at every encounter
                 plain_hit = (~hit_in) & plain_c[kh]
-                transmit = jnp.where(plain_hit, any_hit & trial_granted(words[i], p_cross), transmit)
+                if coin is None:
+                    granted = trial_granted(words[i], p_cross)
+                else:
+                    scale = 1.0 if factor is None else factor
+                    if node_factors is not None:
+                        scale = node_factors[kh] if node_on is None else jnp.where(node_on, node_factors[kh], scale)
+                    radii64, kappa64, Di64, Dm64, De64 = coin_geometry
+                    obj = idx[kh]
+                    leave = jnp.where(pool_c == 1, Di64[idx[kc]], jnp.where(pool_c == 2, Dm64[idx[kc]], De64[obj]))
+                    rung = kappa64[obj] / leave
+                    overshoot = f32(2.0) * d_perp / R_hit
+                    granted = trial_granted64(words[i], overshoot, trial_k(rung, radii64[obj], scale),
+                                              lambda: trial_tie_word(coin[0], coin[1], coin[2], i))
+                transmit = jnp.where(plain_hit, any_hit & granted, transmit)
             d_refl = specular(d, n_out)
             d_refl = d_refl / jnp.maximum(jnp.linalg.norm(d_refl), _TINY)
             q_off = off_wall(R_hit * n_out, n_out, stay_in, nudge)
@@ -544,8 +558,9 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
             last = jnp.where(transmit, jnp.round(code).astype(jnp.int32), last)   # the pool follows the last crossing
             dlw = jnp.concatenate([chan, dlog_rho[None], transmit.astype(f32)[None]])
             if trials:
-                entry = TrialLog(any_hit & plain_hit, idx[kh].astype(jnp.int32), f32(2.0) * d_perp / R_hit,
-                                 transmit & plain_hit)
+                if coin is None:
+                    overshoot = f32(2.0) * d_perp / R_hit
+                entry = TrialLog(any_hit & plain_hit, idx[kh].astype(jnp.int32), overshoot, transmit & plain_hit)
                 return p_new, d_new, rem_new, (decided | first, last), dlw, transmit, reflecting, entry
             return p_new, d_new, rem_new, (decided | first, last), dlw, transmit, reflecting
 
@@ -1389,6 +1404,7 @@ class PackedMyelinatedCylinders(Geometry):
         # Store numpy arrays for init_positions
         self._inner_radii_np = inner_p
         self._outer_radii_np = outer_p
+        self._coin_geometry = np.stack((outer_p, kappa_outer_p, D_intra_p, D_myelin_p, D_extra_p))
         self._centers_np     = centers_padded  # (N_max, 2)
 
         # JAX constants (one JIT per N_max): device arrays built on first read, so a geometry a native backend
@@ -1445,6 +1461,9 @@ class PackedMyelinatedCylinders(Geometry):
     def object_nodes_rule(self):
         """:data:`OBJECT_NODES_RULE`."""
         return OBJECT_NODES_RULE
+
+    def trial_coin_geometry(self):
+        return self._coin_geometry.copy()
 
     def trial_objects(self, diffusivity):
         """The cell's cylinders, in their order, when it holds a plain one: ``(radii, D)``, each cylinder's outer

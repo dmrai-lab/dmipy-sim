@@ -111,7 +111,7 @@ def test_the_backend_capabilities_are_names_the_jax_kernels_declare():
 
 # ── the public descriptions a backend reads ───────────────────────────────────────────────────────────────────────
 
-def test_the_cell_arrays_are_every_input_of_the_cell_kernel(monkeypatch):
+def test_the_cell_arrays_are_every_input_of_the_cell_kernel(monkeypatch, x64):
     """Every argument the coefficient walk's step factory passes to the wall kernel is a field of the cell's
     description or a stated property of the walk, compared with the argument itself; the list is the kernel's
     signature, complete."""
@@ -135,7 +135,8 @@ def test_the_cell_arrays_are_every_input_of_the_cell_kernel(monkeypatch):
                   D_extra="D_extra", kappa_inner="kappa_inner", kappa_outer="kappa_outer")
     scalars = dict(eps="eps", nudge="nudge", min_gap="min_gap")
     of_the_walk = ("L", "step_max", "rho_weights", "count", "budget", "trials", "search", "nodes")
-    assert set(inspect.signature(real).parameters) == set(fields) | set(scalars) | set(of_the_walk)
+    of_the_coin = ("coin_geometry",)                       # stated by the geometry for the 64-bit coin (trial_coin_geometry)
+    assert set(inspect.signature(real).parameters) == set(fields) | set(scalars) | set(of_the_walk) | set(of_the_coin)
     for arg, name in fields.items():
         a, k = getattr(c, name), np.asarray(seen[arg])
         assert a.dtype == k.dtype and a.shape == (8,) + k.shape[1:], name
@@ -148,6 +149,12 @@ def test_the_cell_arrays_are_every_input_of_the_cell_kernel(monkeypatch):
     assert c.bounce_budget == seen["budget"] == 9
     np.testing.assert_array_equal(np.asarray(seen["rho_weights"]), np.zeros((8, 4), np.float32))
     assert not seen["count"] and not seen["trials"]
+    assert seen["coin_geometry"] is None                   # the 32-bit coin reads the float32 fields above
+    seen.clear()
+    make_packed_myelin_traj_step_fn(g, dt, coin_bits=64)
+    a, k = g.trial_coin_geometry(), np.asarray(seen["coin_geometry"])
+    assert a.dtype == k.dtype == np.float64 and a.shape == k.shape == (5, 8)
+    np.testing.assert_array_equal(a, k)
     np.testing.assert_array_equal(c.plain_mask, g.plain_mask)
     assert (c.N_actual, c.N_max) == (4, 8)
     with pytest.raises(AttributeError):

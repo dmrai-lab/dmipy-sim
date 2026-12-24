@@ -23,6 +23,9 @@ the project follows [Semantic Versioning](https://semver.org/).
   surface is open and no periodic axis closes it declares nothing either; its seeding already refuses, and
   explicit starts remain the documented escape.
 - Idealised pulse walks store losslessly coded positions at declared instants and displacement integrals over declared stretches, with optional sine bands. Ordinary and idealised packs report the estimated long-time diffusivity loss for exterior water in the measured narrow-neck regime.
+- **A finer coin at permeable walls, on request.** `walk(coin_bits=64)` decides each crossing in double precision with a
+  64-bit cut-off: the realised chance is within 3.34e-16 of the exact one, against a grid of 2⁻³² before. The default
+  stays 32, bit for bit; the record states the width. It needs JAX's 64-bit floats and is refused by name without them.
 - **The time-segment writer refuses a sequence that carries a pathway's own gate**, by name. Its files state a partition
   by the RF schedule, so the gate was dropped without a word and the rows were read under the schedule's gate.
 - **A bounce budget of 0 in `packed_wall_kernel` now means 0.** It used to mean "size it from the cell"; leave `budget` out for
