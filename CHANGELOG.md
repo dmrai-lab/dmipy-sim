@@ -6,6 +6,7 @@ the project follows [Semantic Versioning](https://semver.org/).
 ## Unreleased (next major)
 
 - A walk built from a spec that states a `limits` block takes that part of its envelope from them: the field limit as the one maximum field strength with the pools' largest susceptibility, the relaxivity limit as `rho2_max`. An envelope that says nothing of that part is completed from the spec; one that states something else is refused by name; and the pack built from the walk states an envelope that equals the limits. The limits are not part of the walk's identity — two specs that differ only in a limit give the same walkers at the same seeds (the field-raster, pool-checkpoint and pack-merge identities all exclude the block).
+- Idealised position walks accept an explicit step above the step-law limit with `step_above_law: true` and record the limit, factor, and limiting rule in the pack.
 - **Starting positions that contradict a geometry's declared pool are refused by name, before the walk.**
   `simulate(..., geometry=mesh, r0=...)` with `Mesh(pool="intra")` walked starts lying outside the closed mesh
   without a word -- the signal was that of free water. Every driver routes explicit starts through one check
