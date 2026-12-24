@@ -292,9 +292,15 @@ def simulate(
         (``chi_perp == 0``) block of a stimulated echo, e.g. the mixing time of a PGSTE. A spin echo never
         reaches it.
     r0 : array-like of shape (n_walkers, 3), optional
-        Custom initial walker positions in metres (lab frame, float32), in place of ``geometry.init_positions()``:
-        mixed initial conditions (f·N walkers inside cylinders, (1-f)·N outside, as the Kärger-model validation
-        requires). Compartment ids follow one convention: 0 is the extra-cellular / free pool and enclosed
+        Custom initial walker positions in metres, float32, **in the geometry's own frame** -- not the lab
+        frame: ``orientation=``/``R=`` rotate the acquisition into the geometry's frame, never the starts.
+        In place of ``geometry.init_positions()``: mixed initial conditions (f·N walkers inside cylinders,
+        (1-f)·N outside, as the Kärger-model validation requires) on a geometry that declares no single
+        pool. Starts that contradict the pool a geometry declares (``Mesh(pool="intra")`` given starts
+        outside the closed surface, ``pool="extra"`` given starts inside) are refused by name before the
+        walk, with their number, the first one's index and position, and the frame they are read in; a
+        start on the wall within the tolerance the walk itself uses is not a contradiction. Compartment
+        ids follow one convention: 0 is the extra-cellular / free pool and enclosed
         pools are positive (``Cylinder``, ``Sphere``, ``Ellipsoid``, ``Mesh``: 1 = intra; ``Box1D``: 1 = the slab;
         ``PackedCylinders``, ``PackedSpheres``: 1..N the object the walker is in).
     walker_batch_size : int, optional
@@ -402,11 +408,11 @@ def simulate_cpmg(n_walkers, diffusivity, waveform, geometry, *,
     T2 : float, optional
         Transverse relaxation time (s) in every pool.
     r0 : array-like of shape (n_walkers, 3), optional
-        Explicit start positions in metres.  Default: ``geometry.init_positions(n, key)``,
-        which on a mesh means ``intra=True`` -- INSIDE the surface.  Pass this whenever the
-        pool you want is not the geometry's inside; a fibre bundle's extra-axonal pool is
-        the case that occurs, and getting it wrong silently walks the intra pool instead.
-        See :func:`dmipy_sim.geometry.initial_positions`.
+        Explicit start positions in metres, in the geometry's own frame.  Default:
+        ``geometry.init_positions(n, key)``, which seeds the pool the geometry declares. Starts that
+        contradict the declared pool are refused by name before the walk (see :func:`simulate`'s ``r0``);
+        a fibre bundle's extra-axonal water is the OUTER surface built with ``pool="extra"``, not an
+        intra-declared surface given outside starts. See :func:`dmipy_sim.geometry.initial_positions`.
     sub_steps : int, optional
         Fine sub-steps per step; overrides the per-geometry auto-tune.
     seed, walker_batch_size, require_gpu : see :func:`simulate`.
@@ -1589,7 +1595,9 @@ def _walk_geometry(
         GPU guard against a silent CPU fallback.  ``True`` raises if no GPU is
         visible; ``False`` opts out; ``None`` (default) warns for large CPU runs.
     r0 : array-like of shape (n_walkers, 3), optional
-        Caller-supplied seed positions; ``geometry.init_positions()`` is skipped.
+        Caller-supplied seed positions in metres, in the geometry's own frame;
+        ``geometry.init_positions()`` is skipped. Starts that contradict the pool the geometry declares
+        are refused by name before the walk (:func:`dmipy_sim.geometry.initial_positions`).
     kappa_MT : float
         Magnetization-transfer surface reactivity (m/s): ``> 0`` binds free water at the walls (the myelin walls of a
         ``PackedMyelinatedCylinders``, the wall of any geometry with ``has_walls``) and records the bound column's

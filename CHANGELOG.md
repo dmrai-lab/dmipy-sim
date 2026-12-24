@@ -5,7 +5,23 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
-- A walk built from a spec that states a `limits` block takes that part of its envelope from them: the field limit as the one maximum field strength with the pools' largest susceptibility, the relaxivity limit as `rho2_max`. An envelope given separately that differs in that part is refused by name, one that agrees accepted, and the pack built from the walk states an envelope that equals the limits. The limits are not part of the walk's identity — two specs that differ only in a limit give the same walkers at the same seeds (the field-raster, pool-checkpoint and pack-merge identities all exclude the block).
+- A walk built from a spec that states a `limits` block takes that part of its envelope from them: the field limit as the one maximum field strength with the pools' largest susceptibility, the relaxivity limit as `rho2_max`. An envelope that says nothing of that part is completed from the spec; one that states something else is refused by name; and the pack built from the walk states an envelope that equals the limits. The limits are not part of the walk's identity — two specs that differ only in a limit give the same walkers at the same seeds (the field-raster, pool-checkpoint and pack-merge identities all exclude the block).
+- **Starting positions that contradict a geometry's declared pool are refused by name, before the walk.**
+  `simulate(..., geometry=mesh, r0=...)` with `Mesh(pool="intra")` walked starts lying outside the closed mesh
+  without a word -- the signal was that of free water. Every driver routes explicit starts through one check
+  (`dmipy_sim.geometry.initial_positions`): a start whose pool, read by the geometry's own inside test,
+  contradicts the pool the geometry declares is refused with how many of how many, the first one's index and
+  position, and the frame `r0` is read in. That frame is the geometry's own, which the `r0` docstrings now
+  say (they said "lab frame"; `orientation=`/`R=` rotate the acquisition into the geometry's frame, never the
+  starts). `pool="extra"` with starts inside is refused the same way. A start on the wall within the
+  tolerance the walk itself uses -- a mesh's tie band, a packed cell's or curved strand's nudge -- is not a
+  contradiction, so a walk continued from its own end is not refused by rounding. A geometry whose wall lets water
+  through declares nothing to contradict: its walkers end on both sides, and a mixed start is the ordinary exchange
+  experiment. Geometries that declare no
+  single pool check nothing: the analytic closed shapes, a packed cell at `pool=None`, and the myelinated
+  families that seed every pool -- where a mixed start (the Kärger initial condition) lives. A mesh whose
+  surface is open and no periodic axis closes it declares nothing either; its seeding already refuses, and
+  explicit starts remain the documented escape.
 - Idealised pulse walks store losslessly coded positions at declared instants and displacement integrals over declared stretches, with optional sine bands. Ordinary and idealised packs report the estimated long-time diffusivity loss for exterior water in the measured narrow-neck regime.
 - **The time-segment writer refuses a sequence that carries a pathway's own gate**, by name. Its files state a partition
   by the RF schedule, so the gate was dropped without a word and the rows were read under the schedule's gate.

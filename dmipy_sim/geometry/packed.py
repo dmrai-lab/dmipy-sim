@@ -445,6 +445,41 @@ class _PackedCell(Geometry):
         """The stated radii in metres, in object order."""
         return self._radii_np.copy()
 
+    # ---- the declared pool, and the check explicit starts are held to -------------------------------------
+
+    def seeded_pool_ids(self):
+        """The pool this cell declares: ``pool="intra"`` -> (1,), ``pool="extra"`` -> (0,), and ``None``
+        for the default ``pool=None``, which seeds both pools by volume and so declares no single pool to
+        contradict (a mixed start -- the Kärger initial condition -- is legitimate there). ``None`` as well where a
+        wall lets water through: a walker of either pool may be on either side."""
+        return None if self.pool is None or self._water_crosses() else ((1,) if self.pool == "intra" else (0,))
+
+    def start_pool_ids(self, pts):
+        """Pool id of each host-side start by the cell's own seeding test (:func:`_inside_any`, the
+        NumPy float64 accept test :func:`_seed_periodic` keeps): inside any object -> 1 (the lumen pool),
+        outside every object -> 0. Cylinders are tested on their cross-section (z is free along the
+        axis); spheres on all three coordinates."""
+        pts = np.asarray(pts, np.float64)
+        dim = self._periodic_dim
+        inside = _inside_any(pts[:, :dim], self._periods, self._radii_np, self._centers_np)
+        return np.where(inside, 1, 0).astype(np.int64)
+
+    def starts_on_wall(self, pts):
+        """Starts within the walk's own nudge of an object wall -- ``self._nudge`` = 1e-4·min(radii), the
+        push :func:`keep_side_radial` gives a walker off the wall it hit, and the margin the seeding itself
+        keeps (:func:`_seed_keep_side`) -- by the cell's own host nearest-wall search (:func:`_nearest_wall`),
+        so a walk continued from its own end is not refused by rounding. Called only for the starts that
+        contradict the declared pool."""
+        pts = np.asarray(pts, np.float32)
+        if len(pts) == 0:
+            return np.zeros(0, bool)
+        dim = self._periodic_dim
+        k, q = _nearest_wall(pts[:, :dim], np.asarray(self._centers_np, np.float32),
+                             np.asarray(self._radii_np, np.float32),
+                             np.asarray(self._periods, np.float32))
+        gap = np.linalg.norm(q, axis=1) - np.asarray(self._radii_np, np.float32)[k]
+        return np.abs(gap) <= float(self._nudge)
+
 
 class PackedCylinders(_PackedCell):
     """Diffusion in a periodic rectangular cross-section packed with cylinders: two pools of water.

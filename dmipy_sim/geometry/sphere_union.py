@@ -359,6 +359,34 @@ class SphereUnion(Geometry):
         """1 inside the union, 0 outside (pure JAX, per walker), int32 as every classifier's id."""
         return jnp.where(_inside(self.levels, r), jnp.int32(1), jnp.int32(0))
 
+    def seeded_pool_ids(self):
+        """The one pool this union declares: inside it (``pool="intra"``, id 1) or outside it
+        (``pool="extra"``, id 0). The union is impermeable, so a start in the other water never samples
+        the declared pool -- the walk holds it still, silently."""
+        return (1,) if self.interior else (0,)
+
+    def start_pool_ids(self, pts):
+        """Pool id of each host-side start by the union's own host-facing membership test
+        (:meth:`inside_any`, chunked on device): inside any sphere -> 1, outside every sphere -> 0."""
+        return np.where(self.inside_any(np.asarray(pts, np.float32)), 1, 0).astype(np.int64)
+
+    def starts_on_wall(self, pts):
+        """Starts within the walk's own nudge of a sphere wall -- ``self._nudge``, the push a bounce gives
+        a walker off the sphere it hit (floored against one float32 ulp at the substrate's coordinates) --
+        so a walk continued from its own end is not refused by rounding. Host-side over the union's own
+        spheres; called only for the starts that contradict the declared pool."""
+        pts = np.asarray(pts, np.float64)
+        if len(pts) == 0:
+            return np.zeros(0, bool)
+        nudge = float(self._nudge)
+        on = np.zeros(len(pts), bool)
+        for lo in range(0, len(self.centers), 64):          # bound the (points, spheres) table
+            c = self.centers[lo:lo + 64]
+            r = self.radii[lo:lo + 64]
+            d = np.abs(np.linalg.norm(pts[:, None, :] - c[None, :, :], axis=2) - r[None, :])
+            on |= np.any(d <= nudge, axis=1)
+        return on
+
     def volume(self, n_probe=200_000, seed=0, bounds=None):
         """Monte-Carlo union volume (m^3). A sphere union has no closed form."""
         lo, hi = bounds if bounds is not None else (self.centers.min(axis=0) - self.radii.max(),

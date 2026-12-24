@@ -372,27 +372,26 @@ def measure_field_read_calibration(spec, T_max, block_h=None, *, envelope, seed,
 
 
 def _bound_agrees(a, b):
-    """Whether two stated bound values agree: floats to rounding (a pack header states ``rho2_over_D_max`` and reads
-    it back times the walk's diffusivity, which is not bit-exact), a missing bound only equal to a missing one."""
-    if a is None or b is None:
-        return a is b
+    """Whether two stated bound values agree to rounding (a pack header states ``rho2_over_D_max`` and reads it back
+    times the walk's diffusivity, which is not bit-exact)."""
     return math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=0.0)
 
 
 def _envelope_with_spec_limits(spec, envelope):
     """The walk's envelope when the spec states a ``limits`` block: the part that follows from the spec
     (:func:`dmipy_replay.replay.envelope.envelope_part_of` -- the field limit as the one maximum field strength with
-    the pools' largest susceptibility, the relaxivity limit) is taken from the spec, and an envelope given
-    separately that differs in that part is refused by name; one that agrees (to rounding) is accepted. A spec
-    without the block keeps the envelope it was given, as before."""
-    from dmipy_replay.replay.envelope import envelope_part_of
+    the pools' largest susceptibility, the relaxivity limit) is taken from the spec. An envelope that says nothing of
+    that part, as :func:`dmipy_replay.envelope_of` leaves it, is completed; one that states something else is refused
+    by name. A spec without the block keeps the envelope it was given, as before."""
     limits = spec.get("limits") if isinstance(spec, dict) else getattr(spec, "limits", None)
     if limits is None:
         return envelope
+    from dmipy_replay.replay.envelope import envelope_part_of
     part = envelope_part_of(spec)
     sid = spec.get("id") if isinstance(spec, dict) else spec.id
     if part.B0_list:
-        if not (_bound_agrees(envelope.B0_max, part.B0_list[0]) and _bound_agrees(envelope.chi_max, part.chi_max)):
+        if ((envelope.B0_list and not _bound_agrees(envelope.B0_max, part.B0_list[0]))
+                or (envelope.chi_max is not None and not _bound_agrees(envelope.chi_max, part.chi_max))):
             raise SpecError(f"spec {sid!r} states limits.max_field_T = {part.B0_list[0]!r} T with its pools' "
                             f"largest susceptibility chi_max = {part.chi_max!r}, and the envelope given states "
                             f"B0_list = {tuple(float(b) for b in envelope.B0_list)!r} and chi_max = "
@@ -400,7 +399,7 @@ def _envelope_with_spec_limits(spec, envelope):
                             "limits state (the walk takes that part from the spec)")
         envelope = envelope.replace(B0_list=part.B0_list, chi_max=part.chi_max)
     if part.rho2_max is not None:
-        if not _bound_agrees(envelope.rho2_max, part.rho2_max):
+        if envelope.rho2_max is not None and not _bound_agrees(envelope.rho2_max, part.rho2_max):
             raise SpecError(f"spec {sid!r} states limits.max_surface_relaxivity_m_per_s = {part.rho2_max!r} m/s "
                             f"and the envelope given states rho2_max = {envelope.rho2_max!r}: an envelope given "
                             "separately must agree in the part the spec's limits state (the walk takes that part "

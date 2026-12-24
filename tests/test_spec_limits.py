@@ -92,6 +92,16 @@ def test_a_walk_takes_the_field_limit_from_the_spec(field_walk):
     assert field_walk.has_field
 
 
+def test_an_envelope_that_says_nothing_of_the_limited_part_is_completed_from_the_spec():
+    """A scanner's envelope says nothing of field and relaxivity: the spec states them, once."""
+    silent = walk_envelope(rho2_max=None).replace(B0_list=(), chi_max=None)
+    assert _envelope_with_spec_limits(_plain_spec(5e-5), silent).rho2_max == 5e-5
+    done = _envelope_with_spec_limits(_magnetic_spec(7.0), silent)
+    assert done.B0_list == (7.0,) and done.chi_max == CHI
+    assert _envelope_with_spec_limits(_plain_spec(None), silent) is silent
+    assert _walk_spec_of("plain", 5e-5, silent).envelope.rho2_max == 5e-5
+
+
 def test_two_specs_differing_only_in_a_limit_give_bit_identical_positions(plain_walks):
     a, b, c = plain_walks
     for name in ("position_coeffs", "qv_positions", "boundary_endpoint", "compartment"):
@@ -105,12 +115,10 @@ def test_two_specs_differing_only_in_a_limit_give_bit_identical_positions(plain_
 # ------------------------------------------------------------------ refused by name
 @pytest.mark.parametrize("kind, limit, envelope, match", [
     ("plain", 5e-5, walk_envelope(rho2_max=1e-4), "must agree"),                 # differs in the relaxivity limit
-    ("plain", 5e-5, walk_envelope(rho2_max=None), "must agree"),                  # states no relaxivity bound
     ("magnetic", 7.0, walk_envelope(B0_max=3.0, chi_max=CHI), "must agree"),     # differs in the field limit
     ("magnetic", 7.0, walk_envelope(B0_max=7.0, chi_max=1e-7), "must agree"),     # differs in the chi scale
-    ("magnetic", 7.0, walk_envelope(B0_max=7.0, chi_max=CHI).replace(B0_list=(), chi_max=None), "must agree"),
 ],
-    ids=["rho2-differs", "rho2-unstated", "B0-differs", "chi-differs", "field-unstated"])
+    ids=["rho2-differs", "B0-differs", "chi-differs"])
 def test_an_envelope_that_differs_in_the_limited_part_is_refused_by_name(kind, limit, envelope, match):
     with pytest.raises(SpecError, match=match):
         _walk_spec_of(kind, limit, envelope)
