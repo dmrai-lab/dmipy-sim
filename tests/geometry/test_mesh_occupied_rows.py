@@ -113,17 +113,14 @@ def test_a_walk_is_the_same_bytes_over_both_forms():
 
 def _tube_mesh(nt=6, nz=12):
     """The issue's substrate: a closed tube of 0.5 um radius and 20 um length along the diagonal of a
-    700 um box, at a 2 um cell -- ~4.4e7 cells of which a few dozen hold the wall."""
+    700 um box, at a 2 um cell -- ~4.4e7 cells of which a few dozen hold the wall. The tube is built
+    along the mesh's native +z and placed along the diagonal by ``orientation`` (the acquisition
+    rotation), which also declares the substrate frame the pack check verifies the walk against."""
     r_tube, L_tube = 0.5e-6, 20e-6
     box = 700e-6
     axis = np.array([1.0, 1.0, 1.0]) / np.sqrt(3.0)
     V, F = capped_tube(r_tube, L_tube, nt=nt, nz=nz, z0=-L_tube / 2)
-    a = np.array([0.0, 0.0, 1.0])
-    v = np.cross(a, axis); c = float(a @ axis)
-    vx = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-    R = np.eye(3) + vx + vx @ vx * ((1 - c) / (np.linalg.norm(v) ** 2))
-    V = V @ R.T
-    mesh = d.Mesh(V, F, feature_radius=r_tube, cell_size=2e-6,
+    mesh = d.Mesh(V, F, feature_radius=r_tube, cell_size=2e-6, orientation=axis,
                   voxel_min=[-box / 2] * 3, voxel_max=[box / 2] * 3, pool="intra")
     return mesh, axis, r_tube, L_tube
 
@@ -169,10 +166,12 @@ def test_tube_signal_along_the_axis_matches_two_plates():
     r0 = (t[:, None] * axis + rho[:, None] * (np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2))
     r0 = (r0 - L_tube / 2 * axis).astype(np.float32)
 
-    delta, Delta = 1e-3, 20e-3
+    # delta << d^2/D = 0.2 s (short-gradient-pulse regime) and the lobes well sampled (n_t=500 gives
+    # dt=50 us against the 5 ms lobe), so the walked signal answers to sgp at tau = Delta - delta/3.
+    delta, Delta = 5e-3, 20e-3
     tau = Delta - delta / 3
     b = np.array([0.0, 2e8, 5e8, 1e9, 2e9])
-    wf = set_b(pgse(np.tile(axis, (len(b), 1)), delta, Delta, gradient_strengths=1.0, n_t=48,
+    wf = set_b(pgse(np.tile(axis, (len(b), 1)), delta, Delta, gradient_strengths=1.0, n_t=500,
                     slew_rate=np.inf), b)
     signal = np.asarray(d.simulate(n, diffusivity=D, waveform=wf, geometry=mesh, seed=17, r0=r0,
                                    require_gpu=False))
