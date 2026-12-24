@@ -46,7 +46,7 @@ import warnings
 from typing import NamedTuple
 
 from dmipy_sim._lazy_jax import jax, jnp, lazy_program
-from ._grid import bucket_by_bbox, NEIGHBOUR_OFFSETS, gather, wrap_periodic
+from ._grid import bucket_by_bbox, cell_pairs, NEIGHBOUR_OFFSETS, gather, wrap_periodic
 from ._boundary import vdot, BounceLoop, wall_hit, specular, transmit_probability, off_wall, wall_push
 import numpy as np
 
@@ -64,35 +64,53 @@ _DEFAULT_MAX_GRID_BYTES = 2 * 1024**3
 
 
 def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
-    """Refuse a dense grid whose estimated allocation exceeds the byte limit."""
+    """Refuse a grid whose table and bucketing workspace exceed the byte limit, counting what is really stored.
+
+    The triangle-cell pairs are enumerated exactly -- cheap next to the table they index -- so the table
+    is priced at the fullest cell's TRUE count and the true number of cells that hold a triangle, not at
+    an upper bound on the row width along one axis. That bound counts every triangle whose coordinate
+    interval overlaps a point on an axis, so a round body with long thin branches in a big box -- most
+    cells empty, a few triangles per occupied cell -- is priced orders of magnitude above what its table
+    stores and turned away under the default limit. The workspace is priced first and refused
+    before the enumeration runs, so a grid that cannot fit is refused without allocating its pairs; the
+    cell-count refusal comes before that, since the pairs' cell ids are int64 and a grid past int32
+    cells cannot be indexed at all.
+    """
     cells = math.prod(dims)
     # Python integer arithmetic keeps products and totals exact even for a refused grid.
     pairs = sum(math.prod(map(int, span)) for span in hi - lo + 1)
-    if cap is None:
-        # A cell cannot contain more triangles than overlap its coordinate along any one axis.
-        # The maximum on each axis is reached at an interval start. Ends are inclusive.
-        width = min(
-            int((np.arange(1, len(lo) + 1) - np.searchsorted(
-                np.sort(hi[:, axis]), np.sort(lo[:, axis]), side="left")).max())
-            for axis in range(3)
-        )
-        table_label = "dense table upper bound"
-    else:
-        width = max(1, int(cap))
-        table_label = "dense table"
-    table_bytes = cells * width * np.dtype(np.int32).itemsize
-    # Reserve 20 int64 slots per pair for enumeration, sorting and indexing temporaries,
-    # and three int64 slots per cell for occupancy and prefix sums in bucket_by_bbox.
-    workspace_bytes = (20 * pairs + 3 * cells) * np.dtype(np.int64).itemsize
-    required = table_bytes + workspace_bytes
-    if required > max_grid_bytes or cells > np.iinfo(np.int32).max:
+    if cells > np.iinfo(np.int32).max:
         raise ValueError(
-            f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; "
-            f"{table_label} {table_bytes:,} bytes and bucketing workspace estimate "
-            f"{workspace_bytes:,} bytes ({required:,} bytes total). "
-            f"max_grid_bytes={max_grid_bytes:,}; cell indices must also fit in int32. "
+            f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; the grid's cell "
+            f"index is int32 and {cells:,} cells do not fit in it. max_grid_bytes={max_grid_bytes:,}. "
             "Use shorter triangles to reduce bounding-box overlap, or increase feature_radius "
             "where appropriate to allow larger default grid cells."
+        )
+    # Reserve 20 int64 slots per pair for enumeration, sorting and indexing temporaries, and three int64
+    # slots per cell for occupancy and prefix sums in bucket_by_bbox. Priced before the pairs are
+    # enumerated: the enumeration itself is that workspace, and a grid whose workspace alone exceeds the
+    # limit is refused without allocating it.
+    workspace_bytes = (20 * pairs + 3 * cells) * np.dtype(np.int64).itemsize
+    if workspace_bytes > max_grid_bytes:
+        raise ValueError(
+            f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; the bucketing "
+            f"workspace estimate alone is {workspace_bytes:,} bytes, over max_grid_bytes={max_grid_bytes:,}. "
+            "Use shorter triangles to reduce bounding-box overlap, or increase feature_radius "
+            "where appropriate to allow larger default grid cells."
+        )
+    _, counts = np.unique(cell_pairs(lo, hi, dims)[0], return_counts=True)
+    occupied = int(counts.size)
+    max_occ = int(counts.max()) if counts.size else 0
+    C = max(1, max_occ) if cap is None else max(1, int(cap))
+    table_bytes = cells * C * np.dtype(np.int32).itemsize
+    required = table_bytes + workspace_bytes
+    if required > max_grid_bytes:
+        raise ValueError(
+            f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; {occupied:,} cells "
+            f"hold a triangle and the fullest holds {max_occ:,}; dense table {table_bytes:,} bytes and "
+            f"bucketing workspace estimate {workspace_bytes:,} bytes ({required:,} bytes total). "
+            f"max_grid_bytes={max_grid_bytes:,}. Use shorter triangles to reduce bounding-box overlap, "
+            "or increase feature_radius where appropriate to allow larger default grid cells."
         )
 
 
@@ -819,9 +837,10 @@ class Mesh(Geometry):
         :meth:`memory_estimate` show the consequence.
     max_grid_bytes : int, optional
         Limit in bytes for the dense grid and its estimated bucketing workspace,
-        default 2 GiB (2,147,483,648 bytes). For an uncapped table, the estimate
-        uses an upper bound on row width. Setup refuses a grid over this limit
-        before allocating the table or enumerating triangle-cell pairs.
+        default 2 GiB (2,147,483,648 bytes). The estimate counts what is really stored: the
+        triangle-cell pairs are enumerated exactly, so an uncapped table is priced at the fullest
+        cell's true count rather than an upper bound on the row width. Setup refuses a grid over
+        this limit before allocating the table.
     """
     replay_parity = True
 

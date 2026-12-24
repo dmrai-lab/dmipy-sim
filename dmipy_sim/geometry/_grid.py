@@ -40,21 +40,20 @@ def wrap_periodic(VMIN, L, PER, r):
     return jnp.where(PER > 0, w, r)
 
 
-def bucket_by_bbox(lo, hi, dims, cap=None):
-    """Cell table ``(n_cells, C)`` of primitive ids from their cell-index bounding boxes.
+def cell_pairs(lo, hi, dims):
+    """The (cell id, primitive id) pairs of the bucketing rule, sorted by cell id.
 
-    ``lo``/``hi`` are ``(n, 3)`` integer cell indices (inclusive) already clipped to ``dims``.
-    Returns ``(cell_tri, C, max_occ, overflow)``: the padded table, its width (``max_occ`` or
-    ``cap``), the fullest cell's count, and the number of ids dropped by ``cap``.
+    ``lo``/``hi`` are ``(n, 3)`` integer cell indices (inclusive) already clipped to ``dims``. Returns
+    ``(cid_s, prim_s)`` as int64 arrays: every cell each primitive's bounding box overlaps, sorted by cell
+    id with the primitive ids ascending within a cell -- a stable sort of the x-major / y / z-minor
+    enumeration, so the order within a cell is the order :func:`bucket_by_bbox` writes. The budget check
+    and the table builder share this one enumeration, so the width the check counts is the width the
+    table stores.
     """
     lo = np.asarray(lo, np.int64)
     hi = np.asarray(hi, np.int64)
     dims = np.asarray(dims, np.int64)
     n = lo.shape[0]
-    n_cells = int(np.prod(dims))
-    if n == 0:
-        C = 1 if cap is None else int(cap)
-        return np.full((n_cells, C), -1, np.int32), C, 0, 0
     span = hi - lo + 1                                            # (n, 3) cells per axis
     per = span.prod(1)                                            # cells per primitive
     prim = np.repeat(np.arange(n), per)                           # primitive id of each pair
@@ -70,8 +69,25 @@ def bucket_by_bbox(lo, hi, dims, cap=None):
     cz = lo[prim, 2] + iz
     cid = (cx * dims[1] + cy) * dims[2] + cz
     order = np.argsort(cid, kind="stable")                        # keeps ascending prim per cell
-    cid_s = cid[order]
-    prim_s = prim[order]
+    return cid[order], prim[order]
+
+
+def bucket_by_bbox(lo, hi, dims, cap=None):
+    """Cell table ``(n_cells, C)`` of primitive ids from their cell-index bounding boxes.
+
+    ``lo``/``hi`` are ``(n, 3)`` integer cell indices (inclusive) already clipped to ``dims``.
+    Returns ``(cell_tri, C, max_occ, overflow)``: the padded table, its width (``max_occ`` or
+    ``cap``), the fullest cell's count, and the number of ids dropped by ``cap``.
+    """
+    lo = np.asarray(lo, np.int64)
+    hi = np.asarray(hi, np.int64)
+    dims = np.asarray(dims, np.int64)
+    n = lo.shape[0]
+    n_cells = int(np.prod(dims))
+    if n == 0:
+        C = 1 if cap is None else int(cap)
+        return np.full((n_cells, C), -1, np.int32), C, 0, 0
+    cid_s, prim_s = cell_pairs(lo, hi, dims)
     counts = np.bincount(cid_s, minlength=n_cells)
     max_occ = int(counts.max()) if counts.size else 0
     C = max_occ if cap is None else int(cap)

@@ -11,8 +11,14 @@ the project follows [Semantic Versioning](https://semver.org/).
   last sample had its b-value counted one step too long (by 8 % at 80 steps). With `return_positions="full"`, point `i`
   is now the position at sample `i`; it was one step later. A hard pulse on the last sample of the grid is refused by
   name. Reading a pack was already exact and gives the same bytes.
-- **Oversized mesh grids are refused before bucketing.** `Mesh(max_grid_bytes=...)` defaults to 2 GiB and
-  reports the cell count, triangle-cell pair count and estimated bytes when the dense grid exceeds the budget.
+- **The mesh grid budget counts what is stored.** `Mesh(max_grid_bytes=...)` defaults to 2 GiB and refuses a
+  grid whose table and bucketing workspace exceed it, before the table is allocated. The estimate now
+  enumerates the triangle-cell pairs and prices the fullest cell's true count and the true number of cells
+  that hold a triangle; before, it bounded the row width by the most triangles whose coordinate intervals
+  overlap one point of an axis, which priced a round body with long thin branches in a big box orders of
+  magnitude above the table it stores and refused cells that fit under the default limit. The refusal
+  states the exact cell, pair and occupied-cell counts and the bytes of each part, and comes before the
+  pairs are enumerated when the workspace alone, or the int32 cell index, cannot fit.
 - **Packed cells refuse overlapping objects.** `PackedCylinders`, `PackedSpheres` and `PackedMyelinatedCylinders`,
   and a stored spec of any of them (`geometry_from_spec`, `walk`, the drivers, `packed_request`), now raise on a cell
   whose objects overlap; before, two cylinders overlapping by 3 µm built and walked without a word. The error names
