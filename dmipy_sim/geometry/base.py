@@ -12,7 +12,7 @@ from ._boundary import WallHit, no_hit
 from .packing import ExteriorNeck
 from .._random import seed_key
 from .._threefry import available as _threefry_available, fold_in as _fold_in, permutation as _permutation, randint_int32 as _randint_int32
-from ..compartments import Compartments
+from ..compartments import Compartments, POOL_NAMES
 from dmipy_sim._lazy_jax import jax, jnp
 import numpy as np
 
@@ -220,6 +220,40 @@ def placement_seed(key) -> int:
     return int(jax.random.randint(key, (), 0, 2**30, dtype=jnp.int32))
 
 
+def _refuse_contradicting_starts(geometry, pts):
+    """Refuse host-side starts ``pts`` (n, 3) float32 that contradict the pool ``geometry`` declares.
+
+    The one rule, for every geometry that declares a pool (:meth:`Geometry.seeded_pool_ids`): a start whose
+    pool -- read by the geometry's own inside test (:meth:`Geometry.start_pool_ids`) -- is not among the
+    declared ids is refused by name, unless the geometry's walk treats it as ON its wall
+    (:meth:`Geometry.starts_on_wall`), within the tolerance the walk itself uses. A geometry that declares
+    no pool (``None``) checks nothing. The wall mask is computed only for the contradicting starts, so a
+    walk whose starts all agree pays one inside test per start and nothing more.
+    """
+    ids = geometry.seeded_pool_ids()
+    if ids is None or len(pts) == 0:
+        return
+    pools = np.asarray(geometry.start_pool_ids(pts)).ravel()
+    bad = ~np.isin(pools, np.asarray(list(ids)))
+    if not bad.any():
+        return
+    cand = np.flatnonzero(bad)
+    on_wall = np.asarray(geometry.starts_on_wall(pts[cand]), bool).ravel()
+    bad[cand[on_wall]] = False
+    if not bad.any():
+        return
+    i = int(np.flatnonzero(bad)[0])
+    names = ", ".join(repr(POOL_NAMES[k]) for k in ids)
+    raise ValueError(
+        f"r0: {int(bad.sum())} of {len(pts)} starting positions contradict the pool {names} that "
+        f"{type(geometry).__name__} declares -- they lie in "
+        f"{POOL_NAMES[int(pools[i])]!r} water; first at index {i}: "
+        f"({pts[i, 0]:.6g}, {pts[i, 1]:.6g}, {pts[i, 2]:.6g}) m. r0 is read in the geometry's own frame, "
+        f"not the lab frame (``orientation=``/``R=`` rotate the acquisition into that frame, not the "
+        f"starts). Pass starts in the geometry's own frame and in the declared pool's water, or build the "
+        f"geometry for the pool you walk.")
+
+
 def initial_positions(geometry, n_walkers, key, r0=None, *, first_walker=0):
     """Seed positions for a walk: ``r0`` when the caller supplied one, else the geometry's own placement of the
     walkers ``first_walker .. first_walker + n_walkers - 1`` (:func:`placement`).
@@ -229,6 +263,13 @@ def initial_positions(geometry, n_walkers, key, r0=None, *, first_walker=0):
     geometry was built for. A fibre bundle's extra-axonal water is the OUTER surface with
     ``pool="extra"``; seeding it inside by default re-simulated the intra pool under the name
     "extra", at 0.54x the extra pool's analytic ``(S/V)*D``.
+
+    ``r0`` is read in the GEOMETRY'S OWN FRAME, not the lab frame: ``orientation=``/``R=`` rotate the
+    acquisition into the geometry's frame, never the starts. Starts that contradict the pool the geometry
+    declares are refused by name before the walk (:func:`_refuse_contradicting_starts`) -- with their
+    number, the first one's index and position, and the frame they are read in -- because on a confining
+    wall a start in the wrong water never samples the declared pool and the signal is silently that of the
+    wrong water. A start on the wall within the tolerance the walk itself uses is not a contradiction.
 
     Every walk driver routes its seeding through here, so that "which pool did this run walk?" has one answer and
     one validation. A geometry whose seeding labels its walkers (``_init_compartments``) holds the labels of the
@@ -242,6 +283,7 @@ def initial_positions(geometry, n_walkers, key, r0=None, *, first_walker=0):
     out = np.asarray(r0, np.float32) if _is_host_key(key) else jnp.asarray(r0, dtype=jnp.float32)
     if out.shape != (n_walkers, 3):
         raise ValueError(f"r0 must have shape ({n_walkers}, 3), got {tuple(out.shape)}")
+    _refuse_contradicting_starts(geometry, np.asarray(r0, np.float32))
     return out
 
 
@@ -632,6 +674,47 @@ class Geometry(ABC):
         if pts.shape[0] <= chunk:
             return f(jnp.asarray(pts))
         return jnp.concatenate([f(jnp.asarray(pts[i:i + chunk])) for i in range(0, pts.shape[0], chunk)])
+
+    # ---- the declared pool, and the check explicit starts are held to --------------------------------------
+    #
+    # A geometry that seeds ONE pool says so at construction (Mesh(pool="intra"), PackedSpheres(pool="extra"),
+    # CurvedMyelinatedCylinder(pool="myelin")). A driver given explicit starts (r0) holds them to that
+    # declaration (:func:`initial_positions`): a start in the wrong water on a confining wall never samples
+    # the declared pool, and the signal is silently that of the wrong water. Three declared capabilities
+    # carry the rule; every geometry inherits the defaults and overrides what it can answer.
+
+    def seeded_pool_ids(self):
+        """The pool ids (0 extra, 1 intra, 2 myelin) this geometry's own placement seeds, as a tuple, or
+        ``None`` when it declares no single pool to contradict: it seeds every pool a walker can reach, it
+        has one pool only, or its own inside test does not exist for arbitrary points (an open surface,
+        whose seeding refuses and whose explicit starts are the documented escape). A driver given ``r0``
+        refuses the starts that contradict this declaration (:func:`initial_positions`); a start the walk
+        treats as on the wall (:meth:`starts_on_wall`) is not a contradiction."""
+        return None
+
+    def _water_crosses(self):
+        """Whether a wall of this geometry lets water through (a permeability above zero, in either direction, on any
+        object, at any time). Then the pool a walker started in does not hold it: it may end in the other water, a walk
+        continued from there is right, and a start in either pool is legitimate, so nothing is declared to contradict."""
+        table = getattr(self, "permeability_table", None)
+        kappa = getattr(self, "permeability", None)
+        return table is not None or (kappa is not None and float(kappa) > 0.0)
+
+    def start_pool_ids(self, pts):
+        """The pool id of each host-side start ``pts`` (n, 3), by this geometry's own inside test: the exact
+        start labelling (:meth:`classify_positions_exact`) mapped through :meth:`pool_of`, so an object id
+        collapses to its pool. Overridden where the geometry keeps a host-side test of its own (a mesh's
+        exact containment, a packed cell's seeding test)."""
+        comp = np.asarray(self.classify_positions_exact(np.asarray(pts, np.float32)))
+        return np.asarray(self.pool_of(jnp.asarray(comp, jnp.int32))).ravel().astype(np.int64)
+
+    def starts_on_wall(self, pts):
+        """Mask over host-side starts ``pts`` (n, 3): the starts this geometry's walk treats as ON its wall --
+        within the tolerance the walk itself uses -- which :func:`initial_positions` therefore does not
+        refuse as contradicting the declared pool. Default: no start is on the wall (a strict test); a
+        geometry whose walk pushes walkers off its wall by a named nudge or tie band overrides this with
+        that tolerance, so a walk continued from its own end is not refused by rounding."""
+        return np.zeros(len(pts), dtype=bool)
 
     def interact(self, r, step, *, kappa_over_D=0.0, rho_over_D=0.0,
                  key=None, side=None, node_key=None, node_on=None):

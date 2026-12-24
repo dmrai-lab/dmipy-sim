@@ -29,8 +29,10 @@ def _small_pack(R_um=0.5, n=8, seed=0, permeability=None):
     a walker's compartment genuinely ambiguous, which is a different problem from #78."""
     radii = np.full(n, R_um * UM)
     centers, L, _vf = pack_cylinders(radii, target_vf=0.35, seed=seed)
+    # The walkers of both pools are placed by hand below. Behind a wall that lets nothing through, a cell that declares
+    # one pool refuses starts in the other, so it declares none there.
     return PackedCylinders(radii=radii, centers=centers, L=L,
-                           permeability=permeability, pool="extra")   # the intra walkers are placed by hand below
+                           permeability=permeability, pool="extra" if permeability else None)
 
 
 # ---------------------------------------------------------------- storage dtype
@@ -78,7 +80,9 @@ def _intra_r0(geom, n, seed=0):
 
 def _mixed_r0(geom, n_intra, n_extra, seed=0):
     import jax
-    extra = np.asarray(geom.init_positions(n_extra, jax.random.PRNGKey(seed)))
+    only_extra = PackedCylinders(radii=np.asarray(geom._radii_jax), centers=np.asarray(geom._centers_jax),
+                                 L=np.asarray(geom._periods), pool="extra")
+    extra = np.asarray(only_extra.init_positions(n_extra, jax.random.PRNGKey(seed)))
     return np.concatenate([_intra_r0(geom, n_intra, seed), extra]).astype(np.float32)
 
 
