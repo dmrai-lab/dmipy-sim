@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import dmipy_sim as d
-from dmipy_sim.geometry._grid import bucket_by_bbox, bucket_occupied_by_bbox
+from dmipy_sim.geometry._grid import bucket_by_bbox, bucket_occupied_by_bbox, bucket_periodic_plane
 from dmipy_sim.geometry.packing import periodic_min_gap
 
 
@@ -166,6 +166,14 @@ def test_grid_bucketing_equals_the_triple_loop(cap):
     empty_dense, width, max_occ, overflow = bucket_by_bbox(np.empty((0, 3), int), np.empty((0, 3), int), dims)
     assert (width, max_occ, overflow) == (1, 0, 0)
     np.testing.assert_array_equal(empty_dense, empty[ROW0])
+
+
+def test_periodic_plane_keeps_dense_rows_across_the_seam():
+    centers = np.array([[-1.9, -0.5], [1.9, -0.5]])
+    table = bucket_periodic_plane(centers, np.full(2, 0.25), L=4.0, G=4)
+    expected = np.full((16, 2), -1, dtype=np.int32)
+    expected[[1, 13]] = [0, 1]
+    np.testing.assert_array_equal(table, expected, strict=True)
 
 
 def test_mesh_and_curved_pack_tables_are_unchanged():
