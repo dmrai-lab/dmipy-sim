@@ -185,14 +185,16 @@ SURFACE_POOL_KEYWORD = {"field of a magnetic sheath": "field_basis", "adaptive s
 
 def ask_surface_pool(spec, ability):
     """A pool on a surface is read and walked by its own entry: the ability is stated in the spec dict, the entry
-    walks it for two walkers; an ability the entry accepted but resolved to the same pool is ``unknown``."""
+    walks it for two walkers; an ability the entry accepted, resolved to the same pool and does not speak of in the
+    walk's notes is ``unknown``."""
     word = SURFACE_POOL_KEYWORD.get(ability)
     if word and word not in inspect.signature(walk_surface_pool).parameters:
         raise ValueError(f"walk_surface_pool takes no {word}")
     edited = edit(spec, ability)
-    if edited != spec and surface_pool.surface_pool_of(edited) == surface_pool.surface_pool_of(spec):
+    notes = walk_surface_pool(edited, N, T, K=4, sub_steps=2).work["surface_notes"]
+    if edited != spec and surface_pool.surface_pool_of(edited) == surface_pool.surface_pool_of(spec) \
+            and notes == walk_surface_pool(spec, N, T, K=4, sub_steps=2).work["surface_notes"]:
         return "unknown"
-    walk_surface_pool(edited, N, T, K=4, sub_steps=2)
     return "yes"
 
 

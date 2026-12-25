@@ -117,7 +117,7 @@ def _instance_weights(counts, radii):
 
 
 class SurfaceWalkCost(NamedTuple):
-    """Resolution and work of a cylinder-surface walk. All times are in seconds."""
+    """Resolution, work and boundary or physics notes for a cylinder-surface walk. Times are in seconds."""
 
     n_walkers: int
     T_max: float
@@ -130,6 +130,7 @@ class SurfaceWalkCost(NamedTuple):
     n_blocks: int
     sub_steps: int
     binding_rule: str
+    notes: tuple[str, ...] = ()
 
     @property
     def dt_sim(self) -> float:
@@ -181,9 +182,60 @@ def surface_walk_cost(n, T_max, *, K, block_h, sub_steps, window_T, K_c3, order)
                            h, n_bw * n_win, int(sub_steps), "path_basis" if block_h is None else "given_grid")
 
 
+def plan_surface_walk(spec, n, T_max, *, pool=None, K, block_h, sub_steps, window_T, K_c3, order, envelope=None):
+    """Resolve the selected cylinder instances and price their walk for a duration in seconds.
+
+    The selected pool and its host wall must support exact arc and axial diffusion without exchange,
+    wall relaxation, binding or an in-walk susceptibility model.
+    """
+    from dmipy_replay.spec.substrate import SpecError, SubstrateSpec
+    from ..spec.surface_pool import surface_instances_of
+
+    declared = spec.to_dict() if isinstance(spec, SubstrateSpec) else spec
+    sp = surface_instances_of(declared, pool, order=1 if order == 0 else order)
+    wall = next(w for w in declared["walls"] if w["name"] == sp.wall)
+    selected = next(p for p in declared["pools"] if p["id"] == sp.pool_id)
+    if wall["surface"].get("length") is not None:
+        raise SpecError(f"surface_pool_kind: wall {sp.wall!r} has end caps, and the surface walk follows an infinite cylinder.")
+    if any((wall.get("permeability") or {}).values()):
+        raise SpecError(f"surface_pool_permeability: wall {sp.wall!r} is permeable, and the surface walk "
+                        "stays on its cylinder.")
+    if any((wall.get("surface_relaxivity") or {}).values()):
+        raise SpecError(f"surface_pool_relaxivity: wall {sp.wall!r} has surface relaxivity, and the surface walk "
+                        "records diffusion without wall relaxation.")
+    if any((wall.get("mt_reactivity") or {}).values()):
+        raise SpecError(f"surface_pool_mt: wall {sp.wall!r} has magnetisation transfer, and the surface walk "
+                        "follows diffusion without binding.")
+    if selected.get("susceptibility") is not None:
+        raise SpecError(f"surface_pool_field: pool {sp.pool!r} declares susceptibility, and the surface walk can "
+                        "record an angular basis for field coefficients supplied at replay.")
+
+    notes = []
+    domain = declared["domain"]
+    axial = sp.axis.index(1.0)
+    if domain["boundary"][axial] == "periodic":
+        notes.append(f"Axial periodic boundary {axial} leaves the walk unchanged because axial positions are unwrapped.")
+    transverse = [i for i, bc in enumerate(domain["boundary"]) if bc == "periodic" and i != axial]
+    if transverse:
+        notes.append(f"Transverse periodic boundaries {transverse} permit cylinders across box faces, and positions stay unwrapped on the selected instance.")
+    other_walls = [w["name"] for w in declared["walls"] if w["name"] != sp.wall]
+    if other_walls:
+        notes.append(f"The surface walk stays on wall {sp.wall!r} and does not interact with other walls {other_walls}.")
+    other_sources = [p["name"] for p in declared["pools"] if p["id"] != sp.pool_id and p.get("susceptibility") is not None]
+    if other_sources:
+        notes.append(f"Susceptibility on other pools {other_sources} is outside this walk, which reads its angular basis only when requested.")
+    if domain.get("surface_relaxivity"):
+        notes.append("Domain surface relaxivity is unused because the cylinder walk accumulates no box-face local time.")
+    if envelope is not None and envelope.rho2_max:
+        notes.append("The envelope's surface relaxivity bound has no walk contribution because there are no wall hits.")
+    cost = surface_walk_cost(n, T_max, K=K, block_h=block_h, sub_steps=sub_steps,
+                             window_T=window_T, K_c3=K_c3, order=order)
+    return sp._replace(order=order), cost._replace(notes=tuple(notes))
+
+
 def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_steps=8, n_read=1, K_c3=None,
                       window_T=None, seed=0, first_walker=0, raw_subset=0, accumulation="float32",
-                      order=DEFAULT_BASIS_ORDER, envelope=None, walkers_per_instance=None):
+                      order=DEFAULT_BASIS_ORDER, envelope=None, walkers_per_instance=None, require_gpu=False):
     """Walk the surface pool ``pool`` of ``spec`` (a SubstrateSpec or its dict,
     :func:`~dmipy_sim.spec.surface_pool.surface_instances_of`: one instance, or every instance of its wall) with ``n``
     walkers for ``T_max`` seconds and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk`.
@@ -200,15 +252,18 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
     seeding by area: the walk then carries ``weights`` ``N R_i / (n_i sum R)`` (mean 1 over the whole list), so the
     mean of the walk is the area mean whatever the counts. ``accumulation`` is the accumulators' dtype (float32, or float64 the reference).
 
-    The walk records ``work = {pool_rule: "surface", surface_pool, volume_fraction: 0.0, step_rule, basis, rng}``; its
-    ``spec`` is the substrate it was walked from and ``diffusivity`` the pool's ``D``."""
+    The walk records the plan's boundary and physics notes in ``work["surface_notes"]``. Its
+    ``spec`` is the substrate it was walked from and ``diffusivity`` the pool's ``D``.
+    ``require_gpu=True`` requires a GPU and ``None`` warns for large CPU walks."""
     from dmipy_replay.replay.compression import cosine_band_scale
     from ..coefficient_walk import CoefficientWalk, ensemble_block_stats
-    from ..spec.surface_pool import surface_instances_of, basis_channels
-    sp = surface_instances_of(spec, pool, order=1 if order == 0 else order)
+    from ..spec.surface_pool import basis_channels
+    sp, cost = plan_surface_walk(spec, n, T_max, pool=pool, K=K, block_h=block_h, sub_steps=sub_steps,
+                                 window_T=window_T, K_c3=K_c3, order=order, envelope=envelope)
+    if require_gpu is not False:
+        from .gpu import check_gpu
+        check_gpu(n, require_gpu, what="surface pool walk")
     channels = basis_channels(sp.order) if order else ()
-    if not order:
-        sp = sp._replace(order=0)
     counts = None if walkers_per_instance is None else np.asarray(walkers_per_instance)
     weights: np.ndarray | None = None
     if counts is not None:
@@ -217,8 +272,6 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
             raise ValueError(f"surface_pool_counts: walkers_per_instance is {sp.n} positive integers whose sum covers "
                              f"walkers {first_walker} .. {int(first_walker) + int(n) - 1}; got {walkers_per_instance!r}")
         weights = np.repeat(_instance_weights(counts, sp.radii), counts)[int(first_walker):int(first_walker) + int(n)]
-    cost = surface_walk_cost(n, T_max, K=K, block_h=block_h, sub_steps=sub_steps,
-                             window_T=window_T, K_c3=K_c3, order=order)
     T_max, T_win, n_win = cost.T_max, cost.T_window, cost.n_windows
     K, K_c3, m = cost.K, cost.K_c3, int(BLOCK_ORDER)
     h, n_bw, dt = cost.block_s, cost.n_blocks // n_win, cost.dt_sim
@@ -308,7 +361,7 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
     if order:
         block["field_read"] = dict(interval_s=float(n_read * dt), reads_per_block=int(math.ceil(sub_steps / n_read)),
                                    rule="given", qv_increments_mean=[float(x) for x in np.asarray(qd).sum(axis=1).mean(axis=0)])
-    work = dict(pool_rule="surface", surface_pool=sp.to_dict(), volume_fraction=0.0,
+    work = dict(pool_rule="surface", surface_pool=sp.to_dict(), volume_fraction=0.0, surface_notes=list(cost.notes),
                 step_rule=dict(kind="exact_gaussian_arc_axial", dt_s=float(dt), sigma_m=float(sigma)),
                 walker_steps=cost.walker_steps, n_hits=cost.wall_hits,
                 basis=dict(channels=list(channels), order=order, about="instance_centre", phi="s / r")
