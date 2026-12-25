@@ -692,6 +692,12 @@ def join_walks(walks):
         if any(d != dicts[0] for d in dicts[1:]):
             raise ValueError(f"the walks differ in their {key}")
     rules = [{k: v for k, v in w.block.items() if k not in ENSEMBLE_BLOCK_KEYS} for w in walks]
+    surface = [(w.work or {}).get("pool_rule") == "surface" for w in walks]
+    if any(surface):
+        if not all(surface):
+            raise ValueError("join_walks: surface walks cannot be joined to volume walks")
+        for rule in rules:
+            rule["field_read"] = {k: v for k, v in rule["field_read"].items() if k != "qv_increments_mean"}
     for j, r in enumerate(rules[1:], 1):
         if r != rules[0]:
             diff = sorted(k for k in set(r) | set(rules[0]) if r.get(k) != rules[0].get(k))
@@ -718,6 +724,9 @@ def join_walks(walks):
         same = [{k: (_without_count(v) if k == "permeability_factor" else _without_node_counts(v)
                      if k == "object_nodes" else v) for k, v in x.items()
                  if k not in WORK_COUNTS and k not in ("block", "seeding")} for x in works]
+        if all(surface):
+            for record in same:
+                record["rng"] = {k: v for k, v in record["rng"].items() if k != "first_walker"}
         for j, r in enumerate(same[1:], 1):
             if r != same[0]:
                 diff = sorted(k for k in set(r) | set(same[0]) if r.get(k) != same[0].get(k))
@@ -779,6 +788,17 @@ def join_walks(walks):
     k0 = [w.block.get("k0_residual_m") for w in walks]
     block = dict(rules[0], **ensemble_block_stats(out["position_coeffs"], out["qv_positions"], out["qv_boundary"],
                                                   None if any(v is None for v in k0) else max(k0), w0.diffusivity, w0.T))
+    stepping = w0.stepping
+    if all(surface):
+        instances = []
+        for w in walks:
+            if w.stepping is None or "instance" not in w.stepping:
+                raise ValueError("join_walks: a surface walk needs its per-walker instance IDs")
+            instances.append(w.stepping["instance"])
+        qv = np.asarray(out["qv_field_increments"])
+        block["field_read"]["qv_increments_mean"] = [
+            float(x) for x in qv.sum(axis=1).mean(axis=0)]
+        stepping = dict(stepping or {}, instance=np.concatenate(instances))
     block = {k: block[k] for k in w0.block}                                   # the walk's own key order
     if work is not None and "block" in work:
         work["block"] = block
@@ -791,7 +811,7 @@ def join_walks(walks):
         out["object_nodes"] = nodes[0]._replace(walkers=np.concatenate([np.asarray(x.walkers) for x in nodes]))
     work = _with_factor_count(work, out["permeability_factor"])
     work = _with_node_counts(work, out.get("object_nodes"))
-    return dataclasses.replace(w0, **out, block=block, work=work,
+    return dataclasses.replace(w0, **out, block=block, work=work, stepping=stepping,
                                illegal_crossings=int(sum(int(w.illegal_crossings) for w in walks)), run=None)
 
 

@@ -105,7 +105,7 @@ def default_G_max():
 def walk(r, D, order, a, sub, n):
     from dmipy_sim.engine.surface_pool import walk_surface_pool
     t0 = time.time()
-    w = walk_surface_pool(spec_of(r, D, order), n, a.T, K=a.K, sub_steps=sub, seed=a.seed)
+    w = walk_surface_pool(spec_of(r, D), n, a.T, K=a.K, sub_steps=sub, seed=a.seed, order=order)
     return w, time.time() - t0
 
 

@@ -66,7 +66,7 @@ def build(target=TARGET, seed=0):
                                                        "instances": {"centers": centers[axon].tolist(),
                                                                      "radii": radii.tolist()}},
                        "inside_pool": 0, "outside_pool": None, "permeability": {"in_to_out": 0.0, "out_to_in": 0.0}}],
-            "seeding": {"pools": [1], "rule": "uniform_by_area", "weights": "water_fraction"}}
+            "seeding": {"pools": [1], "rule": "uniform_by_area"}}
     info = dict(packer="Substrate.canonical().request", n_fibres=n, seed=seed, cell_side_um=L * 1e6,
                 packing_fraction=d["realisation"]["packing_fraction"], g_ratio=d["realisation"]["g_ratio"],
                 n_lamellae=int(radii.size), lamellae_per_voxel=per_voxel.tolist(), voxel_side_um=L * 1e6 / 2,
@@ -94,10 +94,9 @@ def walk(spec, *, instances, order, n, T, K, sub_steps, seed=1):
     from dmipy_sim.engine.accumulate import accumulator_bytes, block_length
     from dmipy_sim.spec.surface_pool import surface_instances_of
     spec = json.loads(json.dumps(spec))
-    spec["pools"][1]["path_basis"] = {"order": int(order)}
     if instances == "one":                       # the same cell, the pool on one lamella (instance 0)
         spec["pools"][1]["on_surface"]["instance"] = 0
-    inst = surface_instances_of(spec)
+    inst = surface_instances_of(spec, order=order)
     t0 = time.time()
     _s0, _z0, _idx, which = sp_mod.surface_starts(inst, n, seed)   # the seeding: the instance draw (cdf searchsorted)
     t_seed = time.time() - t0
@@ -116,7 +115,7 @@ def walk(spec, *, instances, order, n, T, K, sub_steps, seed=1):
     lg.setLevel(logging.INFO)
     lg.addHandler(_Rows())
     t0 = time.time()
-    w = sp_mod.walk_surface_pool(spec, n, T, K=K, sub_steps=sub_steps, seed=seed)
+    w = sp_mod.walk_surface_pool(spec, n, T, K=K, sub_steps=sub_steps, seed=seed, order=order)
     t_walk = time.time() - t0
     h = block_length(T, K)
     steps = int(round(T / h)) * sub_steps

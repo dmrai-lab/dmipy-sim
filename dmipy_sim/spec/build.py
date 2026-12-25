@@ -87,7 +87,7 @@ def _box(half, axis_open=None):
 
 def _tiers(walls, pools, kappa=0.0):
     t = ["gradient"]
-    if len([p for p in pools if p.water_fraction > 0]) > 1 or any(p.T2 for p in pools):
+    if len([p for p in pools if p.water_fraction is not None and p.water_fraction > 0]) > 1 or any(p.T2 for p in pools):
         t.append("relaxation")
     if walls:
         t.append("surface")
@@ -100,8 +100,8 @@ def _tiers(walls, pools, kappa=0.0):
 
 def _seeded(pools):
     """The pools a walk seeds: those that hold water."""
-    ids = [p.id for p in pools if p.water_fraction > 0]
-    return ids or [p.id for p in pools]
+    ids = [p.id for p in pools if p.water_fraction is not None and p.water_fraction > 0]
+    return ids or [p.id for p in pools if p.water_fraction is not None]
 
 
 def _pools_from_compartments(g, names, D_by_name, wf_by_name=None):
@@ -711,6 +711,9 @@ def geometry_from_spec(spec):
     refuse_spec_spelling(spec, "geometry_from_spec")
     if not isinstance(spec, SubstrateSpec):
         return as_geometry(spec)
+    from .surface_pool import SURFACE_SEEDING_RULE
+    if spec.seeding.rule == SURFACE_SEEDING_RULE:
+        raise SpecError("surface_pool_geometry: use walk(spec, ...) for a pool confined to a wall")
     g = _geometry_from_spec(spec)
     g._spec_source = spec
     return g

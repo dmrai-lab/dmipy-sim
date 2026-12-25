@@ -3723,6 +3723,8 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                               provenance=provenance, pack_license=pack_license, pack_license_url=pack_license_url,
                               codec=codec, chunk_walkers=chunk_walkers)
     from ..coefficient_walk import CoefficientWalk
+    if isinstance(walk, CoefficientWalk) and (walk.work or {}).get("pool_rule") == "surface":
+        raise ValueError("surface_pack_format: ordinary replay packs do not declare a surface path basis")
     if (sigma_star is None) != (planned_floor is None):
         raise ValueError("sigma_star (the numerical cap the codec is built for) and planned_floor (the Monte-Carlo floor "
                          "the walker count was planned for) are two inputs, stated together or not at all")

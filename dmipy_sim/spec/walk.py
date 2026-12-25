@@ -24,6 +24,7 @@ from dmipy_sim._lazy_jax import jnp
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
 from .build import file_unit_scale, geometry_from_spec
 from .validation import validate
+from .surface_pool import DEFAULT_BASIS_ORDER, SURFACE_SEEDING_RULE, surface_instances_of
 
 
 def _spec_of_door(substrate):
@@ -48,7 +49,8 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None, coin_bits=32,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, field_sketch=None, field_sketch_table=None, position_integrals=None):
+              field_source_read=None, field_sketch=None, field_sketch_table=None, position_integrals=None,
+              surface_basis_order=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
@@ -247,6 +249,11 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     ``run_dir`` resumes: the batches found there are read back, the rest walked -- a killed walk costs the batch
     in progress, not the walk.
 
+    A spec seeded by area on a cylinder uses exact arc-length and axial Gaussian steps. The
+    temporal bands set the default block grid. A given ``block_h`` can put pulse edges on that grid.
+    ``surface_basis_order`` is the number of angular orders stored (16 by default) and is independent
+    of substrate identity.
+
     :func:`walk_cost` estimates or profiles this walk's resolved fixed-step request on a single geometry.
 
     ``position_integrals`` declares idealised reads on a sealed substrate. Its ``entries`` contain instant times or
@@ -269,6 +276,8 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
         if spool:
             raise ValueError("position_integrals: spool is unavailable on this route")
         stated = _spec_of_door(spec)
+        if stated.seeding.rule == SURFACE_SEEDING_RULE or surface_basis_order is not None:
+            raise SpecError("surface_pool_options: position_integrals and surface basis storage are separate routes")
         params = dict(spec=stated.id, n_walkers=n_walkers, T_max=str(T_max), seed=seed,
                       first_walker=first_walker, position_integrals=position_integrals, bounce_budget=bounce_budget,
                       band_hz=envelope.band_hz if envelope is not None else None)
@@ -305,7 +314,8 @@ def walk_cost(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, measu
     ``T_max`` and ``block_h`` are in seconds. As in :func:`~dmipy_sim.engine.core.walk_cost`, ``measure=True`` times
     pilots and ``measure="profile"`` also compares batch sizes. The pilots use prefixes of the resolved walker rows.
     The cost records the seeding and the resolved closed-form field read, if present. Spec preparation, including
-    drawing stratified starts, precedes the timing. Adaptive stepping, pool-by-pool walks, ``run_dir`` and spooling
+    drawing stratified starts, precedes the timing. A surface spec returns a
+    ``SurfaceWalkCost`` with the exact increment count and zero wall hits; timing pilots are unavailable. Adaptive stepping, pool-by-pool walks, ``run_dir`` and spooling
     are refused.
     """
     from inspect import signature
@@ -414,6 +424,54 @@ def _envelope_with_spec_limits(spec, envelope):
     return envelope
 
 
+def _walk_seeded_surface(spec, options, *, measure, calibrate):
+    """Plan or walk the sole cylinder-surface pool in a validated spec."""
+    from inspect import signature
+    from ..engine.gpu import check_gpu
+    from ..engine.surface_pool import surface_walk_cost, walk_surface_pool
+
+    supplied = {"spec", "n_walkers", "T_max", "block_h", "envelope", "seed", "require_gpu", "K", "window_T",
+                "raw_subset", "K_c3", "first_walker", "sub_steps", "accumulation_dtype", "surface_basis_order"}
+    for name, parameter in signature(walk).parameters.items():
+        if name in supplied or name not in options:
+            continue
+        value, default = options[name], parameter.default
+        if value is not default and not (type(value) is type(default) and value == default):
+            raise SpecError(f"surface_pool_options: {name} is unavailable on a surface walk")
+    if measure or calibrate:
+        raise SpecError("surface_pool_options: timing pilots and field calibration require a volume walk")
+    envelope = options["envelope"]
+    if spec.domain.surface_relaxivity or envelope.rho2_max or any(
+            w.surface_relaxivity.inside or w.surface_relaxivity.outside for w in spec.walls):
+        raise SpecError("surface_pool_relaxivity: the surface walk carries no surface relaxation")
+    if _permeable_walls(spec):
+        raise SpecError("surface_pool_permeability: the surface walk requires sealed walls")
+    if any(w.mt_reactivity.inside or w.mt_reactivity.outside for w in spec.walls):
+        raise SpecError("surface_pool_mt: the surface walk carries no magnetisation transfer")
+    if spec.field_source_pools:
+        raise SpecError("surface_pool_field: supply angular field coefficients at replay")
+    if any(w.surface.kind != "cylinder" or w.surface.length is not None for w in spec.walls):
+        raise SpecError("surface_pool_kind: the surface walk requires straight cylinders without end caps")
+
+    n, duration = options["n_walkers"], options["T_max"]
+    order = options["surface_basis_order"]
+    order = DEFAULT_BASIS_ORDER if order is None else order
+    pool = spec.seeding.pools[0]
+    surface_instances_of(spec, pool, order=order)
+    K = options["K"]
+    if K is None:
+        K = envelope.mode_count(float(duration if options["window_T"] is None else options["window_T"]))
+    resolution = dict(K=K, block_h=options["block_h"], sub_steps=options["sub_steps"],
+                      window_T=options["window_T"], K_c3=options["K_c3"], order=order)
+    if measure is not None:
+        return surface_walk_cost(n, duration, **resolution)
+    check_gpu(n, options["require_gpu"], what="surface pool walk")
+    return walk_surface_pool(spec, n, duration, pool=pool, **resolution, seed=options["seed"],
+                             first_walker=options["first_walker"], raw_subset=options["raw_subset"],
+                             accumulation=options["accumulation_dtype"],
+                             envelope=envelope)
+
+
 def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivity=None,
               seed=0, n_probe=200_000, field_res=None, field_budget=None, field_cutoff_m=25e-6,
               field_cutoff_tol=0.02, field_cutoff_max_m=50e-6, require_gpu=None, walker_batch_size=50_000, tiers="all",
@@ -424,7 +482,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None, coin_bits=32,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, field_sketch=None, field_sketch_table=None, _measure_read=False,
+              field_source_read=None, field_sketch=None, field_sketch_table=None, surface_basis_order=None, _measure_read=False,
               _measure_pilot_walkers=None, _cost_measure=None):
     import dataclasses
     from ..engine.core import _walk_geometry, walk_cost as geometry_cost
@@ -436,6 +494,13 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         raise TypeError(f"walk(spec, ..., envelope=) takes an Envelope: dmipy_replay.envelope_of(scanner, ...) for a "
                         f"scanner class, or dmipy_replay.Envelope(...); got {type(envelope).__name__}")
     spec = _spec_of_door(spec)
+    if spec.seeding.rule == SURFACE_SEEDING_RULE:
+        spec.validate()
+        if T_max is None:
+            raise TypeError("walk needs T_max (seconds)")
+        return _walk_seeded_surface(spec, locals(), measure=_cost_measure, calibrate=_measure_read)
+    if surface_basis_order is not None:
+        raise SpecError("surface_pool_options: surface_basis_order requires a surface walk")
     validate(spec)
     envelope = _envelope_with_spec_limits(spec, envelope)
     settings = certificate_settings(envelope, battery)

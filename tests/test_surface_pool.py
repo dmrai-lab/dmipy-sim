@@ -47,7 +47,7 @@ CIRCLES = (("small", "inner"), ("g07", "middle"), ("large", "outer"))
 N_ORACLE = 4000
 K_ORACLE, T_ORACLE = 64, 0.04
 DT_WF = 1e-6
-N_B = 16                      # the pool's declared path basis order
+N_B = 16                      # default angular order of the stored path basis
 
 
 def z_family(n, fw=1e-3):
@@ -95,8 +95,36 @@ def _plant_swap_orders(mp):                     # the channels of orders 2 and 3
     mp.setattr(m, "_basis", swapped)
 
 
+def _plant_arc_as_angle(mp):
+    from dmipy_sim.engine import surface_pool as m
+    basis = m._basis
+    mp.setattr(m, "_basis", lambda arc, radius, order: basis(arc, 1.0, order))
+
+
+def _plant_missing_centre(mp):
+    from dmipy_sim.engine import surface_pool as m
+    lab = m._lab
+    mp.setattr(m, "_lab", lambda arc, z, rho, r, centre, e1, e2, axis: lab(arc, z, rho, r, 0, e1, e2, axis))
+
+
+def _plant_unknown_pool_as_volume(mp):
+    from importlib import import_module
+
+    m = import_module("dmipy_sim.spec.walk")
+    door = m._spec_of_door
+
+    def use_volume(spec):
+        stated = door(spec)
+        if any(pid not in {p.id for p in stated.pools} for pid in stated.seeding.pools):
+            return type(stated).from_dict(_volume_spec())
+        return stated
+
+    mp.setattr(m, "_spec_of_door", use_volume)
+
+
 PLANTS = {"wrong_instance": _plant_wrong_instance, "D_half": _plant_D_half, "leak": _plant_leak,
-          "round_to_nearest": _plant_round_to_nearest, "swap_orders": _plant_swap_orders}
+          "round_to_nearest": _plant_round_to_nearest, "swap_orders": _plant_swap_orders, "arc_as_angle": _plant_arc_as_angle,
+          "missing_centre": _plant_missing_centre, "unknown_pool_as_volume": _plant_unknown_pool_as_volume}
 
 
 @pytest.fixture(autouse=True)
@@ -202,7 +230,7 @@ def lamella_radius(sheath, which):
     return {"inner": a + 3.75e-9, "middle": 0.5 * (a + b), "outer": b - 3.75e-9}[which]
 
 
-def spec_of(r, D=D_POOL, *, other_radius=None, kind="cylinder", half=5e-6, boundary="open", order=None):
+def spec_of(r, D=D_POOL, *, other_radius=None, kind="cylinder", half=5e-6, boundary="open"):
     """A spec dict holding one surface pool on a cylinder of radius ``r``: instance 1 of a two-instance wall whose
     instance 0 has ``other_radius`` (1.6 r by default, the wrong instance a planted fault reads), centred off the
     origin, so the instance, the centre and the radius all have to be read."""
@@ -212,11 +240,11 @@ def spec_of(r, D=D_POOL, *, other_radius=None, kind="cylinder", half=5e-6, bound
     return {"substrate_spec_version": "0.1", "id": "test/surface-pool",
             "domain": {"box_min": [-half] * 3, "box_max": [half] * 3, "boundary": ["periodic", "periodic", boundary]},
             "pools": [{"id": 0, "name": "extra", "D": None, "water_fraction": 1.0},
-                      {"id": 1, "name": "lamella", "on_surface": {"wall": "sheath", "instance": 1}, "D": D,
-                       **({} if order is None else {"path_basis": {"order": order}})}],
+                      {"id": 1, "name": "lamella", "on_surface": {"wall": "sheath", "instance": 1}, "D": D}],
             "walls": [{"name": "sheath", "surface": surf, "inside_pool": 0, "outside_pool": None,
                        "permeability": {"in_to_out": 0.0, "out_to_in": 0.0}}],
-            "seeding": {"pools": [1], "rule": "uniform_by_area", "weights": "water_fraction"}}
+            "seeding": {"pools": [1], "rule": "uniform_by_area"},
+            "validity": {"smallest_feature": r, "tiers": ["gradient"]}}
 
 
 CENTRE = np.array([0.25e-6, -0.15e-6])
@@ -268,7 +296,7 @@ def _certificate_walk(sub_steps):
     from tools.surface_pool_rate_cert import spec_of as cylinder_spec
 
     # One seeded walker suffices to separate the numerical certificates from the share.
-    return walk_surface_pool(cylinder_spec(0.523e-6, 2e-9, 16), 1, 0.135, K=208, sub_steps=sub_steps, seed=1029)
+    return walk_surface_pool(cylinder_spec(0.523e-6, 2e-9), 1, 0.135, K=208, sub_steps=sub_steps, seed=1029)
 
 
 @pytest.fixture(scope="module")
@@ -488,7 +516,7 @@ def test_declaration_refuses_by_name():
     sp = surface_pool_of(spec_of(1e-6))
     assert sp.radius == 1e-6 and sp.instance == 1 and np.allclose(sp.center[:2], CENTRE) and sp.D == D_POOL
     assert sp.z_min == -5e-6 and sp.z_max == 5e-6
-    assert sp.order == N_B and surface_pool_of(spec_of(1e-6, order=3)).order == 3
+    assert sp.order == N_B and surface_pool_of(spec_of(1e-6), order=3).order == 3
     assert basis_channels(2) == ("cos1phi", "sin1phi", "cos2phi", "sin2phi") and len(basis_channels(N_B)) == 32
     many = surface_instances_of(multi_spec_of([1e-6, 2e-6], [[0, 0, 0], [3e-6, 0, 0]]))
     assert many.n == 2 and many.instance == "all" and np.allclose(many.radii, [1e-6, 2e-6])
@@ -499,19 +527,20 @@ def test_declaration_refuses_by_name():
              "surface_pool_volume": lambda d: d["pools"][1].update(water_fraction=0.5),
              "surface_pool_domain": lambda d: d["domain"].update(boundary=["periodic", "periodic", "reflect"]),
              "surface_pool_axis": lambda d: d["walls"][0]["surface"].update(axis=[0.0, 1.0, 1.0]),
-             "surface_pool_declaration": lambda d: d["pools"][1]["on_surface"].update(extra=1),
-             "surface_pool_basis": lambda d: d["pools"][1].update(path_basis={"order": 0})}
+             "surface_pool_declaration": lambda d: d["pools"][1]["on_surface"].update(extra=1)}
     for code, edit in cases.items():
         d = spec_of(1e-6)
         edit(d)
         with pytest.raises(SurfacePoolError, match=code) as e:
             surface_pool_of(d)
         assert e.value.code == code
-    for bad in ({"order": 2.5}, {"order": True}, {"N_b": 4}, 16):
-        d = spec_of(1e-6)
-        d["pools"][1]["path_basis"] = bad
+    for bad in (0, 2.5, True, {"order": 4}):
         with pytest.raises(SurfacePoolError, match="surface_pool_basis"):
-            surface_pool_of(d)
+            surface_pool_of(spec_of(1e-6), order=bad)
+    obsolete = spec_of(1e-6)
+    obsolete["pools"][1]["path_basis"] = {"order": 4}
+    with pytest.raises(SurfacePoolError, match="surface_pool_basis"):
+        surface_pool_of(obsolete)
     with pytest.raises(SurfacePoolError, match="surface_pool_instance"):       # "all" is read by surface_instances_of
         surface_pool_of(multi_spec_of([1e-6], [[0, 0, 0]]))
     d = multi_spec_of([1e-6, 1e-6], [[0, 0, 0], [0, 0, 0]])
@@ -660,7 +689,7 @@ def test_path_basis(circle):
 def test_reading_refuses_an_order_beyond_the_basis_or_its_rate():
     from dmipy_sim.engine.surface_pool import walk_surface_pool
     from dmipy_sim.replay.surface_pack import surface_signal, field_coefficients, SurfaceBasisError
-    w = walk_surface_pool(spec_of(1e-6, order=4), 256, 0.005, K=16, seed=2)
+    w = walk_surface_pool(spec_of(1e-6), 256, 0.005, K=16, seed=2, order=4)
     assert w.field_coeffs.shape[-1] == 8 and w.work["basis"]["order"] == 4
     arrays, meta = _pack(w)
     G, gate = np.zeros((5000, 3)), np.ones(5000)
@@ -752,3 +781,165 @@ def test_plant_round_to_nearest_shows_the_coherent_offset(monkeypatch):
     _plant_round_to_nearest(monkeypatch)
     bad = offset_z(*quantise_surface_path(c, names, T=0.04, bits=8, dither_seed=3))
     assert good <= z_family(3) and bad >= 5.0 * z_family(3), (good, bad)
+
+
+@pytest.fixture
+def surface_spec_type():
+    from dataclasses import fields
+    from dmipy_replay.spec.substrate import PoolSpec, SubstrateSpec
+
+    if "on_surface" not in {field.name for field in fields(PoolSpec)}:
+        pytest.skip("surface spec integration requires a reader with PoolSpec.on_surface")
+    return SubstrateSpec
+
+
+def _surface_envelope(T, K, G_max=0.15):
+    from dmipy_replay.replay.envelope import Envelope
+
+    return Envelope(name="surface-test", band_hz=K / (2 * T), G_max=G_max, B0_list=(),
+                    chi_max=None, rho2_max=None, max_refocusing_pulses=None)
+
+
+def test_surface_walk_entry_and_shards(surface_spec_type):
+    from dmipy_sim import walk
+    from dmipy_sim.coefficient_walk import join_walks
+    from dmipy_sim.engine.surface_pool import walk_surface_pool
+    from dmipy_sim.replay.bank import build_replay_pack
+    from dmipy_sim.replay.surface_pack import surface_pack
+    from dmipy_sim.spec.walk import walk_cost
+
+    data = multi_spec_of([1e-6, 2e-6], [[-3e-6, 0, 0], [3e-6, 0, 0]], D_ORACLE, half=12e-6)
+    spec = surface_spec_type.from_dict(data)
+    T, K = 0.004, 8
+    envelope = _surface_envelope(T, K)
+    options = dict(envelope=envelope, seed=19)
+    whole = walk(spec, 77, T, **options, raw_subset=4)
+    direct = walk_surface_pool(spec, 77, T, K=K, seed=19, raw_subset=4)
+    joined = join_walks([walk(spec, 31, T, **options, raw_subset=4),
+                         walk(spec, 46, T, **options, first_walker=31)])
+    for key in ("position_coeffs", "field_coeffs", "qv_positions", "qv_field", "qv_field_increments",
+                "raw_positions", "raw_field"):
+        np.testing.assert_array_equal(getattr(whole, key), getattr(direct, key))
+        np.testing.assert_array_equal(getattr(whole, key), getattr(joined, key))
+    for key in whole.stepping:
+        np.testing.assert_array_equal(whole.stepping[key], joined.stepping[key])
+    assert joined.block == whole.block and joined.work == whole.work
+    assert whole.spec is spec and whole.envelope is envelope
+    with pytest.raises(ValueError, match="surface_pack_format"):
+        build_replay_pack(whole, id="cylinder-surface", license="CC0", citation=[])
+    short_basis = walk(spec, 2, T, **options, surface_basis_order=3)
+    assert short_basis.spec.to_dict() == whole.spec.to_dict()
+    assert short_basis.field_coeffs.shape[-1] == 6 and whole.field_coeffs.shape[-1] == 32
+    settings = dict(envelope=envelope, rate_max=0.0, err_share=2.0, dither_seed=2)
+    a, header = surface_pack(whole, **settings)
+    b, joined_header = surface_pack(joined, **settings)
+    assert header == joined_header
+    assert header["compression"]["channels"]["susc_field_basis"]["order"] == N_B
+    for name in a:
+        np.testing.assert_array_equal(a[name], b[name])
+    cost = walk_cost(spec, 77, T, **options)
+    assert cost.wall_hits == whole.work["n_hits"] == 0
+    assert cost.walker_steps == whole.work["walker_steps"] == 77 * whole.block["n_blocks"] * whole.sub_steps
+    assert cost.scheduled_walker_steps == 96 * whole.block["n_blocks"] * whole.sub_steps
+    assert cost.dt_sim == whole.dt_sim and cost.binding_rule == "path_basis"
+    aligned = walk_cost(spec, 26, T, block_h=0.001, sub_steps=4, **options)
+    assert aligned.dt_sim == 0.00025 and aligned.walker_steps == 26 * 4 * 4
+
+
+def test_surface_walk_keeps_instance_centre(surface_spec_type):
+    from dmipy_sim import walk
+
+    r, T, K = 5e-6, 0.004, 8
+    spec = surface_spec_type.from_dict(spec_of(r, D_ORACLE, other_radius=1e-6, half=25e-6))
+    result = walk(spec, 6, T, envelope=_surface_envelope(T, K), raw_subset=6)
+    phi = result.stepping["raw_arc"] / r
+    xy = CENTRE + r * np.stack([np.cos(phi), np.sin(phi)], axis=-1)
+    np.testing.assert_allclose(result.raw_positions[..., :2], xy, rtol=0, atol=8 * np.finfo(np.float32).eps * r)
+
+
+def test_surface_walk_records_angular_basis(surface_spec_type):
+    from dmipy_sim import walk
+
+    r, T, K = 5e-6, 0.004, 8
+    spec = surface_spec_type.from_dict(spec_of(r, D_ORACLE, other_radius=1e-6, half=25e-6))
+    result = walk(spec, 6, T, envelope=_surface_envelope(T, K), raw_subset=6)
+    phi = result.stepping["raw_arc"][:, 0] / r
+    np.testing.assert_allclose(result.raw_field[:, 0, :2], np.stack([np.cos(phi), np.sin(phi)], axis=-1),
+                               rtol=0, atol=4 * np.finfo(np.float32).eps)
+
+
+def test_surface_walk_refuses_unknown_pool(surface_spec_type):
+    from dataclasses import replace
+    from dmipy_replay.spec.substrate import SpecError
+    from dmipy_sim import walk
+
+    spec = surface_spec_type.from_dict(spec_of(5e-6, D_ORACLE, other_radius=1e-6, half=25e-6))
+    invalid = replace(spec, seeding=replace(spec.seeding, pools=[9]))
+    with pytest.raises(SpecError, match=r"seeding.pools.*9"):
+        walk(invalid, 4, 0.004, envelope=_surface_envelope(0.004, 8), diffusivity=D_ORACLE)
+
+
+def test_surface_walk_refuses_incompatible_specs(surface_spec_type):
+    from dmipy_replay.spec.substrate import SpecError
+    from dmipy_sim import walk
+    from dmipy_sim.spec.build import geometry_from_spec
+
+    def data():
+        d = spec_of(5e-6, D_ORACLE, other_radius=1e-6, half=25e-6)
+        d["pools"].append(dict(id=2, name="intra", D=D_ORACLE, water_fraction=1.0))
+        d["walls"][0].update(inside_pool=2, outside_pool=0)
+        return d
+
+    env = _surface_envelope(0.004, 8)
+    cases = {
+        "surface_pool_seeding": lambda d: d["seeding"].update(pools=[0, 1]),
+        "surface_pool_permeability": lambda d: d["walls"][0]["permeability"].update(in_to_out=1e-6),
+        "surface_pool_relaxivity": lambda d: d["walls"][0].update(surface_relaxivity=dict(inside=1e-6, outside=0.0)),
+        "surface_pool_kind": lambda d: d["walls"][0]["surface"].update(kind="sphere"),
+    }
+    for refusal, change in cases.items():
+        bad = data()
+        change(bad)
+        with pytest.raises(SpecError, match=refusal):
+            walk(surface_spec_type.from_dict(bad), 4, 0.004, envelope=env)
+    with pytest.raises(SpecError, match="surface_pool_geometry"):
+        geometry_from_spec(surface_spec_type.from_dict(data()))
+
+
+def test_surface_payload_from_file_against_circle(tmp_path, surface_spec_type):
+    from dmipy_analytic.restricted.matrix_method import PeriodicPore
+    from dmipy_replay.replay.container import read_safetensors, loads_header
+    from dmipy_replay.replay.surface_read import SurfaceRung, surface_signal
+    from dmipy_sim import walk
+    from dmipy_sim.replay.container import write_rpk
+    from dmipy_sim.replay.surface_pack import surface_pack
+
+    r, T, K, G_amp = 5e-6, 0.024, 48, 0.15
+    delta, separation, dt = 0.004, 0.016, 0.0001
+    spec = surface_spec_type.from_dict(spec_of(r, D_ORACLE, other_radius=1e-6, half=25e-6))
+    env = _surface_envelope(T, K, G_amp)
+    result = walk(spec, 2048, T, envelope=env, block_h=dt, seed=137, surface_basis_order=3)
+    field = (0.0, ((1, 21.0, 0.2), (3, 35.0, 0.4)))
+    A, a, b = coefficients(field, order=3)
+    arrays, meta = surface_pack(result, envelope=env, rate_max=np.hypot(a, b), err_share=0.02,
+                                dither_seed=7, basis_bits=16)
+    path = tmp_path / "surface-payload.rpk"
+    write_rpk(path, arrays, meta)
+    stored, header = read_safetensors(path)
+    rung = SurfaceRung(stored, loads_header(header["rpk"]), str(path))
+    assert rung.order == 3 and rung.radius == r
+
+    G, gate = sampled(pgse(G_amp, delta, separation), dt)
+    axial_b = (float(_GAMMA) * G_amp * delta) ** 2 * (separation - delta / 3)
+    axial = np.exp(-D_ORACLE * axial_b)
+    axial_G = G[:, [1, 2, 0]]
+    cross = complex(PeriodicPore.circle(2 * r, D_ORACLE, n_modes=40).signal(G[:, :2], dt))
+    oblique = (G + axial_G) / np.sqrt(2.0)
+    # The matrix exponential in the Fourier eigenbasis includes joint gradient/field phase on the circle.
+    pieces = pgse(G_amp / np.sqrt(2.0), delta, separation, field)
+    expected = oracle(r, pieces, 40, D_ORACLE).conjugate() * np.sqrt(axial)
+    assert abs(expected - oracle(r, pieces, 32, D_ORACLE).conjugate() * np.sqrt(axial)) < 1e-10
+    zero = np.zeros_like(a)
+    for grad, ca, cb, exact in ((G, zero, zero, cross), (axial_G, zero, zero, axial), (oblique, a, b, expected)):
+        signal = surface_signal(rung, grad, gate, dt, s=1.0, D=D_ORACLE, A=A, a=ca, b=cb)
+        assert abs(signal.value - exact) <= z_family(6) * signal.se + signal.err_max, (signal, exact)
