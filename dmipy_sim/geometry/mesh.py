@@ -352,124 +352,107 @@ def prism_open_axis(V, F, periodic, vmin, vmax, tol_frac=1e-5):
     return None
 
 
-def _polygon_area_centroid(loop):
-    """``(signed_area, (cx, cy))`` of a simple polygon loop, by the standard shoelace formulas.
+#: two rims meet across the periodic face when no point of one lies further from the other than this share of the
+#: longest rim edge: two polygons of different vertex counts on one circle differ by the sagitta of an edge
+RIM_TOL = 0.05
 
-    Not the mean of the loop's own vertices: a plane section through a triangle diagonal contributes an
-    extra vertex that sits exactly ON a true polygon edge (it has to -- the cut is straight, the edge is
-    straight, and they share two points), so it changes neither the true shape nor these two quantities,
-    but it DOES move a plain vertex average, by an amount that depends on exactly where along the edge the
-    cut happened to land. Area and area-weighted centroid are the two things about a polygon that a
-    collinear point cannot perturb, which is what makes them the right invariant for comparing cuts.
+
+def open_ends_gap(V, F, axis, periodic, vmin, vmax):
+    """``(gap, allowed)``: how far the rim on one face of the periodic ``axis`` lies from the rim on the other.
+
+    The box repeats along ``axis``, so the rim at the upper face must be the rim at the lower one, as curves, up to
+    whole periods on the other periodic axes. Else the continued surface has a hole at the face, and a walker comes
+    out on the other side of the wall without crossing it. ``gap`` is the largest distance from a vertex or an edge's
+    middle of either rim to the other rim's edges (``inf`` where only one face carries a rim); ``allowed`` is
+    :data:`RIM_TOL` of the longest rim edge.
     """
-    x, y = loop[:, 0], loop[:, 1]
-    xn, yn = np.roll(x, -1), np.roll(y, -1)
-    cross = x * yn - xn * y
-    a = 0.5 * float(np.sum(cross))
-    if abs(a) < 1e-300:
-        return a, (float(x.mean()), float(y.mean()))
-    cx = float(np.sum((x + xn) * cross) / (6.0 * a))
-    cy = float(np.sum((y + yn) * cross) / (6.0 * a))
-    return a, (cx, cy)
+    from scipy.spatial import cKDTree
+    V = np.asarray(V, float)
+    vmin = np.asarray(vmin, float); L = np.asarray(vmax, float) - vmin
+    across = [a for a in range(3) if a != axis]
+    period = np.array([L[a] if periodic[a] else 0.0 for a in across])
+    edges = V[_boundary_edges(F)]
+    upper = edges[:, :, axis].mean(1) > vmin[axis] + L[axis] / 2
+    rims = [edges[side][:, :, across] for side in (~upper, upper)]
+    allowed = RIM_TOL * float(np.linalg.norm(edges[:, 1] - edges[:, 0], axis=1).max())
+    if not len(rims[0]) or not len(rims[1]):
+        return float("inf"), allowed
+
+    def near(d):
+        """The difference ``d`` under the nearest image of the other periodic axes."""
+        return d - np.where(period > 0, period * np.round(d / np.where(period > 0, period, 1.0)), 0.0)
+
+    def furthest(rim, other):
+        points = np.concatenate([rim[:, 0], rim.mean(1)])
+        middle = other.mean(1)
+        # the nearest edges by their middles, the images of the periodic axes included
+        shifts = np.array([[i, j] for i in ((-1, 0, 1) if period[0] else (0,)) for j in ((-1, 0, 1) if period[1] else (0,))])
+        tree = cKDTree((middle[None] + (shifts * period)[:, None]).reshape(-1, 2))
+        base = np.where(period > 0, vmin[across] + np.mod(points - vmin[across], np.where(period > 0, period, 1.0)), points)
+        k = min(16, tree.n)
+        _, index = tree.query(base, k=k)
+        edge = other[np.asarray(index).reshape(len(points), k) % len(other)]
+        a, along = edge[:, :, 0], edge[:, :, 1] - edge[:, :, 0]
+        d = near(points[:, None] - a)
+        s = np.clip((d * along).sum(-1) / np.maximum((along ** 2).sum(-1), 1e-300), 0.0, 1.0)
+        return float(np.linalg.norm(d - s[..., None] * along, axis=-1).min(1).max())
+
+    return max(furthest(rims[0], rims[1]), furthest(rims[1], rims[0])), allowed
 
 
-def prism_cross_section_loops(V, F, axis, vmin, vmax, n_check=3, rel_tol=5e-3):
-    """The 2-D loop(s) transverse to ``axis``, verified constant along it.
+def periodic_open_contains(V, F, axis, periodic, vmin, vmax, pts):
+    """Exact "inside" for a surface whose only boundary lies on the two faces of the periodic ``axis``.
 
-    A surface extruded along ``axis`` has the same cross-section everywhere -- that IS what "prismatic"
-    means -- so sampling it at a few interior cuts and requiring them to agree (same number of loops, same
-    area and area-weighted centroid, each to ``rel_tol`` of the loop's own size -- see
-    :func:`_polygon_area_centroid` for why those two and not a simpler vertex average) is both the
-    geometric content this seeding route needs and the check that keeps it from firing on a surface that
-    is merely open along ``axis`` without actually being an extrusion (a taper, a branch, a partial wall,
-    a cone). Returns ``None`` on disagreement -- :func:`Mesh.init_positions` then refuses rather than
-    guessing. Loops are matched between cuts by ``abs`` area (the cut direction can flip a loop's winding
-    sign relative to the fixed cutting-plane normal depending which side of centre it falls on, without
-    that meaning anything about the surface), sorted ascending, so two tubes of very close but genuinely
-    different radius are still paired correctly rather than by a coincidence of sign.
+    Parity of the crossings of a ray that runs ACROSS ``axis`` (along a transverse axis, in the plane of the
+    point), summed over the periodic images of the surface that can contain the point. Why it is exact:
 
-    Cuts :func:`trimesh.Trimesh.section`, not a hand-rolled slicer: the surface/plane intersection is
-    exactly the primitive trimesh exists to get right. Rescaled to unit edge length first -- trimesh's
-    path welding (stitching the two intersection points a diagonal-split quad contributes into one loop)
-    uses an ABSOLUTE tolerance, so at this library's native (metre) scale it silently fails to weld and
-    ``section`` comes back with no closed loop at all. Same trap as ``mesh_contains``, same fix.
+    1. Away from the two faces every edge has two faces, so the plane through the point normal to ``axis``
+       cuts the surface in closed curves; no open end lies in that plane.
+    2. A ray inside that plane crosses a closed curve an odd number of times exactly when its origin is inside
+       it, and the XOR over curves is the inside of the surface (an annulus's hole cancels).
+    3. The images of the surface on the other periodic axes are the translates by whole periods of the
+       box; the point is inside the periodic surface iff it is inside an odd number of them, and only the
+       translates whose extent meets the box can contain a point of it, so testing ``p - k L`` against the
+       stored surface for those ``k`` is complete.
+
+    The surface's two rims must meet across the face (:func:`open_ends_gap`), which :class:`Mesh` checks. A point
+    on the face lies in the plane of a rim, where the ray would graze every rim edge: it is read one millionth of the
+    box inside the face.
+
+    A ray ALONG ``axis`` would leave through the open ends of a tube that continues across the face; this
+    one never does. Edge and vertex hits are resolved by :func:`mesh_contains_fast`, which casts the ray as
+    its +z ray (the transverse axis is placed there): a ray within ``tol`` of a triangle's edge in
+    projection is flagged and re-cast from an origin jittered in the plane normal to the ray, a warning if
+    it stays flagged. Points are wrapped into the box on the periodic axes first.
     """
-    import trimesh
-    V = np.asarray(V, float); F = np.asarray(F, np.int64)
-    vmin = np.asarray(vmin, float); vmax = np.asarray(vmax, float)
-    edge = np.linalg.norm(V[F[:, 0]] - V[F[:, 1]], axis=1)
-    s = 1.0 / max(float(np.median(edge)), 1e-300)
-    m = trimesh.Trimesh(vertices=V * s, faces=F, process=False)
-    transverse = [a for a in range(3) if a != axis]
-    cuts = vmin[axis] + (vmax[axis] - vmin[axis]) * np.linspace(0.2, 0.8, n_check)
-    ref_loops, ref_sig = None, None
-    for z in cuts:
-        origin = np.zeros(3); origin[axis] = z * s
-        normal = np.zeros(3); normal[axis] = 1.0
-        sec = m.section(plane_origin=origin, plane_normal=normal)
-        if sec is None or len(sec.entities) == 0:
-            return None
-        loops = [np.asarray(poly, float)[:, transverse] / s for poly in sec.discrete]
-        sig = sorted(((abs(a), c) for a, c in (_polygon_area_centroid(lp) for lp in loops)),
-                     key=lambda t: t[0])
-        if ref_sig is None:
-            ref_loops, ref_sig = loops, sig
-            continue
-        if len(sig) != len(ref_sig):
-            return None
-        for (a0, c0), (a1, c1) in zip(ref_sig, sig):
-            scale = max(a0 ** 0.5, 1e-300)
-            if abs(a0 - a1) > rel_tol * a0 or np.hypot(c0[0] - c1[0], c0[1] - c1[1]) > rel_tol * scale:
-                return None
-    return ref_loops
-
-
-def prism_periodic_contains(loops, axis, periodic, vmin, vmax, pts):
-    """Exact membership inside a periodic extrusion: inside an ODD number of ``loops``.
-
-    The axis coordinate of ``pts`` never enters the test -- an extrusion's containment does not depend on
-    it, which is the whole point of reducing to this route. Odd/even over the loops (rather than "inside
-    any") is what makes an annular cross-section (an outer wall and an inner hole, both boundary loops of
-    one surface) come out right: inside the outer loop XOR inside the inner one, so the hole cancels.
-
-    Odd/even and "inside any" AGREE for loops that do not overlap in the transverse plane -- a point is
-    then in at most one, so XOR and OR are the same test -- which is every substrate this library
-    generates (tubes with physical walls cannot interpenetrate; :func:`pack_cylinders` enforces clearance
-    for exactly this reason). Two SEPARATE tubes placed close enough to overlap is not a shape this
-    function tries to get right; it is a caller error the same way a self-intersecting mesh would be.
-
-    Each loop's periodic images are handled by the minimum image FROM THE LOOP'S OWN CENTROID -- the same
-    device :func:`PackedCylinders` uses (``pack_cylinders``/``min_image``), generalised from a circle to
-    whatever polygon the mesh actually holds, so a tube that pokes past a transverse periodic face is seen
-    from its wrapped side too.
-
-    Point-in-polygon is :mod:`shapely` (``trimesh``'s own 2-D backend, declared by this package's ``mesh``
-    extra), not a hand-rolled ray cast -- only the periodic wrap and the odd/even nesting rule are new.
-    """
-    try:
-        from shapely import Polygon, contains_xy
-    except ModuleNotFoundError as exc:            # shapely is a trimesh[easy] extra, not a hard dependency
-        raise ModuleNotFoundError(
-            f"prism_periodic_contains needs shapely ({exc.name} is missing). A bare 'pip install trimesh' "
-            f"imports fine and only fails here. Install 'dmipy-sim[mesh]' (or 'trimesh[easy]')."
-        ) from exc
-    pts = np.asarray(pts, float)
-    transverse = [a for a in range(3) if a != axis]
-    q = pts[:, transverse]
-    L = np.asarray(vmax, float) - np.asarray(vmin, float)
-    per = [bool(periodic[a]) for a in transverse]
-    inside = np.zeros(len(pts), bool)
-    for loop in loops:
-        poly = Polygon(loop)
-        c = loop.mean(0)
-        dq = q - c
-        for i in range(2):
-            Lt = L[transverse[i]]
-            if per[i] and Lt > 0:
-                dq[:, i] -= Lt * np.round(dq[:, i] / Lt)
-        wrapped = c + dq
-        inside ^= contains_xy(poly, wrapped[:, 0], wrapped[:, 1])
-    return inside
+    from ..fields.susceptibility_field import mesh_contains_fast
+    V = np.asarray(V, float)
+    F = np.asarray(F, np.int64)
+    vmin = np.asarray(vmin, float)
+    vmax = np.asarray(vmax, float)
+    L = vmax - vmin
+    q = np.array(pts, float)
+    for a in range(3):
+        if periodic[a]:
+            q[:, a] = vmin[a] + np.mod(q[:, a] - vmin[a], L[a])
+    q[:, axis] = np.clip(q[:, axis], vmin[axis] + 1e-6 * L[axis], vmax[axis] - 1e-6 * L[axis])
+    u, w = [a for a in range(3) if a != axis]          # the ray runs along u, in the plane of axis
+    ks = []
+    for a in (u, w):
+        if periodic[a]:
+            lo = int(np.ceil((vmin[a] - V[:, a].max()) / L[a]))
+            hi = int(np.floor((vmax[a] - V[:, a].min()) / L[a]))
+            ks.append(range(lo, hi + 1))
+        else:
+            ks.append(range(1))
+    shift = np.array([[k * L[u] if periodic[u] else 0.0, k2 * L[w] if periodic[w] else 0.0]
+                      for k in ks[0] for k2 in ks[1]])
+    moved = np.repeat(q[None], len(shift), axis=0)
+    moved[:, :, u] -= shift[:, 0:1]
+    moved[:, :, w] -= shift[:, 1:2]
+    perm = [w, axis, u]
+    odd = mesh_contains_fast(V[:, perm], F, moved.reshape(-1, 3)[:, perm])
+    return np.logical_xor.reduce(odd.reshape(len(shift), len(q)), axis=0)
 
 
 def _half_edges(F):
@@ -1533,14 +1516,8 @@ class Mesh(Geometry):
           parity, a global test -- ``mesh_inside`` proposes, only the proposals are ray cast, and nothing
           genuinely inside is discarded before the exact stage sees it.
         * **Open only because periodic** (:func:`prism_open_axis` finds a periodic axis carrying the whole
-          boundary, and :func:`prism_cross_section_loops` confirms the cross-section transverse to it is
-          constant): the surface is an extrusion through the wrap -- a tube family, the periodic/fibre-axis
-          case this constructor's own ``orientation`` parameter already names -- so the open axis
-          contributes nothing to containment and it reduces to exact 2-D point-in-polygon in the transverse
-          plane, periodic images handled per loop (:func:`prism_periodic_contains`). This is the general
-          route for a periodically-open mesh: it does not assume a regular polygon, a single tube, or which
-          axis is open, only that the surface is genuinely an extrusion and that extrusion's axis is the one
-          periodicity closes.
+          boundary): a tube of any outline, straight or not, continued through the faces of that axis. Decided
+          by :func:`periodic_open_contains`, ray parity across the axis, exact for any such surface.
         * **Open for any other reason**: refused, by name, with the boundary-edge count (#400). Ray parity
           through a rim that periodicity does not close is undefined, and guessing from the nearest triangle
           centroid (the cell-gather classifier, this method's behaviour before #400) silently misplaces
@@ -1561,23 +1538,27 @@ class Mesh(Geometry):
                 need = n_walkers - sum(len(a) for a in out)
             return jnp.asarray(np.concatenate(out)[:n_walkers], jnp.float32)
 
-        prism = self._prism_route()
-        if prism is not None:
-            axis, loops = prism
+        axis = self._open_axis()
+        if axis is not None:
             while need > 0:
                 pts = rng.uniform(self.vmin, self.vmax, (max(need * 4, 1024), 3)).astype(np.float32)
-                inside = prism_periodic_contains(loops, axis, self.periodic, self.vmin, self.vmax,
-                                                 pts.astype(float))
+                inside = self._contains_open(axis, pts.astype(float))
                 out.append(pts[inside if intra else ~inside])
                 need = n_walkers - sum(len(a) for a in out)
             return jnp.asarray(np.concatenate(out)[:n_walkers], jnp.float32)
 
+        axis = prism_open_axis(V, F, self.periodic, self.vmin, self.vmax)
+        if axis is not None:
+            gap, allowed = open_ends_gap(V, F, axis, self.periodic, self.vmin, self.vmax)
+            raise ValueError(
+                f"init_positions cannot seed this open surface: the ends of the tube do not meet across the face of "
+                f"the periodic axis {axis}: the largest distance between the two rims is {gap:.3g} m, {allowed:.3g} m is "
+                f"allowed. Repeated, the surface would have a hole there.")
         n_open = surface_topology(V, F)["boundary_edges"]
         raise ValueError(
             f"init_positions cannot seed this OPEN surface: {n_open} boundary edge(s), and no periodic "
-            f"axis closes them by identification -- either no periodic axis carries the whole boundary "
-            f"(prism_open_axis), or the surface is not a constant cross-section extrusion along the axis "
-            f"that does (prism_cross_section_loops). Ray parity through a genuinely open rim is undefined "
+            f"axis closes them by identification (no periodic axis carries the whole boundary, "
+            f"prism_open_axis). Ray parity through a genuinely open rim is undefined "
             f"(see mesh_contains), and this library will not guess at it. Seed this surface from its own "
             f"geometry instead (pass r0= explicitly to simulate()), or close the surface.")
 
@@ -1595,22 +1576,20 @@ class Mesh(Geometry):
             self._closed = bool(n_open == 0)
         return self._closed
 
-    def _prism_route(self):
-        """``(axis, loops)`` once, cached -- a property of the mesh, not of a call -- if this surface is
-        open only because it is a periodic extrusion (see :meth:`init_positions`); ``None`` otherwise,
-        including when trimesh cannot be imported to check (the surface then falls through to the explicit
-        refusal, which names the condition rather than raising an unrelated import error). Any other failure of
-        the check raises: it says nothing about the surface's shape.
-        """
-        if getattr(self, "_prism", "unset") == "unset":
-            try:
-                axis = prism_open_axis(self.vertices, self.faces, self.periodic, self.vmin, self.vmax)
-                loops = (prism_cross_section_loops(self.vertices, self.faces, axis, self.vmin, self.vmax)
-                         if axis is not None else None)
-            except ImportError:
-                axis, loops = None, None
-            self._prism = (axis, loops) if loops is not None else None
-        return self._prism
+    def _open_axis(self):
+        """The periodic axis carrying this surface's whole boundary (:func:`prism_open_axis`), its two rims meeting
+        across the face (:func:`open_ends_gap`), cached -- a property of the mesh, not of a call; ``None`` for a
+        closed surface or one open for another reason."""
+        if getattr(self, "_open_ax", "unset") == "unset":
+            axis = prism_open_axis(self.vertices, self.faces, self.periodic, self.vmin, self.vmax)
+            if axis is not None:
+                gap, allowed = open_ends_gap(self.vertices, self.faces, axis, self.periodic, self.vmin, self.vmax)
+                axis = axis if gap <= allowed else None
+            self._open_ax = axis
+        return self._open_ax
+
+    def _contains_open(self, axis, pts):
+        return periodic_open_contains(self.vertices, self.faces, axis, self.periodic, self.vmin, self.vmax, pts)
 
     def classify_position_carry(self, r, comp_prev):
         """Compartment label, keeping ``comp_prev`` wherever the gather cannot decide.
@@ -1636,14 +1615,16 @@ class Mesh(Geometry):
         undecided = ~decides
         if undecided.any():
             from ..fields.susceptibility_field import mesh_contains
-            inside = mesh_contains(np.asarray(self.vertices, float),
-                                   np.asarray(self.faces, np.int64), pts[undecided])
+            axis = self._open_axis()
+            inside = (self._contains_open(axis, pts[undecided]) if axis is not None else
+                      mesh_contains(np.asarray(self.vertices, float),
+                                    np.asarray(self.faces, np.int64), pts[undecided]))
             lab[undecided] = np.where(inside, 1, 0)
         return jnp.asarray(lab, jnp.int32)
 
     def _pool_check(self):
         """``(ids, route)`` for the start check: the declared pool ids and the inside-test route (``"closed"``,
-        ``"prism"``), or ``(None, None)`` when the surface has no inside -- open for a reason periodicity
+        ``"open"``), or ``(None, None)`` when the surface has no inside -- open for a reason periodicity
         does not close, where the seeding itself refuses and explicit starts are the documented escape.
         Cached on the instance in a dict, which the walk's scalar-state key does not read: the check runs
         on the host, outside any trace."""
@@ -1653,8 +1634,8 @@ class Mesh(Geometry):
             F = np.asarray(self.faces, np.int64)
             if surface_topology(V, F)["boundary_edges"] == 0:
                 cached = ((int(_seed_pool(self.pool)),), "closed")
-            elif self._prism_route() is not None:
-                cached = ((int(_seed_pool(self.pool)),), "prism")
+            elif self._open_axis() is not None:
+                cached = ((int(_seed_pool(self.pool)),), "open")
             else:
                 cached = (None, None)
             self.__dict__["_pool_check_cache"] = cached
@@ -1671,7 +1652,7 @@ class Mesh(Geometry):
     def start_pool_ids(self, pts):
         """Pool id of each host-side start, by this mesh's own exact containment test -- the one its
         seeding uses: ray parity on a closed surface (:func:`mesh_contains_fast`, NumPy, needing no
-        optional package), the 2-D loop test on a periodic extrusion (:func:`prism_periodic_contains`).
+        optional package), ray parity across the open axis on a periodic tube (:func:`periodic_open_contains`).
         Starts are wrapped into the voxel box on the periodic axes first, as the walk wraps them."""
         from ..fields.susceptibility_field import mesh_contains_fast
         ids, route = self._pool_check()
@@ -1688,10 +1669,8 @@ class Mesh(Geometry):
             rows = w[lo:lo + chunk]
             if route == "closed":
                 inside[lo:lo + chunk] = mesh_contains_fast(V, F, rows)
-            elif route == "prism":
-                axis, loops = self._prism_route()
-                inside[lo:lo + chunk] = prism_periodic_contains(loops, axis, self.periodic,
-                                                                 self.vmin, self.vmax, rows)
+            elif route == "open":
+                inside[lo:lo + chunk] = self._contains_open(self._open_axis(), rows)
             else:                    # unreachable: no declaration, so the check never calls this
                 raise ValueError(f"{type(self).__name__} has no inside test for arbitrary starts")
         return np.where(inside, 1, 0)

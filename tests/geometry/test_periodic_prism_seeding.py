@@ -20,7 +20,6 @@ import jax
 import pytest
 
 trimesh = pytest.importorskip("trimesh")
-pytest.importorskip("shapely")
 
 from dmipy_sim import Mesh
 from tests.geometry._meshes import icosphere, open_tube
@@ -98,14 +97,12 @@ def test_periodic_prism_pair_seeds_exactly_against_the_polygon_reference():
     r_in = rng.uniform(1.0e-6, 2.0e-6, 6)
     r_out = r_in / 0.7
     # non-overlapping outer tubes, like every real substrate (pack_cylinders enforces clearance) --
-    # prism_periodic_contains' odd/even rule assumes this, same as the paper's own polygon supplement
+    # odd/even rule assumes this, same as the paper's own polygon supplement
     centers, _, _ = pack_cylinders(r_out + 0.15e-6, L=L, seed=1)
     m_in = _prism_bundle(n_sides, r_in, centers, L, pool="intra")
     m_out = _prism_bundle(n_sides, r_out, centers, L, pool="extra")
 
-    prism_in, prism_out = m_in._prism_route(), m_out._prism_route()
-    assert prism_in is not None and prism_in[0] == 2 and len(prism_in[1]) == 6
-    assert prism_out is not None and prism_out[0] == 2 and len(prism_out[1]) == 6
+    assert m_in._open_axis() == 2 and m_out._open_axis() == 2
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")            # must not fall back to the warning cell-gather path
@@ -123,7 +120,7 @@ def test_periodic_prism_wraps_a_tube_that_straddles_the_box_edge():
     r = 3e-6
     c = np.array([[L / 2 - 0.5e-6, 0.0]])             # the prism pokes ~2.5 um past the +x face
     m = _prism_bundle(n_sides, np.array([r]), c, L, pool="intra")
-    assert m._prism_route() is not None
+    assert m._open_axis() == 2
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
@@ -140,7 +137,7 @@ def test_periodic_tube_confinement_uses_the_exact_route():
     V, F = open_tube(r=r, L=L)
     g = Mesh(V, F, periodic=(False, False, True), voxel_min=[-6e-6, -6e-6, 0.0],
              voxel_max=[6e-6, 6e-6, L], feature_radius=r)
-    assert g._prism_route() is not None and g._prism_route()[0] == 2
+    assert g._open_axis() == 2
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         pts = np.asarray(g.init_positions(5000, jax.random.PRNGKey(3)))
@@ -155,20 +152,23 @@ def test_open_non_periodic_surface_is_refused_by_name():
     name, rather than silently misseeded by the old cell-gather fallback."""
     V, F = open_tube()
     g = Mesh(V, F)                                    # periodic=False default
-    assert g._prism_route() is None
+    assert g._open_axis() is None
     with pytest.raises(ValueError, match=r"\d+ boundary edge"):
         g.init_positions(10, jax.random.PRNGKey(0))
 
 
-def test_periodic_but_not_prismatic_surface_is_refused_by_name():
-    """A surface periodic along the axis its rims sit on, but not actually a constant-cross-section
-    extrusion along it (a barrel with matched end caps), does not qualify for the exact route either."""
+def test_periodic_barrel_is_seeded_exactly_though_not_an_extrusion():
+    """A tube periodic along the axis its rims sit on whose cross-section changes along it (a barrel with
+    matched end caps) is seeded by the same ray-parity test: only the rims' position matters, not the shape."""
     V, F = _barrel_tube()
     g = Mesh(V, F, periodic=(False, False, True), voxel_min=[-5e-6, -5e-6, -6e-6],
              voxel_max=[5e-6, 5e-6, 6e-6], feature_radius=1e-6)
-    assert g._prism_route() is None
-    with pytest.raises(ValueError, match=r"\d+ boundary edge"):
-        g.init_positions(10, jax.random.PRNGKey(0))
+    assert g._open_axis() == 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pts = np.asarray(g.init_positions(3000, jax.random.PRNGKey(0)))
+    r_max = 3e-6 + 1.5e-6 * np.sin(np.pi * (pts[:, 2] + 6e-6) / 12e-6) ** 2
+    assert (np.hypot(pts[:, 0], pts[:, 1]) < r_max * 1.001).all()
 
 
 # ------------------------------------------------------------------ closed meshes: untouched
@@ -180,7 +180,7 @@ def test_closed_mesh_seeding_does_not_touch_the_prism_route():
     V, F = icosphere(2)
     g = Mesh(V, F)
     assert g._surface_is_closed() is True
-    assert g._prism_route() is None
+    assert g._open_axis() is None
     a = np.asarray(g.init_positions(500, jax.random.PRNGKey(11)))
     b = np.asarray(g.init_positions(500, jax.random.PRNGKey(11)))
     npt.assert_array_equal(a, b)
