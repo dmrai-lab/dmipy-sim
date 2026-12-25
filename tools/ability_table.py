@@ -19,7 +19,7 @@ from dmipy_sim.geometry import mesh_shapes
 from dmipy_sim.engine.surface_pool import walk_surface_pool
 from dmipy_sim.spec import build, surface_pool, walk as spec_walk
 
-ABILITIES = ["closed walls", "permeable walls", "surface relaxation", "susceptibility field", "magnetisation transfer",
+ABILITIES = ["closed walls", "permeable walls", "surface relaxation", "field of a magnetic sheath", "magnetisation transfer",
              "periodic domain", "adaptive steps", "exact path integrals", "compiled backend"]
 T, N, D, R, L = 2e-3, 2, 2e-9, 2e-6, 2e-5
 ENV = envelope_of("prisma", B0_list=(3.0,), chi_max=1e-6, rho2_max=1e-5)
@@ -37,15 +37,51 @@ SMALLEST = {
 }
 PACKED = {"cylinder": lambda pool: d.PackedCylinders([R], [[0, 0]], L, pool=pool),
           "sphere": lambda pool: d.PackedSpheres([R], [[0, 0, 0]], L, pool=pool)}
+G = 0.7                                                                 # inner over outer size of a sheathed shape
+#: the same shape at a scale: a sheath is the layer between the shape and its copy at ``G``
+SCALED = {
+    "sphere": lambda s: d.Sphere(R * s), "ellipsoid": lambda s: d.Ellipsoid([R * s, 1.5 * R * s, 2 * R * s]),
+    "sphere_union": lambda s: d.SphereUnion([[0, 0, 0], [R / 2, 0, 0]], [R * s, R * s]),
+    "mesh": lambda s: d.Mesh(V * s, F),
+}
 
 
-def strands_spec():
+def sheathed_spec(shape):
+    """The spec of ``shape`` with a magnetic layer (myelin) between an inner and an outer wall; ``None`` for a shape
+    the table has no layer for (one plane, a label volume)."""
+    water = d.Compartments(intra=d.Pool(D=D), myelin=d.Pool(D=0.0), extra=d.Pool(D=D))
+    if shape == "swept_polyline":
+        return strands_spec(g_ratio=G)
+    if shape.startswith("packed cylinder"):
+        return d.PackedMyelinatedCylinders([G * R], G, [[0, 0]], L, N_max=2, compartments=water).spec
+    cylinder = d.MyelinatedCylinder(G * R, R, (0, 0, 1), compartments=water).spec
+    if shape == "cylinder":
+        return cylinder
+    shape = shape.removeprefix("packed ").split(" (")[0]
+    if shape not in SCALED:
+        return None
+    dd, outer = cylinder.to_dict(), SCALED[shape](1.0).spec.to_dict()       # the same two walls, of the other shape
+    dd["id"], dd["domain"] = f"abilities/sheathed-{shape}", outer["domain"]
+    for wall, scale in zip(dd["walls"], (G, 1.0)):
+        wall["surface"] = SCALED[shape](scale).spec.to_dict()["walls"][0]["surface"]
+    return SubstrateSpec.from_dict(dd)
+
+
+def ask_sheath(shape):
+    """The code's own route for the field of the sheathed shape (``field_source_kind``, which refuses by name)."""
+    spec = sheathed_spec(shape)
+    if spec is None:
+        return "not asked"
+    return {None: "unknown", "strands": "yes, with adaptive steps"}.get(spec_walk.field_source_kind(spec), "yes")
+
+
+def strands_spec(g_ratio=None):
     """A bundle of two straight-ish strands (an EPFL strand list: intra and extra pools, a reflecting voxel)."""
     from dmipy_sim.io.strands import write_strands
     from dmipy_sim.spec.producers import strands_spec as spec_of_strands
     path = write_strands(os.path.join(os.environ["DMIPY_SIM_SURFACE_DIR"], "two.txt"),
                          [CL, CL + [4 * R, 0, 0]], [R, R], L)
-    return spec_of_strands(path)
+    return spec_of_strands(path, g_ratio=g_ratio)
 
 
 def shapes():
@@ -99,12 +135,6 @@ def edit(spec, ability, z_periodic=True):
             w["mt_reactivity"] = {"inside": 1e-5, "outside": 1e-5}
         if ability == "surface relaxation":
             w["surface_relaxivity"] = {"inside": 1e-6, "outside": 1e-6}
-    if ability == "susceptibility field":
-        for p in dd["pools"]:
-            if p["id"] == max(dd["seeding"]["pools"]):                       # one pool magnetic, the others water
-                p["susceptibility"] = {"chi_iso": 1e-7, "chi_aniso": 1e-7, "director": "none"}
-        if not isinstance(spec, dict):
-            dd["validity"]["tiers"] = sorted(set(dd["validity"]["tiers"]) | {"field"})
     if ability == "periodic domain":
         dd["domain"]["boundary"] = ["periodic", "periodic", "periodic" if z_periodic else dd["domain"]["boundary"][2]]
     return dd if isinstance(spec, dict) else SubstrateSpec.from_dict(dd)
@@ -149,7 +179,7 @@ def plan(spec, **kw):
 
 
 #: the keyword of ``walk_surface_pool`` an ability would need, if it had one
-SURFACE_POOL_KEYWORD = {"adaptive steps": "adaptive_steps", "exact path integrals": "position_integrals",
+SURFACE_POOL_KEYWORD = {"field of a magnetic sheath": "field_basis", "adaptive steps": "adaptive_steps", "exact path integrals": "position_integrals",
                         "compiled backend": "backend"}
 
 
@@ -178,9 +208,11 @@ def ask_spec(spec, ability):
     return "yes" if reached(edited, ability) else "unknown"
 
 
-def ask(spec, ability):
-    """The cell for ``spec`` with ``ability``: yes / no: <refusal> / unknown."""
+def ask(shape, spec, ability):
+    """The cell for ``spec``, the smallest one of ``shape``, with ``ability``: yes / no: <refusal> / unknown."""
     try:
+        if ability == "field of a magnetic sheath" and not isinstance(spec, dict):
+            return ask_sheath(shape)
         return (ask_surface_pool if isinstance(spec, dict) else ask_spec)(spec, ability)
     except _Accepted:
         return "yes"
@@ -207,14 +239,15 @@ def table():
     rows = [f"| shape | {' | '.join(ABILITIES)} |", "|" + "---|" * (len(ABILITIES) + 1)]
     for name, build_ in shapes():
         spec = surface_water_spec(build_[1]) if isinstance(build_, tuple) else plain(spec_of(build_())) if build_ else None
-        cells = [ask(spec, a) if spec is not None else "unknown" for a in ABILITIES]
+        cells = [ask(name, spec, a) if spec is not None else "unknown" for a in ABILITIES]
         rows.append(f"| {name} | {' | '.join(cells)} |")
     return rows
 
 
 HEADER = """# What the simulator can do, per shape
 Each row is a shape a substrate spec can state; each cell was asked of the code, not typed: a smallest spec of that shape with that ability went through a public planning entry.
-`yes` = accepted; `no: ...` = the first words of the refusal the code gave; `unknown` = the code neither did it nor refused it by name (a finding).
+`yes` = accepted; `no: ...` = the first words of the refusal the code gave; `unknown` = the code neither did it nor refused it by name (a finding); `not asked` = the table has no spec that states it.
+The field is asked of the shape with a magnetic layer (myelin) between it and a copy of itself at 0.7 of its size; `yes` = the code has a field route for it.
 Backend capabilities the JAX kernels declare: {caps}. Other abilities state what the spec entry (`walk_cost`, `plan_position_integrals`, `walk`) does.
 Make it again: `python tools/ability_table.py` (`--check` compares without writing). Do not edit by hand.
 
