@@ -120,7 +120,7 @@ def test_passes_of_one_block_merge_with_the_union_weights(spec_grid):
     assert not np.allclose(m.replay(seq), alike, rtol=1e-6)
 
 
-def test_pieces_of_one_drawn_plan_keep_the_plans_weights(spec_grid):
+def test_pieces_of_one_drawn_plan_keep_the_plans_weights(spec_grid, monkeypatch):
     """One draw of 6 walkers per voxel and pool, cut into a piece with extra water alone and a piece with the rest of it
     and all intra water: every walker already has its weight in the whole, so the joined pack weighs each pool as the
     plan does. Weighed as independent samples the pool in two pieces would count half."""
@@ -151,6 +151,12 @@ def test_pieces_of_one_drawn_plan_keep_the_plans_weights(spec_grid):
     np.testing.assert_allclose(own[in_extra].sum() / own.sum(), share, rtol=1e-6)
     independent = np.asarray(merge_packs(packs, id="t/independent", overlap="recertify").spin_weights)
     ratio = lambda w: w[in_extra].sum() / w[~in_extra].sum()
+    from dmipy_sim.replay import bank
+    asked = []
+    original = bank.on_voxel_face
+    monkeypatch.setattr(bank, "on_voxel_face", lambda positions, on: asked.append((len(positions), on.shape)) or original(positions, on))
+    merge_packs(packs, id="t/faces", overlap="recertify")
+    assert asked == [(own.size, tuple(grid.shape))]
     np.testing.assert_allclose(ratio(independent), ratio(own) / 2, rtol=1e-3)
     with pytest.raises(ValueError, match="'independent'.*'planned'"):
         merge_packs(packs, id="t/unknown", overlap="recertify", weights="own")
@@ -176,6 +182,39 @@ def test_weights_that_differ_within_a_pool_are_kept_or_refused_never_levelled(sp
     np.testing.assert_array_equal(merge_packs(packs, id="t/three", overlap="recertify", weights="planned").spin_weights, np.concatenate(own))
     with pytest.raises(ValueError, match="^merge_weights_not_a_census:"):
         merge_packs(packs, id="t/three", overlap="recertify")
+
+
+def test_a_walker_across_a_face_is_no_sample_of_the_neighbour():
+    """Two shards that each sampled their own voxel, and a start of the one stored just across the face: alone in the
+    neighbour it does not halve that voxel's pool, and beside other walkers it is not refused for its own weight."""
+    from dmipy_sim.replay.bank import on_voxel_face, union_weights
+    grid = Grid(shape=(2, 1, 1), voxel_size_m=(1e-5,) * 3, origin_m=(5e-6,) * 3)
+    n, other = 9941, 7000
+    rng = np.random.default_rng(3)
+    x = np.r_[rng.uniform(1e-7, 9.9e-6, n), np.nextafter(np.float32(1e-5), np.float32(1)), rng.uniform(1.01e-5, 1.99e-5, other)]
+    P = np.stack([x, np.full(x.size, 3e-6), np.full(x.size, 4e-6)], 1).astype(np.float32)
+    own = np.r_[np.full(n + 1, 1.0 / (n + 1)), np.full(other, 1.0 / other)]
+    vox = grid.bin(P)[0][:, 0]
+    face = on_voxel_face(P, grid)
+    assert face.sum() == 1 and face[n] and vox[n] == 1
+    pool = np.zeros(x.size, np.int64)
+    apart = np.r_[np.zeros(n + 1, np.int64), np.ones(other, np.int64)]
+    joined = union_weights(own, apart, vox, pool, on_face=face)
+    for v in (0, 1):
+        assert abs(joined[vox == v].sum() - 1) < 2.1e-4
+    np.testing.assert_allclose(joined, own, rtol=1e-12)
+    together = np.zeros(x.size, np.int64)
+    np.testing.assert_allclose(union_weights(own, together, vox, pool, on_face=face), own, rtol=1e-12)
+    # a start of the voxel itself near its face weighs what its neighbours in the voxel weigh, and is counted with them
+    small, large = 100, 400
+    weights = np.r_[np.full(small, 1 / small), np.full(large, 1 / large)]
+    near = np.arange(small + large) < 30
+    zero = np.zeros(small + large, np.int64)
+    both = union_weights(weights, np.repeat([0, 1], [small, large]), zero, zero, on_face=near)
+    np.testing.assert_allclose(both.sum(), 1, rtol=1e-12)
+    assert abs(union_weights(own, apart, vox, pool)[vox == 1].sum() - 0.5) < 1e-3     # counted as a sample, it halves the pool
+    with pytest.raises(ValueError, match="^merge_weights_not_a_census:"):
+        union_weights(own, together, vox, pool)
 
 
 def test_shards_agree_to_rounding_and_differ_for_real(shards, tmp_path):

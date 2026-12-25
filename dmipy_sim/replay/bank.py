@@ -1570,7 +1570,21 @@ def _codec_signature(comp):
     return sig
 
 
-def union_weights(w, shard, voxel, pool):
+#: how near a voxel's face, in float32 spacings of the coordinate, a stored start may belong to the voxel on either side
+FACE_SPACINGS = 4
+
+
+def on_voxel_face(positions, grid):
+    """Which ``positions`` ``(N, 3)`` lie on a face between two voxels of ``grid``, to :data:`FACE_SPACINGS` float32 spacings:
+    a start drawn in one voxel and stored in float32 can be binned into its neighbour."""
+    P = np.asarray(positions, np.float64).reshape(-1, 3)
+    lo, step = np.asarray(grid.corner_m, np.float64), np.asarray(grid.step_m, np.float64)
+    face = lo + np.rint((P - lo) / step) * step
+    reach = FACE_SPACINGS * np.spacing(np.maximum(np.abs(P), np.abs(face)).astype(np.float32)).astype(np.float64)
+    return np.any((np.abs(P - face) <= reach) & (np.asarray(grid.shape) > 1), axis=1)
+
+
+def union_weights(w, shard, voxel, pool, on_face=None):
     """The walker weights of merged shards, renormalised to the union. A walk weights every walker of a (voxel,
     pool) alike, by its census of the voxel's fraction of that pool over its own count there, so one shard's
     walkers of a (voxel, pool) sum to its fraction. The union's walkers of that (voxel, pool) are weighted alike
@@ -1579,24 +1593,42 @@ def union_weights(w, shard, voxel, pool):
     passes equally, and the union's floor would be 36 % worse than its count deserves. ``shard``, ``voxel`` and
     ``pool`` are per walker; a walker outside the grid (``voxel`` -1) keeps its weight. A shard whose walkers of a
     (voxel, pool) do not weigh alike was weighted for another reason than its census, which this mean would erase: it is
-    refused by name (``merge_weights_not_a_census``)."""
+    refused by name (``merge_weights_not_a_census``).
+
+    A walker ``on_face`` (:func:`on_voxel_face`) may have been drawn in the neighbouring voxel, so it is no evidence that
+    its shard sampled this one. It is counted where it weighs what the shard's other walkers of that (voxel, pool) weigh.
+    Otherwise it is left out of the fractions and the counts, and scaled as those others are; where there are none it keeps
+    its weight."""
     w = np.asarray(w, np.float64).copy(); shard = np.asarray(shard); voxel = np.asarray(voxel); pool = np.asarray(pool)
     held = voxel >= 0
     _, cell = np.unique(np.stack([voxel[held], pool[held]], 1), axis=0, return_inverse=True); cell = cell.reshape(-1)
-    n_union = np.bincount(cell).astype(np.float64)
-    _, own, n_own = np.unique(np.stack([shard[held], cell], 1), axis=0, return_inverse=True, return_counts=True); own = own.reshape(-1)
-    fraction_own = np.bincount(own, weights=w[held])                        # each shard's fraction of its (voxel, pool)
-    if np.any(np.abs(w[held] - (fraction_own / n_own)[own]) > 1e-6 * (fraction_own / n_own)[own]):
+    _, own = np.unique(np.stack([shard[held], cell], 1), axis=0, return_inverse=True); own = own.reshape(-1)
+
+    def census(counted):                                                    # each shard's fraction of its (voxel, pool), and its count
+        fraction, n = np.bincount(own, weights=w[held] * counted), np.bincount(own, weights=counted)
+        return fraction, n, np.divide(fraction, n, out=np.zeros_like(n), where=n > 0)
+
+    face = np.zeros(int(held.sum()), bool) if on_face is None else np.asarray(on_face, bool)[held]
+    weight_own = census(~face)[2]
+    alike = np.abs(w[held] - weight_own[own]) <= 1e-6 * weight_own[own]
+    if np.any(~face & ~alike):
         raise ValueError("merge_weights_not_a_census: a shard's walkers of one (voxel, pool) do not weigh alike, so their weights are "
                          "no census of it. Shards that are the pieces of one plan are merged with weights='planned'")
+    counted = alike & (weight_own[own] > 0) | ~face
+    fraction_own, n_own, weight_own = census(counted)
+    sampled = n_own > 0
+    n_union = np.bincount(cell, weights=counted)
     cell_of_own = np.zeros(len(n_own), np.int64); cell_of_own[own] = cell
-    shards_in_cell = np.bincount(cell_of_own, minlength=len(n_union)).astype(np.float64)
-    fraction = np.bincount(cell_of_own, weights=fraction_own, minlength=len(n_union)) / shards_in_cell
-    w[held] = fraction[cell] / n_union[cell]
+    shards_in_cell = np.bincount(cell_of_own, weights=sampled, minlength=len(n_union))
+    fraction = np.divide(np.bincount(cell_of_own, weights=fraction_own, minlength=len(n_union)), shards_in_cell,
+                         out=np.zeros(len(n_union)), where=shards_in_cell > 0)
+    joined = np.divide(fraction, n_union, out=np.zeros(len(n_union)), where=n_union > 0)
+    factor = np.divide(joined[cell_of_own], weight_own, out=np.ones(len(n_own)), where=sampled & (weight_own > 0))
+    w[held] = np.where(counted, joined[cell], w[held] * factor[own])
     return w
 
 
-def _planned_weights(w, shard, voxel, pool):
+def _planned_weights(w, shard, voxel, pool, on_face=None):
     """The walker weights of the pieces of one plan, kept as they are (the signature of :func:`union_weights`)."""
     return w
 
@@ -1933,10 +1965,12 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                 comp = _merged_start_pool(pks)                                    # the pool at the walk's start
                 _w = None
                 if "spin_weights" in arrays:                                  # the union's weights, not the shards'
-                    _vox, _in = grid.bin(np.concatenate([_r_compression.position_starts(pk.arrays) for pk in pks]))
+                    _starts = np.concatenate([_r_compression.position_starts(pk.arrays) for pk in pks])
+                    _vox, _in = grid.bin(_starts)
                     _key = np.where(_in, np.ravel_multi_index(tuple(np.clip(_vox, 0, np.asarray(grid.shape) - 1).T), tuple(grid.shape)), -1)
                     _pid = np.asarray(comp)[:, 0].astype(np.int64) if comp is not None else np.zeros(len(_key), np.int64)
-                    _w = join_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n), _key, _pid)
+                    _w = join_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n), _key, _pid,
+                                      on_face=on_voxel_face(_starts, grid))
                     arrays["spin_weights"] = _w.astype(np.float32)
                 _ijk, _pools_r, _n, _floor, _err = voxel_floor_coded([pk.arrays for pk in pks], float(pks[0].dt), int(pks[0].n_t),
                                                                      grid, comp, envelope or stated_envelope(pks[0]), w=_w, device=device,
