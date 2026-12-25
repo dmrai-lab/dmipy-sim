@@ -50,7 +50,7 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
               field_source_read=None, field_sketch=None, field_sketch_table=None, position_integrals=None,
-              surface_basis_order=None):
+              surface_basis_order=None, walkers_per_instance=None):
     """Walk ``spec`` and return a :class:`~dmipy_sim.coefficient_walk.CoefficientWalk` carrying the spec.
 
     ``envelope`` (an :class:`~dmipy_replay.replay.envelope.Envelope`; required, there is no default) is what the walk is
@@ -252,7 +252,10 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     A spec seeded by area on a cylinder uses exact arc-length and axial Gaussian steps. The
     temporal bands set the default block grid. A given ``block_h`` can put pulse edges on that grid.
     ``surface_basis_order`` is the number of angular orders stored (16 by default) and is independent
-    of substrate identity.
+    of substrate identity; 0 walks the positions alone, a pack of which is an ordinary pack of positions.
+    ``walkers_per_instance`` (a list as long as the surface pool's instances) walks that many walkers on each instance
+    instead of seeding by area; the walk carries the weights that restore the area mean (a shard is a range of the
+    list's walkers, ``first_walker`` and ``n_walkers``).
 
     :func:`walk_cost` estimates or profiles this walk's resolved fixed-step request on a single geometry.
 
@@ -431,7 +434,8 @@ def _walk_seeded_surface(spec, options, *, measure, calibrate):
     from ..engine.surface_pool import surface_walk_cost, walk_surface_pool
 
     supplied = {"spec", "n_walkers", "T_max", "block_h", "envelope", "seed", "require_gpu", "K", "window_T",
-                "raw_subset", "K_c3", "first_walker", "sub_steps", "accumulation_dtype", "surface_basis_order"}
+                "raw_subset", "K_c3", "first_walker", "sub_steps", "accumulation_dtype", "surface_basis_order",
+                "walkers_per_instance"}
     for name, parameter in signature(walk).parameters.items():
         if name in supplied or name not in options:
             continue
@@ -457,7 +461,7 @@ def _walk_seeded_surface(spec, options, *, measure, calibrate):
     order = options["surface_basis_order"]
     order = DEFAULT_BASIS_ORDER if order is None else order
     pool = spec.seeding.pools[0]
-    surface_instances_of(spec, pool, order=order)
+    surface_instances_of(spec, pool, order=1 if order == 0 else order)
     K = options["K"]
     if K is None:
         K = envelope.mode_count(float(duration if options["window_T"] is None else options["window_T"]))
@@ -469,7 +473,7 @@ def _walk_seeded_surface(spec, options, *, measure, calibrate):
     return walk_surface_pool(spec, n, duration, pool=pool, **resolution, seed=options["seed"],
                              first_walker=options["first_walker"], raw_subset=options["raw_subset"],
                              accumulation=options["accumulation_dtype"],
-                             envelope=envelope)
+                             envelope=envelope, walkers_per_instance=options["walkers_per_instance"])
 
 
 def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivity=None,
@@ -482,7 +486,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
               field_pilot=None, first_walker=0, sub_steps=None, accumulation_dtype="float32", record_trials=None, coin_bits=32,
               permeability_factor=None, object_nodes=None, events_capacity=None, walker_rule=None,
               field_weights=None, field_partition=None, field_mask=None, field_voxel_thresholds=None, field_selections=None,
-              field_source_read=None, field_sketch=None, field_sketch_table=None, surface_basis_order=None, _measure_read=False,
+              field_source_read=None, field_sketch=None, field_sketch_table=None, surface_basis_order=None, walkers_per_instance=None, _measure_read=False,
               _measure_pilot_walkers=None, _cost_measure=None):
     import dataclasses
     from ..engine.core import _walk_geometry, walk_cost as geometry_cost
@@ -499,8 +503,8 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if T_max is None:
             raise TypeError("walk needs T_max (seconds)")
         return _walk_seeded_surface(spec, locals(), measure=_cost_measure, calibrate=_measure_read)
-    if surface_basis_order is not None:
-        raise SpecError("surface_pool_options: surface_basis_order requires a surface walk")
+    if surface_basis_order is not None or walkers_per_instance is not None:
+        raise SpecError("surface_pool_options: surface_basis_order and walkers_per_instance require a surface walk")
     validate(spec)
     envelope = _envelope_with_spec_limits(spec, envelope)
     settings = certificate_settings(envelope, battery)
