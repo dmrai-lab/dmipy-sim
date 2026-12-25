@@ -15,6 +15,7 @@ duration (~9% of L) introduces ~4% error in the narrow-pulse approximation.
 
 import numpy as np
 import numpy.testing as npt
+import pytest
 
 from dmipy_sim import simulate, Box1D, FreeDiffusion
 from dmipy_replay import pgse, set_b
@@ -88,3 +89,59 @@ def test_box_1d_perpendicular_gradient_is_free():
 
     npt.assert_allclose(S_box, E_free, atol=mc_atol(N_CPU),
                         err_msg="Box1D with perpendicular gradient should equal free diffusion")
+
+
+@pytest.mark.parametrize(("start_x", "step_x"), [
+    (0.25, 0.0), (0.25, 0.125), (0.25, 0.75), (0.25, 1.125),
+    (0.25, 2.125), (0.75, -4.125), (0.0, -0.5), (1.0, 0.5), (0.25, 31.125),
+])
+def test_box_path_matches_folded_substeps(start_x, step_x):
+    """The piece integral agrees with midpoint quadrature of the unfolded ray."""
+    import jax
+    import jax.numpy as jnp
+
+    length = np.float32(28.3e-6)
+    box = Box1D(length)
+    start = length * jnp.array([start_x, 0.5, -0.25], dtype=jnp.float32)
+    step = length * jnp.array([step_x, -1.25, 0.625], dtype=jnp.float32)
+    key = jax.random.PRNGKey(0)
+
+    @jax.jit
+    def advance(r, dr):
+        return box.path_step(r, dr, key, 1), box.reflect(r, dr)
+
+    (end, mean, exhausted), reflected = advance(start, step)
+    assert not exhausted
+    npt.assert_array_equal(np.asarray(end).view(np.uint32), np.asarray(reflected).view(np.uint32))
+
+    n_parts = 10_000
+    ticks = (np.arange(n_parts, dtype=np.float64) + 0.5) / n_parts
+    ray = np.asarray(start, dtype=np.float64) + ticks[:, None] * np.asarray(step, dtype=np.float64)
+    ray[:, 0] = length - np.abs(np.mod(ray[:, 0], 2 * float(length)) - length)
+    expected = (ray - np.asarray(start)).mean(axis=0)
+    # Midpoint quadrature is exact on linear intervals. A corner contributes
+    # at most |step_x|/(4*n_parts**2). Allow float32 roundoff per flight.
+    flights = int(np.ceil(abs(step_x))) + 2
+    quadrature = flights * abs(float(step[0])) / (4 * n_parts**2)
+    rounding = 8 * flights * np.finfo(np.float32).eps * length
+    npt.assert_allclose(mean, expected, rtol=0, atol=quadrature + rounding)
+
+
+def test_box_path_flights_cover_the_step(monkeypatch):
+    """Integrating a unit integrand over all flights gives one step."""
+    import jax
+    import jax.numpy as jnp
+
+    from dmipy_sim.geometry import base
+
+    def duration(total, start, before, direction, length, contact_length, after, reflecting, nudge_length):
+        return total + jnp.where(reflecting, contact_length, length) + nudge_length
+
+    monkeypatch.setattr(base, "path_piece_moment", duration)
+    box = Box1D(28.3e-6)
+    start = jnp.float32(box.length) * jnp.array([0.75, 0, 0], dtype=jnp.float32)
+    step = jnp.float32(box.length) * jnp.array([-4.125, 1, 0], dtype=jnp.float32)
+    _, normalised_duration, exhausted = box.path_step(start, step, jax.random.PRNGKey(0), 1)
+    assert not exhausted
+    # Five flights and the final normalisation, in float32.
+    npt.assert_allclose(normalised_duration[0], 1, rtol=0, atol=6 * np.finfo(np.float32).eps)

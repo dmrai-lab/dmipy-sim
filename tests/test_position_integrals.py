@@ -580,3 +580,76 @@ def test_square_lobes_on_stretches_converge_to_instant_pair():
     for samples, expected in ((square, exact[0]), (square - instant, exact[0] - exact[1])):
         se = samples.std(ddof=1) / np.sqrt(n)
         assert samples.mean() == pytest.approx(expected, abs=critical * se + 2 * walk.plan["rounding_budget"])
+
+
+def test_box_square_pulse_echoes_match_plane_and_free_diffusion():
+    from dmipy_analytic.constants import GAMMA
+    from dmipy_analytic.restricted.matrix_method import MatrixPore
+
+    from dmipy_sim import Box1D
+
+    width, strength, diffusion = 28.3e-6, 0.157, 2e-9
+    separation_ms = 100
+    widths_ms = range(1, 11)
+    entries = [_instant("0")]
+    for pulse_ms in widths_ms:
+        entries.extend((_stretch("0", f"{pulse_ms}/1000"),
+                        _stretch("0.1", f"{separation_ms + pulse_ms}/1000")))
+    # Share one 110 ms walk across all echoes, with at least ten steps
+    # per pulse. Near the second lobe, a cosine variance of about 1/2
+    # gives a four-SE half-width of about 0.016 with 32,768 walkers.
+    # The reference peak rises about 0.020 above the higher shoulder
+    # (5 and 10 ms). The normal tail bound for 20 comparisons is 0.00127.
+    n_walkers = 32_768
+    result = _walk(entries, geometry=Box1D(width), duration="0.11", step="0.0001", n=n_walkers)
+    pore = MatrixPore("plane", width, diffusion, n_modes=24)
+    plane_reference, plane_mc = [], []
+    for index, pulse_ms in enumerate(widths_ms):
+        first, last = result.plan["entries"][1 + 2 * index:3 + 2 * index]
+        start_area, end_area = result.rows[2 * index:2 + 2 * index]
+        phase = GAMMA * strength * (first["number_step"] * start_area - last["number_step"] * end_area)
+        samples = np.cos(phase[:, :2])
+        observed = samples.mean(axis=0)
+        se = samples.std(axis=0, ddof=1) / np.sqrt(n_walkers)
+
+        grad = np.r_[np.full(pulse_ms, strength), np.zeros(separation_ms - pulse_ms),
+                     np.full(pulse_ms, -strength)]
+        plane = pore.signal(grad, 1e-3).real
+        delta, separation = pulse_ms * 1e-3, separation_ms * 1e-3
+        free = np.exp(-diffusion * (GAMMA * strength * delta)**2 * (separation - delta / 3))
+        np.testing.assert_array_less(np.abs(observed - [plane, free]), 4 * se,
+                                     err_msg=f"pulse width {pulse_ms} ms")
+        plane_reference.append(plane)
+        plane_mc.append(observed[0])
+
+    # The second lobe peaks at 7–8 ms. Its broad rise and fall are
+    # resolved by the walk, while the finer peak location is the oracle's.
+    assert 7 <= 5 + np.argmax(plane_reference[4:]) <= 8
+    assert max(plane_mc[6:8]) > max(plane_mc[4], plane_mc[-1])
+
+
+def test_box_walk_refuses_an_exhausted_path(monkeypatch):
+    from dmipy_sim import Box1D
+    from dmipy_sim.engine import position_integrals
+
+    monkeypatch.setattr(position_integrals, "pair_step",
+                        lambda key: jnp.array([1.0, 0, 0], dtype=jnp.float32))
+    duration = "0.001"
+    entries = [_instant("0"), _stretch("0", duration)]
+    kwargs = dict(geometry=Box1D(0.1e-6), duration=duration, step=duration, step_above_law=True, n=1)
+    with pytest.raises(ValueError, match=r"position_integrals: 1 walker-steps exhausted bounce_budget=1"):
+        _walk(entries, bounce_budget=1, **kwargs)
+    with pytest.raises(ValueError, match=r"position_integrals: 1 walker-steps exhausted bounce_budget=32"):
+        _walk(entries, **kwargs)
+    assert _walk(entries, bounce_budget=64, **kwargs).work["exhausted_steps"] == 0
+
+
+@pytest.mark.parametrize("physics", ["permeability", "local_time_instants"])
+def test_plane_walk_refuses_unavailable_wall_physics(physics):
+    from dmipy_sim import Box1D
+    from dmipy_sim.geometry import PermeableSlab1D
+
+    geometry = (PermeableSlab1D(28.3e-6, permeability=1e-6) if physics == "permeability"
+                else Box1D(28.3e-6, surface_relaxivity_t2=1e-6))
+    with pytest.raises(ValueError, match=rf"^{physics}:"):
+        _walk([_instant("0"), _stretch("0", "0.001")], geometry=geometry)
