@@ -212,15 +212,17 @@ def test_an_exact_block_merge_equals_the_term_of_the_merged_packs_walkers():
 
 
 def test_a_block_the_merge_weights_unalike_is_refused_by_name():
-    """A shard whose walkers of one (voxel, pool) carry unequal weights cannot have its block sums scaled to a merge that
-    renormalises the block: refused by name, never approximated by the shard's total share."""
+    """A shard whose walkers of one (voxel, pool) carry unequal weights is no census the merge could renormalise, and its
+    block sums could not be scaled to it: refused by name. As the pieces of one plan the shards keep their weights."""
     walks = (cylinder_walk(0), cylinder_walk(1))
     grid = halves_grid(*walks)
     rng = np.random.default_rng(3)
     shards = [build(w_, id=f"t/u{i}", voxel_grid=grid, weights=rng.uniform(0.5, 1.5, w_.n_walkers) / w_.n_walkers)
               for i, w_ in enumerate(walks)]
-    with pytest.raises(ValueError, match="contact_sums_inexact"):
+    with pytest.raises(ValueError, match="^merge_weights_not_a_census:"):
         merge_packs(shards, id="t/unalike", overlap="recertify")
+    kept = merge_packs(shards, id="t/planned", overlap="recertify", weights="planned")
+    np.testing.assert_array_equal(kept.spin_weights, np.concatenate([s.spin_weights for s in shards]))
 
 
 def test_a_layout_is_fixed_ranges_and_a_planned_floor():
