@@ -906,31 +906,129 @@ def test_surface_walk_refuses_unknown_pool(surface_spec_type):
         walk(invalid, 4, 0.004, envelope=_surface_envelope(0.004, 8), diffusivity=D_ORACLE)
 
 
+def _surface_spec_with_volume_pools():
+    data = spec_of(1e-6)
+    data["pools"].append(dict(id=2, name="intra", D=D_ORACLE, water_fraction=1.0))
+    data["walls"][0].update(inside_pool=2, outside_pool=0)
+    return data
+
+
 def test_surface_walk_refuses_incompatible_specs(surface_spec_type):
     from dmipy_replay.spec.substrate import SpecError
     from dmipy_sim import walk
     from dmipy_sim.spec.build import geometry_from_spec
 
-    def data():
-        d = spec_of(5e-6, D_ORACLE, other_radius=1e-6, half=25e-6)
-        d["pools"].append(dict(id=2, name="intra", D=D_ORACLE, water_fraction=1.0))
-        d["walls"][0].update(inside_pool=2, outside_pool=0)
-        return d
-
     env = _surface_envelope(0.004, 8)
     cases = {
         "surface_pool_seeding": lambda d: d["seeding"].update(pools=[0, 1]),
-        "surface_pool_permeability": lambda d: d["walls"][0]["permeability"].update(in_to_out=1e-6),
-        "surface_pool_relaxivity": lambda d: d["walls"][0].update(surface_relaxivity=dict(inside=1e-6, outside=0.0)),
         "surface_pool_kind": lambda d: d["walls"][0]["surface"].update(kind="sphere"),
     }
     for refusal, change in cases.items():
-        bad = data()
+        bad = _surface_spec_with_volume_pools()
         change(bad)
         with pytest.raises(SpecError, match=refusal):
             walk(surface_spec_type.from_dict(bad), 4, 0.004, envelope=env)
     with pytest.raises(SpecError, match="surface_pool_geometry"):
-        geometry_from_spec(surface_spec_type.from_dict(data()))
+        geometry_from_spec(surface_spec_type.from_dict(_surface_spec_with_volume_pools()))
+
+
+@pytest.mark.parametrize("feature, refusal, capability", [
+    ("permeability", "surface_pool_permeability", "stays on its cylinder"),
+    ("relaxivity", "surface_pool_relaxivity", "records diffusion without wall relaxation"),
+    ("susceptibility", "surface_pool_field", "field coefficients supplied at replay"),
+    ("magnetisation_transfer", "surface_pool_mt", "follows diffusion without binding"),
+    ("end_caps", "surface_pool_kind", "follows an infinite cylinder"),
+])
+def test_surface_physics_is_refused_by_plan_and_walk(feature, refusal, capability, monkeypatch):
+    from dmipy_replay.spec.substrate import SpecError, SubstrateSpec
+    from dmipy_sim import walk
+    from dmipy_sim.engine import surface_pool
+    from dmipy_sim.spec.walk import walk_cost
+
+    data = _surface_spec_with_volume_pools()
+    wall = data["walls"][0]
+    if feature == "permeability":
+        wall["permeability"]["in_to_out"] = 1e-6
+    elif feature == "relaxivity":
+        wall["surface_relaxivity"] = dict(inside=1e-6, outside=0.0)
+    elif feature == "susceptibility":
+        data["pools"][1]["susceptibility"] = dict(chi_iso=1e-6)
+        data["validity"]["tiers"].append("field")
+    elif feature == "magnetisation_transfer":
+        wall["mt_reactivity"] = dict(inside=1e-6, outside=0.0)
+        wall["mt_dwell"] = dict(inside=0.01, outside=0.0)
+    elif feature == "end_caps":
+        wall["surface"]["length"] = 8e-6
+
+    def unexpected_starts(*args, **kwargs):
+        pytest.fail("surface starts were drawn before the spec was refused")
+
+    monkeypatch.setattr(surface_pool, "surface_starts", unexpected_starts)
+    spec = SubstrateSpec.from_dict(data)
+    T, K = 0.001, 2
+    env = _surface_envelope(T, K)
+    for operation in (walk_cost, walk, surface_pool.walk_surface_pool):
+        with pytest.raises(SpecError, match=rf"^{refusal}: .*{capability}"):
+            operation(spec, 4, T, envelope=env, K=K)
+    with pytest.raises(SpecError, match=rf"^{refusal}:"):
+        surface_pool.walk_surface_pool(data, 4, T, K=K)
+
+
+def _assert_same_surface_walk(before, after):
+    for name in ("position_coeffs", "field_coeffs", "qv_positions", "qv_field", "qv_field_increments",
+                 "raw_positions", "raw_field"):
+        np.testing.assert_array_equal(getattr(before, name), getattr(after, name))
+    for name in before.stepping:
+        np.testing.assert_array_equal(before.stepping[name], after.stepping[name])
+
+
+def test_surface_axial_periodicity_keeps_unwrapped_paths():
+    from dmipy_replay.spec.substrate import SubstrateSpec
+    from dmipy_sim import walk
+    from dmipy_sim.spec.walk import walk_cost
+
+    data = spec_of(1e-6)
+    data["domain"]["box_min"][2] = -1e-8
+    data["domain"]["box_max"][2] = 1e-8
+    open_spec = SubstrateSpec.from_dict(data)
+    data["domain"]["boundary"] = ["periodic"] * 3
+    periodic_spec = SubstrateSpec.from_dict(data)
+    T, K = 0.001, 2
+    env = _surface_envelope(T, K)
+    before = walk(open_spec, 4, T, envelope=env, raw_subset=4, seed=7)
+    after = walk(periodic_spec, 4, T, envelope=env, raw_subset=4, seed=7)
+    _assert_same_surface_walk(before, after)
+    assert np.any(np.abs(after.stepping["raw_axial"]) > 1e-8)
+    cost = walk_cost(periodic_spec, 4, T, envelope=env)
+    assert any("Axial periodic" in note and "unwrapped" in note for note in cost.notes)
+    assert after.work["surface_notes"] == list(cost.notes)
+
+
+def test_surface_walk_keeps_other_pool_and_wall_physics_out_of_scope():
+    from dmipy_replay.spec.substrate import SubstrateSpec
+    from dmipy_sim import walk
+    from dmipy_sim.spec.walk import walk_cost
+
+    data = _surface_spec_with_volume_pools()
+    before_spec = SubstrateSpec.from_dict(data)
+    data["pools"][2]["susceptibility"] = dict(chi_iso=1e-6)
+    data["validity"]["tiers"] = ["gradient", "field"]
+    data["walls"].append(dict(name="volume-wall", surface=dict(kind="sphere", radius=0.5e-6),
+                              inside_pool=2, outside_pool=0, permeability=dict(in_to_out=1e-6, out_to_in=0.0),
+                              surface_relaxivity=dict(inside=1e-6, outside=0.0),
+                              mt_reactivity=dict(inside=1e-6, outside=0.0), mt_dwell=dict(inside=0.01, outside=0.0)))
+    data["domain"]["surface_relaxivity"] = 1e-6
+    after_spec = SubstrateSpec.from_dict(data)
+    T, K = 0.001, 2
+    env = _surface_envelope(T, K)
+    before = walk(before_spec, 4, T, envelope=env, raw_subset=4)
+    after = walk(after_spec, 4, T, envelope=env, raw_subset=4)
+    _assert_same_surface_walk(before, after)
+    cost = walk_cost(after_spec, 4, T, envelope=env)
+    assert any("other walls" in note and "volume-wall" in note for note in cost.notes)
+    assert any("Susceptibility on other pools" in note and "intra" in note for note in cost.notes)
+    assert any("Domain surface relaxivity" in note and "local time" in note for note in cost.notes)
+    assert after.work["surface_notes"] == list(cost.notes)
 
 
 def test_surface_payload_from_file_against_circle(tmp_path, surface_spec_type):

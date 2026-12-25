@@ -24,7 +24,7 @@ from dmipy_sim._lazy_jax import jnp
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
 from .build import file_unit_scale, geometry_from_spec
 from .validation import validate
-from .surface_pool import DEFAULT_BASIS_ORDER, SURFACE_SEEDING_RULE, surface_instances_of
+from .surface_pool import DEFAULT_BASIS_ORDER, SURFACE_SEEDING_RULE
 
 
 def _spec_of_door(substrate):
@@ -430,8 +430,7 @@ def _envelope_with_spec_limits(spec, envelope):
 def _walk_seeded_surface(spec, options, *, measure, calibrate):
     """Plan or walk the sole cylinder-surface pool in a validated spec."""
     from inspect import signature
-    from ..engine.gpu import check_gpu
-    from ..engine.surface_pool import surface_walk_cost, walk_surface_pool
+    from ..engine.surface_pool import plan_surface_walk, walk_surface_pool
 
     supplied = {"spec", "n_walkers", "T_max", "block_h", "envelope", "seed", "require_gpu", "K", "window_T",
                 "raw_subset", "K_c3", "first_walker", "sub_steps", "accumulation_dtype", "surface_basis_order",
@@ -445,35 +444,23 @@ def _walk_seeded_surface(spec, options, *, measure, calibrate):
     if measure or calibrate:
         raise SpecError("surface_pool_options: timing pilots and field calibration require a volume walk")
     envelope = options["envelope"]
-    if spec.domain.surface_relaxivity or envelope.rho2_max or any(
-            w.surface_relaxivity.inside or w.surface_relaxivity.outside for w in spec.walls):
-        raise SpecError("surface_pool_relaxivity: the surface walk carries no surface relaxation")
-    if _permeable_walls(spec):
-        raise SpecError("surface_pool_permeability: the surface walk requires sealed walls")
-    if any(w.mt_reactivity.inside or w.mt_reactivity.outside for w in spec.walls):
-        raise SpecError("surface_pool_mt: the surface walk carries no magnetisation transfer")
-    if spec.field_source_pools:
-        raise SpecError("surface_pool_field: supply angular field coefficients at replay")
-    if any(w.surface.kind != "cylinder" or w.surface.length is not None for w in spec.walls):
-        raise SpecError("surface_pool_kind: the surface walk requires straight cylinders without end caps")
-
     n, duration = options["n_walkers"], options["T_max"]
     order = options["surface_basis_order"]
     order = DEFAULT_BASIS_ORDER if order is None else order
     pool = spec.seeding.pools[0]
-    surface_instances_of(spec, pool, order=1 if order == 0 else order)
     K = options["K"]
     if K is None:
         K = envelope.mode_count(float(duration if options["window_T"] is None else options["window_T"]))
     resolution = dict(K=K, block_h=options["block_h"], sub_steps=options["sub_steps"],
                       window_T=options["window_T"], K_c3=options["K_c3"], order=order)
     if measure is not None:
-        return surface_walk_cost(n, duration, **resolution)
-    check_gpu(n, options["require_gpu"], what="surface pool walk")
+        _, cost = plan_surface_walk(spec, n, duration, pool=pool, envelope=envelope, **resolution)
+        return cost
     return walk_surface_pool(spec, n, duration, pool=pool, **resolution, seed=options["seed"],
                              first_walker=options["first_walker"], raw_subset=options["raw_subset"],
                              accumulation=options["accumulation_dtype"],
-                             envelope=envelope, walkers_per_instance=options["walkers_per_instance"])
+                             envelope=envelope, walkers_per_instance=options["walkers_per_instance"],
+                             require_gpu=options["require_gpu"])
 
 
 def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diffusivity=None,
