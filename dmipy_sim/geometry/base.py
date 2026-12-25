@@ -8,7 +8,7 @@ import threading
 from abc import ABC, abstractmethod
 from typing import NamedTuple, Optional
 
-from ._boundary import WallHit, no_hit
+from ._boundary import BounceLoop, WallHit, no_hit, path_piece_moment
 from .packing import ExteriorNeck
 from .._random import seed_key
 from .._threefry import available as _threefry_available, fold_in as _fold_in, permutation as _permutation, randint_int32 as _randint_int32
@@ -523,6 +523,11 @@ class Geometry(ABC):
     def prepare_path_step(self, longest_step_m: float, budget: int | None) -> None:
         """Size the sealed path lookup for a longest displacement in metres and the resolved bounce budget."""
 
+    @property
+    def path_bounce_loop(self) -> BounceLoop | None:
+        """Return the bounce loop used to integrate sealed steps, if any."""
+        return self.bounce_loop
+
     def path_step(self, r, step, key, label):
         """Return the unwrapped end, mean displacement in metres, and bounce exhaustion for a sealed step."""
         raise NotImplementedError(f"{type(self).__name__} cannot report reflected path pieces")
@@ -834,6 +839,7 @@ class Box1D(Geometry):
         T2_surface = d / (2·ρ)  (V/S = d/2 for a slab).  Default None.
     """
     replay_parity = True
+    supports_path_step = True
 
     def __init__(self, length: float, surface_relaxivity_t2=None):
         self.length = float(length)
@@ -863,6 +869,39 @@ class Box1D(Geometry):
                                 minval=0.0, maxval=self.length)
         yz = jnp.zeros((n_walkers, 2), dtype=jnp.float32)
         return jnp.concatenate([x, yz], axis=1)
+
+    @property
+    def path_bounce_loop(self) -> BounceLoop:
+        """Return the bounded traversal of flights between the planes."""
+        budget = 32 if self.bounce_budget is None else self.bounce_budget
+        # A step starting on a wall can reflect before spending any length.
+        return BounceLoop(budget, fixed=False)
+
+    def path_step(self, r, step, key, label):
+        """Return the folded endpoint, mean displacement in metres and exhaustion flag.
+
+        For a sealed slab, each normal flight consumes a fraction of the
+        step time proportional to its normal length. The other coordinates
+        are linear in time over the full step, including steps parallel to a wall.
+        """
+        width = jnp.float32(self.length)
+        start = r[0]
+        length = jnp.abs(step[0])
+        direction = jnp.sign(step[0])
+        zero = jnp.zeros_like(length)
+
+        def flight(x, dx, remaining, moment, _):
+            wall = jnp.where(dx > 0, width, jnp.float32(0))
+            distance = (wall - x) * dx
+            hit = distance < remaining
+            end = jnp.where(hit, wall, x + remaining * dx)
+            moment = path_piece_moment(moment, start, x, dx, remaining, distance, end, hit, zero)
+            return (end, jnp.where(hit, -dx, dx), jnp.where(hit, remaining - distance, zero),
+                    moment, jnp.float32(0), jnp.bool_(False), hit)
+
+        flights = self.path_bounce_loop(flight, start, direction, length, state_init=zero)
+        mean_x = flights.state / jnp.where(length > 0, length, jnp.ones_like(length))
+        return self.reflect(r, step), jnp.concatenate((mean_x[None], step[1:] / 2)), flights.exhausted
 
     def _wall(self, r, step, kappa_over_D, rho_over_D, key):
         """Reflect off slab walls and accumulate surface-relaxation log-weight.

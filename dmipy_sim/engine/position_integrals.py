@@ -330,13 +330,13 @@ def walk_integrals(spec, n_walkers, duration, plan, *, seed, first_walker, requi
         if (isinstance(bounce_budget, (bool, np.bool_))
                 or not isinstance(bounce_budget, (int, np.integer)) or bounce_budget < 1):
             raise ValueError(f"bounce_budget must be a positive integer, got {bounce_budget!r}")
-        if geometry.bounce_loop is None:
+        if geometry.path_bounce_loop is None:
             raise ValueError("bounce_budget does not apply to a geometry without a bounce loop")
         geometry.bounce_budget = int(bounce_budget)
     elif 0 in spec.seeding.pools:
         geometry.bounce_budget = geometry.exterior_path_bounce_budget(longest_step)
     # Construct the selected kernel outside the JAX trace.
-    loop = geometry.bounce_loop
+    loop = geometry.path_bounce_loop
     budget = None if loop is None else int(loop.budget)
     if above_law:
         if budget is not None and budget > np.iinfo(np.int32).max:
