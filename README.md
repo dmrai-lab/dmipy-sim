@@ -279,6 +279,10 @@ sequence, tissue, scanner, orientation), the knob table that says what each one 
 which channel it needs, the operations from `replay` down to the per-walker primitives a study reuses, images
 from the hub, and two recipes. Every code block on its pages runs in the test suite.
 
+**[What it can do, per shape](docs/abilities.md)** is one table, written by `tools/ability_table.py` from the code itself:
+every shape a spec can state against closed and permeable walls, relaxation, field, MT, periodic domains, adaptive steps,
+exact path integrals and a compiled backend, each cell `yes`, `no: <the code's refusal>` or `unknown`.
+
 **[The step law, shown](docs/step-law.md)** is the evidence for the walk's step: the two-length step that carries the
 Gaussian step's moments, the operator of the engine's own reflection on the analytic pores, the oracle against it,
 the two-walk certificate every build records, and what the step costs. `tools/gen_step_law.py` regenerates every number
