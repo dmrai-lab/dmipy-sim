@@ -122,7 +122,34 @@ def _plant_unknown_pool_as_volume(mp):
     mp.setattr(m, "_spec_of_door", use_volume)
 
 
-PLANTS = {"wrong_instance": _plant_wrong_instance, "D_half": _plant_D_half, "leak": _plant_leak,
+def _plant_weights_left_out(mp):
+    from dmipy_sim.engine import surface_pool as m
+    mp.setattr(m, "_instance_weights", lambda counts, radii: np.ones(len(counts)))
+
+
+def _plant_weights_inverse_counts(mp):
+    from dmipy_sim.engine import surface_pool as m
+    mp.setattr(m, "_instance_weights", lambda counts, radii: counts.sum() / (len(counts) * counts))
+
+
+def _plant_radius_exchanged(mp):             # the weights read the radii of the other end of the list
+    from dmipy_sim.engine import surface_pool as m
+    orig = m._instance_weights
+    mp.setattr(m, "_instance_weights", lambda counts, radii: orig(counts, radii[::-1]))
+
+
+def _plant_voxel_floor_unweighted(mp):
+    from dmipy_sim.replay import bank
+    orig = bank.voxel_floor_coded
+    def unweighted(*a, w=None, **k):
+        return orig(*a, w=None, **k)
+    unweighted.__wrapped__ = orig
+    mp.setattr(bank, "voxel_floor_coded", unweighted)
+
+
+PLANTS = {"weights_left_out": _plant_weights_left_out, "weights_inverse_counts": _plant_weights_inverse_counts,
+          "radius_exchanged": _plant_radius_exchanged, "voxel_floor_unweighted": _plant_voxel_floor_unweighted,
+          "wrong_instance": _plant_wrong_instance, "D_half": _plant_D_half, "leak": _plant_leak,
           "round_to_nearest": _plant_round_to_nearest, "swap_orders": _plant_swap_orders, "arc_as_angle": _plant_arc_as_angle,
           "missing_centre": _plant_missing_centre, "unknown_pool_as_volume": _plant_unknown_pool_as_volume}
 
@@ -943,3 +970,143 @@ def test_surface_payload_from_file_against_circle(tmp_path, surface_spec_type):
     for grad, ca, cb, exact in ((G, zero, zero, cross), (axial_G, zero, zero, axial), (oblique, a, b, expected)):
         signal = surface_signal(rung, grad, gate, dt, s=1.0, D=D_ORACLE, A=A, a=ca, b=cb)
         assert abs(signal.value - exact) <= z_family(6) * signal.se + signal.err_max, (signal, exact)
+
+
+# ------------------------------------------------------------------ surface water without a field: an ordinary pack
+RADII3, CENTRES3 = [.53e-6, 1.37e-6, 2.61e-6], [(-2.5e-6, 0, 0), (2.5e-6, 0, 0), (0, 3e-6, 0)]
+DE, DL, T_FILE, K_FILE = .00614, .01097, .04, 64
+B_FILE = [1.7e9, 4.3e9]
+DIRECTIONS = {"along": (0, 0, 1), "across": (1, 0, 0), "oblique": (.61, .35, .71)}
+
+
+def _file_walk(spec_dict, n, *, counts=None, seed=11, **kw):
+    from dmipy_sim import walk
+    from dmipy_replay.spec.substrate import SubstrateSpec
+    return walk(SubstrateSpec.from_dict(spec_dict), n, T_FILE, envelope=_surface_envelope(T_FILE, K_FILE, G_max=0.5), seed=seed,
+                surface_basis_order=0, walkers_per_instance=counts, **kw)
+
+
+def _read_back(tmp_path, w, name="surface.rpk"):
+    """The walk's pack written by the ordinary writer and opened as any user opens it."""
+    from dmipy_replay import read_rpk
+    from dmipy_sim.replay.bank import build_replay_pack
+    build_replay_pack(w, id="test/" + name, license="CC0", citation=[], out_path=str(tmp_path / name))
+    return read_rpk(str(tmp_path / name))
+
+
+def _exact_circle(R, D, u, b):
+    u = np.asarray(u, float) / np.linalg.norm(u)
+    g = np.sqrt(b / (GAMMA ** 2 * DE ** 2 * (DL - DE / 3)))
+    return abs(oracle(R, pgse(g * np.hypot(u[0], u[1]), DE, DL), 24, D)) * np.exp(-b * u[2] ** 2 * D)
+
+
+def _read_signals(f, u):
+    from dmipy_replay.sequences import pgse as scanner_pgse
+    u = np.asarray(u, float) / np.linalg.norm(u)
+    return f.replay(scanner_pgse([u, u], DE, DL, bvalues=B_FILE, slew_rate=np.inf, n_t=4001))
+
+
+def _stated_error(f, z=4.0):
+    fid = f.meta["fidelity"]
+    return fid["err_max"] + z * fid["floor_max"]
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_surface_file_cylinder_against_the_circle(tmp_path, direction):
+    r = 5e-6
+    f = _read_back(tmp_path, _file_walk(spec_of(r, D_ORACLE, other_radius=1e-6, half=25e-6), 6000))
+    assert f.meta["compression"]["channels"] == {"susc_field_basis": {"declared": "absent"}}
+    assert not any(k.startswith("susc_path") for k in f.arrays)
+    got = _read_signals(f, DIRECTIONS[direction])
+    exact = [_exact_circle(r, D_ORACLE, DIRECTIONS[direction], b) for b in B_FILE]
+    assert np.abs(got - exact).max() <= _stated_error(f), (got, exact)
+
+
+@pytest.mark.parametrize("counts", ([3000, 3000, 3000], [4500, 2500, 1000]))
+def test_surface_file_three_circles_is_the_area_mean(tmp_path, counts):
+    D = D_ORACLE
+    f = _read_back(tmp_path, _file_walk(multi_spec_of(RADII3, CENTRES3, D, half=6e-6), sum(counts), counts=counts))
+    assert f.arrays["surface_instance"].tolist() == sum(([i] * n for i, n in enumerate(counts)), [])
+    u = DIRECTIONS["across"]          # the circles differ most across the axis: the weights are what the read depends on
+    exact = [sum(R * _exact_circle(R, D, u, b) for R in RADII3) / sum(RADII3) for b in B_FILE]
+    assert np.abs(_read_signals(f, u) - exact).max() <= _stated_error(f, z=3.0)
+
+
+def test_surface_file_voxel_floor_is_the_weighted_floor(tmp_path):
+    from dmipy_sim.replay import bank
+    from dmipy_sim.replay.bank import stated_envelope
+    voxel_floor_coded = getattr(bank.voxel_floor_coded, "__wrapped__", bank.voxel_floor_coded)   # the real one, even under a plant
+    f = _read_back(tmp_path, _file_walk(multi_spec_of(RADII3, CENTRES3, D_ORACLE, half=6e-6), 1500, counts=[900, 400, 200]))
+    w = np.asarray(f.arrays["spin_weights"], np.float64)
+    assert abs(w.mean() - 1) < 1e-6 and w[0] / w[-1] < 1      # the walkers of the smallest circle weigh least here
+    pv = f.meta["fidelity"]["per_voxel"]
+    cert = np.asarray(f.arrays["voxel_certificate"], np.float64)[..., 1]
+    from dmipy_replay.phantom.grid import Grid
+    ijk, pools, n, floor, _ = voxel_floor_coded(f.arrays, float(f.dt), int(f.n_t), Grid.from_meta(pv["grid"]), None,
+                                                stated_envelope(f), w=w, cell_wide=True)
+    np.testing.assert_allclose(cert.ravel(), floor.ravel(), rtol=1e-5)
+
+
+def test_surface_file_shards_join_to_the_one_walk(tmp_path):
+    from dmipy_sim.coefficient_walk import join_walks
+    data, counts = multi_spec_of(RADII3, CENTRES3, D_ORACLE, half=6e-6), [40, 30, 20]
+    whole = _file_walk(data, 90, counts=counts)
+    parts = [_file_walk(data, 35, counts=counts), _file_walk(data, 55, counts=counts, first_walker=35)]
+    a = _read_back(tmp_path, whole, "whole.rpk")
+    b = _read_back(tmp_path, join_walks(parts), "joined.rpk")
+    assert a.arrays.keys() == b.arrays.keys()
+    for name in a.arrays:
+        np.testing.assert_array_equal(a.arrays[name], b.arrays[name], err_msg=name)
+
+
+def test_surface_file_refuses_a_field_and_a_wall_relaxivity(tmp_path):
+    from dmipy_replay.spec.tissue import Tissue
+    f = _read_back(tmp_path, _file_walk(spec_of(2e-6, D_ORACLE, half=10e-6), 300))
+    from dmipy_replay.sequences import pgse as scanner_pgse
+    seq = scanner_pgse([[1, 0, 0]], DE, DL, bvalues=[1e9], slew_rate=np.inf, n_t=401)
+    with pytest.raises(Exception, match="(?i)susceptib|field"):
+        f.replay(seq, tissue=Tissue(chi_iso=-1e-7, chi_aniso=-1e-7), scanner=3.0)
+    with pytest.raises(Exception, match="(?i)rho2|relaxivity|surface"):
+        f.replay(seq, tissue=Tissue(rho2=1e-6))
+
+
+def test_surface_pack_with_a_field_is_still_refused():
+    from dmipy_sim import walk
+    from dmipy_sim.replay.bank import build_replay_pack
+    from dmipy_replay.spec.substrate import SubstrateSpec
+    w = walk(SubstrateSpec.from_dict(spec_of(2e-6, D_ORACLE, half=10e-6)), 4, .004, envelope=_surface_envelope(.004, 8))
+    with pytest.raises(ValueError, match="surface_pack_format"):
+        build_replay_pack(w, id="x", license="CC0", citation=[])
+
+
+def test_surface_counts_refused_by_name():
+    for bad in ([10, 10], [10, 0, 5], [10.0, 10, 10]):
+        with pytest.raises(ValueError, match="surface_pool_counts"):
+            _file_walk(multi_spec_of(RADII3, CENTRES3, D_ORACLE, half=6e-6), 12, counts=bad)
+    with pytest.raises(ValueError, match="surface_pool_counts"):          # more walkers than the counts hold
+        _file_walk(multi_spec_of(RADII3, CENTRES3, D_ORACLE, half=6e-6), 16, counts=[5, 5, 5])
+
+
+def _plant_fails(monkeypatch, plant, test, *args):
+    plant(monkeypatch)
+    with pytest.raises(AssertionError):
+        test(*args)
+
+
+def test_plant_weights_left_out_fails(monkeypatch, tmp_path):
+    _plant_fails(monkeypatch, _plant_weights_left_out, test_surface_file_three_circles_is_the_area_mean, tmp_path,
+                 [3000, 3000, 3000])
+
+
+def test_plant_weights_inverse_counts_fails(monkeypatch, tmp_path):
+    _plant_fails(monkeypatch, _plant_weights_inverse_counts, test_surface_file_three_circles_is_the_area_mean, tmp_path,
+                 [3000, 3000, 3000])
+
+
+def test_plant_radius_exchanged_fails(monkeypatch, tmp_path):
+    _plant_fails(monkeypatch, _plant_radius_exchanged, test_surface_file_three_circles_is_the_area_mean, tmp_path,
+                 [3000, 3000, 3000])
+
+
+def test_plant_voxel_floor_unweighted_fails(monkeypatch, tmp_path):
+    _plant_fails(monkeypatch, _plant_voxel_floor_unweighted, test_surface_file_voxel_floor_is_the_weighted_floor, tmp_path)

@@ -3723,8 +3723,10 @@ def build_replay_pack(walk, *, id, license, citation, weights=None, envelope=Non
                               provenance=provenance, pack_license=pack_license, pack_license_url=pack_license_url,
                               codec=codec, chunk_walkers=chunk_walkers)
     from ..coefficient_walk import CoefficientWalk
-    if isinstance(walk, CoefficientWalk) and (walk.work or {}).get("pool_rule") == "surface":
-        raise ValueError("surface_pack_format: ordinary replay packs do not declare a surface path basis")
+    surface = isinstance(walk, CoefficientWalk) and (walk.work or {}).get("pool_rule") == "surface"
+    if surface and (walk.field_coeffs is not None or walk.n_windows != 1):
+        raise ValueError("surface_pack_format: ordinary replay packs do not declare a surface path basis, and a surface "
+                         "pool's positions are one storage window (walk it with surface_basis_order=0)")
     if (sigma_star is None) != (planned_floor is None):
         raise ValueError("sigma_star (the numerical cap the codec is built for) and planned_floor (the Monte-Carlo floor "
                          "the walker count was planned for) are two inputs, stated together or not at all")
@@ -4135,6 +4137,11 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                 fid["err_max"] = max(float(fid["err_max"]), float(fid[ek]))
                 fid["floor_max"] = max(float(fid["floor_max"]), float(fid[fk]))
         fid["within_2x_floor"] = bool(fid["err_max"] <= 2.0 * fid["floor_max"])
+    if (cw.work or {}).get("pool_rule") == "surface":       # positions on a wall's instances: where each walker lives, and its weight
+        arrays["surface_instance"] = np.asarray(cw.stepping["instance"], np.int32)
+        chan_meta["susc_field_basis"] = dict(declared="absent")
+        if weights is not None:
+            arrays["spin_weights"] = np.asarray(weights, np.float32)
     comp = cw.compartment
     if comp is not None:
         cols = {"comp": (np.asarray(comp), cw.comp_events)}
@@ -4264,7 +4271,7 @@ def _build_coefficient_window(cw, *, id, license, citation, weights, envelope, b
                          substrate_frame=(None if substrate_frame is None else np.asarray(substrate_frame, float).tolist())),
         replay_envelope=replay_env,
         fidelity=fid, provenance=dict(provenance or {}, code=_code(), walk=dict(
-            kind="coefficient", stepping=cw.stepping,
+            kind="coefficient", stepping=cw.stepping and {k: v for k, v in cw.stepping.items() if not isinstance(v, np.ndarray)},
             # the permeability per object and over time the walk read (physics.membrane_kappa), the rule its walkers'
             # pools followed (spec.walk: PERMEABLE_POOL_RULE, IMPERMEABLE_POOL_RULE, DROP_POOL_CHANGE_RULE) and whether
             # they started at spatial equilibrium (physics.start_record), when it states them

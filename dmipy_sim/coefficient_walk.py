@@ -697,7 +697,8 @@ def join_walks(walks):
         if not all(surface):
             raise ValueError("join_walks: surface walks cannot be joined to volume walks")
         for rule in rules:
-            rule["field_read"] = {k: v for k, v in rule["field_read"].items() if k != "qv_increments_mean"}
+            if "field_read" in rule:
+                rule["field_read"] = {k: v for k, v in rule["field_read"].items() if k != "qv_increments_mean"}
     for j, r in enumerate(rules[1:], 1):
         if r != rules[0]:
             diff = sorted(k for k in set(r) | set(rules[0]) if r.get(k) != rules[0].get(k))
@@ -795,9 +796,10 @@ def join_walks(walks):
             if w.stepping is None or "instance" not in w.stepping:
                 raise ValueError("join_walks: a surface walk needs its per-walker instance IDs")
             instances.append(w.stepping["instance"])
-        qv = np.asarray(out["qv_field_increments"])
-        block["field_read"]["qv_increments_mean"] = [
-            float(x) for x in qv.sum(axis=1).mean(axis=0)]
+        if out["qv_field_increments"] is not None:
+            qv = np.asarray(out["qv_field_increments"])
+            block["field_read"]["qv_increments_mean"] = [
+                float(x) for x in qv.sum(axis=1).mean(axis=0)]
         stepping = dict(stepping or {}, instance=np.concatenate(instances))
     block = {k: block[k] for k in w0.block}                                   # the walk's own key order
     if work is not None and "block" in work:
