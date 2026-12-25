@@ -1577,17 +1577,27 @@ def union_weights(w, shard, voxel, pool):
     too, whichever shard they came from, by the mean of the shards' fractions (each census an independent
     estimate) over the union's count -- a 16 % first pass merged with its 84 % top-up as-is would weigh both
     passes equally, and the union's floor would be 36 % worse than its count deserves. ``shard``, ``voxel`` and
-    ``pool`` are per walker; a walker outside the grid (``voxel`` -1) keeps its weight."""
+    ``pool`` are per walker; a walker outside the grid (``voxel`` -1) keeps its weight. A shard whose walkers of a
+    (voxel, pool) do not weigh alike was weighted for another reason than its census, which this mean would erase: it is
+    refused by name (``merge_weights_not_a_census``)."""
     w = np.asarray(w, np.float64).copy(); shard = np.asarray(shard); voxel = np.asarray(voxel); pool = np.asarray(pool)
     held = voxel >= 0
     _, cell = np.unique(np.stack([voxel[held], pool[held]], 1), axis=0, return_inverse=True); cell = cell.reshape(-1)
     n_union = np.bincount(cell).astype(np.float64)
     _, own, n_own = np.unique(np.stack([shard[held], cell], 1), axis=0, return_inverse=True, return_counts=True); own = own.reshape(-1)
     fraction_own = np.bincount(own, weights=w[held])                        # each shard's fraction of its (voxel, pool)
+    if np.any(np.abs(w[held] - (fraction_own / n_own)[own]) > 1e-6 * (fraction_own / n_own)[own]):
+        raise ValueError("merge_weights_not_a_census: a shard's walkers of one (voxel, pool) do not weigh alike, so their weights are "
+                         "no census of it. Shards that are the pieces of one plan are merged with weights='planned'")
     cell_of_own = np.zeros(len(n_own), np.int64); cell_of_own[own] = cell
     shards_in_cell = np.bincount(cell_of_own, minlength=len(n_union)).astype(np.float64)
     fraction = np.bincount(cell_of_own, weights=fraction_own, minlength=len(n_union)) / shards_in_cell
     w[held] = fraction[cell] / n_union[cell]
+    return w
+
+
+def _planned_weights(w, shard, voxel, pool):
+    """The walker weights of the pieces of one plan, kept as they are (the signature of :func:`union_weights`)."""
     return w
 
 
@@ -1756,14 +1766,16 @@ def refuse_mixed_walk_backend(first_backend, backend, *, first, shard):
                          f"shard {shard!r} walked on {backend!r} (None means unstated)")
 
 
-def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, device="auto"):
+def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, device="auto", weights="independent"):
     """One pack from the shards of one walk: the packs of voxel blocks of the same substrate, walked with the
     same backend, parameters and codec (a distributed fill: each device seeds and walks its block and packs it with
     ``voxel_grid=``). Every walker-indexed array is concatenated shard after shard. The per-voxel certificate:
     with ``overlap="refuse"`` the shards hold disjoint voxels and the certificate is the union of their rows
     (two shards holding the same voxel are refused); with ``overlap="recertify"`` shards may share voxels -- the
     rounds a small machine walks one block in, or a top-up pass of the same block -- the walker weights are
-    renormalised to the union (:func:`union_weights`) and the per-voxel floor
+    renormalised to the union (``weights="independent"``: each shard sampled the whole and its walkers of a (voxel, pool)
+    sum to that pool's fraction, :func:`union_weights`) or kept as they are (``weights="planned"``: the shards are the
+    pieces of one plan, and each walker already has its weight in the whole), and the per-voxel floor
     of the union is read afresh from the merged coefficients (:func:`voxel_floor_coded`, over ``envelope``'s
     battery, default the envelope every pack is built against), the codec-error column ``nan`` as in an
     inherited certificate. The fidelity summary: the error is the largest over the shards (a bias bound); the floor is
@@ -1796,13 +1808,16 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
     own tensors. With ``out_path`` the merged tensors are streamed from the shards' to the file
     (:func:`write_rpk`) and the producer returns the mapped tensors with the merged header. Without
     ``out_path``, the tensors are concatenated in memory."""
-    with Run("merge_packs", params=dict(id=id, n_packs=len(packs), overlap=overlap, out_path=out_path)) as run:
+    with Run("merge_packs", params=dict(id=id, n_packs=len(packs), overlap=overlap, weights=weights, out_path=out_path)) as run:
         from dmipy_replay.phantom.grid import Grid
         from dmipy_replay.replay.container import read_safetensors
         from .weighted_field import (CHANNEL, check_identity, descriptor, identity, is_weighted_tensor,
                                      join_counter_runs, merge_weighted_tensors, weighted_tensors)
         if overlap not in ("refuse", "recertify"):
             raise ValueError("overlap is 'refuse' (disjoint voxel blocks) or 'recertify' (shards may share voxels; the floors are re-read)")
+        if weights not in ("independent", "planned"):
+            raise ValueError("weights is 'independent' (each shard sampled the whole) or 'planned' (the shards are the pieces of one plan)")
+        join_weights = union_weights if weights == "independent" else _planned_weights
         pks = [pk if isinstance(pk, ReplayPack) else read_rpk(pk) for pk in packs]
         first_backend = walk_backend(pks[0].meta) if pks else None
         for i, pk in enumerate(pks[1:], 1):
@@ -1921,7 +1936,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
                     _vox, _in = grid.bin(np.concatenate([_r_compression.position_starts(pk.arrays) for pk in pks]))
                     _key = np.where(_in, np.ravel_multi_index(tuple(np.clip(_vox, 0, np.asarray(grid.shape) - 1).T), tuple(grid.shape)), -1)
                     _pid = np.asarray(comp)[:, 0].astype(np.int64) if comp is not None else np.zeros(len(_key), np.int64)
-                    _w = union_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n), _key, _pid)
+                    _w = join_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n), _key, _pid)
                     arrays["spin_weights"] = _w.astype(np.float32)
                 _ijk, _pools_r, _n, _floor, _err = voxel_floor_coded([pk.arrays for pk in pks], float(pks[0].dt), int(pks[0].n_t),
                                                                      grid, comp, envelope or stated_envelope(pks[0]), w=_w, device=device,
@@ -1944,7 +1959,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             comp_start = _merged_start_pool(pks)
             keys = np.zeros(sum(n), np.int64)
             pools_start = keys if comp_start is None else comp_start[:, 0]
-            arrays["spin_weights"] = union_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64),
+            arrays["spin_weights"] = join_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64),
                                                    np.repeat(np.arange(len(pks)), n), keys, pools_start).astype(np.float32)
         elif overlap == "recertify" and "spin_weights" in arrays and "voxel_ijk" in arrays:
             # shards without a certificate (a writer that measures no floor) carry their walkers' own voxels: the union's
@@ -1952,7 +1967,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
             comp = _merged_start_pool(pks)
             _, _key = np.unique(np.concatenate(arrays["voxel_ijk"]).astype(np.int64), axis=0, return_inverse=True)
             _pid = np.asarray(comp)[:, 0].astype(np.int64) if comp is not None else np.zeros(len(_key), np.int64)
-            arrays["spin_weights"] = union_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n),
+            arrays["spin_weights"] = join_weights(np.concatenate(arrays["spin_weights"]).astype(np.float64), np.repeat(np.arange(len(pks)), n),
                                                    _key.reshape(-1), _pid).astype(np.float32)
         # the union's floor, read exactly from the shards' coefficients with the merged pack's final weights
         w_final = (np.concatenate(arrays["spin_weights"]) if isinstance(arrays["spin_weights"], list) else np.asarray(arrays["spin_weights"])
@@ -1966,7 +1981,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         contact_index = ([_contact_block_index(pk, f_["surface_quantisation_sums"]) for pk, f_ in zip(pks, window_fids[0])]
                          if all(f_.get("surface_quantisation_sums") is not None for f_ in window_fids[0]) else None)
         unions = [_union_window_fidelity(f_i, v_i, w_final, n, env_, device, ids=ids_, stated=envelope is not None,
-                                         renormalised=overlap == "recertify" and "spin_weights" in arrays,
+                                         renormalised=overlap == "recertify" and weights == "independent" and "spin_weights" in arrays,
                                          contact_index=contact_index)
                   for f_i, v_i in zip(window_fids, views)]
         cell_rows = []
@@ -1985,7 +2000,7 @@ def merge_packs(packs, *, id, out_path=None, overlap="refuse", envelope=None, de
         fid.update(_round_certificate(combine_window_fidelity(unions)) if n_win > 1 else unions[0])
         if n_win > 1:
             field_roundoff = combine_roundoff([(f.get("terms") or {}).get("field_roundoff") for f in fids], windows=False,
-                                              renormalised=overlap == "recertify" and "spin_weights" in arrays)
+                                              renormalised=overlap == "recertify" and weights == "independent" and "spin_weights" in arrays)
             if field_roundoff is not None:
                 fid["terms"]["field_roundoff"] = field_roundoff
         if cell_rows:
