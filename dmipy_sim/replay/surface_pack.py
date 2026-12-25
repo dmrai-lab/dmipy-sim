@@ -14,9 +14,9 @@ to a stated ``rate_max`` (rad/s; one bound, or one per order ``n = 1 .. N_b``) b
 constant ``A`` is exact (``A int gate dt``, the same for every walker); the field's orders beyond ``N_b`` are not in
 the pack, and a reading that supplies one is refused (``surface_basis_order``): their rest is the reader's bound.
 
-The substrate spec's dataclasses do not carry a surface pool yet, so this pack is held in memory as ``(arrays, meta)``
-and read by :func:`surface_signal`, the reference reading (the band projection of the gradient, the cosine projection
-of the gate on the basis' modes); it is not written as an ``.rpk`` file in this revision.
+The surface payload is ``(arrays, meta)``. The replay reader's surface rung uses this payload for
+the band projection of the gradient and the cosine projection of the field gate. Ordinary
+``ReplayPack`` admission does not yet declare this surface channel.
 """
 from __future__ import annotations
 

@@ -1,32 +1,14 @@
 """A pool that lives on a wall's surface: the declaration and its refusals.
 
-A pool of a substrate spec MAY live on one instance of a wall's surface instead of in a volume::
-
-    "pools": [..., {"id": 2, "name": "lamella", "on_surface": {"wall": "<wall name>", "instance": 0}, "D": 2e-9,
-                    "path_basis": {"order": 16}}]
-    "seeding": {"pools": [2], "rule": "uniform_by_area", ...}
-
-``instance`` is one instance's index, or ``"all"``: the pool then lives on every instance of the wall (one walk of
-many lamellae), seeded uniformly by area over their union, so an instance holds walkers in proportion to its radius.
-``path_basis.order`` is the pool's ``N_b``: its field path basis is ``{cos n phi, sin n phi, n = 1 .. N_b}`` about
-the walker's instance centre (``2 N_b`` channels; :data:`DEFAULT_BASIS_ORDER` when the pool states none). The
-constant is not a channel: ``int gate A dt`` is the same for every walker and the reader forms it exactly.
-
-Its walkers are confined to their surface instance: they never cross into a volume pool and no volume walker enters
-them (the pool is sealed). It contributes NO volume to water fractions; its water per area is the reader's business
-(a phantom states it), not the walk's, so the pool carries no ``water_fraction``. In this revision the only surface a
-pool may live on is a straight ``cylinder``; any other kind is refused by name (``surface_pool_kind``).
-
-This module reads that declaration from a spec DICT and resolves the surface instance (radius, centre, axis, the
-axial extent of the domain) for :func:`dmipy_sim.engine.surface_pool.walk_surface_pool`. The substrate spec's
-dataclasses and validator (``dmipy_replay.spec.substrate``, which refuses unknown pool keys and seeding rules) do not
-carry ``on_surface`` or ``uniform_by_area`` yet; until they do, a spec holding a surface pool is read here and nowhere
-else, and :func:`surface_pool_of` refuses a ``SubstrateSpec`` object by name (it cannot hold one).
+A substrate pool can declare ``on_surface = {"wall": name, "instance": index_or_all}`` and be seeded
+alone with ``uniform_by_area``. It holds no water fraction by volume. Walkers start in proportion to
+instance area and remain on their own instance. This module resolves box-aligned straight cylinders
+and their in-plane frame and axial seeding interval (metres). The path basis order is a walk setting.
 """
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
+from typing import NamedTuple, NoReturn, TypedDict
 
 import numpy as np
 
@@ -38,10 +20,8 @@ SURFACE_SEEDING_RULE = "uniform_by_area"
 ON_SURFACE_KEYS = ("wall", "instance")
 #: ``on_surface.instance`` for a pool on every instance of its wall.
 ALL_INSTANCES = "all"
-#: The path basis order ``N_b`` of a pool that declares none (``{cos n phi, sin n phi}``, ``n = 1 .. 16``).
+#: The default path basis order ``N_b`` (``{cos n phi, sin n phi}``, ``n = 1 .. 16``).
 DEFAULT_BASIS_ORDER = 16
-#: The keys of a pool's ``path_basis`` declaration.
-PATH_BASIS_KEYS = ("order",)
 
 
 def basis_channels(order):
@@ -136,12 +116,12 @@ class SurfaceInstances(NamedTuple):
         return out
 
 
-def _fail(code, msg):
+def _fail(code, msg) -> NoReturn:
     raise SurfacePoolError(code, msg)
 
 
 def surface_pools(spec):
-    """The names of the pools of ``spec`` (a dict) that declare ``on_surface``."""
+    """The names of the pools of ``spec`` (a SubstrateSpec or its dict) that declare ``on_surface``."""
     return [p.get("name") for p in (spec.get("pools") or []) if p.get("on_surface") is not None]
 
 
@@ -178,16 +158,16 @@ def _instance_geometry(surface, instance, where):
     return r, np.asarray(c, np.float64)
 
 
-def surface_pool_of(spec, pool=None):
+def surface_pool_of(spec, pool=None, *, order=DEFAULT_BASIS_ORDER):
     """The :class:`SurfacePool` of the pool ``pool`` (a name or id; the one surface pool when None) of ``spec``, a
-    substrate spec DICT carrying an ``on_surface`` pool on ONE instance (a pool on ``"all"`` is read by
+    SubstrateSpec or its dict carrying an ``on_surface`` pool on ONE instance (a pool on ``"all"`` is read by
     :func:`surface_instances_of`, which reads either).
 
     Refused by name (:class:`SurfacePoolError`, its ``code``):
 
-    * ``surface_pool_declaration``: ``spec`` is not a dict, the pool does not exist or declares no ``on_surface``,
+    * ``surface_pool_declaration``: ``spec`` is neither a SubstrateSpec nor a dict, the pool does not exist or declares no ``on_surface``,
       the declaration's keys are not exactly ``wall`` and ``instance``, the pool states no positive ``D``;
-    * ``surface_pool_basis``: the pool's ``path_basis`` is not ``{"order": N_b}`` with ``N_b`` a positive integer;
+    * ``surface_pool_basis``: ``order`` is not a positive integer;
     * ``surface_pool_wall``: the declaration names a wall the spec does not have;
     * ``surface_pool_kind``: the wall's surface is not a ``cylinder`` (the only kind of this revision);
     * ``surface_pool_instance``: the instance is not one of the surface's (nor ``"all"`` for
@@ -202,13 +182,13 @@ def surface_pool_of(spec, pool=None):
       interact with), or the surface instance leaves the domain's cross-section along a non-periodic axis (along a
       periodic one its centre must lie in the box: the instance wraps, its lab positions stay continuous).
     """
-    return _resolve(spec, pool, many=False)
+    return _resolve(spec, pool, many=False, order=order)
 
 
-def surface_instances_of(spec, pool=None):
-    """The :class:`SurfaceInstances` of the pool ``pool`` of ``spec`` (a dict): every instance of its wall for
+def surface_instances_of(spec, pool=None, *, order=DEFAULT_BASIS_ORDER):
+    """The :class:`SurfaceInstances` of the pool ``pool`` of ``spec`` (a SubstrateSpec or its dict): every instance of its wall for
     ``on_surface.instance = "all"``, the one instance otherwise. Refused by name as :func:`surface_pool_of` refuses."""
-    return _resolve(spec, pool, many=True)
+    return _resolve(spec, pool, many=True, order=order)
 
 
 def _all_instances(surface, where):
@@ -235,27 +215,24 @@ def _all_instances(surface, where):
     return r, c
 
 
-def _basis_order(p, name):
-    """The pool's declared path basis order ``N_b`` (:data:`DEFAULT_BASIS_ORDER` when it states none)."""
-    decl = p.get("path_basis")
-    if decl is None:
-        return DEFAULT_BASIS_ORDER
-    if not isinstance(decl, dict) or sorted(decl) != sorted(PATH_BASIS_KEYS):
-        _fail("surface_pool_basis", f"pool {name!r}.path_basis must hold exactly {list(PATH_BASIS_KEYS)}; got "
-                                    f"{decl!r}")
-    n = decl["order"]
-    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
-        _fail("surface_pool_basis", f"pool {name!r}.path_basis.order is N_b, a positive integer; got {n!r}")
-    return int(n)
+class _PoolFrame(TypedDict):
+    axis: tuple
+    e1: tuple
+    e2: tuple
+    z_min: float
+    z_max: float
+    D: float
+    order: int
 
 
-def _resolve(spec, pool, many):
+def _resolve(spec, pool, many, order):
     from dmipy_replay.spec.substrate import SubstrateSpec
     if isinstance(spec, SubstrateSpec):
-        _fail("surface_pool_declaration", "a SubstrateSpec cannot carry a surface pool in this revision (its pools "
-                                          "take no 'on_surface'); pass the spec as a dict")
+        spec = spec.to_dict()
     if not isinstance(spec, dict):
-        _fail("surface_pool_declaration", f"the spec is a dict; got {type(spec).__name__}")
+        _fail("surface_pool_declaration", f"expected a SubstrateSpec or a dict; got {type(spec).__name__}")
+    if isinstance(order, bool) or not isinstance(order, (int, np.integer)) or order < 1:
+        _fail("surface_pool_basis", f"order is a positive integer; got {order!r}")
     pools = spec.get("pools") or []
     named = surface_pools(spec)
     if pool is None:
@@ -267,6 +244,8 @@ def _resolve(spec, pool, many):
         _fail("surface_pool_declaration", f"no pool {pool!r}; pools are {[p.get('name') for p in pools]}")
     p = sel[0]
     name, pid = p.get("name"), p.get("id")
+    if "path_basis" in p:
+        _fail("surface_pool_basis", "path_basis belongs to the walk; pass order= outside the substrate spec")
     where = f"pool {name!r}.on_surface"
     decl = p.get("on_surface")
     if decl is None:
@@ -292,7 +271,6 @@ def _resolve(spec, pool, many):
     if kind not in SURFACE_POOL_KINDS:
         _fail("surface_pool_kind", f"{where}: wall {wname!r} is a {kind!r} surface; a pool may live on "
                                    f"{list(SURFACE_POOL_KINDS)} only in this revision")
-    order = _basis_order(p, name)
     if decl["instance"] == ALL_INSTANCES:
         if not many:
             _fail("surface_pool_instance", f"{where} declares every instance ({ALL_INSTANCES!r}); read it with "
@@ -338,8 +316,8 @@ def _resolve(spec, pool, many):
     e1 = np.zeros(3); e1[others[0]] = 1.0
     e2 = np.cross(a, e1)
     c_axis = centers.copy(); c_axis[:, j] = 0.0       # the centre's foot on the axis' origin: z is the box coordinate
-    frame = dict(axis=tuple(float(x) for x in a), e1=tuple(float(x) for x in e1), e2=tuple(float(x) for x in e2),
-                 z_min=float(lo[j]), z_max=float(hi[j]), D=float(D), order=order)
+    frame = _PoolFrame(axis=tuple(float(x) for x in a), e1=tuple(float(x) for x in e1), e2=tuple(float(x) for x in e2),
+                       z_min=float(lo[j]), z_max=float(hi[j]), D=float(D), order=int(order))
     if many:
         inst = decl["instance"] if decl["instance"] == ALL_INSTANCES else int(decl["instance"])
         return SurfaceInstances(pool=str(name), pool_id=int(pid), wall=str(wname), instance=inst,

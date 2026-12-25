@@ -58,18 +58,17 @@ def own_n2_max(chi_eff_sin2, B0, chi_ratio=1.0, g_range=(0.4, 1.0), n_r=64, n_g=
     return best
 
 
-def spec_of(r, D, order, half=5e-6):
+def spec_of(r, D, half=5e-6):
     """One surface pool on one cylinder surface of radius ``r`` (centred off the origin), open along the axis."""
     return {"substrate_spec_version": "0.1", "id": "tools/surface-pool-rate-cert",
             "domain": {"box_min": [-half] * 3, "box_max": [half] * 3, "boundary": ["periodic", "periodic", "open"]},
             "pools": [{"id": 0, "name": "extra", "D": None, "water_fraction": 1.0},
-                      {"id": 1, "name": "lamella", "on_surface": {"wall": "sheath", "instance": 0}, "D": D,
-                       "path_basis": {"order": order}}],
+                      {"id": 1, "name": "lamella", "on_surface": {"wall": "sheath", "instance": 0}, "D": D}],
             "walls": [{"name": "sheath", "inside_pool": 0, "outside_pool": None,
                        "surface": {"kind": "cylinder", "axis": [0.0, 0.0, 1.0],
                                    "instances": {"centers": [[0.25e-6, -0.15e-6, 0.0]], "radii": [r]}},
                        "permeability": {"in_to_out": 0.0, "out_to_in": 0.0}}],
-            "seeding": {"pools": [1], "rule": "uniform_by_area", "weights": "water_fraction"}}
+            "seeding": {"pools": [1], "rule": "uniform_by_area"}}
 
 
 def certificate_columns(fidelity, err_share):
@@ -120,7 +119,7 @@ def main(argv=None):
             for r in a.radii:
                 order = len(next(iter(tables.values())))
                 t0 = time.time()
-                w = walk_surface_pool(spec_of(r, D, order), a.walkers, a.T, K=a.K, sub_steps=sub, seed=a.seed)
+                w = walk_surface_pool(spec_of(r, D), a.walkers, a.T, K=a.K, sub_steps=sub, seed=a.seed, order=order)
                 t_walk = time.time() - t0
                 env = Envelope(name="rate-cert", band_hz=w.K / (2 * w.T), G_max=G_max, B0_list=(), chi_max=None,
                                rho2_max=None, max_refocusing_pulses=None)
