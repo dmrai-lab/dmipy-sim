@@ -157,7 +157,7 @@ def surface_walk_cost(n, T_max, *, K, block_h, sub_steps, window_T, K_c3, order)
     position and angular basis reads, and requires no collision or wall length scale.
     """
     sub_steps = 8 if sub_steps is None else sub_steps
-    for name, value in (("n_walkers", n), ("K", K), ("sub_steps", sub_steps), ("order", order or 1)):
+    for name, value in (("n_walkers", n), ("K", K), ("sub_steps", sub_steps), ("order", 1 if order == 0 else order)):
         if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
             raise ValueError(f"surface_pool_resolution: {name} must be a positive integer; got {value!r}")
     if K_c3 is None:
@@ -205,13 +205,13 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
     from dmipy_replay.replay.compression import cosine_band_scale
     from ..coefficient_walk import CoefficientWalk, ensemble_block_stats
     from ..spec.surface_pool import surface_instances_of, basis_channels
-    sp = surface_instances_of(spec, pool, order=order or 1)
+    sp = surface_instances_of(spec, pool, order=1 if order == 0 else order)
     channels = basis_channels(sp.order) if order else ()
     if not order:
         sp = sp._replace(order=0)
-    counts = weights = None
-    if walkers_per_instance is not None:
-        counts = np.asarray(walkers_per_instance)
+    counts = None if walkers_per_instance is None else np.asarray(walkers_per_instance)
+    weights: np.ndarray | None = None
+    if counts is not None:
         if (counts.shape != (sp.n,) or counts.dtype.kind not in "iu" or (counts < 1).any()
                 or int(first_walker) + int(n) > counts.sum()):
             raise ValueError(f"surface_pool_counts: walkers_per_instance is {sp.n} positive integers whose sum covers "
@@ -242,12 +242,12 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
                 return _surface_step(c, xi, sig, R), None
 
             kind = Kind(inner=inner, pos_of=lambda c: _lab(c[0], c[1], c[2], R, cen, e1, e2, ax), read_pos_of=lambda c: c[0])
-            read = (lambda s: _basis(s, R, order)) if order else None
+            read = lambda s: _basis(s, R, order)
             phys0 = (s0, z0, R)
             carry0 = (phys0, read(s0) if order else None, None, None)
 
             def interval(c, b):
-                c, mom = moment_scan(kind, c, sub_steps, m, dtype=_acc, read=read, n_ch=n_ch, n_read=n_read,
+                c, mom = moment_scan(kind, c, sub_steps, m, dtype=_acc, read=read if order else None, n_ch=n_ch, n_read=n_read,
                                      dt_f=n_read * dt, step0=b * sub_steps, keep_reads=raw)
                 phys = c[0]
                 ys = (kind.pos_of(phys), phys[0], phys[1], mom[8] if raw else None)
@@ -299,14 +299,15 @@ def walk_surface_pool(spec, n, T_max, *, pool=None, K=None, block_h=None, sub_st
     cat = lambda k: np.concatenate([p[k] for p in parts], axis=0)
     C, resid, qp = (cat(k) for k in ("C", "resid", "qp"))
     fc, qf, qd = (cat(k) if order else None for k in ("fc", "qf", "qd"))
-    rawcat = lambda k: np.concatenate([p[k] for p in parts if k in p], axis=0) if n_raw and k in parts[0] else None
+    def rawcat(k):
+        return np.concatenate([p[k] for p in parts if k in p], axis=0) if n_raw and k in parts[0] else None
     k0 = float(np.abs(resid).max()) if resid.size else 0.0
     block = dict(h=float(h), m=m, n_blocks=int(n_bw * n_win), rule=("band" if block_h is None else "given"),
                  precision=np.dtype(_acc).name, projection_precision=np.dtype(_acc).name,
                  **ensemble_block_stats(C, qp, None, k0, sp.D, T_max))
     if order:
         block["field_read"] = dict(interval_s=float(n_read * dt), reads_per_block=int(math.ceil(sub_steps / n_read)),
-                                   rule="given", qv_increments_mean=[float(x) for x in qd.sum(axis=1).mean(axis=0)])
+                                   rule="given", qv_increments_mean=[float(x) for x in np.asarray(qd).sum(axis=1).mean(axis=0)])
     work = dict(pool_rule="surface", surface_pool=sp.to_dict(), volume_fraction=0.0,
                 step_rule=dict(kind="exact_gaussian_arc_axial", dt_s=float(dt), sigma_m=float(sigma)),
                 walker_steps=cost.walker_steps, n_hits=cost.wall_hits,

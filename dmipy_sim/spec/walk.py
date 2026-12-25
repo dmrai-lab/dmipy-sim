@@ -461,7 +461,7 @@ def _walk_seeded_surface(spec, options, *, measure, calibrate):
     order = options["surface_basis_order"]
     order = DEFAULT_BASIS_ORDER if order is None else order
     pool = spec.seeding.pools[0]
-    surface_instances_of(spec, pool, order=order or 1)
+    surface_instances_of(spec, pool, order=1 if order == 0 else order)
     K = options["K"]
     if K is None:
         K = envelope.mode_count(float(duration if options["window_T"] is None else options["window_T"]))
