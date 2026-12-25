@@ -352,6 +352,54 @@ def prism_open_axis(V, F, periodic, vmin, vmax, tol_frac=1e-5):
     return None
 
 
+#: two rims meet across the periodic face when no point of one lies further from the other than this share of the
+#: longest rim edge: two polygons of different vertex counts on one circle differ by the sagitta of an edge
+RIM_TOL = 0.05
+
+
+def open_ends_gap(V, F, axis, periodic, vmin, vmax):
+    """``(gap, allowed)``: how far the rim on one face of the periodic ``axis`` lies from the rim on the other.
+
+    The box repeats along ``axis``, so the rim at the upper face must be the rim at the lower one, as curves, up to
+    whole periods on the other periodic axes. Else the continued surface has a hole at the face, and a walker comes
+    out on the other side of the wall without crossing it. ``gap`` is the largest distance from a vertex or an edge's
+    middle of either rim to the other rim's edges (``inf`` where only one face carries a rim); ``allowed`` is
+    :data:`RIM_TOL` of the longest rim edge.
+    """
+    from scipy.spatial import cKDTree
+    V = np.asarray(V, float)
+    vmin = np.asarray(vmin, float); L = np.asarray(vmax, float) - vmin
+    across = [a for a in range(3) if a != axis]
+    period = np.array([L[a] if periodic[a] else 0.0 for a in across])
+    edges = V[_boundary_edges(F)]
+    upper = edges[:, :, axis].mean(1) > vmin[axis] + L[axis] / 2
+    rims = [edges[side][:, :, across] for side in (~upper, upper)]
+    allowed = RIM_TOL * float(np.linalg.norm(edges[:, 1] - edges[:, 0], axis=1).max())
+    if not len(rims[0]) or not len(rims[1]):
+        return float("inf"), allowed
+
+    def near(d):
+        """The difference ``d`` under the nearest image of the other periodic axes."""
+        return d - np.where(period > 0, period * np.round(d / np.where(period > 0, period, 1.0)), 0.0)
+
+    def furthest(rim, other):
+        points = np.concatenate([rim[:, 0], rim.mean(1)])
+        middle = other.mean(1)
+        # the nearest edges by their middles, the images of the periodic axes included
+        shifts = np.array([[i, j] for i in ((-1, 0, 1) if period[0] else (0,)) for j in ((-1, 0, 1) if period[1] else (0,))])
+        tree = cKDTree((middle[None] + (shifts * period)[:, None]).reshape(-1, 2))
+        base = np.where(period > 0, vmin[across] + np.mod(points - vmin[across], np.where(period > 0, period, 1.0)), points)
+        k = min(16, tree.n)
+        _, index = tree.query(base, k=k)
+        edge = other[np.asarray(index).reshape(len(points), k) % len(other)]
+        a, along = edge[:, :, 0], edge[:, :, 1] - edge[:, :, 0]
+        d = near(points[:, None] - a)
+        s = np.clip((d * along).sum(-1) / np.maximum((along ** 2).sum(-1), 1e-300), 0.0, 1.0)
+        return float(np.linalg.norm(d - s[..., None] * along, axis=-1).min(1).max())
+
+    return max(furthest(rims[0], rims[1]), furthest(rims[1], rims[0])), allowed
+
+
 def periodic_open_contains(V, F, axis, periodic, vmin, vmax, pts):
     """Exact "inside" for a surface whose only boundary lies on the two faces of the periodic ``axis``.
 
@@ -366,6 +414,10 @@ def periodic_open_contains(V, F, axis, periodic, vmin, vmax, pts):
        box; the point is inside the periodic surface iff it is inside an odd number of them, and only the
        translates whose extent meets the box can contain a point of it, so testing ``p - k L`` against the
        stored surface for those ``k`` is complete.
+
+    The surface's two rims must meet across the face (:func:`open_ends_gap`), which :class:`Mesh` checks. A point
+    on the face lies in the plane of a rim, where the ray would graze every rim edge: it is read one millionth of the
+    box inside the face.
 
     A ray ALONG ``axis`` would leave through the open ends of a tube that continues across the face; this
     one never does. Edge and vertex hits are resolved by :func:`mesh_contains_fast`, which casts the ray as
@@ -383,6 +435,7 @@ def periodic_open_contains(V, F, axis, periodic, vmin, vmax, pts):
     for a in range(3):
         if periodic[a]:
             q[:, a] = vmin[a] + np.mod(q[:, a] - vmin[a], L[a])
+    q[:, axis] = np.clip(q[:, axis], vmin[axis] + 1e-6 * L[axis], vmax[axis] - 1e-6 * L[axis])
     u, w = [a for a in range(3) if a != axis]          # the ray runs along u, in the plane of axis
     ks = []
     for a in (u, w):
@@ -1494,6 +1547,13 @@ class Mesh(Geometry):
                 need = n_walkers - sum(len(a) for a in out)
             return jnp.asarray(np.concatenate(out)[:n_walkers], jnp.float32)
 
+        axis = prism_open_axis(V, F, self.periodic, self.vmin, self.vmax)
+        if axis is not None:
+            gap, allowed = open_ends_gap(V, F, axis, self.periodic, self.vmin, self.vmax)
+            raise ValueError(
+                f"init_positions cannot seed this open surface: the ends of the tube do not meet across the face of "
+                f"the periodic axis {axis}: the largest distance between the two rims is {gap:.3g} m, {allowed:.3g} m is "
+                f"allowed. Repeated, the surface would have a hole there.")
         n_open = surface_topology(V, F)["boundary_edges"]
         raise ValueError(
             f"init_positions cannot seed this OPEN surface: {n_open} boundary edge(s), and no periodic "
@@ -1517,10 +1577,15 @@ class Mesh(Geometry):
         return self._closed
 
     def _open_axis(self):
-        """The periodic axis carrying this surface's whole boundary (:func:`prism_open_axis`), cached -- a
-        property of the mesh, not of a call; ``None`` for a closed surface or one open for another reason."""
+        """The periodic axis carrying this surface's whole boundary (:func:`prism_open_axis`), its two rims meeting
+        across the face (:func:`open_ends_gap`), cached -- a property of the mesh, not of a call; ``None`` for a
+        closed surface or one open for another reason."""
         if getattr(self, "_open_ax", "unset") == "unset":
-            self._open_ax = prism_open_axis(self.vertices, self.faces, self.periodic, self.vmin, self.vmax)
+            axis = prism_open_axis(self.vertices, self.faces, self.periodic, self.vmin, self.vmax)
+            if axis is not None:
+                gap, allowed = open_ends_gap(self.vertices, self.faces, axis, self.periodic, self.vmin, self.vmax)
+                axis = axis if gap <= allowed else None
+            self._open_ax = axis
         return self._open_ax
 
     def _contains_open(self, axis, pts):

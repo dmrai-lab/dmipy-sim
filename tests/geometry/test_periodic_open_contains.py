@@ -98,6 +98,18 @@ def test_the_ray_runs_across_the_axis_not_along_it():
     np.testing.assert_array_equal(got, [True, True, False])
 
 
+def test_points_exactly_on_the_periodic_face_are_read_as_inside_or_outside():
+    """The plane of a rim: the ray grazes the rim's own edges there."""
+    n, L, r = 48, 12e-6, 2e-6
+    V, F = _prism(n, r, (0.0, 0.0), L)
+    xy = np.random.default_rng(0).uniform(-3e-6, 3e-6, (4000, 2))
+    want = _in_regular_polygon(xy, np.zeros((1, 2)), np.array([r]), n, L)
+    for z in (-L / 2, L / 2):
+        p = np.c_[xy, np.full(len(xy), z)]
+        np.testing.assert_array_equal(
+            periodic_open_contains(V, F, 2, (True, True, True), [-L / 2] * 3, [L / 2] * 3, p), want)
+
+
 def test_images_on_the_other_periodic_axes_are_met():
     """A tube poking through the +x face is inside, near -x, by its image alone; a ray that met only the
     stored copy would call the point outside."""
@@ -135,3 +147,57 @@ def test_helix_membership_and_uniform_seeding():
     frac = got.mean()
     se = np.sqrt(frac * (1 - frac) / len(p))
     assert abs(frac - np.pi * r**2 / L**2) < 3 * se + 0.01 * frac
+
+
+def _rings(counts, radius, shift, L):
+    """``(V, F)`` of a tube along z built ring by ring: ``counts`` vertices, ``radius(z)`` and the centre's ``shift(z)``."""
+    V, F, start = [], [], []
+    for z, n in zip(np.linspace(-L / 2, L / 2, len(counts)), counts):
+        start.append(sum(len(ring) for ring in V))
+        a = np.arange(n) * 2 * np.pi / n
+        V.append(np.stack([shift(z) + radius(z) * np.cos(a), radius(z) * np.sin(a), np.full(n, z)], 1))
+    for i, (n, m) in enumerate(zip(counts, counts[1:])):
+        j = k = 0
+        while j < n or k < m:                      # advance on the ring that lags behind in angle
+            low, high = start[i] + j % n, start[i + 1] + k % m
+            if k == m or (j < n and (j + 1) * m <= (k + 1) * n):
+                F.append((low, start[i] + (j + 1) % n, high)); j += 1
+            else:
+                F.append((low, start[i + 1] + (k + 1) % m, high)); k += 1
+    return np.concatenate(V), np.asarray(F, np.int64)
+
+
+@pytest.mark.parametrize("radius, shift", [(lambda z: 2e-6 + z / 6, lambda z: 0.0), (lambda z: 2e-6, lambda z: z / 4)],
+                         ids=["cone", "slanted"])
+def test_a_tube_whose_ends_do_not_meet_across_the_face_is_refused_by_name(radius, shift):
+    """1 um wide at one face and 3 um at the other, or leaving 3 um beside where it enters: repeated, the surface has a
+    hole at the face, through which water would leave without crossing the wall."""
+    L = 12e-6
+    V, F = _rings([48] * 12, radius, shift, L)
+    m = Mesh(V, F, periodic=True, voxel_min=[-L / 2] * 3, voxel_max=[L / 2] * 3, feature_radius=1e-6, pool="intra")
+    with pytest.raises(ValueError, match="the ends of the tube do not meet across the face"):
+        m.init_positions(100, jax.random.PRNGKey(0))
+    assert m._open_axis() is None
+
+
+@pytest.mark.parametrize("counts, shift", [
+    ([48, 56, 64], lambda z: 0.0),                 # other vertices on the same circle at the two faces
+    ([48] * 12, lambda z: z),                      # leaves one whole period beside where it enters
+], ids=["other_vertices", "one_period_beside"])
+def test_a_tube_whose_ends_meet_as_curves_is_seeded(counts, shift):
+    L, r = 12e-6, 2e-6
+    V, F = _rings(counts, lambda z: r, shift, L)
+    m = Mesh(V, F, periodic=True, voxel_min=[-L / 2] * 3, voxel_max=[L / 2] * 3, feature_radius=r, pool="intra")
+    p = np.asarray(m.init_positions(2000, jax.random.PRNGKey(0)), float)
+    d = p[:, :2] - np.stack([shift(p[:, 2]) * np.ones(len(p)), np.zeros(len(p))], 1)
+    d -= L * np.round(d / L)
+    assert (np.hypot(*d.T) < r * 1.001).all()
+
+
+def test_a_bundle_with_one_tube_that_does_not_meet_is_refused():
+    L = 12e-6
+    a, b = _rings([48] * 6, lambda z: 1.5e-6, lambda z: -3e-6, L), _rings([48] * 6, lambda z: 1.5e-6, lambda z: 3e-6 + z / 30, L)
+    m = Mesh(np.concatenate([a[0], b[0]]), np.concatenate([a[1], b[1] + len(a[0])]), periodic=True,
+             voxel_min=[-L / 2] * 3, voxel_max=[L / 2] * 3, feature_radius=1.5e-6, pool="intra")
+    with pytest.raises(ValueError, match="largest distance between the two rims is 4e-07 m"):
+        m.init_positions(100, jax.random.PRNGKey(0))
