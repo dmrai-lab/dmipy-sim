@@ -212,7 +212,8 @@ def test_a_walker_across_a_face_is_no_sample_of_the_neighbour():
     zero = np.zeros(small + large, np.int64)
     both = union_weights(weights, np.repeat([0, 1], [small, large]), zero, zero, on_face=near)
     np.testing.assert_allclose(both.sum(), 1, rtol=1e-12)
-    assert abs(union_weights(own, apart, vox, pool)[vox == 1].sum() - 0.5) < 1e-3     # counted as a sample, it halves the pool
+    with pytest.raises(ValueError, match="^merge_censuses_disagree: voxel 1"):        # counted as a sample, it would halve the pool
+        union_weights(own, apart, vox, pool)
     with pytest.raises(ValueError, match="^merge_weights_not_a_census:"):
         union_weights(own, together, vox, pool)
 
@@ -238,3 +239,82 @@ def test_shards_agree_to_rounding_and_differ_for_real(shards, tmp_path):
     meta = copy.deepcopy(b.meta); meta["walk_params"]["T_max"] = meta["walk_params"]["T_max"] * 2
     with pytest.raises(ValueError, match="differ in walk_params"):
         merge_packs([a, ReplayPack(dict(b.arrays), meta)], id="t/other", overlap="refuse")
+
+
+# ---- two censuses of one (voxel, pool) that disagree are refused, not averaged -------------------------------------------------
+
+def _census_shards(n_vox, n_per, fractions):
+    """Walkers of ``len(fractions)`` shards over ``n_vox`` voxels of one pool: shard ``s`` has ``n_per`` walkers per voxel
+    weighing alike, summing to ``fractions[s](voxel)``. Returns ``(w, shard, voxel, pool)``."""
+    shard = np.repeat(np.arange(len(fractions)), n_vox * n_per)
+    voxel = np.tile(np.repeat(np.arange(n_vox), n_per), len(fractions))
+    w = np.concatenate([np.repeat(f(np.arange(n_vox)) / n_per, n_per) for f in fractions])
+    return w, shard, voxel, np.zeros(w.size, np.int64)
+
+
+def test_a_second_piece_holding_half_the_pool_is_refused_and_named():
+    from dmipy_sim.replay.bank import union_weights
+    base = lambda v: 0.4 + 0.2 * (v % 3) / 2
+    half = lambda v: np.where(v == 7, 0.5 * base(v), base(v))                # shard 1 holds half of voxel 7's pool
+    w, shard, voxel, pool = _census_shards(200, 300, [base, half, base])
+    with pytest.raises(ValueError, match=r"^merge_censuses_disagree: voxel 7, pool 0: shard 1 holds a fraction") as e:
+        union_weights(w, shard, voxel, pool)
+    assert "weights='planned'" in str(e.value) and "standard errors" in str(e.value) and "300 walkers" in str(e.value)
+    # the pieces of one plan keep their weights, and shards that agree are merged as before
+    w2, shard2, voxel2, pool2 = _census_shards(200, 300, [base, base, base])
+    joined = union_weights(w2, shard2, voxel2, pool2)
+    np.testing.assert_allclose(np.bincount(voxel2, weights=joined), base(np.arange(200)) , rtol=1e-12)
+
+
+def test_nine_tenths_of_the_pool_is_seen_only_where_the_counts_allow_it():
+    """A piece holding nine tenths differs by 0.1 f: 1.3 standard errors at 300 walkers a voxel (not seen, and not
+    refused), 10 at 20,000 (seen)."""
+    from dmipy_sim.replay.bank import union_weights
+    base = lambda v: np.full(v.shape, 0.5)
+    nine = lambda v: np.where(v == 3, 0.45, 0.5)
+    w, shard, voxel, pool = _census_shards(20, 300, [base, nine])
+    assert abs(union_weights(w, shard, voxel, pool)[(voxel == 3)].sum() - 0.475) < 1e-9     # the mean of the two, unseen
+    w, shard, voxel, pool = _census_shards(20, 20000, [base, nine])
+    with pytest.raises(ValueError, match="^merge_censuses_disagree: voxel 3, pool 0"):
+        union_weights(w, shard, voxel, pool)
+
+
+def test_the_censuses_are_compared_per_pool_so_that_two_pools_errors_cannot_cancel():
+    """Shard 1 holds half of pool 0 and the matching excess of pool 1: the voxel's total agrees, the pools do not."""
+    from dmipy_sim.replay.bank import union_weights
+    n = 400
+    shard = np.repeat([0, 0, 1, 1], n); pool = np.repeat([0, 1, 0, 1], n); voxel = np.zeros(4 * n, np.int64)
+    f = np.array([0.4, 0.4, 0.2, 0.6])
+    w = np.repeat(f / n, n)
+    with pytest.raises(ValueError, match="^merge_censuses_disagree: voxel 0, pool [01]"):
+        union_weights(w, shard, voxel, pool)
+
+
+def test_sound_merges_of_many_voxels_are_refused_by_chance_less_than_once_in_a_thousand():
+    """1,000 merges of 2,000 voxels x 2 pools x 3 shards, each cell read as the walk reads it (N >= 200 uniform draws, the
+    acceptance the fraction, the walkers the accepted draws up to the count wanted): the check refuses none beyond 1 in 1,000."""
+    from dmipy_sim.replay.bank import census_limit, refuse_disagreeing_censuses
+    rng = np.random.default_rng(11)
+    cells, shards = 4000, 3
+    refused = 0
+    for _ in range(1000):
+        p = rng.uniform(0.02, 1.0, cells)
+        want = rng.integers(5, 300, cells)
+        N = np.maximum(200, np.ceil(1.3 * want / p)).astype(np.int64)
+        acc = rng.binomial(np.tile(N, (shards, 1)), np.tile(p, (shards, 1)))
+        n = np.minimum(acc, want)
+        f = acc / N
+        keep = n > 0
+        cell = np.tile(np.arange(cells), (shards, 1))
+        sh = np.repeat(np.arange(shards)[:, None], cells, 1)
+        try:
+            refuse_disagreeing_censuses(cell[keep], sh[keep], f[keep], n[keep])
+        except ValueError:
+            refused += 1
+    assert refused <= 1
+    assert 4.5 < census_limit(2 * cells) < 6.0               # the limit follows from the comparison count
+
+
+def test_the_limit_grows_with_the_number_of_comparisons():
+    from dmipy_sim.replay.bank import census_limit
+    assert census_limit(1) < census_limit(100) < census_limit(1_000_000)
