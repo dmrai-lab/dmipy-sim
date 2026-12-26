@@ -74,7 +74,7 @@ def _cut_phase(pk, seq, K):
 # ------------------------------------------------------------------ the plan
 def test_a_plan_states_its_counts_error_source_and_bytes(pack):
     seq = _battery()["ogse200"]
-    plan = pack.plan(seq)
+    plan = pack.plan(seq, tol=PLAN_TOL)
     assert isinstance(plan, ReadPlan)
     assert 0 < plan.K < pack.K and plan.K_stored == pack.K and plan.bands_chosen == "planned"
     assert plan.band_error <= plan.limit and plan.tol == PLAN_TOL and (plan.floor, plan.floor_source) == floor_of(pack.meta, pack.n_walkers)
@@ -93,7 +93,7 @@ def test_a_tighter_tolerance_plans_more_bands(pack):
     for name, seq in _battery().items():
         Ks = [pack.plan(seq, tol=tol).K for tol in (1.0, 0.25, 0.05, 0.01, 0.001)]
         assert Ks == sorted(Ks), name
-    assert pack.plan(_battery()["ogse100"], tol=1e-6).K > pack.plan(_battery()["ogse100"]).K
+    assert pack.plan(_battery()["ogse100"], tol=1e-6).K > pack.plan(_battery()["ogse100"], tol=PLAN_TOL).K
 
 
 def test_the_plan_is_the_columnar_planners_on_a_shared_case(pack):
@@ -104,7 +104,7 @@ def test_the_plan_is_the_columnar_planners_on_a_shared_case(pack):
     col = ColumnarPack.__new__(ColumnarPack)
     col.meta, col.K, col.floor = meta, pack.K, floor_of(pack.meta, pack.n_walkers)[0]
     for seq in _battery().values():
-        plan = stamped.plan(seq)
+        plan = stamped.plan(seq, tol=PLAN_TOL)
         assert plan.band_variance.startswith("stored: header columnar.band_variance")
         col.band_groups = list(range(pack.K + 1))                         # every count a candidate
         K_c, err_c = col.bands_for(seq, tol=PLAN_TOL)
@@ -114,17 +114,17 @@ def test_the_plan_is_the_columnar_planners_on_a_shared_case(pack):
         assert K_g == next(g for g in col.band_groups if g >= plan.K) and err_g <= plan.limit
     # the stored record is the plan's source and changes it: a larger variance asks for more bands
     seq = _battery()["ogse200"]
-    assert stamped.plan(seq).K >= pack.plan(seq).K
+    assert stamped.plan(seq, tol=PLAN_TOL).K >= pack.plan(seq, tol=PLAN_TOL).K
 
 
 def test_a_pack_with_no_variance_and_no_diffusivity_is_refused_by_name(pack):
     wp = {k: v for k, v in pack.meta["walk_params"].items() if k != "diffusivity"}
     with pytest.raises(ValueError, match="states a contact bound rho2_over_D_max and no diffusivity"):
-        ReplayPack(pack.arrays, dict(pack.meta, walk_params=wp)).plan(_battery()["pgse"])     # its envelope cannot be read
+        ReplayPack(pack.arrays, dict(pack.meta, walk_params=wp)).plan(_battery()["pgse"], tol=PLAN_TOL)     # its envelope cannot be read
     env = dict(pack.meta["replay_envelope"]); env.pop("tissue", None)                         # the contact bound dropped too
     bare = ReplayPack(pack.arrays, dict(pack.meta, walk_params=wp, replay_envelope=env))
     with pytest.raises(ValueError, match="stores no per-band variance and records no diffusivity"):
-        bare.plan(_battery()["pgse"])
+        bare.plan(_battery()["pgse"], tol=PLAN_TOL)
     assert bare.plan(_battery()["pgse"], K=pack.K).K == pack.K            # a full read states no error to compute
     with pytest.raises(ValueError, match="outside 0 .. 40"):
         pack.plan(_battery()["pgse"], K=pack.K + 1)
@@ -142,15 +142,15 @@ def test_explicit_counts_override_the_plan_and_carry_their_error(pack):
 def test_a_prefix_replay_is_bitwise_the_full_decode_cut_at_the_plan(pack):
     for name, seq in _battery().items():
         pk = _fresh(pack)
-        plan = pk.plan(seq)
-        _, ew, phi = pk.walker_phases(seq)
+        plan = pk.plan(seq, tol=PLAN_TOL)
+        _, ew, phi = pk.walker_phases(seq, tol=PLAN_TOL)
         assert isinstance(phi, Planned) and phi.plan == plan
         npt.assert_array_equal(np.asarray(phi), _cut_phase(pk, seq, plan.K))
         # the same cut from a pack whose full decode is already held: a view of it, the same bits
         warm = _fresh(pack)
         _r_compression.read_position_coeffs(warm.arrays, dtype=np.float64)
-        npt.assert_array_equal(np.asarray(warm.walker_phases(seq)[2]), np.asarray(phi))
-        S = pk.replay(seq, complex_signal=True, estimator="naive")   # the plain read: the reference below is the per-walker contraction
+        npt.assert_array_equal(np.asarray(warm.walker_phases(seq, tol=PLAN_TOL)[2]), np.asarray(phi))
+        S = pk.replay(seq, complex_signal=True, estimator="naive", tol=PLAN_TOL)   # the plain read: the reference below is the per-walker contraction
         assert S.plan == plan
         P = pk._prepare(seq, tissue=None, scanner=None, orientation=None, compartment=None)
         E = _signal_factor(_cut_phase(pk, seq, plan.K), P["voxel"])
@@ -158,7 +158,7 @@ def test_a_prefix_replay_is_bitwise_the_full_decode_cut_at_the_plan(pack):
     # an explicit K equals the plan's when they name the same count
     pk = _fresh(pack)
     seq = _battery()["ogse100"]
-    npt.assert_array_equal(np.asarray(pk.replay(seq, K=pk.plan(seq).K)), np.asarray(pk.replay(seq)))
+    npt.assert_array_equal(np.asarray(pk.replay(seq, K=pk.plan(seq, tol=PLAN_TOL).K)), np.asarray(pk.replay(seq, tol=PLAN_TOL)))
 
 
 def test_tol_none_is_the_full_decode_of_the_pack(pack):
@@ -178,7 +178,7 @@ def test_the_planned_error_bounds_the_signal_it_costs(pack):
     """The replay at the plan against the replay of every band: within the planned error on each waveform."""
     pk = _fresh(pack)
     for name, seq in _battery().items():
-        S, full = pk.replay(seq), pk.replay(seq, tol=None)
+        S, full = pk.replay(seq, tol=PLAN_TOL), pk.replay(seq, tol=None)
         assert S.plan.K <= full.plan.K
         assert np.abs(S - full).max() <= S.plan.error, name
         assert S.plan.error <= S.plan.limit
@@ -195,10 +195,10 @@ def test_the_planned_error_bounds_the_signal_on_a_pores_pack_including_ogse_400(
         g = min(0.3, 200.0 / (2 * np.pi * f))
         rows[f"ogse {f:.0f}"] = ogse(axis, f, 0.4 * T, shape="cosine", gradient_strengths=[g], TE=T, n_t=n_t, slew_rate=200.0)
     for name, seq in rows.items():
-        S, full = pk.replay(seq), pk.replay(seq, tol=None)
+        S, full = pk.replay(seq, tol=PLAN_TOL), pk.replay(seq, tol=None)
         assert np.abs(S - full).max() <= S.plan.error + 1e-12, name
-    assert pk.plan(rows["ogse 400"]).K == 82                                # the issue's worst row of the battery
-    assert pk.plan(rows["pgse 10/40"]).K < 40
+    assert pk.plan(rows["ogse 400"], tol=PLAN_TOL).K == 82                                # the issue's worst row of the battery
+    assert pk.plan(rows["pgse 10/40"], tol=PLAN_TOL).K < 40
     assert pk.decoded_bytes < 0.4 * pk.n_walkers * (pk.K + 2) * 3 * 8 * 3   # not three full decodes
 
 
@@ -208,10 +208,10 @@ def test_a_zero_gradient_row_decodes_no_position(pack):
     # estimator="naive": the plain read decodes nothing a zero-gradient row needs; the reader's default replay
     # additionally reads the C1 occupancy column to judge whether an orbit average may replace the walker mean
     # (32000 bytes here), which is its own documented judgment, not a position decode
-    S = pk.replay(seq, estimator="naive")
+    S = pk.replay(seq, estimator="naive", tol=PLAN_TOL)
     assert S.plan.K == 0 and S.plan.band_error == 0.0
     assert pk.decoded_bytes == 0
-    S2 = pk.replay(seq, tissue=Tissue(rho2=1e-6), estimator="naive")                          # the contact is read, still no band of the positions
+    S2 = pk.replay(seq, tissue=Tissue(rho2=1e-6), estimator="naive", tol=PLAN_TOL)                          # the contact is read, still no band of the positions
     assert S2.plan.K == 0 and pk.decoded_bytes > 0 and not any(k.startswith("position") for k in cache_kinds(pk))
 
 
@@ -262,7 +262,7 @@ def test_field_modes_are_planned_and_a_prefix_is_bitwise_the_truncated_read(fiel
     pk = _fresh(field_pack)
     tissue = Tissue(chi_iso=-1e-7, chi_aniso=-5e-8)
     seq = dr.pgse([[1, 0, 0]], 1.2e-4, 3.6e-4, bvalues=[2e8], TE=8e-4, n_t=int(round(8e-4 / pk.dt)) + 1, slew_rate=np.inf)
-    plan = pk.plan(seq, tissue=tissue, scanner=3.0)
+    plan = pk.plan(seq, tissue=tissue, scanner=3.0, tol=PLAN_TOL)
     assert plan.modes_stored == 4 and 0 <= plan.modes <= 4
     assert plan.mode_variance.startswith("measured on all 90 walkers")
     from dmipy_replay.replay.field import susc_path_coeffs
@@ -293,7 +293,7 @@ def test_field_modes_are_planned_and_a_prefix_is_bitwise_the_truncated_read(fiel
 def test_primitives_carry_the_plan_and_the_field_at_the_certified_scale(pack):
     pk = _fresh(pack)
     seq = _battery()["ogse200"]
-    prim = pk.walker_primitives(seq)
-    assert prim.plan == pk.plan(seq)
-    npt.assert_array_equal(prim.phi, np.asarray(pk.walker_phases(seq)[2]))
+    prim = pk.walker_primitives(seq, tol=PLAN_TOL)
+    assert prim.plan == pk.plan(seq, tol=PLAN_TOL)
+    npt.assert_array_equal(prim.phi, np.asarray(pk.walker_phases(seq, tol=PLAN_TOL)[2]))
     assert prim.signal().plan == prim.plan

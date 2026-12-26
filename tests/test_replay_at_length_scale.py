@@ -152,8 +152,10 @@ def test_nothing_is_decoded_on_the_way(packs, monkeypatch):
 def test_the_prefix_of_a_view_is_the_view_of_the_prefix(packs, tmp_path):
     pk, half, _ = packs
     seq = sequences.pgse([[1.0, 0.0, 0.0]], 1.5e-3, 4e-3, bvalues=[1.0e9], TE=T / 4, n_t=41, slew_rate=np.inf)
-    a = prefix_pack(pk.at_length_scale(0.5), T / 4, out_path=str(tmp_path / "a.rpk"))
-    b = prefix_pack(half, T / 4, out_path=str(tmp_path / "b.rpk"))
+    # the same bands in both: left to itself each prefix keeps the bands its own certificate asks for (6 and 3 here), and a
+    # read of every stored band then compares two truncations
+    a = prefix_pack(pk.at_length_scale(0.5), T / 4, K=6, out_path=str(tmp_path / "a.rpk"))
+    b = prefix_pack(half, T / 4, K=6, out_path=str(tmp_path / "b.rpk"))
     np.testing.assert_allclose(a.replay(seq), b.replay(seq), rtol=1e-4)
     assert a.diffusivity == pytest.approx(D0 / 4)
 
