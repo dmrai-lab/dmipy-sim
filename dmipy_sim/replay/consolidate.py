@@ -1248,6 +1248,14 @@ def append(shards_dir, out_dir, *, id, pass_, repo=None, upload=None, cap_bytes=
     for key, u in union.items():
         if u["n_old"]:
             u["f_old"] = float(sum(old_w[(s, e)].sum() for s, e in old_ranges[key]))
+    both = [(key, u) for key, u in union.items() if u["n_old"]]               # two censuses of one (voxel, pool) must agree
+    from .bank import refuse_disagreeing_censuses
+    refuse_disagreeing_censuses(np.repeat(np.arange(len(both)), 2), np.tile([0, 1], len(both)),
+                                [f for _, u in both for f in (u["f_old"], u["f_new"])],
+                                [n for _, u in both for n in (u["n_old"], u["n_new"])],
+                                where=lambda c: f"voxel {both[c][0][0]}, pool {both[c][0][1]} (shard 0 the old rows, 1 the new pass)")
+    for key, u in union.items():
+        if u["n_old"]:
             u["f_union"] = 0.5 * (u["f_old"] + u["f_new"])       # the mean of the two censuses, as union_weights
             u["w_union"] = u["f_union"] / (u["n_old"] + u["n_new"])
     for name, pk in con._pending:
