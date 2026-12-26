@@ -1605,47 +1605,55 @@ def refuse_disagreeing_censuses(cell, shard, fraction, count, where=None):
     counting error. A shard that holds only a PART ``x`` of the voxel's pool weighs its walkers alike, its fraction is
     ``x f``, and the mean of the censuses is wrong without a word.
 
-    **The counting error.** A walk reads a fraction as the share ``p`` of ``N`` points drawn in the voxel that fall in the
-    pool, and keeps ``count <= N p`` of them as walkers, so ``N p >= count`` and the relative spread
-    ``sqrt((1 - p) / (N p))`` is at most ``1 / sqrt(count)``: ``sigma_f <= f / sqrt(count)``. The packs state ``f`` and
-    ``count`` but not ``N``, so this bound is what is used; it is never smaller than the truth (a sound merge is not
-    refused for it) and it is exact only where every point drawn is kept. A shard of zero fraction takes the others' mean in
-    its bound. Each shard is compared with the inverse-variance mean of the others of its cell (two shards: one comparison);
-    the largest difference over ``sigma`` is held to :func:`census_limit` for the number of comparisons of the whole call.
+    **The counting error.** A walk reads a fraction as the share of ``N`` points drawn in the voxel that fall in the pool,
+    and keeps at most those points as walkers, so ``N >= count / f``; the packs state ``f`` and ``count``, not ``N``, and
+    ``count / f`` is what is used (exact where every point drawn is kept, else the error is taken larger than it is).
+    Under one common fraction a shard's walkers are then, of all the walkers of its cell, a binomial draw with the share
+    ``N_i / sum(N)``: its exact tail is the chance of the difference, also where a small shard meets a large one (an error
+    read from a shard's own low count would be too small there). Each shard is compared with the others of its cell
+    together (two shards: one comparison); the least chance, as standard errors of a normal, is held to
+    :func:`census_limit` for the number of comparisons of the whole call.
 
-    **What it catches.** Shards of ``n`` walkers each where one holds a part ``x``: ``(1 - x) sqrt(n) / sqrt(1 + x^2)``
+    **What it catches.** Shards of ``n`` walkers each where one holds a part ``x``: about ``(1 - x) sqrt(n / (2 x))``
     standard errors, so half the pool is seen from about a hundred walkers on a few thousand voxels, nine tenths only from
     some thousands (``n`` of 5,000 at 4,000 comparisons), and a part held by too few walkers to be seen is not. ``cell``,
     ``shard``, ``fraction`` and ``count`` are per (shard, cell); ``where(cell)`` names a cell in the message."""
+    from scipy.special import betainc, ndtri
     cell = np.asarray(cell); shard = np.asarray(shard)
     f = np.asarray(fraction, np.float64); n = np.asarray(count, np.float64)
     if cell.size == 0:
         return
     ids, inv = np.unique(cell, return_inverse=True); inv = inv.reshape(-1)
     k = np.bincount(inv, minlength=len(ids))
-    mean = np.divide(np.bincount(inv, weights=f, minlength=len(ids)), k)
-    var = np.where(f > 0, f, mean[inv]) ** 2 / n                              # sigma_f^2 <= f^2 / count
-    live = (k[inv] >= 2) & (mean[inv] > 0)
+    total = lambda x: np.bincount(inv, weights=x, minlength=len(ids))[inv]
+    mean = total(f) / k[inv]
+    live = (k[inv] >= 2) & (mean > 0)
     if not live.any():
         return
-    prec = np.divide(1.0, var, out=np.zeros_like(var), where=live)
-    P, S = np.bincount(inv, weights=prec, minlength=len(ids)), np.bincount(inv, weights=prec * f, minlength=len(ids))
-    p_rest = P[inv] - prec
-    m_rest = np.divide(S[inv] - prec * f, p_rest, out=np.zeros_like(f), where=live & (p_rest > 0))
-    v_rest = np.divide(1.0, p_rest, out=np.zeros_like(f), where=live & (p_rest > 0))
-    z = np.where(live, np.abs(f - m_rest) / np.sqrt(var + v_rest), 0.0)
+    drawn = np.divide(n, np.where(f > 0, f, mean), out=np.zeros_like(f), where=live)   # the points a shard drew, at least
+    hits, all_hits, all_drawn = np.where(f > 0, n, 0.0), total(np.where(f > 0, n, 0.0)), total(drawn)
+    share = np.divide(drawn, all_drawn, out=np.zeros_like(f), where=live)
+    rest = all_hits - hits                                                    # the binomial's two tails, as incomplete betas
+    at_most = np.where(rest > 0, betainc(np.maximum(rest, 1.0), hits + 1, 1 - share), 1.0)
+    at_least = np.where(hits > 0, betainc(np.maximum(hits, 1.0), rest + 1, share), 1.0)
+    chance = np.where(live, 2 * np.minimum(at_most, at_least), 1.0)
+    z = -ndtri(0.5 * np.minimum(chance, 1.0))
+    others = np.maximum(all_drawn - drawn, np.finfo(float).tiny)
+    m_rest = np.where(live, rest / others, 0.0)
+    pooled = np.divide(all_hits, all_drawn, out=np.zeros_like(f), where=live)
+    apart = np.divide(np.abs(f - m_rest), np.sqrt(pooled / np.where(live, drawn, 1.0) + pooled / others), out=np.zeros_like(f), where=live)
     comparisons = int(np.where(k == 2, 1, k)[k >= 2].sum())
     limit = census_limit(comparisons)
-    worst = int(np.argmax(z))
+    worst = int(np.lexsort((apart, z))[-1])                                   # equal chances (both 0): the one furthest off
     if z[worst] <= limit:
         return
-    c = inv[worst]; rest = (inv == c) & (np.arange(len(f)) != worst)
-    f_rest = float(m_rest[worst]); n_rest = int(n[rest].sum())
+    c = inv[worst]; held = (inv == c) & (np.arange(len(f)) != worst)
+    f_rest = float(m_rest[worst]); n_rest = int(n[held].sum())
     name = where(ids[c]) if where is not None else f"{ids[c]}"
     raise ValueError(
         f"merge_censuses_disagree: {name}: shard {int(shard[worst])} holds a fraction {f[worst]:.6g} from {int(n[worst])} walkers, "
-        f"the other shard(s) {sorted(int(s) for s in shard[rest])} {f_rest:.6g} from {n_rest} walkers: they differ by "
-        f"{float(z[worst]):.2f} standard errors of the counting error, beyond {limit:.2f} for the {comparisons} comparisons of "
+        f"the other shard(s) {sorted(int(s) for s in shard[held])} {f_rest:.6g} from {n_rest} walkers: they differ by "
+        f"{float(apart[worst]):.2f} standard errors of the counting error (a chance of {float(chance[worst]):.1g}), beyond the {limit:.2f} for the {comparisons} comparisons of "
         f"this merge (a chance of {CENSUS_FALSE_REFUSAL:g} in all). Censuses of one pool of one voxel are independent estimates of "
         "one number; a shard that holds only a part of the voxel's pool disagrees with the rest. The pieces of ONE plan are "
         "merged with weights='planned'")

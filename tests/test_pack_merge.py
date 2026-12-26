@@ -7,8 +7,10 @@ The merged pack replays exactly as the shards combined by their walker weights.
 from __future__ import annotations
 
 import dataclasses
+import warnings
 
 import dmipy_replay.replay.compression as _r_compression
+
 import numpy as np
 import pytest
 
@@ -314,6 +316,29 @@ def test_sound_merges_of_many_voxels_are_refused_by_chance_less_than_once_in_a_t
             refused += 1
     assert refused <= 1
     assert 4.5 < census_limit(2 * cells) < 6.0               # the limit follows from the comparison count
+
+
+@pytest.mark.parametrize("first,second", [(10, 60), (10, 1000), (30, 160)])
+def test_a_small_sound_shard_beside_a_large_one_is_not_refused(first, second):
+    """Merges of 4,000 voxels, a small pass topped up by a larger one, each voxel drawn on until it has the walkers it wants
+    (the walk's own rule, in one go) or a fixed number of points: a small shard that comes out low by chance is no part."""
+    from dmipy_sim.replay.bank import refuse_disagreeing_censuses
+    warnings.simplefilter("error")                             # no warning per voxel from the special functions
+    rng = np.random.default_rng(3); V, p, refused = 4000, 0.4, 0
+    cell, shard = np.tile(np.arange(V), 2), np.repeat([0, 1], V)
+    for merge in range(200):
+        if merge % 2:
+            n = np.repeat([first, second], V)
+            drawn = n + rng.negative_binomial(n, p)
+        else:
+            drawn = np.repeat([round(first / p), round(second / p)], V)
+            n = rng.binomial(drawn, p)
+        keep = n > 0
+        try:
+            refuse_disagreeing_censuses(cell[keep], shard[keep], (n / drawn)[keep], n[keep])
+        except ValueError:
+            refused += 1
+    assert refused <= 2
 
 
 def test_the_limit_grows_with_the_number_of_comparisons():
