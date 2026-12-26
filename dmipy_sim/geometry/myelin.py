@@ -155,7 +155,12 @@ def _wall_grid_lists(c, R, ids, L, G, n_cand, gmin, cs, pad):
     The cylinders within a reach ``r`` of the cell are found by the shared bucketing
     (:func:`._grid.bucket_periodic_plane`) of each cylinder's box ``c_k +- (R_k + r)``, split at the periodic seam
     into the intervals of :func:`._grid.periodic_spans`; ``r`` grows until every cell's ``D + _grid_reach`` is within it, so
-    the bucket holds every cylinder the rule lists. Returns ``(table (G * G, M) int32, M)``, ``-1`` padding a row."""
+    the bucket holds every cylinder the rule lists. Returns ``(table (G * G, M) int32, M)``, ``-1`` padding a row.
+
+    The table keeps the DENSE form (one row per cell, read by :func:`._grid.gather_dense`): the layout is priced on
+    the dense table's bytes against :data:`WALL_GRID_BYTE_CAP` and the cheapest is chosen, so the stored form is
+    part of that recorded choice, and the construction rule above reads every cell's row.
+    """
     from ._grid import bucket_periodic_plane
     n = len(R)
     h = float(cs) / np.sqrt(2.0)
@@ -400,7 +405,7 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
         return pin_to_pool(xy, q, R_in, R_out, pool, nudge)
 
     if grid is not None:
-        from ._grid import gather, wrap_periodic
+        from ._grid import gather_dense, wrap_periodic
         table, gmin, cs, G = grid
         CELL = jnp.asarray(table)
         OFF = jnp.zeros((1, 3), jnp.int32)                                     # the walker's own cell, inflated
@@ -414,7 +419,7 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
         """The listed cylinders of the cell holding ``xy`` (wrapped into the cell) and their wall distances, the
         unlisted padding at infinity: ``(ids (M,), dist (M,))``."""
         p = wrap_periodic(VMIN, L, PER, xy)
-        ids, valid = gather(CELL, OFF, GMIN, CS, DIMS, jnp.concatenate([p, jnp.zeros(1, f32)]))
+        ids, valid = gather_dense(CELL, OFF, GMIN, CS, DIMS, jnp.concatenate([p, jnp.zeros(1, f32)]))
         q = _wrap(xy[None, :] - centers[ids])
         return ids, jnp.where(valid, jnp.sqrt(jnp.sum(q * q, -1)) - outer[ids], jnp.inf)
 

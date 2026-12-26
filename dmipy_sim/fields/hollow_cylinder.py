@@ -798,12 +798,17 @@ def near_far_series(co, zeta):
 def _near_far_read(field, dtype, weighted=None, *, walk=False, sum_dtype=None):
     """:meth:`HollowCylinderField.device_read` of the near / far read: the position wrapped into the cell, its grid
     cell found (:func:`~dmipy_sim.geometry._grid.cell_index`), the cell's near cylinders gathered
-    (:func:`~dmipy_sim.geometry._grid.gather` with the cell itself as the one offset) and summed in closed form at
-    their nearest image as the exact read sums them, then the cell's series of ``S`` by Horner's rule in ``zeta / cs``
-    added as ``-S / 2`` on ``iso_P`` and ``S / 12`` on ``aniso_G``."""
+    (:func:`~dmipy_sim.geometry._grid.gather_dense` with the cell itself as the one offset) and summed in closed
+    form at their nearest image as the exact read sums them, then the cell's series of ``S`` by Horner's rule in
+    ``zeta / cs`` added as ``-S / 2`` on ``iso_P`` and ``S / 12`` on ``aniso_G``.
+
+    The near table keeps the DENSE form (one row per cell): its construction rule reads every cell's row, and the
+    near / far tables are pinned bit-for-bit by a frozen recorded-bits reference -- see
+    :func:`~dmipy_sim.geometry._grid.gather_dense`.
+    """
     import jax
     import jax.numpy as jnp
-    from ..geometry._grid import cell_index, gather, wrap_periodic
+    from ..geometry._grid import cell_index, gather_dense, wrap_periodic
     nf = field.near_far()
     G, order, M = nf["cells_per_side"], nf["order"], nf["list_length"]
     cdt = jnp.complex64 if jnp.dtype(dtype).name == "float32" else jnp.complex128
@@ -827,7 +832,7 @@ def _near_far_read(field, dtype, weighted=None, *, walk=False, sum_dtype=None):
         p = canonical_walk_xy(xy, L) if walk else wrap_periodic(jnp.stack([g0, g0]), L, PER, xy)
         p3 = jnp.concatenate([p, jnp.zeros(1, c.dtype)])
         G3 = jnp.stack([g0, g0, jnp.zeros((), c.dtype)])
-        ids, valid = gather(NEAR, OFF, G3, cs, DIMS, p3)
+        ids, valid = gather_dense(NEAR, OFF, G3, cs, DIMS, p3)
         cell = cell_index(G3, cs, DIMS, p3)
         d = (p if walk else xy)[None, :] - c[ids]
         d = ((d + 0.5 * L) % L) - 0.5 * L                                  # (M, 2): each near source's nearest image

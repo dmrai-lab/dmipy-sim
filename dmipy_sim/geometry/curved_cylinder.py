@@ -34,7 +34,7 @@ from dmipy_sim._lazy_jax import jax, jnp
 
 from ..engine.tables import jit_with_tables
 from ._boundary import vdot, WallHit, keep_side_radial, ray_quadric_t, specular, off_wall, representable_nudge
-from ._grid import bucket_by_bbox, NEIGHBOUR_OFFSETS, gather
+from ._grid import bucket_occupied_by_bbox, NEIGHBOUR_OFFSETS, gather
 import numpy as np
 
 from .base import Geometry, LengthScales, placement_seed
@@ -462,14 +462,16 @@ class PackedCurvedCylinders(Geometry):
         self.nudge_m = representable_nudge(1e-4 * self._Rmin, np.abs(np.concatenate(corners)).max())
         loc = np.clip(np.floor((lo - self.gmin) / cs).astype(int), 0, self.dims - 1)
         hic = np.clip(np.floor((hi - self.gmin) / cs).astype(int), 0, self.dims - 1)
-        cell, self.C, _max_occ, _overflow = bucket_by_bbox(loc, hic, self.dims, None)
-        self._CELL = jnp.asarray(cell, jnp.int32)
+        cell, ROW, self.C, _max_occ, _overflow = bucket_occupied_by_bbox(loc, hic, self.dims, None)
+        self._OCCUPIED_ROWS = jnp.asarray(cell, jnp.int32)
+        self._ROW = jnp.asarray(ROW, jnp.int32)
         self._DIMS = tuple(int(x) for x in self.dims)
         self._dims_arr = jnp.asarray(self._DIMS, jnp.int32)
         self._GMIN = jnp.asarray(self.gmin, jnp.float32)
         self._CS = jnp.float32(cs)
         self._OFF = jnp.asarray(NEIGHBOUR_OFFSETS)
-        self._CELL_np = cell                                     # int32 already, the same table _CELL holds
+        self._OCCUPIED_ROWS_np = cell                                     # int32 already, the same table _OCCUPIED_ROWS holds
+        self._ROW_np = ROW                                       # the cell-to-row index _ROW holds
         self._GMIN_np = self.gmin.astype(np.float32)
         self._CS_np = np.float32(cs)
         self._dims_np = np.asarray(self._DIMS, np.int64)
@@ -477,7 +479,7 @@ class PackedCurvedCylinders(Geometry):
     #: the device tables every jitted program of this geometry reads -- passed as arguments at every call
     #: (:func:`~dmipy_sim.engine.tables.jit_with_tables`), never captured: a program per batch shape and candidate
     #: width that embedded them held hundreds of copies of the segment tables on the host
-    TABLES = ("_A", "_AB", "_AB2", "_rout", "_seg_tube", "_CELL")
+    TABLES = ("_A", "_AB", "_AB2", "_rout", "_seg_tube", "_OCCUPIED_ROWS", "_ROW")
 
     def classify_positions_exact(self, pts, chunk=100_000):
         """The exact labels of a batch of host-side points, in chunks: the JAX program built once per instance
@@ -499,7 +501,7 @@ class PackedCurvedCylinders(Geometry):
         two agree at a wall. Chunked over points so the ``(points, candidates)`` arrays this builds (candidates =
         27 times the cell width) stay within ~1 GB regardless of how many points are asked for at once."""
         pts = np.asarray(pts, np.float32)
-        K = 27 * self._CELL_np.shape[1]
+        K = 27 * self._OCCUPIED_ROWS_np.shape[1]
         if chunk is None:
             # ~6 arrays of shape (chunk, K, 3) float32 plus a few of shape (chunk, K): generous, so the
             # matrix this builds per chunk is comfortably under the 1 GB target rather than exactly at it
@@ -516,7 +518,7 @@ class PackedCurvedCylinders(Geometry):
         c = np.clip(np.floor((r - self._GMIN_np) / self._CS_np).astype(np.int32), 0, dims - 1)
         nb = np.clip(c[:, None, :] + NEIGHBOUR_OFFSETS[None, :, :], 0, dims - 1)
         cids = (nb[..., 0] * dims[1] + nb[..., 1]) * dims[2] + nb[..., 2]
-        cand = self._CELL_np[cids].reshape(r.shape[0], -1)
+        cand = self._OCCUPIED_ROWS_np[self._ROW_np[cids]].reshape(r.shape[0], -1)
         valid = cand >= 0
         return np.where(valid, cand, 0), valid
 
@@ -532,7 +534,7 @@ class PackedCurvedCylinders(Geometry):
         return np.where(best > 0, self._seg_tube_np[seg] + 1, 0).astype(np.int32)
 
     def _gather(self, r):
-        return gather(self._CELL, self._OFF, self._GMIN, self._CS, self._dims_arr, r)
+        return gather(self._OCCUPIED_ROWS, self._ROW, self._OFF, self._GMIN, self._CS, self._dims_arr, r)
 
     @property
     def length_scales(self):
