@@ -212,8 +212,9 @@ def test_a_walker_across_a_face_is_no_sample_of_the_neighbour():
     zero = np.zeros(small + large, np.int64)
     both = union_weights(weights, np.repeat([0, 1], [small, large]), zero, zero, on_face=near)
     np.testing.assert_allclose(both.sum(), 1, rtol=1e-12)
-    with pytest.raises(ValueError, match="^merge_censuses_disagree: voxel 1"):        # counted as a sample, it would halve the pool
+    with pytest.raises(ValueError, match="^merge_censuses_disagree: voxel 1") as halved:   # counted as a sample, it would halve the pool
         union_weights(own, apart, vox, pool)
+    assert "1 walkers" in str(halved.value) and "7000 walkers" in str(halved.value)
     with pytest.raises(ValueError, match="^merge_weights_not_a_census:"):
         union_weights(own, together, vox, pool)
 
