@@ -743,10 +743,8 @@ def join_walks(walks):
                     records.extend(draw["draws"] if "draws" in draw else [draw])
                 work["seeding"] = dict(grid=draws[0]["grid"], draws=records)
         for k in WORK_COUNTS:
-            if k in work or (k == "tube_exits" and any(k in x for x in works)):
-                vals = [x.get(k) for x in works]
-                if k == "tube_exits":                       # the parts that carry a tube: a joined walk of other pools has none
-                    vals = [v for v in vals if v is not None] or [None]
+            if any(k in x for x in works) if k == "tube_exits" else k in work:
+                vals = [x.get(k) for x in works if k in x or k != "tube_exits"]     # only the parts that carry a tube state its exits
                 work[k] = None if any(v is None for v in vals) else int(sum(vals))
     if len(walks) == 1:
         return w0
@@ -833,9 +831,10 @@ def merge_work(works):
         vals = [w.get(key) for w in works]
         out[key] = None if any(v is None for v in vals) else int(sum(vals))
     # the interior walkers that end outside their own tube: summed over the parts that carry a tube (a bundle's exterior
-    # pool has none), None where no part does
-    exits = [w["tube_exits"] for w in works if w.get("tube_exits") is not None]
-    out["tube_exits"] = int(sum(exits)) if exits else None
+    # pool states none)
+    exits = [w["tube_exits"] for w in works if "tube_exits" in w]
+    if exits:
+        out["tube_exits"] = None if None in exits else int(sum(exits))
     budgets = [w.get("bounce_budget") for w in works if w.get("bounce_budget") is not None]
     out["bounce_budget"] = None if not budgets else int(max(budgets))
     rules = [w.get("step_rule") for w in works if w.get("step_rule") is not None]

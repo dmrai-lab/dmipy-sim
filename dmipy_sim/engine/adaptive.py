@@ -865,12 +865,13 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             block["field_band"] = dict(field_band) if field_band is not None else dict(rule="given", K=int(K_f))
             if calibration_scope is not None:
                 block["calibration_scope"] = calibration_scope
-        exits = cat("tube_exit")
         work = dict(walker_steps=(int(n_kernel_steps) if counted else None), n_hits=None, n_crossings=None, exhausted_steps=None, backend=_backend_name,
-                    tube_exits=(int(exits.sum()) if carries_tube and exits is not None and len(exits) == n_walkers else None),
                     bounce_budget=(None if geometry.bounce_loop is None else int(geometry.bounce_loop.budget)),
                     step_rule=dict(eps_D=float(plan.eps_D), f_band_hz=float(plan.f_band_hz), dt_p=float(dt_min), sub_steps=int(n_min)),
                     start=start_record(geometry, r0 is not None, D, dt_min), block=block)
+        if carries_tube:
+            exits = cat("tube_exit")
+            work["tube_exits"] = int(exits.sum()) if exits is not None and len(exits) == n_walkers else None
         if _backend is None:
             work["platform"] = jax.default_backend()
         walk = CoefficientWalk(

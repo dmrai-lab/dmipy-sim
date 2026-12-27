@@ -2798,10 +2798,9 @@ def _walk_geometry(
                         start=dict(_start_rec),
                         n_hits=(int(_work[0]) if _counted else None),
                         n_crossings=(int(_work[1]) if _counted else None),
-                        exhausted_steps=(int(_work[2]) if _work[3] else None),
-                        # interior walkers (carrying their tube) that end outside the tube they started in; None where no
-                        # walker carries one
-                        tube_exits=(int(_tube_exits[0]) if _carries_tube else None))
+                        exhausted_steps=(int(_work[2]) if _work[3] else None))
+            if _carries_tube:                         # interior walkers that end outside the tube they started in
+                work["tube_exits"] = int(_tube_exits[0])
             if _backend is None:
                 work["platform"] = jax.default_backend()
             if coin_bits == 64:

@@ -131,7 +131,7 @@ def test_the_exterior_walker_is_unchanged_and_states_no_tube_count():
     assert not g.carries_tube
     w = _walk_geometry(50, D, g, 1e-3, 2.5e-4, seed=3, require_gpu=False,
                        r0=g.sample_outside(50, np.random.default_rng(0)).astype(np.float32))
-    assert w.work["tube_exits"] is None
+    assert "tube_exits" not in w.work
 
 
 def test_the_signal_along_and_across_is_the_lone_tubes():
