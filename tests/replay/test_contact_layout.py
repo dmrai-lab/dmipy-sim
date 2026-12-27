@@ -182,12 +182,13 @@ def test_the_certified_floor_is_the_plug_in_standard_error_and_the_smaller_floor
 
 @lru_cache(maxsize=None)
 def overlapping():
-    """Two independent seeds of the walk on ONE grid, both covering both voxels, each with its own census weights (0.3
-    and 0.7 of the cell over its walker count): a recertifying merge renormalises every (voxel, pool) to the union."""
-    walks = (cylinder_walk(0), cylinder_walk(1))
+    """Two independent seeds of the walk on ONE grid, both covering both voxels, a pass of N and a top-up of 3 N walkers,
+    each with its own census weights (half the cell over its walker count): a recertifying merge renormalises every
+    (voxel, pool) to the union, the two passes by different factors."""
+    walks = (cylinder_walk(0), cylinder_walk(1, 3 * N))
     grid = halves_grid(*walks)
-    shards = tuple(build(w_, id=f"t/pass{i}", voxel_grid=grid, weights=np.full(w_.n_walkers, f / w_.n_walkers))
-                   for i, (w_, f) in enumerate(zip(walks, (0.3, 0.7))))
+    shards = tuple(build(w_, id=f"t/pass{i}", voxel_grid=grid, weights=np.full(w_.n_walkers, 0.5 / w_.n_walkers))
+                   for i, w_ in enumerate(walks))
     return walks, shards, merge_packs(list(shards), id="t/union", overlap="recertify")
 
 
