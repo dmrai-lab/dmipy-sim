@@ -345,7 +345,11 @@ def simulate_fused(
             spin_w = jnp.ones((n_walkers,), dtype=jnp.float32)
             per_comp = any(a is not None for a in (geometry._D_comp_jax, geometry._inv_T2_comp_jax,
                                                    geometry._inv_T1_comp_jax))
-            if track_comp or per_comp:
+            if geometry.carries_tube:
+                # an interior walker keeps to the tube it started in: the carried slot is that tube's id + 1 (0: no tube
+                # holds the start), drawn once from the walker's own key
+                comp_origin_jax = geometry.start_tubes(r0, walker_keys) + 1
+            elif track_comp or per_comp:
                 # Initial labels are the one place an exact test is affordable and necessary: there is
                 # no previous label to carry, so an undecidable point must be resolved, not defaulted.
                 comp_origin_jax = jnp.asarray(geometry.classify_positions_exact(r0), jnp.int32)

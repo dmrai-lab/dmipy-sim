@@ -128,6 +128,7 @@ def test_one_wall_per_geometry_and_the_wrappers_live_on_the_base():
     geometry can drift into a reduced copy of its own physics again (#88). `has_walls` says whether `_wall` is a
     wall or a free step, and the two myelinated substrates, stepped by their own kernels, refuse `_wall` by design."""
     import inspect
+    from dmipy_sim import PackedCurvedCylinders
     for name, g in _all_geometries().items():
         cls = type(g)
         for wrapper in ("reflect", "reflect_with_log_weight", "permeate", "interact"):
@@ -138,7 +139,10 @@ def test_one_wall_per_geometry_and_the_wrappers_live_on_the_base():
         assert g.has_walls == (name not in _NO_REFLECT and name != "FreeDiffusion"), name
         sig = inspect.signature(cls._wall)
         assert list(sig.parameters)[:6] == ["self", "r", "step", "kappa_over_D", "rho_over_D"] + [list(sig.parameters)[5]], f"{name}._wall{sig}"
-        assert g.carries_side == ("side" in sig.parameters), name
+        # `side` is either a carried side (carries_side) or, on the curved tubes, the interior walker's carried tube
+        takes_tube = isinstance(g, PackedCurvedCylinders)
+        assert ("side" in sig.parameters) == (g.carries_side or takes_tube), name
+        assert g.carries_tube == (takes_tube and g.interior), name
 
 
 @pytest.mark.parametrize("name", _NAMES)

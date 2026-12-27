@@ -458,6 +458,9 @@ class Geometry(ABC):
     #: Does `_wall` accept a carried `side` (the walker's own compartment)? Only the
     #: geometries where a position alone cannot decide sidedness need it -- see #86.
     carries_side = False
+    #: an interior walker carries the index of its tube, in the engine's per-walker ``side`` slot (``side`` then is
+    #: that index, fixed for the walk, not a sign a granted crossing flips)
+    carries_tube = False
 
     #: Does this geometry have a wall a walker can meet? Its `_wall` then resolves every step and accrues the
     #: boundary local time the surface tier is built from. False for free diffusion, and for the myelinated
@@ -751,7 +754,7 @@ class Geometry(ABC):
         k = key if key is not None else seed_key(0)
         nodes = {} if node_key is None else self._node_operands(node_key, node_on)
         if side is not None:
-            if not self.carries_side:
+            if not (self.carries_side or self.carries_tube):
                 raise NotImplementedError(
                     f"{type(self).__name__} carries no side: a position exactly on its wall "
                     f"cannot be resolved from a label alone. Omit `side`.")

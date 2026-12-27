@@ -267,6 +267,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             raise ValueError("K_c3 and field_read_interval are the field channel's band and read interval: they go with field_basis=")
 
         reflect_lw = geometry.reflect_with_log_weight
+        carries_tube = geometry.carries_tube         # an interior walker keeps to its start tube: its label is carried below
         cached = bool(candidate_cache) and hasattr(geometry, "reach_candidates") and hasattr(geometry, "_reflect_with")
         NUDGE = 1e-4 * R_min
 
@@ -276,7 +277,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             of ``sel`` repeats a walker whose result is discarded. With a candidate cache the segments a walker can
             meet in the round -- those whose surface lies within its deterministic excursion ``m step_l`` of its
             start -- are gathered once and the ``m`` steps test only them."""
-            def one(r, key, M, B, Q, Qb, mm, step_l, reach, tau0, dtau):
+            def one(r, key, tube, M, B, Q, Qb, mm, step_l, reach, tau0, dtau):
                 """``mm`` steps of one walker, each step's increments added to the block's moments at the step's own
                 midpoint ``tau0 + (i + 1/2) dtau`` (the block's unit): the near-wall walkers are accumulated at the
                 step, as the fused producer accumulates every walker."""
@@ -288,8 +289,11 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                     key, sub = jax.random.split(key)
                     step = pair_step(sub) * step_l
                     if cached:
-                        r_new, d_perp, _, _ = geometry._step_with(r, step, cand, valid)
+                        r_new, d_perp, _, _ = geometry._step_with(r, step, cand, valid, tube if carries_tube else None)
                         dlw = -2.0 * d_perp
+                    elif carries_tube:
+                        hit = geometry.interact(r, step, rho_over_D=jnp.float32(1.0), side=tube)
+                        r_new, dlw = hit.r, hit.dlog_w
                     else:
                         r_new, dlw = reflect_lw(r, step, jnp.float32(1.0))
                     dx = r_new - r
@@ -297,14 +301,14 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                     return (r_new, key, dlog + dlw, M + pw[:, None] * dx[None, :], B + pw * dlw, Q + dx * dx, Qb + dlw * dlw)
                 r_f, key_f, dlog_f, M, B, Q, Qb = jax.lax.fori_loop(0, mm, body, (r, key, jnp.float32(0.0), M, B, Q, Qb))
                 return r_f, key_f, dlog_f, M, B, Q, Qb, (n_within if cached else jnp.int32(0))
-            stepped = jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, None, None, None, None, None))
+            stepped = jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, 0, None, None, None, None, None))
 
-            def run_(r, keys, dlog, M, B, Q, Qb, order, start, n_real, mm, step_l, reach, tau0, dtau):
+            def run_(r, keys, tubes, dlog, M, B, Q, Qb, order, start, n_real, mm, step_l, reach, tau0, dtau):
                 """The class's walkers are ``order[start:start + n_real]`` (the walkers sorted by class, on the device);
                 the window is ``n_pad`` wide, static, and its tail beyond ``n_real`` is stepped and dropped."""
                 sel = jax.lax.dynamic_slice(order, (start,), (n_pad,))
                 sel_g = jnp.minimum(sel, r.shape[0] - 1)
-                r_c, key_c, dl_c, M_c, B_c, Q_c, Qb_c, n_w = stepped(r[sel_g], keys[sel_g], M[sel_g], B[sel_g], Q[sel_g], Qb[sel_g],
+                r_c, key_c, dl_c, M_c, B_c, Q_c, Qb_c, n_w = stepped(r[sel_g], keys[sel_g], tubes[sel_g], M[sel_g], B[sel_g], Q[sel_g], Qb[sel_g],
                                                                      mm, step_l, reach, tau0, dtau)
                 real = jnp.arange(n_pad) < n_real
                 sel_r = jnp.where(real, sel, r.shape[0])                      # out of bounds: dropped (-1 would wrap)
@@ -337,7 +341,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
 
         reach_c = list(plan.reach_c)
         k_cand = int(plan.candidate_k)
-        scales_dev = geometry._wall_scales_device()
+        scales_dev = geometry._wall_scales_device(tubes=carries_tube)
 
         @jax.jit
         def _bucket(d_wall, R_near):
@@ -476,6 +480,9 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                               bounce_budget=geometry.bounce_budget, seed=int(seed), stepping=plan,
                               field=(FieldSampling(field_basis, 1, f_reuse, float(f_radius), int(field_list_k)) if sampling else None),
                               n_windows=int(n_win))
+            if carries_tube and geometry.tubes_overlap():
+                raise ValueError(f"backend {_backend_name!r}: the tubes of this {type(geometry).__name__} overlap, and an interior "
+                                 f"walker keeps to the tube it started in, which only the jax kernels carry; it does not fall back")
             _reason = capability_refusal(_backend, _backend_name, req)
             if _reason:
                 raise ValueError(_reason)
@@ -500,6 +507,10 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             sel = slice(s, e) if e is not None else np.asarray(s)              # a range of walkers, or a pilot's indices
             nb = int(r0_all[sel].shape[0])
             r = jnp.asarray(r0_all[sel]); keys = keys_all[sel]
+            # the walker's tube, set once here from its start and its key and carried through every round, block and
+            # window of the batch (a batch is the unit of a piece: the label is a function of the walker's own key,
+            # so a walk cut into other batches labels every walker alike)
+            tubes = (geometry.start_tubes(r, keys) if carries_tube else jnp.zeros((nb,), jnp.int8))
             C_out = np.empty((nb, n_win, K + 2, 3), np.float32); resid_out = np.empty((nb, n_win, 3), np.float32)
             blt_end = np.empty((nb, n_win), np.float32); blt_bands = np.empty((nb, n_win, K), np.float32)
             qv_pos = np.empty((nb, n_win, 3), np.float32); qv_blt = np.empty((nb, n_win), np.float32)
@@ -540,7 +551,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                     if ec is not None:
                         bpd = jnp.broadcast_to(b_prev[:, None, :], (nb, len(checks_), n_ch))   # every check reads at the block's start
                     for j in range(n_rounds):
-                        d_wall, R_near = scales_dev(r)
+                        d_wall, R_near = scales_dev(r, tubes) if carries_tube else scales_dev(r)
                         bucket, far_j = _bucket(d_wall, R_near)
                         r, keys, M, qp = _free_step(r, keys, d_wall, far_j, M, qp, jnp.int32(j))
                         order, counts = _order(bucket)
@@ -554,7 +565,7 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                             while True:                                          # the candidate list widens until it holds every segment in reach
                                 kc = nonlocal_k[0]
                                 r_try, keys_try, dlog_try, M_try, B_try, qp_try, qb_try, n_max = kernel_for(kc, _pad_to(n_c))(
-                                    r, keys, dlog_int, M, B, qp, qb, order, start, n_c, steps_c[c], step_l_c[c], jnp.float32(reach_c[c]),
+                                    r, keys, tubes, dlog_int, M, B, qp, qb, order, start, n_c, steps_c[c], step_l_c[c], jnp.float32(reach_c[c]),
                                     tau_starts[j], jnp.float32(1.0 / (n_rounds * steps_c[c])))
                                 if not cached or int(n_max) <= kc:
                                     r, keys, dlog_int, M, B, qp, qb = r_try, keys_try, dlog_try, M_try, B_try, qp_try, qb_try
@@ -600,6 +611,8 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
             comp_end = np.minimum(np.asarray(geometry.classify_positions_exact(r), np.int32), 1)
             n_illegal = int((comp_end != comp_all[sel]).sum())
             out = dict(C=C_out, resid=resid_out, blt_end=blt_end, blt_bands=blt_bands, qv_pos=qv_pos, qv_blt=qv_blt)
+            if carries_tube:                                   # per walker: ended outside the tube it started in
+                out["tube_exit"] = np.asarray(~geometry.tubes_hold(r, tubes)).astype(np.int8)
             if sampling:
                 out["qv_f"] = qv_f; out["qv_d"] = qv_d
                 if chk is not None:
@@ -856,6 +869,9 @@ def simulate_trajectories_adaptive(n_walkers, diffusivity, geometry, T_max, bloc
                     bounce_budget=(None if geometry.bounce_loop is None else int(geometry.bounce_loop.budget)),
                     step_rule=dict(eps_D=float(plan.eps_D), f_band_hz=float(plan.f_band_hz), dt_p=float(dt_min), sub_steps=int(n_min)),
                     start=start_record(geometry, r0 is not None, D, dt_min), block=block)
+        if carries_tube:
+            exits = cat("tube_exit")
+            work["tube_exits"] = int(exits.sum()) if exits is not None and len(exits) == n_walkers else None
         if _backend is None:
             work["platform"] = jax.default_backend()
         walk = CoefficientWalk(
