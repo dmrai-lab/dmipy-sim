@@ -738,6 +738,9 @@ def _backend_refusal(backend, name, res, geometry, *, field_pilot=False):
     field read in the walk by one that declares :data:`~dmipy_sim.engine.backends.FIELD_IN_WALK`; the rest are
     refused together, in their order."""
     have = getattr(backend, "capabilities", ())
+    if geometry.carries_tube and geometry.tubes_overlap():
+        return (f"backend {name!r}: the tubes of this {type(geometry).__name__} overlap, and an interior walker keeps "
+                f"to the tube it started in, which only the jax kernels carry; it does not fall back")
     if geometry._is_packed_myelinated and PACKED_MYELINATED in have:
         gap = geometry.split_lumen_transport_gap()
         if gap is not None:
@@ -2237,6 +2240,9 @@ def _walk_geometry(
 
         # ── Standard path (position-only) ─────────────────────────────────────────
         _carries_side = False   # set below only where the geometry accepts a carried side
+        # an interior walker among overlapping tubes keeps the tube it started in: the label rides the same per-walker
+        # slot as a carried side (``side``), fixed for the walk, drawn from the walker's own key at its start
+        _carries_tube = geometry.carries_tube
         # the permeability each step reads: one number, one per object, or the schedule's at the step's midpoint
         # (physics.membrane_kappa); the walk records a stated table in its work record
         from .physics import membrane_kappa, walker_kappa_over_D
@@ -2293,7 +2299,7 @@ def _walk_geometry(
                 key, subkey = jax.random.split(key)
                 unit_noise = pair_step(subkey)
                 step = unit_noise * step_l_sim
-                hit = interact(r, step)
+                hit = interact(r, step, side=side) if _carries_tube else interact(r, step)
                 bad = bad + hit.illegal.astype(jnp.int32)
                 return (hit.r, key, side, bad, _work_add(work, hit, step_index)), None
 
@@ -2363,6 +2369,10 @@ def _walk_geometry(
                 f"PackedMyelinatedCylinders or a walled geometry.")
         _mt_on = kappa_MT > 0.0 and record
         _mt_walls = _mt_on and not is_packed_myelin_geom            # the "mt" kind: binding at a walled geometry's wall
+        if _carries_tube and _mt_walls:
+            raise NotImplementedError(
+                f"_walk_geometry: {type(geometry).__name__} keeps an interior walker to the tube it started in, and the "
+                f"MT binding walk does not carry that tube; pass kappa_MT=0.0")
 
         step_fn_traj_pm = None       # set below when the myelin trajectory step runs; read by the work record
         _pm_budget = None            # the budget of a native backend's myelinated walk, which builds no step function
@@ -2442,7 +2452,8 @@ def _walk_geometry(
                     key, subkey = jax.random.split(key)
                     unit_noise = pair_step(subkey)
                     step = unit_noise * step_l_sim
-                    hit = interact(r, step, rho_over_D=jnp.float32(1.0))
+                    hit = (interact(r, step, rho_over_D=jnp.float32(1.0), side=side) if _carries_tube
+                           else interact(r, step, rho_over_D=jnp.float32(1.0)))
                     r_new, dlog_w_unit = hit.r, hit.dlog_w
                     bad = bad + hit.illegal.astype(jnp.int32)
                     comp = geometry.classify_position_carry(r_new, comp)
@@ -2583,16 +2594,22 @@ def _walk_geometry(
         # Seed each walker's carried compartment ONCE, from its t=0 position, and let only a
         # granted crossing change it thereafter (MC/DC's `initial_location`).
         _illegal_crossings = [0]
+        _tube_exits = [0]                 # interior walkers that end outside the tube they started in (a carried tube)
 
         if _carries_side:
             _cls = geometry.classify_position
 
-            def _side0(r_b):
+            def _side0(r_b, keys_b):
                 # -1 = intra (inside some object), +1 = extra. Matches `side < 0 == intra`.
                 ids = jax.vmap(_cls)(r_b)
                 return jnp.where(ids > 0, jnp.int8(-1), jnp.int8(1))
+        elif _carries_tube:
+            def _side0(r_b, keys_b):
+                # the tube each walker keeps to, from its start and its own key (`start_tube`: the one holding tube, else
+                # one drawn by `fold_in`, which leaves the walker's stream where it was)
+                return geometry.start_tubes(r_b, keys_b)
         else:
-            def _side0(r_b):
+            def _side0(r_b, keys_b):
                 return jnp.zeros((r_b.shape[0],), dtype=jnp.int8)
 
         if _backend is not None:
@@ -2781,7 +2798,10 @@ def _walk_geometry(
                         start=dict(_start_rec),
                         n_hits=(int(_work[0]) if _counted else None),
                         n_crossings=(int(_work[1]) if _counted else None),
-                        exhausted_steps=(int(_work[2]) if _work[3] else None))
+                        exhausted_steps=(int(_work[2]) if _work[3] else None),
+                        # interior walkers (carrying their tube) that end outside the tube they started in; None where no
+                        # walker carries one
+                        tube_exits=(int(_tube_exits[0]) if _carries_tube else None))
             if _backend is None:
                 work["platform"] = jax.default_backend()
             if coin_bits == 64:
@@ -2999,6 +3019,8 @@ def _walk_geometry(
                 ev_b_out = evz if ev_b is None else (ev_b.n, ev_b.steps, ev_b.labels)
                 work_f = phys[-2] if kind_name == "mt" else phys[-1]          # the MT carry ends in what the walker is seen as
                 bad = phys[3] if kind_name == "gen" else (phys[4] if kind_name in ("relax", "mt") else jnp.int32(0))
+                if _carries_tube:                  # beside the refused steps: whether the walker ends outside its own tube
+                    bad = jnp.stack([bad, (~geometry.holds_tube(kind.pos_of(phys), side_w)).astype(jnp.int32)])
                 trial = ()
                 if _trial is not None:                                         # the record leaves the work as its own arrays
                     trial, work_f = tuple(jax.tree_util.tree_leaves(work_f[3])), work_f[:3]
@@ -3056,7 +3078,7 @@ def _walk_geometry(
             precision = jax.enable_x64(True) if cpu_cylinder_read else contextlib.nullcontext()
             with precision:
                 out = _batch_fn(raw, cap, K_c3, rd, width, reference, read, key, sketch)(
-                    pad(r0_b), keys_b, pad(_side0(r0_b)),
+                    pad(r0_b), keys_b, pad(_side0(r0_b, keys_b[:n_b])),
                     pad(comp0_b), pad(brem0_all[sel]), *fac_b, *node_b, arrays, *sketch_args)
             return jax.tree_util.tree_map(lambda x: x[:n_b], out)
 
@@ -3137,6 +3159,10 @@ def _walk_geometry(
                 out = _device_batch(sel, raw, cap, K_c3, rd)
             *arrs, ev_c, ev_b, n_dev, bad_f, work_f = out
             got = {k: np.asarray(v) for k, v in zip(names, arrs)}
+            if _carries_tube:                                    # (walkers, 2): refused steps, ended outside the own tube
+                bad_f = np.asarray(bad_f)
+                got["tube_exit"] = bad_f[..., 1].astype(np.int8)
+                bad_f = bad_f[..., 0]
             if cylinder_field and np.any(got["field_read_counts"][..., 1]):
                 raise ValueError("field_read_outside_cell: expected finite positions within one cell translation")
             got.update(extra)
@@ -3622,6 +3648,8 @@ def _walk_geometry(
                 if drop_pool_changes:
                     pc_parts.append(got["pc"])
                 _illegal_crossings[0] += bad
+                if _carries_tube:
+                    _tube_exits[0] += int(got["tube_exit"].sum())
                 _work_acc(work_f)
                 dev[0] += n_dev
                 for k in names:

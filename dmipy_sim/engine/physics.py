@@ -1125,7 +1125,7 @@ def make_step_fn(geometry, diffusivity: float, dt: float, T2: float = None,
     _invT2_arr = geometry._inv_T2_comp_jax
     _invT1_arr = geometry._inv_T1_comp_jax
     per_comp   = any(a is not None for a in (_D_arr, _invT2_arr, _invT1_arr))
-    carry_comp = per_comp or track_compartment
+    carry_comp = per_comp or track_compartment or geometry.carries_tube
     _D0 = diffusivity if diffusivity is not None else geometry._D_comp_max
 
     has_surf = geometry.surface_relaxivity_t2 is not None
@@ -1153,7 +1153,17 @@ def make_step_fn(geometry, diffusivity: float, dt: float, T2: float = None,
     def _t1_decrement(comp):
         return dt_sub_f32 * (_invT1_arr[comp] if _invT1_arr is not None else _inv_T1)
 
-    if has_perm:
+    if geometry.carries_tube and not has_perm:
+        # an interior walker keeps to the tube it started in: the carried compartment slot holds that tube's id + 1 (set once
+        # at the start, `start_tubes`, never re-derived) and every step reads it
+        _rho_tube = (jnp.float32(geometry.surface_relaxivity_t2 / float(_D0)) if has_surf else jnp.float32(0.0))
+        interact_tube = geometry.interact
+
+        def _move(r, step, comp, key, step_index):
+            hit = interact_tube(r, step, rho_over_D=_rho_tube, side=comp - 1)
+            return hit.r, hit.dlog_w
+
+    elif has_perm:
         # D is single across a permeable wall (unequal D is rejected at construction), so κ/D and
         # ρ/D use the single diffusivity; the permeability of a step is the one membrane_kappa reads.
         kappa_at, _ = membrane_kappa(geometry, float(_D0), dt / n_sub)
@@ -1194,7 +1204,7 @@ def make_step_fn(geometry, diffusivity: float, dt: float, T2: float = None,
             step = pair_step(k_step) * jnp.sqrt(6.0 * _D_at(comp) * dt_sub_f32)
 
             r_new, dlog_w = _move(r, step, comp, k_wall, None if k_t is None else k_t * n_sub + j)
-            comp_new = carry_fn(r_new, comp) if carry_comp else comp
+            comp_new = comp if geometry.carries_tube else (carry_fn(r_new, comp) if carry_comp else comp)
 
             # surface relaxivity accrues only while transverse
             dlog_w = dlog_w * chi_t

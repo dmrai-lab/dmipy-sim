@@ -42,6 +42,9 @@ from .base import Geometry, LengthScales, placement_seed
 
 _BIG = np.float32(1e30)
 
+#: Added to a tube's index before it is folded into a walker's key to score it in the draw of its start tube.
+TUBE_SALT = 0x7B0E5A11
+
 
 def _polyline_distance(pts, cl, chunk=1024):
     """Distance from each host-side point of ``pts`` (n, 3) to the centerline polyline ``cl`` (m+1, 3),
@@ -126,20 +129,23 @@ def _interior_bounce(r, step, A, AB, AB2, rr, valid, NUDGE):
     return r_start, rem, r_end, jnp.where(leaves, d_perp, jnp.float32(0.0)), leaves
 
 
-def _reflect_interior(r, step, A, AB, AB2, rr, valid, tube, NUDGE):
+def _reflect_interior(r, step, A, AB, AB2, rr, valid, tube, NUDGE, own=None):
     """The interior wall interaction: ``(r_out, d_perp, n_bounce, wrong)`` -- the position, the contact, the bounces
     taken (0, 1, 2) and whether the guard fired. Two bounces by argument, written on displacement vectors
     rather than the (direction, remainder) ray of :class:`~dmipy_sim.geometry._boundary.BounceLoop`, so this family
     does not run that loop (``bounce_loop`` is ``None``); putting it on the loop is a numerical change to be validated
-    on the family's million-walker fixtures. A walker is confined to ITS tube -- the one it is deepest
-    in where the step starts (``tube`` labels each candidate segment's tube) -- and that tube is the union of its
-    own segments' capsules, which overlap at every joint. Two specular bounces off its wall (a grazing exit off a
+    on the family's million-walker fixtures. A walker is confined to ITS tube (``tube`` labels each candidate
+    segment's tube): the one it CARRIES (``own``, set once at its start by
+    :meth:`PackedCurvedCylinders.start_tubes` and used in both bounces and the tie rule), else, for a caller with no
+    label, the one it is deepest in where the step starts. That tube is the union of its own segments' capsules,
+    which overlap at every joint. Two specular bounces off its wall (a grazing exit off a
     thin tube can send the remainder out again), then the guarantee: a walker still outside its tube is put
     ``NUDGE`` inside the segment it is least outside of, the tie rule every geometry shares."""
     r_new = r + step
     t0 = jnp.clip(((r[None, :] - A) * AB).sum(1) / AB2, 0.0, 1.0)
     d0 = jnp.linalg.norm(r[None, :] - (A + t0[:, None] * AB), axis=1)
-    own = tube[jnp.argmax(jnp.where(valid, rr - d0, -_BIG))]
+    deepest = tube[jnp.argmax(jnp.where(valid, rr - d0, -_BIG))]
+    own = deepest if own is None else jnp.where(own >= 0, own, deepest)
     mine = valid & (tube == own)
     s1, rem1, e1, dp1, b1 = _interior_bounce(r, step, A, AB, AB2, rr, mine, NUDGE)
     s2, rem2, e2, dp2, b2 = _interior_bounce(s1, rem1, A, AB, AB2, rr, mine, NUDGE)
@@ -401,7 +407,8 @@ class PackedCurvedCylinders(Geometry):
     neighbourhood, and if the step would put it inside any tube (dist-to-segment < r_out)
     it reflects specularly off that tube's outer wall at the entry crossing (a second bounce takes
     a remainder that enters the facing tube of a narrow gap). An interior walker (``interior=True``)
-    keeps to its own tube -- the one it is deepest in where its step starts -- and reflects at its
+    keeps to its own tube -- the one it started in, carried by the walk in the per-walker ``side`` slot (a start
+    held by several tubes draws one, each with the same chance, from the walker's own key) -- and reflects at its
     exit from that tube; the strands are separate axons even where the data lets them touch (0.33 %
     of DiSCo's inner tube volume lies in two strands). This is the ~100x-lighter counterpart of a
     triangle-mesh grid for the same geometry. The step rule is the family's ``STEP_FRACTION``.
@@ -424,6 +431,9 @@ class PackedCurvedCylinders(Geometry):
         #: a seeding draw needs (:func:`~dmipy_sim.spec.walk.draw_seeds`)
         self.backend = backend
         self.interior = bool(interior)
+        #: an interior walker carries the index of its tube (the engine's per-walker ``side`` slot); the exterior pool has
+        #: no tube to keep to
+        self.carries_tube = self.interior
         self.box = None if box is None else (np.asarray(box[0], float), np.asarray(box[1], float))
         self.box_reflect = bool(box_reflect) and self.box is not None
         if self.box_reflect:
@@ -555,6 +565,81 @@ class PackedCurvedCylinders(Geometry):
         i = jnp.argmax(depth)
         return jnp.where(depth[i] > 0, self._seg_tube[cand[i]] + 1, 0).astype(jnp.int32)
 
+    def _tube_depths(self, r):
+        """``(tube (k,), depth (k,))`` of the candidate segments at ``r``: each one's tube and ``radius - distance``
+        (positive inside its capsule, ``-inf`` for a padded slot)."""
+        cand, valid = self._gather(r)
+        A = self._A[cand]; AB = self._AB[cand]; AB2 = self._AB2[cand]; rr = self._rout[cand]
+        t = jnp.clip(((r[None, :] - A) * AB).sum(1) / AB2, 0.0, 1.0)
+        d = jnp.linalg.norm(r[None, :] - (A + t[:, None] * AB), axis=1)
+        return self._seg_tube[cand], jnp.where(valid, rr - d, -jnp.inf)
+
+    def start_tube(self, r, key):
+        """The tube an interior walker starting at ``r`` keeps to, int32: the one tube that holds ``r``; where
+        several do, one DRAWN -- every holding tube with the same chance -- from ``key``, the walker's own key,
+        by ``fold_in`` (a derived key: the walker's stream is not advanced, so its steps are the steps they were);
+        a point no tube holds takes -1, and a walker with no label keeps to the tube it is deepest in at each step.
+        The draw is the holding tube whose hashed 24-bit score ``bits(fold_in(key, TUBE_SALT + tube))`` is largest (a
+        tie, 2^-24, takes the first candidate): no host loop, and with one holding tube no score matters."""
+        tube, depth = self._tube_depths(r)
+        inside = depth > 0
+        score = jax.vmap(lambda k: jax.random.bits(jax.random.fold_in(key, k.astype(jnp.uint32) + jnp.uint32(TUBE_SALT)),
+                                                   (), jnp.uint32))(tube)
+        masked = jnp.where(inside, (score >> 8).astype(jnp.int32) + 1, 0)       # 24-bit scores, 0 = not holding
+        drawn = tube[jnp.argmax(masked)]
+        return jnp.where(inside.any(), drawn, jnp.int32(-1)).astype(jnp.int32)
+
+    def start_tubes(self, pts, keys, chunk=100_000):
+        """``(n,)`` int32: :meth:`start_tube` of every point with its own walker key (``keys`` ``(n, 2)`` uint32)."""
+        f = getattr(self, "_start_tube_batch", None)
+        if f is None:
+            f = self._start_tube_batch = jit_with_tables(self, self.TABLES, jax.vmap(self.start_tube))
+        pts = jnp.asarray(pts, jnp.float32); keys = jnp.asarray(keys)
+        return jnp.concatenate([f(pts[i:i + chunk], keys[i:i + chunk]) for i in range(0, pts.shape[0], chunk)])
+
+    #: The largest segment count :meth:`tubes_overlap` tests pair by pair; a pack beyond it is reported as overlapping.
+    OVERLAP_TEST_SEGMENTS = 4000
+
+    def tubes_overlap(self):
+        """Whether two different tubes of the pack may cut each other: the closest approach of two segments of
+        different tubes is below the sum of their radii. Exact (every pair, float64) up to ``OVERLAP_TEST_SEGMENTS``
+        segments; a larger pack is answered ``True`` (not tested). What a backend that does not carry the walker's
+        tube is refused on (:func:`~dmipy_sim.engine.core._backend_refusal`)."""
+        S = int(self._A_np.shape[0])
+        if len(self.radii) < 2:
+            return False
+        if S > self.OVERLAP_TEST_SEGMENTS:
+            return True
+        P = self._A_np.astype(np.float64); U = self._AB_np.astype(np.float64)
+        rad = self._rout_np.astype(np.float64); tube = self._seg_tube_np
+        for i in range(S):
+            w = P[i][None, :] - P                                   # (S, 3): P_i - P_j
+            a = float(U[i] @ U[i]); b = U[i] @ U.T; c = (U * U).sum(1)
+            dd = U[i] @ w.T; e = (U * w).sum(1)
+            den = a * c - b * b
+            sc = np.where(den > 1e-30 * a * c, np.clip((b * e - c * dd) / np.where(den > 0, den, 1.0), 0.0, 1.0), 0.0)
+            tc = (b * sc + e) / c
+            tc_c = np.clip(tc, 0.0, 1.0)
+            sc = np.clip((b * tc_c - dd) / a, 0.0, 1.0)             # re-solve s against the clamped t
+            tc = np.clip((b * sc + e) / c, 0.0, 1.0)
+            dist = np.linalg.norm(w + sc[:, None] * U[i][None, :] - tc[:, None] * U, axis=1)
+            if np.any((tube != tube[i]) & (dist < rad[i] + rad)):
+                return True
+        return False
+
+    def holds_tube(self, r, tube):
+        """Whether the tube ``tube`` holds the point ``r`` (strictly inside one of its segments' capsules)."""
+        t, depth = self._tube_depths(r)
+        return ((t == tube) & (depth > 0)).any()
+
+    def tubes_hold(self, pts, tubes, chunk=100_000):
+        """``(n,)`` bool: :meth:`holds_tube` of every point with its own tube."""
+        f = getattr(self, "_tubes_hold_batch", None)
+        if f is None:
+            f = self._tubes_hold_batch = jit_with_tables(self, self.TABLES, jax.vmap(self.holds_tube))
+        pts = jnp.asarray(pts, jnp.float32); tubes = jnp.asarray(tubes)
+        return jnp.concatenate([f(pts[i:i + chunk], tubes[i:i + chunk]) for i in range(0, pts.shape[0], chunk)])
+
     def inside_any(self, P, chunk=50000):
         """(n,3) → (n,) bool: is each point inside ANY tube (dist-to-segment < r_out)?
         Grid-accelerated (each point tests only its 27-cell segment neighbourhood) and
@@ -637,36 +722,43 @@ class PackedCurvedCylinders(Geometry):
         d = jnp.linalg.norm(p[None, :] - (A + t[:, None] * AB), axis=1)
         return (valid & (d < rr)).any()
 
-    def wall_scales(self, P, chunk=100_000):
+    def wall_scales(self, P, chunk=100_000, tubes=None):
         """``(n, 3) -> (d_wall (n,), R_near (n,))``: each point's distance to the nearest wall it can hit -- the
         nearest tube's surface (outside all tubes for the exterior pool, the confining tube's wall for the interior
         one) and, when the pack mirrors at a box, the nearest face -- and the radius of that nearest tube, the
         curvature scale of the wall. What an adaptive walk steps by (:mod:`dmipy_sim.engine.adaptive`): a walker
         farther from every wall than its round's excursion takes one free step, the rest step at the family's
         step rule of THEIR tube rather than the pack's smallest. A point with no tube in reach gets ``inf`` and the
-        pack's largest radius."""
+        pack's largest radius. ``tubes`` ``(n,)`` int32 are the interior walkers' carried tubes
+        (:meth:`start_tubes`): the confining wall is then the walker's OWN tube's, where tubes overlap the nearest
+        axis may belong to another one."""
         P = np.asarray(P, np.float32)
         out_d = np.empty(P.shape[0], np.float32); out_r = np.empty(P.shape[0], np.float32)
-        _batch = self._wall_scales_device()
+        _batch = self._wall_scales_device(tubes=tubes is not None)
         for i in range(0, P.shape[0], chunk):
-            d, r = _batch(jnp.asarray(P[i:i + chunk]))
+            args = (jnp.asarray(P[i:i + chunk]),) + (() if tubes is None else (jnp.asarray(tubes[i:i + chunk]),))
+            d, r = _batch(*args)
             out_d[i:i + chunk] = np.asarray(d); out_r[i:i + chunk] = np.asarray(r)
         return out_d, out_r
 
-    def _wall_scales_device(self):
-        """The jitted ``(n, 3) -> (d_wall, R_near)`` of :meth:`wall_scales` on device arrays, built once."""
-        _batch = getattr(self, "_wall_scales_batch", None)
+    def _wall_scales_device(self, tubes=False):
+        """The jitted ``(n, 3) -> (d_wall, R_near)`` of :meth:`wall_scales` on device arrays, built once; with
+        ``tubes`` the program takes the walkers' carried tubes as a second argument."""
+        name = "_wall_scales_batch_tubes" if tubes else "_wall_scales_batch"
+        _batch = getattr(self, name, None)
         if _batch is None:
             interior = self.interior; box = self.box_reflect
             lo = self._lo if box else None; hi = self._hi if box else None
             R_max = jnp.float32(self._Rmax)
 
-            def _batch_body(Pb):
-                def one(p):
+            def _batch_body(Pb, Tb=None):
+                def one(p, tb):
                     cand, valid = self._gather(p)
                     A = self._A[cand]; AB = self._AB[cand]; AB2 = self._AB2[cand]; rr = self._rout[cand]
                     t = jnp.clip(((p[None, :] - A) * AB).sum(1) / AB2, 0.0, 1.0)
                     d = jnp.linalg.norm(p[None, :] - (A + t[:, None] * AB), axis=1)
+                    if tb is not None:                       # the walker's own tube's segments are the ones its wall is made of
+                        valid = valid & ((self._seg_tube[cand] == tb) | (tb < 0))
                     dd = jnp.where(valid, d, jnp.inf)
                     i = jnp.argmin(dd)
                     if interior:
@@ -677,8 +769,11 @@ class PackedCurvedCylinders(Geometry):
                     if box:
                         d_wall = jnp.minimum(d_wall, jnp.minimum((p - lo).min(), (hi - p).min()))
                     return jnp.maximum(d_wall, 0.0), R_near
-                return jax.vmap(one)(Pb)
-            _batch = self._wall_scales_batch = jit_with_tables(self, self.TABLES, _batch_body)
+                if Tb is None:
+                    return jax.vmap(lambda p: one(p, None))(Pb)
+                return jax.vmap(one)(Pb, Tb)
+            _batch = jit_with_tables(self, self.TABLES, _batch_body)
+            setattr(self, name, _batch)
         return _batch
 
     def _fold(self, r, r_new, cand=None, valid=None):
@@ -694,19 +789,20 @@ class PackedCurvedCylinders(Geometry):
         ok = self._inside_one(folded, cand, valid) == self.interior
         return jnp.where(ok, folded, r)
 
-    def _wall(self, r, step, kappa_over_D, rho_over_D, key):
+    def _wall(self, r, step, kappa_over_D, rho_over_D, key, side=None):
         """The reflection with the contact log-weight ``-2 (rho / D) d_perp``: the radial part of the displacement
         left after the wall crossing, on that wall's normal, as the exact packed cylinders read it -- inside, the
         exit from the walker's own tube; outside, the entry into a tube. Impermeable; two bounces by argument, the
-        hits when the geometry counts, the guard's correction as ``illegal``, nothing ``exhausted`` (no budget loop)."""
+        hits when the geometry counts, the guard's correction as ``illegal``, nothing ``exhausted`` (no budget loop).
+        ``side`` is an interior walker's carried tube (:meth:`start_tube`; none: the tube it is deepest in)."""
         cand, valid = self._gather(r + step)
-        r_out, d_perp, n_bounce, wrong = self._step_with(r, step, cand, valid)
+        r_out, d_perp, n_bounce, wrong = self._step_with(r, step, cand, valid, side)
         zero_b = jnp.zeros((), bool)
         return WallHit(r_out, -2.0 * rho_over_D * d_perp, zero_b, wrong, n_bounce if self.count_walls else None, zero_b)
 
-    def _step_with(self, r, step, cand, valid):
+    def _step_with(self, r, step, cand, valid, tube=None):
         """One wall interaction and the box fold against one candidate list: ``(r_out, d_perp, n_bounce, wrong)``."""
-        r_ref, d_perp, n_bounce, wrong = self._reflect_with(r, step, cand, valid)
+        r_ref, d_perp, n_bounce, wrong = self._reflect_with(r, step, cand, valid, tube)
         return self._fold(r, r_ref, cand, valid), d_perp, n_bounce, wrong
 
     def _reflect(self, r, step):
@@ -732,15 +828,16 @@ class PackedCurvedCylinders(Geometry):
         out_v = jnp.zeros(k, bool).at[jnp.where(put, slot, k)].set(True, mode="drop")
         return out_c, out_v, within.sum()
 
-    def _reflect_with(self, r, step, cand, valid):
+    def _reflect_with(self, r, step, cand, valid, tube=None):
         """The wall interaction against the given candidate segments (``cand`` indices, ``valid`` mask), ``(r_out,
-        d_perp, n_bounce, wrong)``: the one implementation behind :meth:`_reflect` and the cached-candidate round of
+        d_perp, n_bounce, wrong)`` (``tube``: an interior walker's carried tube): the one implementation behind :meth:`_reflect` and the cached-candidate round of
         an adaptive walk."""
         NUDGE = jnp.float32(self.nudge_m)
         A = self._A[cand]; AB = self._AB[cand]; AB2 = self._AB2[cand]; rr = self._rout[cand]
         if self.interior:
-            # each walker keeps to its own tube; the strands are separate axons even where the data lets them touch
-            return _reflect_interior(r, step, A, AB, AB2, rr, valid, self._seg_tube[cand], NUDGE)
+            # each walker keeps to its own tube, the one it carries; the strands are separate axons even where the
+            # data lets them touch
+            return _reflect_interior(r, step, A, AB, AB2, rr, valid, self._seg_tube[cand], NUDGE, tube)
         # the exterior pool: specular off the first tube the step enters
         return _reflect_exterior(r, step, A, AB, AB2, rr, valid, NUDGE)
 

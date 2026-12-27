@@ -343,6 +343,10 @@ def _simulate_bloch(n_walkers, diffusivity, waveform, geometry, *,
     with Run("simulate_bloch", params=dict(n_walkers=n_walkers, diffusivity=diffusivity, geometry=type(geometry).__name__)) as run:
         from ..spec.build import as_geometry
         geometry = as_geometry(geometry)  # a SubstrateSpec or a Geometry
+        if geometry.carries_tube and geometry.tubes_overlap():
+            raise NotImplementedError(
+                f"_simulate_bloch: the tubes of this {type(geometry).__name__} overlap, and an interior walker keeps to the tube "
+                f"it started in, which this forward engine does not carry (walk it with _walk_geometry or simulate)")
         if require_gpu and not gpu_available():
             raise RuntimeError("_simulate_bloch(require_gpu=True) but no CUDA device is "
                                "visible to JAX.")

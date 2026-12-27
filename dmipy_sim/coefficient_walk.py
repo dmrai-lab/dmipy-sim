@@ -564,7 +564,7 @@ class CoefficientWalk:
 ENSEMBLE_BLOCK_KEYS = ("k0_residual_m", "k0_residual_relative", "quadratic_variation")
 
 #: the counts of a walk's work record, summed over the walks :func:`join_walks` joins
-WORK_COUNTS = ("walker_steps", "n_hits", "n_crossings", "exhausted_steps", "label_deviations")
+WORK_COUNTS = ("walker_steps", "n_hits", "n_crossings", "exhausted_steps", "label_deviations", "tube_exits")
 
 
 def ensemble_block_stats(position_coeffs, qv_positions, qv_boundary, k0_residual_m, diffusivity, T):
@@ -743,8 +743,10 @@ def join_walks(walks):
                     records.extend(draw["draws"] if "draws" in draw else [draw])
                 work["seeding"] = dict(grid=draws[0]["grid"], draws=records)
         for k in WORK_COUNTS:
-            if k in work:
+            if k in work or (k == "tube_exits" and any(k in x for x in works)):
                 vals = [x.get(k) for x in works]
+                if k == "tube_exits":                       # the parts that carry a tube: a joined walk of other pools has none
+                    vals = [v for v in vals if v is not None] or [None]
                 work[k] = None if any(v is None for v in vals) else int(sum(vals))
     if len(walks) == 1:
         return w0
@@ -830,6 +832,10 @@ def merge_work(works):
     for key in ("walker_steps", "n_hits", "n_crossings", "exhausted_steps"):
         vals = [w.get(key) for w in works]
         out[key] = None if any(v is None for v in vals) else int(sum(vals))
+    # the interior walkers that end outside their own tube: summed over the parts that carry a tube (a bundle's exterior
+    # pool has none), None where no part does
+    exits = [w["tube_exits"] for w in works if w.get("tube_exits") is not None]
+    out["tube_exits"] = int(sum(exits)) if exits else None
     budgets = [w.get("bounce_budget") for w in works if w.get("bounce_budget") is not None]
     out["bounce_budget"] = None if not budgets else int(max(budgets))
     rules = [w.get("step_rule") for w in works if w.get("step_rule") is not None]
