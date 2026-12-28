@@ -676,6 +676,30 @@ def refuse_spec_spelling(substrate, door):
                         f"read the spec with load_spec(path)")
 
 
+def walked_diffusivity(spec, geometry):
+    """The one diffusivity (m^2/s) the pools of ``spec`` state for a walk of ``geometry``; ``None`` where they state none, and
+    for a geometry that steps each pool at its own (the myelinated cylinders, a mesh with a D per side).
+
+    The pools that count are those a walker can be in: the seeded ones and every pool a permeable wall joins to them, a pool
+    that does not move (``D = 0``) left out. Every other geometry steps all its walkers at one length, so two of these pools
+    that state different values are refused by name: the walk would give one water the other's diffusivity."""
+    if geometry._is_myelinated or geometry._is_packed_myelinated or geometry._D_comp_jax is not None:
+        return None
+    reached = set(spec.seeding.pools)
+    joined = [{w.inside_pool, w.outside_pool} for w in spec.walls if w.permeability.in_to_out or w.permeability.out_to_in]
+    while any(j & reached and not j <= reached for j in joined):
+        reached.update(*(j for j in joined if j & reached))
+    stated = {p.name: float(p.D) for p in spec.pools if p.id in reached and p.D}
+    if not stated:
+        return None
+    low, high = min(stated.values()), max(stated.values())
+    if high - low > 1e-6 * high:                          # a file's single-precision value is the value a person wrote
+        raise SpecError(f"spec {spec.id!r} states different diffusivities for waters its walkers reach ("
+                        + ", ".join(f"{name} {D:.6g}" for name, D in stated.items()) + f" m^2/s), and {type(geometry).__name__} "
+                        "walks every water at one: walk each closed pool by itself (seeding.pools), or state one D")
+    return high
+
+
 def as_geometry(substrate):
     """The geometry a driver walks: a ``Geometry`` (returned as is, its spec the one it is reduced to at the door) or a
     :class:`SubstrateSpec` (built). ``None`` passes through. A spec dict, a ``str`` / path and an object that merely
@@ -685,7 +709,9 @@ def as_geometry(substrate):
         return None
     refuse_spec_spelling(substrate, "as_geometry")
     if isinstance(substrate, SubstrateSpec):
-        return geometry_from_spec(substrate)
+        geometry = geometry_from_spec(substrate)
+        walked_diffusivity(substrate, geometry)           # two diffusivities a walk at one length cannot serve are refused
+        return geometry
     if not isinstance(substrate, Geometry):
         raise TypeError(f"{type(substrate).__name__} is neither a SubstrateSpec nor a Geometry; a driver takes one of those "
                         f"(an object that carries a .spec is not a substrate)")

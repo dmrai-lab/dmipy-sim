@@ -22,7 +22,7 @@ from ..run import Run, current
 from dmipy_sim._lazy_jax import jnp
 
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
-from .build import file_unit_scale, geometry_from_spec
+from .build import file_unit_scale, geometry_from_spec, walked_diffusivity
 from .validation import validate
 from .surface_pool import DEFAULT_BASIS_ORDER, SURFACE_SEEDING_RULE
 
@@ -79,8 +79,10 @@ def walk(spec, n_walkers=None, T_max=None, block_h=None, *, envelope=None, diffu
     beyond, the cutoff being the grid's (no doubling; the grid records what it summed to). A one-off per substrate
     (``StrandFieldBasis.build_far_grid``), the lever that makes a dense substrate's field affordable in the walk.
 
-    ``diffusivity`` is the SINGLE-surface path's reference D: that walk has one diffusivity, the intra pool's when
-    the spec declares one, else the seeded pool's, and this argument when the pool declares none or in place of it.
+    ``diffusivity`` is the SINGLE-surface path's reference D: that walk has one diffusivity, the one its reachable pools
+    state (:func:`~dmipy_sim.spec.build.walked_diffusivity`: two different values are refused by name), and this argument
+    when they state none or in place of it. The myelinated cylinders step each pool at its own D; their reference is the
+    intra pool's when the spec declares one, else the seeded pool's.
     A multi-surface spec carries a D per pool and walks each pool at its own, so the argument is refused there --
     the D belongs in the pools (:meth:`~dmipy_replay.spec.substrate.SubstrateSpec.replace`, or the producer's own argument).
 
@@ -674,7 +676,8 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
         if gap is not None:
             raise SpecError(f"walk cannot walk spec {getattr(spec, 'id', None)!r}: its "
                             f"geometry ({type(g).__name__}) has no persistent walk -- {gap}")
-        D = diffusivity
+        stated = walked_diffusivity(spec, g)  # refuses two diffusivities where the geometry walks at one
+        D = stated if diffusivity is None else diffusivity
         if D is None:                         # reference D of the lumens, else of the first seeded pool
             lumen_names = ("intra", "intra_sealed", "intra_exchanging")
             pool = next((p for p in spec.pools if p.name in lumen_names and p.D is not None),
