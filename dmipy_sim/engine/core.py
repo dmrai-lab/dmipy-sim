@@ -3855,7 +3855,7 @@ def _walk_geometry(
             raw_compartment=raw_comp, raw_bound=raw_bound, raw_field=raw_field,
             qv_positions=qv_p,
             qv_boundary=qv_b,
-            illegal_crossings=illegal, seed=int(seed), first_walker=int(first_walker), diffusivity=(None if diffusivity is None else float(diffusivity)),
+            illegal_crossings=illegal, label_deviations=n_dev, seed=int(seed), first_walker=int(first_walker), diffusivity=(None if diffusivity is None else float(diffusivity)),
             pool_changed=(np.concatenate(pc_parts) if drop_pool_changes else None),
             trial_record=trial_record, geometry=geometry, work=work,
             permeability_factor=(None if _fac_all is None else np.asarray(_fac_all, np.float32)),
