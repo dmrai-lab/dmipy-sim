@@ -751,6 +751,9 @@ def _slab_from_planes(walls, dom, ksym, rho2):
     alternate the pools from ``x = box_min``, so the ``k``-th membrane from the left has pool 1 on its left for even
     ``k`` (normal ``+x``) and on its right for odd ``k`` (normal ``-x``); each membrane's permeability is its wall's."""
     from ..geometry.analytic import PermeableSlab1D
+    if dom.boundary[0] != "reflect":
+        raise SpecError(f"the domain is {dom.boundary[0]!r} along x; PermeableSlab1D reflects at the ends of its box, so it "
+                        "builds planes in a box that is 'reflect' along x only")
     x0 = float(dom.box_min[0])
     L = float(dom.box_max[0]) - x0
     tol = 1e-6 * max(L, 1e-30)
