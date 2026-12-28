@@ -332,15 +332,16 @@ class TestMyelinatedCylinderFull:
         npt.assert_array_equal(comp_orig_full, comp_orig_final)
         npt.assert_array_equal(comp_seq[:, -1], comp_final)
 
-    def test_permeable_myelin_walkers_change(self):
-        """With permeability, some walkers should change compartment."""
+    @staticmethod
+    def _fraction_that_changes(D_myelin):
+        """The share of the walkers that change compartment through walls of 4e-5 m/s, the myelin water at ``D_myelin``."""
         mc = MyelinatedCylinder(
             inner_radius=3e-6,
             outer_radius=5e-6,
             orientation=[0, 0, 1],
             kappa_inner=4e-5,
             kappa_outer=4e-5,
-            compartments=Compartments(intra=Pool(D=1e-9), extra=Pool(D=2e-9), myelin=Pool(D=0.0)),
+            compartments=Compartments(intra=Pool(D=1e-9), extra=Pool(D=2e-9), myelin=Pool(D=D_myelin)),
         )
         n_walkers = 2000
         wf = _make_waveform()
@@ -348,6 +349,13 @@ class TestMyelinatedCylinderFull:
             n_walkers, None, wf, mc, seed=0,
             return_compartments='full')
         changed = np.any(comp_seq != comp_orig[:, None], axis=1)
-        frac_changed = changed.mean()
-        assert frac_changed > 0.01, (
-            f"Expected some walkers to cross in permeable myelin, got {frac_changed:.4f}")
+        return changed.mean()
+
+    def test_permeable_myelin_walkers_change(self):
+        """With permeability and myelin water that moves, some walkers change compartment."""
+        assert self._fraction_that_changes(0.3e-9) > 0.01
+
+    def test_a_permeable_wall_beside_still_myelin_water_reflects_and_says_so(self):
+        """Myelin water at D = 0 (its value unless stated) could be entered and never left: nobody crosses, with a word."""
+        with pytest.warns(UserWarning, match="permeable walls stand beside water that does not move"):
+            assert self._fraction_that_changes(0.0) == 0.0
