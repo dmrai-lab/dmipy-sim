@@ -4,6 +4,7 @@ These are NOT stepped by `reflect`: their compartment is carried state, so the e
 routes them to the fused kernels in `physics` (see each class's `reflect`, which raises).
 """
 from __future__ import annotations
+import warnings
 from typing import NamedTuple, Optional
 
 from dmipy_sim._lazy_jax import jax, jnp
@@ -407,6 +408,11 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     any_plain = bool(np.any(plain_np))
     left, right = _permeable_diffusivity_pairs(inner, outer, D_intra, D_myelin, D_extra, kappa_inner, kappa_outer)
     unequal_wall = bool(np.any(left != right) or np.any(left == 0))
+    still = int(np.sum((left == 0) | (right == 0)))
+    if still:
+        warnings.warn(f"{still} permeable walls stand beside water that does not move (D = 0) and reflect: a walker that "
+                      "entered could never leave. Give that water a diffusivity to let it exchange (myelin water has "
+                      "D = 0 unless it is stated)", UserWarning, stacklevel=2)
     likelihood_gap = _two_speed_wall_refusal(left, right)
     if likelihood_gap is not None and (trials or nodes is not None or coin_geometry is not None):
         raise ValueError(likelihood_gap)

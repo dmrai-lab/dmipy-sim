@@ -10,8 +10,8 @@ the project follows [Semantic Versioning](https://semver.org/).
   a crossing walker finished its step at the length of the water it had left, and the two directions used different
   finite-step denominators. At 4e-4 m/s, 0.7 and 2.5 um^2/ms, the share inside a plain wall drifted by 0.020 in 8 ms; now
   it stays within 0.002. In 3.0.2 a sheath gained 2.3 % of its water in 4 ms; signals of such cells from 2.1.0 to 3.0.2 are
-  affected, those with equal D or sealed walls are not. A wall beside water that does not move (D = 0) now reflects on both
-  sides. Recorded trials, the 64-bit coin, permeability factors and object nodes are refused across such a wall.
+  affected, those with equal D or sealed walls are not. A permeable wall beside water that does not move (D = 0, as
+  myelin water is unless stated) now reflects, with a warning; it used to let walkers in and keep them. Recorded trials, the 64-bit coin, permeability factors and object nodes are refused across such a wall.
 - **A file whose waters move at different diffusivities is refused where the walk has one.** On packed cylinders and spheres
   and on the slab every walker steps at one length; a spec with 2.5 um^2/ms outside and 0.7 inside was walked at 0.7 on both
   sides without a word, with closed walls too (3.0.0 to 3.0.2), and a spec seeded outside alone was walked at the inside's
