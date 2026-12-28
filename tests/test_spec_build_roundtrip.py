@@ -254,3 +254,13 @@ def test_permeable_shell_dispatch_is_structural_not_by_wall_name():
     g2 = geometry_from_spec(renamed)
     assert isinstance(g2, PermeableShell)
     assert g2.r_inner == g.r_inner and g2.r_outer == g.r_outer
+
+
+@pytest.mark.parametrize("boundary", ["periodic", "open"])
+def test_planes_in_a_box_that_does_not_reflect_are_refused(boundary):
+    """The slab folds a walker back at x = 0 and L; an endless row of planes would carry it on into the next box."""
+    spec = spec_of(PermeableSlab1D(20e-6, 1e-5, membranes=[5e-6, 15e-6]))
+    assert geometry_from_spec(spec).membranes == (5e-6, 15e-6)
+    spec.domain.boundary[0] = boundary
+    with pytest.raises(SpecError, match=f"{boundary!r} along x; PermeableSlab1D reflects"):
+        geometry_from_spec(spec)
