@@ -1562,7 +1562,8 @@ def _join_pool_walks(parts, weights_of, seed, spec, field, works, envelope, raw_
         weights=(None if np.allclose(wts, 1.0) else wts), block=block, work=merge_work(works), envelope=envelope,
         start_voxel=None if voxel_of is None else cat([voxel_of[pid] for pid, _ in parts]),
         stepping=(dict(rule="adaptive", pools=stepping) if stepping else None),
-        illegal_crossings=int(sum(w.illegal_crossings for w in walks)))
+        illegal_crossings=int(sum(w.illegal_crossings for w in walks)),
+        label_deviations=int(sum(w.label_deviations for w in walks)))
 
 
 class _PoolCheckpoint:

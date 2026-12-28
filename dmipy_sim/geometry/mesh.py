@@ -632,6 +632,45 @@ def _gather_is_populated(A, r):
     return _gather_arr(A, _wrap_arr(A, r))[1].any()
 
 
+#: the relative width, on the squared distance, within which two facets are the same distance from a point to
+#: float32: a facet whose closest point is within this of the closest one's counts as closest (see :func:`_surface_side`)
+SIDE_TIE_REL = 1e-5
+
+
+def _surface_side(A, r_w, ci, valid):
+    """``(inside, decided, d2_min)``: on which side of the closed surface the point ``r_w`` (already wrapped) lies,
+    from the triangles ``ci`` of its gather (``valid`` marks the real ones). THE rule of every place that takes a
+    side from the closest facet (the walk's start label, the step's label, the escape guard, the classifier).
+
+    The side is read off the closest POINT of the surface, ``(r - c) . n < 0`` inside. Where two facets meet at an
+    edge the closest point of the facet ``r`` sees face-on and that of its neighbour (an edge point) can be the same
+    distance to float32 -- ``r`` within ~1e-4 um of the neighbour's plane at an inward (reflex) edge -- and a strict
+    "nearer" then goes to whichever comes first in the gather; the edge point gives the side of the neighbour's
+    plane, which ``r`` has just crossed, and a point 0.68 um inside reads outside. So every facet within
+    ``SIDE_TIE_REL`` of the closest distance is closest, and then
+
+    * a facet whose closest point is its own interior decides (the ball of that radius holds no other part of the
+      surface, so ``r`` is on the side of the plane it is nearest to);
+    * with none, the closest point is an edge or a vertex, ``r`` is in its normal cone and every facet that meets
+      there must agree; facets that disagree leave the side ``decided = False`` (a point on the cone's boundary).
+
+    ``inside`` is then 1 where the deciding facets put ``r`` inside and 0 elsewhere (an undecided point reads 0, the
+    way a point with no triangle in reach does); ``d2_min`` is the squared distance to the closest one, ``inf`` with
+    none.
+    """
+    d2, c, interior = _closest_on_triangles_ex(A.TRIS[ci], r_w)
+    d2 = jnp.where(valid, d2, jnp.inf)
+    d2_min = d2.min()
+    tied = valid & (d2 <= d2_min * (1.0 + SIDE_TIE_REL))
+    side = ((r_w[None] - c) * A.NRM[ci]).sum(1)
+    face = tied & interior
+    use = jnp.where(face.any(), face, tied & ~interior)
+    has_in = (use & (side < 0)).any()
+    has_out = (use & (side >= 0)).any()
+    decided = valid.any() & (has_in != has_out)
+    return (has_in & ~has_out & valid.any()).astype(jnp.int32), decided, d2_min
+
+
 def _label_arr(A, r):
     """``(label, decides)``: :func:`_classify_arr`'s label and whether the gather DECIDES it -- whether it holds a
     triangle at all and its closest one lies within the radius the gather certifies, the distance from ``r`` to
@@ -642,22 +681,25 @@ def _label_arr(A, r):
     always decided."""
     r_w = _wrap_arr(A, r)
     ci, valid = _gather_arr(A, r_w)
-    d2, c = _closest_on_triangles(A.TRIS[ci], r_w)
-    d2 = jnp.where(valid, d2, jnp.inf)
-    idx = jnp.argmin(d2)
-    side = vdot(r_w - c[idx], A.NRM[ci][idx])
+    label, decided, d2_min = _surface_side(A, r_w, ci, valid)
     base = jnp.clip(jnp.floor((r_w - A.GMIN) / A.CS).astype(jnp.int32), 0, A.dims_arr - 1)
     lo = jnp.where(base >= 1, r_w - (A.GMIN + (base - 1) * A.CS), jnp.inf)
     hi = jnp.where(base + 2 <= A.dims_arr - 1, A.GMIN + (base + 2) * A.CS - r_w, jnp.inf)
     r_cert = jnp.minimum(lo.min(), hi.min())
-    label = jnp.where((side < 0) & valid.any(), jnp.int32(1), jnp.int32(0))
-    return label, valid.any() & (d2[idx] < r_cert * r_cert)
+    return label, valid.any() & decided & (d2_min < r_cert * r_cert)
 
 
 def _closest_on_triangles(T, p):
     """``(d2, c)``: the squared distance from ``p`` (3,) to each triangle of ``T`` (n, 3, 3) and the closest point
     ``c`` (n, 3) on it -- the projection onto the plane where it falls inside the triangle, else the nearest point
     of its three edges."""
+    d2, c, _interior = _closest_on_triangles_ex(T, p)
+    return d2, c
+
+
+def _closest_on_triangles_ex(T, p):
+    """``(d2, c, interior)``: :func:`_closest_on_triangles` and, per triangle, whether the closest point is the
+    foot of the perpendicular inside the triangle (a face) rather than a point of its edges or vertices."""
     A, B, C = T[:, 0], T[:, 1], T[:, 2]
     n = jnp.cross(B - A, C - A)
     nn = jnp.maximum((n * n).sum(1), jnp.float32(1e-38))
@@ -675,7 +717,7 @@ def _closest_on_triangles(T, p):
     ce = jnp.where((dab <= dbc)[:, None], cab, cbc); de = jnp.minimum(dab, dbc)
     ce = jnp.where((dca < de)[:, None], cca, ce); de = jnp.minimum(de, dca)
     c = jnp.where(inside[:, None], q, ce)
-    return jnp.where(inside, ((p[None] - q) ** 2).sum(1), de), c
+    return jnp.where(inside, ((p[None] - q) ** 2).sum(1), de), c, inside
 
 
 def _classify_arr(A, r):
@@ -705,11 +747,8 @@ def _classify_arr(A, r):
     """
     r_w = _wrap_arr(A, r)
     ci, valid = _gather_arr(A, r_w)
-    d2, c = _closest_on_triangles(A.TRIS[ci], r_w)
-    idx = jnp.argmin(jnp.where(valid, d2, jnp.inf))
-    side = vdot(r_w - c[idx], A.NRM[ci][idx])
-    inside = (side < 0) & valid.any()          # no nearby wall => not enclosed => exterior
-    return jnp.where(inside, jnp.int32(1), jnp.int32(0))
+    inside, _decided, _d2 = _surface_side(A, r_w, ci, valid)    # no nearby wall => not enclosed => exterior
+    return inside
 
 
 # Hoisted to MODULE scope on purpose. jax.jit caches compiled programs on the identity of the

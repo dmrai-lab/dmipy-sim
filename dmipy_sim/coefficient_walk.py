@@ -158,6 +158,8 @@ class CoefficientWalk:
     qv_positions: Optional[np.ndarray] = None
     qv_boundary: Optional[np.ndarray] = None
     illegal_crossings: int = 0
+    label_deviations: int = 0   #: walker-blocks whose END pool label differs from the walker's start label on a closed
+                                #: surface no walker leaves its pool in; 0 where that does not apply (permeable, MT)
     pool_changed: Optional[np.ndarray] = None   #: (n,) bool the walkers whose label changed in an impermeable walk walked
                                                 #: with ``drop_pool_changes``; None when the walk was not asked for them
     seed: Optional[int] = None
@@ -431,7 +433,7 @@ class CoefficientWalk:
                     "weighted_field_coeffs", "weighted_field_rows", "weighted_field_indices", "weighted_field_sample",
                     "weighted_field_reference", "weighted_field_keys", "weighted_ordinary_indices")
     _FILE_SCALARS = ("T", "K", "m", "block", "n_windows", "dt_sim", "sub_steps", "K_c3", "field_read_interval",
-                     "illegal_crossings", "seed", "first_walker", "diffusivity", "work", "stepping", "field_roundoff_absent",
+                     "illegal_crossings", "label_deviations", "seed", "first_walker", "diffusivity", "work", "stepping", "field_roundoff_absent",
                      "field_roundoff_model")
 
     def save(self, path):
@@ -540,6 +542,7 @@ class CoefficientWalk:
             kw["envelope"] = Envelope.from_dict(h["envelope"])
         kw.update(K=int(h["K"]), m=int(h["m"]), n_windows=int(h["n_windows"]), sub_steps=int(h["sub_steps"]),
                   T=float(h["T"]), dt_sim=float(h["dt_sim"]), illegal_crossings=int(h["illegal_crossings"]),
+                  label_deviations=(int(h["label_deviations"]) if "label_deviations" in h else 0),  # lab: fallback-ok a file written before the field states no count
                   first_walker=int(h["first_walker"]),
                   K_c3=(None if h.get("K_c3") is None else int(h["K_c3"])), spec=spec, field_basis=basis, run=h.get("run"),
                   segments=h.get("segments"), **events)
@@ -814,7 +817,8 @@ def join_walks(walks):
     work = _with_factor_count(work, out["permeability_factor"])
     work = _with_node_counts(work, out.get("object_nodes"))
     return dataclasses.replace(w0, **out, block=block, work=work, stepping=stepping,
-                               illegal_crossings=int(sum(int(w.illegal_crossings) for w in walks)), run=None)
+                               illegal_crossings=int(sum(int(w.illegal_crossings) for w in walks)),
+                               label_deviations=int(sum(int(w.label_deviations) for w in walks)), run=None)
 
 
 def merge_work(works):
