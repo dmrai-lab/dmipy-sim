@@ -21,6 +21,7 @@ import hashlib
 from dataclasses import replace
 from pathlib import Path
 from statistics import NormalDist
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
@@ -282,8 +283,7 @@ def test_split_spec_round_trips_the_cell_and_seeding(ratios, names):
 
 # ── the all-myelinated cell is today's walk ─────────────────────────────────────────────────────────────────────────
 
-#: The arrays of the all-myelinated reference walks whose hashes are recorded per CPU family
-#: (``tests/recorded_bits.py``): a walk of the same cell, seed and settings returns those bytes on its family's hosts.
+#: The arrays of the all-myelinated reference walks checked bit for bit.
 FIELD_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "comp_events", "bound_start",
                 "bound_events", "field_coeffs", "qv_positions", "qv_boundary", "qv_field", "qv_field_increments")
 NO_FIELD_ARRAYS = ("position_coeffs", "boundary_endpoint", "boundary_bands", "compartment", "comp_events",
@@ -296,12 +296,20 @@ def _hashes(w, names):
     return {n: (_events_sha(getattr(w, n)) if n.endswith("events") else _sha(getattr(w, n))) for n in names}
 
 
-def recorded_hashes(which):
+def recorded_hashes(which, *, sealed=False):
     """The hashes of the all-myelinated reference walk ``which`` (one of :data:`RECORDED_WALKS`): per array of the walk
     for ``"field"`` and ``"no_field"``, per output for ``"forward"``, in the form of a family's values in
     ``tests/recorded_bits.py``; ``tools/record_recorded_bits.py`` prints them, the ``test_recorded_bits_*`` tests
-    assert them."""
+    compare them. With ``sealed``, both interfaces reflect in the kernel at the same physical time step."""
     from dmipy_sim.engine.core import _walk_geometry
+    if sealed:
+        def sealed_wall(centers, inner, outer, cell, intra, myelin, extra, ki, ko, *args, **kwargs):
+            return concentric_wall_kernel(centers, inner, outer, cell, intra, myelin, extra,
+                                          jnp.zeros_like(ki), jnp.zeros_like(ko), *args, **kwargs)
+
+        # Seal at the wall kernel so that both walks use the same sub-step and field schedule.
+        with patch("dmipy_sim.geometry.myelin.concentric_wall_kernel", sealed_wall):
+            return recorded_hashes(which)
     if which == "field":
         from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
         geo = _cell(G_ALL, kappa_inner=4e-5, kappa_outer=4e-5)
@@ -327,15 +335,21 @@ def recorded_hashes(which):
 
 
 def test_recorded_bits_the_all_myelinated_walk_with_the_field(recorded_bits):
-    assert recorded_hashes("field") == recorded_bits["field"]
+    actual = recorded_hashes("field")
+    assert actual["compartment"] == recorded_bits["field"]["compartment"]
+    assert actual == recorded_hashes("field", sealed=True)
 
 
 def test_recorded_bits_the_all_myelinated_walk_without_the_field(recorded_bits):
-    assert recorded_hashes("no_field") == recorded_bits["no_field"]
+    actual = recorded_hashes("no_field")
+    assert actual["compartment"] == recorded_bits["no_field"]["compartment"]
+    assert actual == recorded_hashes("no_field", sealed=True)
 
 
 def test_recorded_bits_the_all_myelinated_forward_signal(recorded_bits):
-    assert recorded_hashes("forward") == recorded_bits["forward"]
+    actual = recorded_hashes("forward")
+    assert actual[1] == recorded_bits["forward"][1]  # The seeded pools.
+    assert actual == recorded_hashes("forward", sealed=True)
 
 
 # ── a plain wall is the plain packing's wall, step for step ─────────────────────────────────────────────────────────

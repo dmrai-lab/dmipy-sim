@@ -49,7 +49,7 @@ R = 2e-6
 OUTER = np.array([R, 0.8 * R, R, 0.9 * R])
 G = np.array([0.7, 1.0, 0.7, 1.0])                                     # cylinders 1 and 3 plain
 CENTRES = np.array([[0.0, 0.0], [2.2, 0.0], [0.0, 2.2], [2.2, 2.2]]) * R
-COMPS = Compartments(intra=Pool(D=D), myelin=Pool(D=0.5e-9), extra=Pool(D=D))
+COMPS = Compartments(intra=Pool(D=D), myelin=Pool(D=D), extra=Pool(D=D))
 KAPPA_OUTER = np.array([1e-5, 4e-3, 1e-5, 2e-3])                       # sheathed 0 and 2, plain 1 and 3
 PLAIN = G == 1.0
 
@@ -58,8 +58,7 @@ KAPPA = np.array([4e-3, 0.0, 4e-3, 4e-3, 4e-3, 4e-3])                  # object 
 
 
 def _mixed(plain_scale=1.0):
-    """The mixed cell; ``plain_scale`` multiplies the plain cylinders' stated ``kappa_outer`` (the sheathed walls as
-    stated)."""
+    """The equal-diffusivity mixed cell. ``plain_scale`` multiplies the plain cylinders' stated ``kappa_outer``."""
     k_out = np.where(PLAIN, KAPPA_OUTER * plain_scale, KAPPA_OUTER)
     return PackedMyelinatedCylinders(OUTER * G, G, CENTRES, 4.4 * R, N_max=4, compartments=COMPS, kappa_inner=1e-5,
                                      kappa_outer=list(k_out))

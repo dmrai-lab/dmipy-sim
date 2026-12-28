@@ -275,6 +275,28 @@ def concentric_bounce_budget(inner, outer, nudge, min_gap, step_max):
     return derived
 
 
+def _permeable_diffusivity_pairs(inner, outer, D_intra, D_myelin, D_extra, kappa_inner, kappa_outer):
+    """Diffusivities (m²/s) on the two sides of each permeable concentric wall."""
+    inner, outer, intra, myelin, extra, ki, ko = map(
+        np.asarray, (inner, outer, D_intra, D_myelin, D_extra, kappa_inner, kappa_outer))
+    real = outer > 0
+    sheath = real & (inner < outer)
+    axolemma = sheath & (ki > 0)
+    outside = real & (ko > 0)
+    return (np.concatenate((intra[axolemma], np.where(sheath, myelin, intra)[outside])),
+            np.concatenate((myelin[axolemma], extra[outside])))
+
+
+def _two_speed_wall_refusal(left, right):
+    """Reason the membrane likelihood cannot serve a permeable wall between unequal moving waters."""
+    unequal = (left > 0) & (right > 0) & (left != right)
+    if np.any(unequal):
+        i = np.flatnonzero(unequal)[0]
+        return (f"two-speed-wall: a permeable wall joins diffusivities {left[i]!s} and {right[i]!s} m^2/s. "
+                "Recording trials, the 64-bit coin, permeability factors, and object nodes require the equal-D law")
+    return None
+
+
 def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
                            kappa_inner, kappa_outer, rho_weights, eps, nudge, step_max, min_gap, count=False, budget=None,
                            trials=False, search=None, nodes=None, coin_geometry=None):
@@ -289,11 +311,16 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     ``d_perp = remaining * |cos alpha|`` at the hit, specular multi-bounce reflection off the wall the ray
     actually meets, and a strict side sentinel at the start and end of the step.
 
-    The transmission trials, per kind of wall: a SHEATHED cylinder's two interfaces make one Powles trial per
+    The transmission trials, per kind of wall: a SHEATHED cylinder's two interfaces make one trial per
     step, at the step's first encounter with any wall, with the step's scalar uniform ``u``; a PLAIN cylinder's
     wall makes a trial at every encounter of the step, encounter ``i`` decided by the 32-bit word ``words[i]``
     (:func:`~dmipy_sim.geometry._boundary.trial_granted`), as
     :func:`~dmipy_sim.geometry.packed.packed_wall_kernel` does, whatever walls the step met before.
+    For unequal positive diffusivities the two directions share the denominator
+    ``1 + (x / 2) (1 + sqrt(D_from / D_to))``, with ``x = 2 kappa d_perp / D_from``.
+    After transmission the remaining distance and normal depth are scaled by
+    ``sqrt(D_to / D_from)``. A side with zero diffusivity prevents transmission.
+    The historical likelihood controls require equal diffusivities at permeable walls between moving waters.
 
     The bounce budget and the candidate count are derived from the worst case a walker can meet. For the sheathed
     cylinders: a step ``step_max`` zig-zagging across the narrowest passage -- the smallest gap between two
@@ -307,7 +334,8 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     smallest lumen. ``budget=`` overrides the derived budget for one walk.
 
     Returns ``wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None, node_key=None, node_on=None)`` giving a :class:`ConcentricHit`: the end position,
-    the pool and owning / nearest cylinder after the step, the four boundary local-time channels ``-2 d_perp``
+    the pool and owning / nearest cylinder after the step, the four boundary local-time channels
+    (with the corrected landing depth on transmission)
     (inner wall met from the lumen, inner wall met from the sheath, outer wall met from the sheath, outer wall
     met from outside; a plain cylinder's wall met from its lumen is the first channel, from outside the fourth),
     the surface log-weight increment with ``rho_weights[k] = (rho_in/D_in, rho_in/D_my, rho_out/D_my,
@@ -377,6 +405,11 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
     real_np = outer_np > 0
     plain_np = real_np & (inner_np >= outer_np)
     any_plain = bool(np.any(plain_np))
+    left, right = _permeable_diffusivity_pairs(inner, outer, D_intra, D_myelin, D_extra, kappa_inner, kappa_outer)
+    unequal_wall = bool(np.any(left != right) or np.any(left == 0))
+    likelihood_gap = _two_speed_wall_refusal(left, right)
+    if likelihood_gap is not None and (trials or nodes is not None or coin_geometry is not None):
+        raise ValueError(likelihood_gap)
     R_in_min = float(np.min(inner_np[real_np]))
     derived = concentric_bounce_budget(inner, outer, nudge, min_gap, step_max)
     if trials and not any_plain:
@@ -445,6 +478,8 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
         return jnp.argmin(dist_f).astype(jnp.int32)
 
     def wall(xy, d_hat, step_l, pool, k, u, words=None, factor=None, node_key=None, node_on=None, *, coin=None):
+        if likelihood_gap is not None and (factor is not None or coin is not None):
+            raise ValueError(likelihood_gap)
         if factor is not None and not any_plain:
             raise ValueError("a permeability factor scales the plain cylinders' walls; this cell has no plain cylinder")
         if node_key is not None and (nodes is None or not any_plain):
@@ -516,6 +551,22 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
             D_leave = jnp.where(pool_c == 1, Di_c[kc], jnp.where(pool_c == 2, Dm_c[kc], De_c[kh]))
             first = any_hit & (~decided)
             p_cross = transmit_probability(kap / jnp.maximum(D_leave, _TINY), d_perp)
+            if unequal_wall:
+                # The destination of an outer-wall hit is the sheath, or the lumen for a plain cylinder.
+                D_enter = jnp.where(hit_in, jnp.where(in_lum, Dm_c[kh], Di_c[kh]),
+                                    jnp.where(own[kh], De_c[kh],
+                                              jnp.where(plain_c[kh], Di_c[kh], Dm_c[kh])))
+                mobile = (D_leave > 0) & (D_enter > 0)
+                rescale = mobile & (D_leave != D_enter)
+                # Neutral divisors on lanes whose frozen water forbids a crossing.
+                D_from = jnp.where(mobile, D_leave, f32(1.0))
+                D_to = jnp.where(mobile, D_enter, f32(1.0))
+                sqrt_from, sqrt_to = jnp.sqrt(D_from), jnp.sqrt(D_to)
+                x = jnp.minimum(f32(2.0) * (kap / D_from) * d_perp, f32(1e30))
+                # The incident length is proportional to sqrt(D_from), so the incident flux times
+                # the numerator agrees in both directions. The denominator must also agree.
+                balanced = x / (f32(1.0) + f32(0.5) * x * (f32(1.0) + sqrt_from / sqrt_to))
+                p_cross = jnp.where(rescale, balanced, p_cross)
             transmit = first & (u < p_cross)
             if any_plain:                                                      # a plain wall: a trial at every encounter
                 plain_hit = (~hit_in) & plain_c[kh]
@@ -528,17 +579,26 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
                     radii64, kappa64, Di64, Dm64, De64 = coin_geometry
                     obj = idx[kh]
                     leave = jnp.where(pool_c == 1, Di64[idx[kc]], jnp.where(pool_c == 2, Dm64[idx[kc]], De64[obj]))
+                    leave = jnp.where(leave > 0, leave, 1.0)
                     rung = kappa64[obj] / leave
                     overshoot = f32(2.0) * d_perp / R_hit
                     granted = trial_granted64(words[i], overshoot, trial_k(rung, radii64[obj], scale),
                                               lambda: trial_tie_word(coin[0], coin[1], coin[2], i))
                 transmit = jnp.where(plain_hit, any_hit & granted, transmit)
+            if unequal_wall:
+                transmit = transmit & mobile
+                crossing_scaled = transmit & rescale
+                rest = rem_a * (sqrt_to / sqrt_from)
+                travelled = jnp.where(crossing_scaled, t_safe + rest, rem)
+                contact = jnp.where(crossing_scaled, rest * cos_a, d_perp)
+            else:
+                travelled, contact = rem, d_perp
             d_refl = specular(d, n_out)
             d_refl = d_refl / jnp.maximum(jnp.linalg.norm(d_refl), _TINY)
             q_off = off_wall(R_hit * n_out, n_out, stay_in, nudge)
             q_off, _ = keep_side_radial(q_off, q_off, R_hit, stay_in, nudge, active=~transmit)
             reflecting = any_hit & (~transmit)
-            p_new = jnp.where(reflecting, p + (q_off - q[kh]), p + rem * d)
+            p_new = jnp.where(reflecting, p + (q_off - q[kh]), p + travelled * d)
             d_new = jnp.where(reflecting, d_refl, d)
             rem_new = jnp.where(reflecting, jnp.maximum(rem_a - nudge, f32(0.0)), f32(0.0))
             from_lumen = any_hit & hit_in & (pool_c == 1)
@@ -547,7 +607,7 @@ def concentric_wall_kernel(centers, inner, outer, L, D_intra, D_myelin, D_extra,
             sel = jnp.stack([from_lumen, any_hit & hit_in & (pool_c == 2),
                              any_hit & (~hit_in) & (pool_c == 2),
                              any_hit & (~hit_in) & (pool_c == 0)]).astype(f32)
-            chan = -wall_push(transmit, d_perp, nudge, cos_a, rem_a) * sel      # the encounter's local time, reflected or transmitted
+            chan = -wall_push(transmit, contact, nudge, cos_a, rem_a) * sel    # the encounter's local time, reflected or transmitted
             dlog_rho = jnp.sum(chan * w_c[kh])
             code = jnp.where(transmit, jnp.where(hit_in, jnp.where(in_lum, f32(1.0), f32(2.0)),
                                                  jnp.where(pool_c == 2, f32(3.0), f32(4.0))), f32(0.0))
@@ -1133,12 +1193,12 @@ class PackedMyelinatedCylinders(Geometry):
 
     @property
     def reachable_pools(self):
-        """The pools a seeded walker can reach: the seeded pools
+        """The pools in reach under the stated permeabilities: the seeded pools
         (:attr:`seeded_pools`) and every pool joined to one of them by a chain of open faces. A face between two pools is
         the axolemma (lumen | sheath, ``kappa_inner``) or the sheath's outer face (sheath | extra, ``kappa_outer``) of a
         myelinated cylinder, or the one wall (lumen | extra, ``kappa_outer``) of a plain cylinder; it is open when the
         permeability of any cylinder that has it is above 0. The permeabilities are per cylinder and constant in time
-        (a schedule is refused at construction), so these are every face the walk can open."""
+        (a schedule is refused at construction). This geometric test treats a permeable face to a frozen pool as open."""
         N = self.N_actual
         sheathed = ~np.asarray(self.plain_mask[:N], bool)
         sealed, exchanging = self._lumen_names()
@@ -1166,12 +1226,10 @@ class PackedMyelinatedCylinders(Geometry):
 
     @property
     def placement_is_stationary(self):
-        """Whether the placement's law is the walk's stationary law. The placement is the uniform law over the union of
-        the seeded pools (:attr:`seeded_pools`, by area among them), so every pair of seeded pools that exchange is
-        seeded in proportion to its area; the law is stationary exactly when no pool of positive area outside the
-        seeded pools is among the :attr:`reachable_pools`. A pool that holds no water is no exception: a walker
-        crosses into it as into any pool (the crossing reads the diffusivity of the side it leaves), so an unseeded
-        dry pool behind an open face fills during the walk."""
+        """Whether the uniform seeded placement is stationary under the declared permeability graph.
+
+        The placement seeds each pool in proportion to its area. The test passes when every pool of positive area
+        in :attr:`reachable_pools` is seeded. The graph uses the stated permeability of each wall."""
         return not any(self.volume_fraction(n) > 0.0 for n in set(self.reachable_pools) - set(self.seeded_pools))
 
     def check_connected_field_starts(self, encoded):
@@ -1439,10 +1497,19 @@ class PackedMyelinatedCylinders(Geometry):
         self.defer_device("_eps", 1e-7 * ref_r, scalar=True)
         self.defer_device("_nudge", 1e-4 * ref_r, scalar=True)
 
+    def _likelihood_gap(self):
+        """Reason the cell cannot use the equal-diffusivity membrane likelihood, or None."""
+        h = self.device_host
+        return _two_speed_wall_refusal(*_permeable_diffusivity_pairs(
+            self._inner_radii_np, self._outer_radii_np, h("_D_intra_jax"), h("_D_myelin_jax"),
+            h("_D_extra_jax"), h("_kappa_inner_jax"), h("_kappa_outer_jax")))
+
     def permeability_factor_gap(self):
-        """``None`` when the cell holds a plain cylinder stated permeable (``kappa_outer > 0``): a walker's factor
-        scales the plain cylinders' ``kappa_outer`` (a sealed one stays sealed) and leaves the sheathed cylinders'
-        walls at their stated values. Else the reason a permeability per walker is refused: nothing to scale."""
+        """Reason a permeability per walker is refused, or None when the cell supports the membrane likelihood
+        and has a permeable plain cylinder. A factor scales the plain cylinders' ``kappa_outer`` (m/s)."""
+        gap = self._likelihood_gap()
+        if gap is not None:
+            return gap
         N = self.N_actual
         plain = np.asarray(self.plain_mask[:N], bool)
         if not plain.any():
@@ -1469,7 +1536,11 @@ class PackedMyelinatedCylinders(Geometry):
         """The cell's cylinders, in their order, when it holds a plain one: ``(radii, D)``, each cylinder's outer
         radius and the larger of its lumen's and the extra pool's diffusivity (a plain wall separates those two; a
         myelinated cylinder's cells of the record stay empty, its trials being the sheathed kind). None for a cell of
-        myelinated cylinders only. ``diffusivity`` is not read: each pool steps at its own."""
+        myelinated cylinders only. Refuses permeable walls between unequal moving waters. Each pool steps
+        at its own diffusivity (m²/s), independent of the reference ``diffusivity``."""
+        gap = self._likelihood_gap()
+        if gap is not None:
+            raise ValueError(gap)
         if not self.has_plain:
             return None
         N = self.N_actual

@@ -283,3 +283,196 @@ def test_per_axon_properties_are_per_axon():
     assert abs(extra_rho - extra) < se_tol(n_extra, SD_COS, runs=2), \
         f"an inner-wall relaxivity changed the extra-axonal signal: {extra_rho:.4f} vs {extra:.4f}"
     assert intra_rho < 0.95 * intra, "the inner-wall relaxivity did not act on the lumen water"
+
+
+def _two_water_wall(ds, inner, outer, kappa, step_max, *, cell=None, **options):
+    f = lambda x: jnp.asarray([x], jnp.float32)
+    return concentric_wall_kernel(
+        jnp.zeros((1, 2), jnp.float32), f(inner), f(outer), cell, *map(f, ds),
+        f(kappa if inner < outer else 0), f(kappa),
+        jnp.asarray([[11, 17, 23, 31]], jnp.float32), inner * 1e-7, inner * 1e-4,
+        step_max, np.inf, count=True, **options)
+
+
+def _water_impact(wall, start, direction, length, pool, u):
+    words = jnp.full((wall.bounce_loop.budget,), jnp.uint32(u * float(1 << 32)))
+    return wall(jnp.asarray(start, jnp.float32), jnp.asarray(direction, jnp.float32),
+                jnp.float32(length), jnp.int32(pool), jnp.int32(0), jnp.float32(u), words)
+
+
+@pytest.mark.parametrize("sheathed", [False, True])
+def test_equal_diffusivities_keep_wall_hit_bits(sheathed):
+    wall = _two_water_wall((D, D, D), R, (1.5 if sheathed else 1) * R, 4e-4, R)
+    hit = jax.jit(lambda u: _water_impact(wall, [0.875 * R, 0], [1, 0], 0.375 * R, 1, u))
+    reference = [
+        (2 if sheathed else 0, 0, True, 1, False, 900187564, 0, 3037083582, 0, 0, 0, 3065547941),
+        (1, 0, False, 1, False, 893997978, 0, 3037083582, 0, 0, 0, 3065547941),
+    ]
+    observed = []
+    for u in (0.0, 0.75):
+        h = hit(u)
+        observed.append((int(h.pool), int(h.k), bool(h.crossed), int(h.n_hits), bool(h.exhausted),
+                         *np.r_[h.xy, h.chan, h.dlog_rho].view(np.uint32).tolist()))
+    assert observed == reference, observed
+
+
+@pytest.mark.parametrize("sheathed", [False, True], ids=["plain", "sheath"])
+@pytest.mark.parametrize("intra", [0.7e-9, 2.5e-9], ids=["slow-lumen", "fast-lumen"])
+def test_two_water_shares_are_stationary(sheathed, intra):
+    n = 24_000
+    dt, kappa = 20e-6, 8e-4
+    outer, cell = 2e-6, 6e-6
+    inner = 1.2e-6 if sheathed else outer
+    other = 2.5e-9 if intra == 0.7e-9 else 0.7e-9
+    ds = (intra, other, intra if sheathed else other)
+    step = jnp.sqrt(jnp.float32(6 * dt) * jnp.asarray([ds[2], ds[0], ds[1]], jnp.float32))
+    wall = _two_water_wall(ds, inner, outer, kappa, float(step.max()), cell=jnp.float32(cell))
+
+    def wrap(xy):
+        return xy - cell * jnp.floor(xy / cell + 0.5)
+
+    def classify(xy):
+        r2 = jnp.sum(xy ** 2, axis=1)
+        return jnp.where(r2 < inner**2, 1, jnp.where(r2 < outer**2, 2, 0))
+
+    def one(xy, direction, length, pool, u, words):
+        hit = wall(xy, direction, length, pool, jnp.int32(0), u, words)
+        return hit.xy, hit.pool
+
+    @jax.jit
+    def advance(start, n_steps):
+        def substep(_, carry):
+            xy, pool, key = carry
+            key, direction_key, coin_key = jax.random.split(key, 3)
+            angle, axial = jax.random.uniform(direction_key, (2, n), dtype=jnp.float32)
+            angle = angle * (2 * jnp.pi)
+            direction = jnp.stack([jnp.cos(angle), jnp.sin(angle)], axis=1)
+            length = step[pool] * jnp.sqrt(1 - (2 * axial - 1) ** 2)
+            if sheathed:
+                u = jax.random.uniform(coin_key, (n,), dtype=jnp.float32)
+                words = jnp.empty((n, 0), jnp.uint32)
+            else:
+                words = jax.random.bits(coin_key, (n, wall.bounce_loop.budget), dtype=jnp.uint32)
+                u = jnp.zeros(n, jnp.float32)
+            xy, pool = jax.vmap(one)(xy, direction, length, pool, u, words)
+            return wrap(xy), pool, key
+
+        return jax.lax.fori_loop(0, n_steps, substep, start)
+
+    xy = jax.random.uniform(jax.random.key(10), (n, 2), minval=-cell / 2, maxval=cell / 2, dtype=jnp.float32)
+    initial = np.asarray(classify(xy))
+    state = (xy, jnp.asarray(initial), jax.random.key(12))
+    pools = (0, 1, 2) if sheathed else (0, 1)
+    # Each difference is paired by walker. Bonferroni covers all pools, times and test cases.
+    z = z_family(4 * 3 * 3)
+    elapsed = 0
+    measurements = []
+    for stop in (100, 200, 400):
+        state = advance(state, stop - elapsed)
+        elapsed = stop
+        final = np.asarray(state[1])
+        np.testing.assert_array_equal(final, classify(state[0]))
+        for label in pools:
+            change = (final == label).astype(float) - (initial == label)
+            assert np.count_nonzero(change) > n // 50, "both sides must exchange"
+            se = change.std(ddof=1) / np.sqrt(n)
+            measurements.append((stop * dt, label, change.mean(), se, change.mean() / se))
+    assert max(abs(row[-1]) for row in measurements) < z, measurements
+
+
+@pytest.mark.parametrize("sheathed,wall_radius,source,target,sign,channel", [
+    (False, R, 1, 0, 1, 0), (False, R, 0, 1, -1, 3),
+    (True, R, 1, 2, 1, 0), (True, R, 2, 1, -1, 1),
+    (True, 1.5 * R, 2, 0, 1, 2), (True, 1.5 * R, 0, 2, -1, 3),
+])
+def test_two_water_landing_sets_position_and_contact(sheathed, wall_radius, source, target, sign, channel):
+    ds = (0.7e-9, 1.4e-9, 2.5e-9)
+    by_label = (ds[2], ds[0], ds[1])
+    wall = _two_water_wall(ds, R, (1.5 if sheathed else 1) * R, 8e-4, R)
+    h = _water_impact(wall, [wall_radius - sign * R / 8, 0], [sign, 0], 3 * R / 8, source, 0.0)
+    depth = R / 4 * np.sqrt(by_label[target] / by_label[source])
+    assert h.crossed and h.pool == target and h.n_hits == 1 and not h.exhausted
+    # Float32 impact arithmetic from metre-scale coordinates incurs a few ulps of the radius.
+    tol = 8 * np.finfo(np.float32).eps * wall_radius
+    np.testing.assert_allclose(h.xy, [wall_radius + sign * depth, 0], atol=tol, rtol=0)
+    expected_contact = np.zeros(4)
+    expected_contact[channel] = -2 * depth
+    np.testing.assert_allclose(h.chan, expected_contact, atol=2 * tol, rtol=0)
+    np.testing.assert_allclose(h.dlog_rho, -2 * depth * (11, 17, 23, 31)[channel], atol=62 * tol, rtol=0)
+
+
+@pytest.mark.parametrize("sheathed,wall_radius,source,sign", [
+    (False, R, 1, 1), (False, R, 0, -1), (True, R, 1, 1), (True, R, 2, -1),
+    (True, 1.5 * R, 2, 1), (True, 1.5 * R, 0, -1),
+])
+@pytest.mark.parametrize("frozen", ["source", "destination"])
+def test_a_frozen_water_blocks_transmission(sheathed, wall_radius, source, sign, frozen):
+    target = (2 if source != 2 else (1 if wall_radius == R else 0)) if sheathed else 1 - source
+    ds = [D, D, D]
+    ds[(2, 0, 1)[source if frozen == "source" else target]] = 0
+    wall = _two_water_wall(ds, R, (1.5 if sheathed else 1) * R, 8e-4, R)
+    start = wall_radius - sign * R / 8
+    h = _water_impact(wall, [start, 0], [sign, 0], 3 * R / 8, source, 0.0)
+    assert not h.crossed and h.pool == source and h.n_hits == 1 and not h.exhausted
+    assert np.isfinite(np.r_[h.xy, h.chan, h.dlog_rho]).all()
+    np.testing.assert_allclose(h.xy[0], wall_radius - sign * R / 4,
+                               atol=8 * np.finfo(np.float32).eps * wall_radius, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["record_trials", "coin_bits", "permeability_factor", "object_nodes"])
+def test_two_water_wall_refuses_the_equal_d_likelihood(mode, x64):
+    from dmipy_sim.engine.physics import ObjectNodes
+    from dmipy_sim.trial_record import TrialRecordSpec
+
+    geometry = d.PackedMyelinatedCylinders(
+        [R], [1.0], [[0, 0]], 6 * R, N_max=1, kappa_outer=8e-4,
+        compartments=d.Compartments(intra=d.Pool(D=0.7e-9), extra=d.Pool(D=2.5e-9), myelin=d.Pool(D=0.0)))
+    args = dict(record_trials=TrialRecordSpec(modes=1, band_edges=(0.0, 1e-3)), coin_bits=64,
+                permeability_factor=np.ones(8, np.float32),
+                object_nodes=ObjectNodes(np.ones(1, np.float32), np.ones(1), 0, np.ones(8, bool)))
+    with pytest.raises(ValueError, match=r"two-speed-wall: .*7e-10 and 2.5e-09 m\^2/s"):
+        _walk_geometry(8, 2.5e-9, geometry, 1e-3, 1e-3, K=4, require_gpu=False, **{mode: args[mode]})
+
+
+def test_two_water_planar_flux_matches_the_finite_step_integral():
+    from scipy.integrate import quad
+
+    slow, fast, kappa, dt = 0.7e-9, 2.5e-9, 4e-4, 20e-6
+    radius = 128e-6
+    length_max = np.sqrt(6 * fast * dt)
+    wall = _two_water_wall((slow, slow, fast), radius / 2, radius, kappa, length_max)
+    # At a prescribed wall point, the start lies s * length back along the incoming ray.
+    # This samples the planar incidence measure even though the kernel meets a cylindrical wall.
+    abscissa, weights = np.polynomial.legendre.leggauss(20)
+    s, cosine = np.meshgrid((1 + abscissa) / 2, (1 + abscissa) / 2, indexing="ij")
+    s, cosine = s.ravel(), cosine.ravel()
+    weight = np.outer(weights, weights).ravel() / 4
+
+    def threshold(start, direction, length, pool):
+        def bisect(_, limits):
+            low, high = limits
+            u = (low + high) / 2
+            h = wall(start, direction, length, pool, jnp.int32(0), u)
+            return jnp.where(h.crossed, u, low), jnp.where(h.crossed, high, u)
+
+        low, high = jax.lax.fori_loop(0, 19, bisect, (jnp.float32(0), jnp.float32(1)))
+        return (low + high) / 2
+
+    thresholds = jax.jit(jax.vmap(threshold, in_axes=(0, 0, None, None)))
+    ratios = []
+    for diffusivity, sign, pool in ((slow, 1, 2), (fast, -1, 0)):
+        length = np.sqrt(6 * diffusivity * dt)
+        direction = np.stack([sign * cosine, np.sqrt(1 - cosine**2)], axis=1)
+        start = np.array([radius, 0]) - (s * length)[:, None] * direction
+        p = thresholds(start.astype(np.float32), direction.astype(np.float32), np.float32(length), np.int32(pool))
+        ratios.append(np.dot(weight, length * cosine * np.asarray(p)) / (2 * dt * kappa))
+
+    # Integrate the remaining fraction analytically. The remaining cosine integral gives flux/kappa.
+    a = kappa * np.sqrt(6 * dt) * (1 / np.sqrt(slow) + 1 / np.sqrt(fast))
+    exact, integration_error = quad(lambda c: 6 * (a * c - np.log1p(a * c)) / a**2, 0, 1, epsabs=1e-12)
+    # Ray roots and threshold bisection have finite precision. Weighting root errors by the
+    # incidence cosine cancels the 1/c sensitivity to radial rounding at grazing impact.
+    eps = np.finfo(np.float32).eps
+    rounding = 12 * eps * radius / np.sqrt(6 * slow * dt)
+    bisection = length_max / (4 * dt * kappa * 2**19)
+    np.testing.assert_allclose(ratios, exact, atol=rounding + bisection + integration_error, rtol=0)

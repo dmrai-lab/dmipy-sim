@@ -60,7 +60,9 @@ def _packing(n):
 def _cell(n, permeable=False):
     outer, g, centres, L = _packing(n)
     kw = dict(kappa_inner=1e-5, kappa_outer=np.where(g == 1.0, 4e-5, 1e-5)) if permeable else {}
-    return PackedMyelinatedCylinders(outer * g, g, centres, L, N_max=n, compartments=COMPS, **kw)
+    # The permeable fixture records trials, which use the equal-diffusivity likelihood.
+    comps = Compartments(intra=Pool(D=D), myelin=Pool(D=D), extra=Pool(D=D)) if permeable else COMPS
+    return PackedMyelinatedCylinders(outer * g, g, centres, L, N_max=n, compartments=comps, **kw)
 
 
 def _short_step(geo):
