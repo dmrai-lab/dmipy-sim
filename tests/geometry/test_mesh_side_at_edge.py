@@ -74,7 +74,6 @@ def _reflex_edge_points(V, F, offsets=(1e-5, 2e-5, 3e-5), depths=(0.2, 0.3, 0.4,
             continue
         i, j = sorted(key)
         e0, e1 = V[i], V[j]
-        e = (e1 - e0) / np.linalg.norm(e1 - e0)
         concave = False
         for a, b in ((f, g), (g, f)):
             other = [v for v in F[b] if v not in key][0]
