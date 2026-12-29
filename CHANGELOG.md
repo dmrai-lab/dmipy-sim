@@ -5,6 +5,9 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- A backend can declare that it walks a packed periodic cell with one side length per axis (`backends.RECTANGULAR_CELL`: a
+  hexagonal lattice stated as a rectangle, a box of three unequal sides). Until now such a cell was refused for every
+  backend but the JAX kernels, whatever the backend could do; one that does not declare it is refused as before.
 - **Two waters of different diffusivity that exchange through a wall keep their equilibrium.** On myelinated cylinders
   (`MyelinatedCylinder`, `PackedMyelinatedCylinders`) with a permeable wall and unequal D, water piled up on one side:
   a crossing walker finished its step at the length of the water it had left, and the two directions used different

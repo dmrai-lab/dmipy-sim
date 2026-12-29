@@ -92,6 +92,13 @@ MT_BINDING = "mt_binding"
 #: :class:`~dmipy_sim.geometry.MyelinatedCylinder` is not this class and is walked by the JAX kernels alone.
 PACKED_MYELINATED = "packed_myelinated"
 
+#: A capability a backend declares in :attr:`Backend.capabilities`: it folds a packed periodic cell with one side length
+#: per axis (a hexagonal lattice stated as a rectangle, a box of three unequal sides), read from the request's geometry
+#: through :attr:`~dmipy_sim.geometry.base.Geometry.rectangular_periodic_cell` and :attr:`cell_sides`. A backend that does not
+#: declare it is refused, because one side taken for all would fold the walk in the wrong box. A backend that declares it
+#: and has no such walk for one class of object refuses by name (:meth:`Backend.refuses`).
+RECTANGULAR_CELL = "rectangular_cell"
+
 #: A capability a backend declares in :attr:`Backend.capabilities`: it reads a closed-form field basis in the walk (a
 #: basis that is not a raster, such as :class:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField`, whose data a
 #: backend reads through :meth:`~dmipy_sim.fields.hollow_cylinder.HollowCylinderField.device_arrays`), handed as
@@ -135,9 +142,9 @@ FIELD_PILOT = "field_pilot"
 
 #: What the JAX kernels declare: they walk a permeability table, several storage windows, MT binding, the packed
 #: myelinated class, a closed-form field read in the walk, the record of the membrane trials, a permeability per
-#: walker, a permeability node per (walker, object), and the fixed-step field pilot. Weighted field walks use CPU JAX.
+#: walker, a permeability node per (walker, object), the fixed-step field pilot, and a periodic cell of unequal sides. Weighted field walks use CPU JAX.
 JAX_CAPABILITIES = frozenset({PERMEABILITY_TABLE, STORAGE_WINDOWS, MT_BINDING, PACKED_MYELINATED, FIELD_IN_WALK,
-                              TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES, FIELD_PILOT, WEIGHTED_FIELD})
+                              TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES, FIELD_PILOT, WEIGHTED_FIELD, RECTANGULAR_CELL})
 
 
 class FieldSampling(NamedTuple):

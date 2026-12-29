@@ -403,12 +403,13 @@ returning a `WalkBatch` of saves is refused by name) and reads nothing else from
 implement (the isolated myelinated cylinder, MT binding on a mesh's binding side or without the recorded channels, the
 compartment guard) are refused for another backend, never fallen back from; a walk of several storage windows goes to
 a backend that declares `backends.STORAGE_WINDOWS` (each window's form its own, on the batch's second axis) and is
-refused by the capability's name otherwise. Three more are declared the same way; a backend that does not declare one is
+refused by the capability's name otherwise. Four more are declared the same way; a backend that does not declare one is
 refused by the JAX-only list's text (the trial record by its own): `backends.PACKED_MYELINATED` (a `PackedMyelinatedCylinders` walk, the cell read through
 `cell_arrays()`, a read-only `myelin.MyelinatedCell` of its kernel's arrays and constants, `bounce_budget` the
 request's), `backends.FIELD_IN_WALK` (a closed-form basis such as a `HollowCylinderField` handed as `WalkRequest.field`,
 its data through `device_arrays()`, its modes returned as a raster's; a declaring backend that does not implement a
-basis class refuses it itself) and `backends.TRIAL_RECORD` (`record_trials=`: the request carries `trial_record`,
+basis class refuses it itself) `backends.RECTANGULAR_CELL` (a packed cell with one side length per axis)
+and `backends.TRIAL_RECORD` (`record_trials=`: the request carries `trial_record`,
 `trial_steps`, `trial_radii`, `trial_u_max`, `trial_slots`, the batch returns `trial_record = (key, n, N, S, count,
 exceed)` per slot, joined into
 `CoefficientWalk.trial_record`; a declaring backend also states `Backend.trial_sum_dtype`, the dtype of the sums `S`
