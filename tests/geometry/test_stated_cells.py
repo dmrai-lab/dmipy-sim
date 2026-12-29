@@ -137,6 +137,25 @@ def test_native_backend_refuses_rectangular_packed_cell():
         _walk_geometry(4, D, geometry_from_spec(spec), 1e-3, 0.5e-3, tiers=(), backend=_Still())
 
 
+def test_a_backend_that_declares_unequal_sides_is_given_the_cell():
+    """The request holds the cell itself, both sides; what is refused beside it stays refused."""
+    from dmipy_sim.engine import backends
+
+    class Sides(_Still):
+        name = "sides"
+        capabilities = frozenset({backends.RECTANGULAR_CELL})
+
+    assert backends.RECTANGULAR_CELL in backends.JAX_CAPABILITIES
+    cell = geometry_from_spec(cylinder_lattice("hexagonal", R, spacing=3 * UM))
+    assert cell.rectangular_periodic_cell
+    backend = Sides()
+    walk = _walk_geometry(4, D, cell, 1e-3, 0.5e-3, tiers=(), backend=backend)
+    assert walk.work["backend"] == "sides" and all(r.geometry is cell for r in backend.requests) and backend.requests
+    assert cell.cell_sides[0] != cell.cell_sides[1]
+    with pytest.raises(ValueError, match="this walk uses the compartment guard, which only"):
+        _walk_geometry(4, D, cell, 1e-3, 0.5e-3, tiers=(), backend=Sides(), enforce_compartment=True)
+
+
 def test_unsupported_field_names_its_packed_cylinder_wall():
     from dmipy_sim.spec.walk import field_raster_plan
 

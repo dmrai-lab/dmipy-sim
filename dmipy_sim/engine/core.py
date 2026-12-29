@@ -19,7 +19,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .backends import (JAX, is_out_of_memory, WalkRequest, CoefficientBatch, capability_refusal, event_capacity, resolve as resolve_backend,
-                       trial_sum_dtype, PACKED_MYELINATED, FIELD_IN_WALK, TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES,
+                       trial_sum_dtype, PACKED_MYELINATED, RECTANGULAR_CELL, FIELD_IN_WALK, TRIAL_RECORD, PERMEABILITY_FACTOR, OBJECT_NODES,
                        JAX_CAPABILITIES, WEIGHTED_SALT_GROUP, weighted_field_refusal)
 from ..fields.salted import RULE_SALT_GROUP
 import logging
@@ -734,7 +734,8 @@ def _backend_refusal(backend, name, res, geometry, *, field_pilot=False):
     :data:`~dmipy_sim.engine.backends.PERMEABILITY_TABLE` among its ``capabilities``, several storage windows by one
     that declares :data:`~dmipy_sim.engine.backends.STORAGE_WINDOWS`. Of the paths the JAX kernels implement, the
     packed myelinated class is walked by a backend that declares
-    :data:`~dmipy_sim.engine.backends.PACKED_MYELINATED` (the isolated myelinated cylinder by none) and a closed-form
+    :data:`~dmipy_sim.engine.backends.PACKED_MYELINATED` (the isolated myelinated cylinder by none), a periodic
+    cell of unequal sides by one that declares :data:`~dmipy_sim.engine.backends.RECTANGULAR_CELL` and a closed-form
     field read in the walk by one that declares :data:`~dmipy_sim.engine.backends.FIELD_IN_WALK`; the rest are
     refused together, in their order."""
     have = getattr(backend, "capabilities", ())
@@ -747,7 +748,8 @@ def _backend_refusal(backend, name, res, geometry, *, field_pilot=False):
             return f"backend {name!r}: split lumen pools require the jax backend when {gap}"
     jax_only = [what for what in res.jax_only if not (
         (what == "the myelinated substrates" and geometry._is_packed_myelinated and PACKED_MYELINATED in have)
-        or (what.startswith("in-walk field sampling of a") and FIELD_IN_WALK in have))]
+        or (what.startswith("in-walk field sampling of a") and FIELD_IN_WALK in have)
+        or (what == "a rectangular periodic packed cell" and RECTANGULAR_CELL in have))]
     if jax_only:
         return (f"backend {name!r}: this walk uses {', '.join(jax_only)}, which only the jax kernels "
                 f"implement; it does not fall back")

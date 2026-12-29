@@ -2,7 +2,7 @@
 Each row is a shape a substrate spec can state; each cell was asked of the code, not typed: a smallest spec of that shape with that ability went through a public planning entry.
 `yes` = accepted; `no: ...` = the first words of the refusal the code gave; `unknown` = the code neither did it nor refused it by name (a finding); `not asked` = the table has no spec that states it.
 The field is asked of the shape with a magnetic layer (myelin) between it and a copy of itself at 0.7 of its size; `yes` = the code has a field route for it.
-Backend capabilities the JAX kernels declare: field_in_walk, field_pilot, mt_binding, object_nodes, packed_myelinated, permeability_factor, permeability_table, storage_windows, trial_record, weighted_field. Other abilities state what the spec entry (`walk_cost`, `plan_position_integrals`, `walk`) does.
+Backend capabilities the JAX kernels declare: field_in_walk, field_pilot, mt_binding, object_nodes, packed_myelinated, permeability_factor, permeability_table, rectangular_cell, storage_windows, trial_record, weighted_field. Other abilities state what the spec entry (`walk_cost`, `plan_position_integrals`, `walk`) does.
 Make it again: `python tools/ability_table.py` (`--check` compares without writing). Do not edit by hand.
 
 | shape | closed walls | permeable walls | surface relaxation | field of a magnetic sheath | magnetisation transfer | periodic domain | adaptive steps | exact path integrals | compiled backend |
