@@ -275,3 +275,16 @@ def test_the_closed_form_hollow_cylinder_is_read_in_the_walk():
     w.save(path)
     back = d.CoefficientWalk.load(path)
     assert isinstance(back.field_basis, HollowCylinderField) and back.field_basis.meta == f.meta
+
+
+def test_a_walk_of_two_windows_keeps_at_most_every_block_of_a_window():
+    """The pilot's ladder runs over the whole walk; where it keeps every block, each window keeps its own blocks and no more."""
+    from dmipy_sim.fields.hollow_cylinder import HollowCylinderField
+    g = d.MyelinatedCylinder(1.0 * UM, 1.5 * UM, (0, 0, 1), compartments=d.Compartments(intra=d.Pool(D=D0), extra=d.Pool(D=D0), myelin=d.Pool(D=0.0)))
+    f = HollowCylinderField.of(g)
+    w = _walk_geometry(64, D0, g, 4e-3, seed=3, K=12, window_T=2e-3, field_basis=f, field_target_floor=1e-12, require_gpu=False)
+    blocks = w.n_blocks // w.n_windows
+    assert w.n_windows == 2 and w.K_c3 == blocks == w.block["field_band"]["K"]
+    assert w.block["field_band"]["K_of_the_walk"] == w.n_blocks
+    pk = build_replay_pack(w, id="test/two-windows", license="x", citation="x", window_T=2e-3, **stated(ENV, of=w))
+    assert pk.has_field and pk.windows["n"] == 2
