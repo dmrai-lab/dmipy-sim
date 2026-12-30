@@ -5,6 +5,12 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **A walk whose water would start elsewhere than its substrate states is refused by name (`seeding_pools_unavailable`).** Single
+  round pores know one way of starting. A cylinder or sphere with a layer round it started all its water in the core whatever
+  `seeding.pools` said, one with water outside it started it inside, and a sheathed cylinder (`MyelinatedCylinder`) started
+  all three waters where one was asked, all without a word; the walk's compartment labels told the truth. `walk`, `walk_cost` and
+  the idealised route now refuse such a substrate and name both waters. Packed cells start the water they are asked for,
+  as before: state the object as instances in a periodic box to start its other water.
 - A backend can declare that it walks a packed periodic cell with one side length per axis (`backends.RECTANGULAR_CELL`: a
   hexagonal lattice stated as a rectangle, a box of three unequal sides). Until now such a cell was refused for every
   backend but the JAX kernels, whatever the backend could do; one that does not declare it is refused as before.

@@ -753,6 +753,8 @@ class MyelinatedCylinder(Geometry):
         the MWF signal value (~0.15) -- that is a measured signal fraction, not a per-volume weight.
     """
 
+    only_start_pools = (0, 1, 2)
+
     # Marker: this geometry provides its own step function (not make_step_fn)
     _is_myelinated = True
     has_walls = False                 #: stepped by its own kernel, never by `_wall`

@@ -100,6 +100,8 @@ class Sphere(Geometry):
         inside or outside the sphere at any time.  Default None (fully
         reflecting wall).  Exchange time τ = R / (3κ).
     """
+
+    only_start_pools = (1,)
     replay_parity = True
     supports_path_step = True
 
@@ -212,6 +214,8 @@ class Cylinder(Geometry):
         Enables bidirectional exchange — walkers may be inside or outside
         the cylinder at any time.  Default None (fully reflecting wall).
     """
+
+    only_start_pools = (1,)
     replay_parity = True
     supports_path_step = True
 
@@ -333,6 +337,8 @@ class Ellipsoid(Geometry):
     The ellipsoid surface is defined by x²/a² + y²/b² + z²/c² = 1.
     When a = b = c = r the geometry is identical to Sphere(r).
     """
+
+    only_start_pools = (1,)
     replay_parity = True
 
     bounce_loop = property(_radial_loop)
@@ -504,6 +510,8 @@ class PermeableSlab1D(Geometry):
     surface_relaxivity_t2 : float, optional
         Surface relaxivity (m/s), applied at every encounter that touches a membrane, reflected or transmitted.
     """
+
+    only_start_pools = (1,)
 
     supports_permeability = True   #: has a membrane a walker can cross
 
@@ -693,6 +701,8 @@ class PermeableShell(Geometry):
     Closed (no exterior re-entry) and finite-diffusion-exact: the exchange time is the lowest
     (spherical-)Bessel eigenvalue, the clean analog of ``PermeableSlab1D`` for curved membranes.
     """
+
+    only_start_pools = (1,)
 
     supports_permeability = True   #: has a membrane a walker can cross
 

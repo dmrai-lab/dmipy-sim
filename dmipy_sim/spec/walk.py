@@ -22,7 +22,7 @@ from ..run import Run, current
 from dmipy_sim._lazy_jax import jnp
 
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
-from .build import file_unit_scale, geometry_from_spec, walked_diffusivity
+from .build import file_unit_scale, geometry_from_spec, refuse_other_starts, walked_diffusivity
 from .validation import validate
 from .surface_pool import DEFAULT_BASIS_ORDER, SURFACE_SEEDING_RULE
 
@@ -647,6 +647,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
                                             "the walker's occupancy and excludes no walker" if permeable else
                                             "which refuses a walker that changes pool"))
         g = context.geometry() if context is not None else geometry_from_spec(spec)
+        refuse_other_starts(spec, g)
         drawn = None
         if seeding is not None:
             from ..geometry.myelin import PackedMyelinatedCylinders

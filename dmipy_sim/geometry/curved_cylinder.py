@@ -216,6 +216,8 @@ STEP_FRACTION = 3.0
 
 
 class CurvedCylinder(Geometry):
+
+    only_start_pools = (1,)
     reflection_step_fraction = STEP_FRACTION
     surface_substep_frac = STEP_FRACTION
 
@@ -327,6 +329,7 @@ class CurvedMyelinatedCylinder(CurvedCylinder):
         if pool not in ("intra", "myelin", "extra"):
             raise ValueError(f"pool must be 'intra', 'myelin' or 'extra', got {pool!r}")
         self.pool = pool                                   # the shell init_positions seeds
+        self.only_start_pools = self.seeded_pool_ids()     # a substrate that seeds two shells is walked shell by shell
         self.radius = float(r_in)                      # auto-tune to the finest wall
 
     def classify_position(self, r):
