@@ -10,7 +10,7 @@ from dmipy_replay.spec.substrate import SubstrateSpec
 from .._lazy_jax import jax, jnp
 from ..coefficient_walk import CoefficientWalk
 from ..math.step_law import LONGEST_STEP, band_step
-from ..spec.build import geometry_from_spec
+from ..spec.build import geometry_from_spec, refuse_other_starts
 from .physics import (EXTERIOR_STEP_ERROR, EXTERIOR_STEP_MODEL, MAX_SUB_STEPS, STEP_TOLERANCE, length_scales_of,
                       packed_exterior_step, pair_step, seed_walkers, sub_step_rules)
 
@@ -271,6 +271,7 @@ def _prepare_clock(spec, duration, plan):
     if spec.seeding.rule != "uniform_by_volume":
         raise ValueError(f"position_integrals.seeding: {spec.seeding.rule!r} is unavailable")
     geometry = geometry_from_spec(spec)
+    refuse_other_starts(spec, geometry)
     if not geometry.supports_path_step:
         raise ValueError(f"position_integrals: {type(geometry).__name__} cannot report reflected path pieces")
     diffusion = spec.pool(spec.seeding.pools[0]).D

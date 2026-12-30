@@ -691,6 +691,11 @@ class Geometry(ABC):
     # the declared pool, and the signal is silently that of the wrong water. Three declared capabilities
     # carry the rule; every geometry inherits the defaults and overrides what it can answer.
 
+    #: The pool ids this geometry's own placement starts walkers in, whatever a substrate asks for, where it knows one way
+    #: of starting only; ``None`` where it was built for the pools its substrate seeds.
+    #: :func:`~dmipy_sim.spec.build.refuse_other_starts` holds a substrate's ``seeding.pools`` against it.
+    only_start_pools: tuple[int, ...] | None = None
+
     def seeded_pool_ids(self):
         """The pool ids (0 extra, 1 intra, 2 myelin) this geometry's own placement seeds, as a tuple, or
         ``None`` when it declares no single pool to contradict: it seeds every pool a walker can reach, it
@@ -841,6 +846,8 @@ class Box1D(Geometry):
         is the perpendicular overshoot depth at the wall.
         T2_surface = d / (2·ρ)  (V/S = d/2 for a slab).  Default None.
     """
+
+    only_start_pools = (1,)
     replay_parity = True
     supports_path_step = True
 

@@ -676,6 +676,20 @@ def refuse_spec_spelling(substrate, door):
                         f"read the spec with load_spec(path)")
 
 
+def refuse_other_starts(spec, geometry):
+    """Refuse a spec whose ``seeding.pools`` are not the pools ``geometry`` starts its walkers in, for a geometry that knows
+    one way of starting only (:attr:`~dmipy_sim.geometry.base.Geometry.only_start_pools`): the walk would be that of other
+    water than the substrate states. A spec of one pool leaves nothing to confuse."""
+    only = geometry.only_start_pools
+    if only is None or len(spec.pools) == 1 or set(only) == set(spec.seeding.pools):
+        return
+    names = {p.id: p.name for p in spec.pools}
+    called = lambda ids: ", ".join(f"{i} ({names.get(i, 'not in the substrate')})" for i in sorted(ids))
+    raise SpecError(f"seeding_pools_unavailable: spec {spec.id!r} starts its water in pool {called(spec.seeding.pools)}, and "
+                    f"{type(geometry).__name__} starts it in pool {called(only)}, whatever is asked. Seed that, or state the "
+                    f"object as instances in a periodic box, whose water starts in any pool")
+
+
 def walked_diffusivity(spec, geometry):
     """The one diffusivity (m^2/s) the pools of ``spec`` state for a walk of ``geometry``; ``None`` where they state none, and
     for a geometry that steps each pool at its own (the myelinated cylinders, a mesh with a D per side).

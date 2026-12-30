@@ -22,7 +22,7 @@ from ..run import Run, current
 from dmipy_sim._lazy_jax import jnp
 
 from dmipy_replay.spec.substrate import SubstrateSpec, SpecError, susceptibility_field_of
-from .build import file_unit_scale, geometry_from_spec, walked_diffusivity
+from .build import file_unit_scale, geometry_from_spec, refuse_other_starts, walked_diffusivity
 from .validation import validate
 from .surface_pool import DEFAULT_BASIS_ORDER, SURFACE_SEEDING_RULE
 
@@ -677,6 +677,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             raise SpecError(f"walk cannot walk spec {getattr(spec, 'id', None)!r}: its "
                             f"geometry ({type(g).__name__}) has no persistent walk -- {gap}")
         stated = walked_diffusivity(spec, g)  # refuses two diffusivities where the geometry walks at one
+        refuse_other_starts(spec, g)
         D = stated if diffusivity is None else diffusivity
         if D is None:                         # reference D of the lumens, else of the first seeded pool
             lumen_names = ("intra", "intra_sealed", "intra_exchanging")
