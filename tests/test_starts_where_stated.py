@@ -123,5 +123,7 @@ def test_a_curved_tube_an_ellipsoid_a_slab_and_plates_start_one_water():
         spec = spec_of(geometry)
         assert spec.seeding.pools == own
         refuse_other_starts(spec, geometry)
+        starts = np.asarray(placement(geometry, 512, seed_keys(3)[1], 0)[0])
+        assert set(np.asarray(geometry.start_pool_ids(starts)).tolist()) == set(own)
         with pytest.raises(SpecError, match="^seeding_pools_unavailable: "):
             refuse_other_starts(replace(spec, seeding=replace(spec.seeding, pools=other)), geometry)

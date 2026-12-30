@@ -647,7 +647,6 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
                                             "the walker's occupancy and excludes no walker" if permeable else
                                             "which refuses a walker that changes pool"))
         g = context.geometry() if context is not None else geometry_from_spec(spec)
-        refuse_other_starts(spec, g)
         drawn = None
         if seeding is not None:
             from ..geometry.myelin import PackedMyelinatedCylinders
@@ -678,6 +677,7 @@ def _walk_spec(spec, n_walkers=None, T_max=None, block_h=None, *, envelope, diff
             raise SpecError(f"walk cannot walk spec {getattr(spec, 'id', None)!r}: its "
                             f"geometry ({type(g).__name__}) has no persistent walk -- {gap}")
         stated = walked_diffusivity(spec, g)  # refuses two diffusivities where the geometry walks at one
+        refuse_other_starts(spec, g)
         D = stated if diffusivity is None else diffusivity
         if D is None:                         # reference D of the lumens, else of the first seeded pool
             lumen_names = ("intra", "intra_sealed", "intra_exchanging")
