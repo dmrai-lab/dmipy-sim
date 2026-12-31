@@ -3572,6 +3572,11 @@ def _walk_geometry(
                     list(field_basis.channel_names), float(dt_actual), envelope, K_max=K, B0=B0, chi=chi,
                     **(dict(floor_scale=float(np.sqrt(n_pilot / float(n_walkers)))) if field_target_floor is None
                        else dict(target_floor=float(field_target_floor))))
+                # The pilot's ladder counts modes over the whole walk; its top rung keeps every block mean, which a window
+                # does with as many modes as it has blocks.
+                if int(K_c3_) > n_bw:
+                    field_band = dict(field_band, K=n_bw, K_of_the_walk=int(K_c3_))
+                    K_c3_ = n_bw
                 field_band = dict(field_band, pilot_walkers=n_pilot, production_walkers=int(n_walkers))
         if _sampling:
             K_c3_ = int(K_c3_)
