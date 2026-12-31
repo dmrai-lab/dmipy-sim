@@ -1182,6 +1182,11 @@ def _contracted_modes(X, W):
     return np.sqrt(np.einsum("dc,ck->dk", np.asarray(W, np.float64) ** 2, np.asarray(X, np.float64) ** 2))
 
 
+#: the bits of mode 0 of the field along a path, which all water of one pore shares: sheaths of a packing stored in 4 bits turned by
+#: 1.2 per cent too much, 26 errors, and no grouping of the molecules showed it
+SHARED_FIELD_BITS = 16
+
+
 class DerivedFieldContainer:
     """The default container of the field channel, derived per pack by :meth:`ranges` from the mode scales the encoder
     measures and the floor the pack is ordered at (``floor`` None is filled by the builder). The step is common to
@@ -1192,7 +1197,12 @@ class DerivedFieldContainer:
     :func:`compression.derive_container` with ``phase = gamma^2 T`` holds it to the pack's quantisation budget,
     ``bits_k = ceil(log2(a_k / s)) + 1`` clipped to 3..16, equal-bit runs grown to whole bytes. The depth is the
     mode's, not the band's: the field is nearly white above its mean, so the modes' depths sit within a few bits
-    of one another and the byte count is carried by the floor."""
+    of one another and the byte count is carried by the floor.
+
+    That reckons the rounding as one molecule's own, which the mean over the molecules carries off. For mode 0, the mean
+    of the field along the path, it is not: molecules that see the whole of one pore share that mean, all round to the
+    same side, and their number does not help. So mode 0 always has :data:`SHARED_FIELD_BITS` bits. The higher modes of
+    water that starts evenly in its pores have mean nought in every pore, and round up as often as down."""
 
     def __init__(self, floor=None, B0=None, chi_iso=None, chi_aniso=0.0, budget=_cx.BUDGET):
         self.floor, self.B0, self.chi_iso, self.chi_aniso, self.budget = floor, B0, chi_iso, chi_aniso, float(budget)
@@ -1210,7 +1220,9 @@ class DerivedFieldContainer:
         W = stored_field_weights(stored, B0=self.B0, chi_iso=self.chi_iso, chi_aniso=self.chi_aniso, linked=linked)
         a = _contracted_modes(amax, W).max(axis=0)
         r = _cx.derive_container(a, a.shape[0], max(float(self.floor), 1e-300), phase=GAMMA ** 2 * float(T), budget=self.budget)
-        return [{"modes": [int(x["bands"][0]), int(x["bands"][1])], "bits": int(x["bits"])} for x in r]
+        bits = np.concatenate([np.full(x["bands"][1] - x["bands"][0], x["bits"]) for x in r])
+        bits[0] = SHARED_FIELD_BITS
+        return [{"modes": [int(x["bands"][0]), int(x["bands"][1])], "bits": int(x["bits"])} for x in _cx._group_bits(bits)]
 
     def __repr__(self):
         return f"DerivedFieldContainer(floor={self.floor}, B0={self.B0}, budget={self.budget:g})"

@@ -65,3 +65,33 @@ def test_a_merged_pack_states_the_largest_shard_term_in_any_order(shards, order)
     rest = [s.meta["fidelity"]["err_max"] - s.meta["fidelity"]["err_quantisation_field"] for s in shards]
     assert f["err_max"] == pytest.approx(max(rest) + max(own), rel=1e-5)
     assert f["err_max"] >= f["terms"]["truncation"] + f["err_quantisation_field"] - 1e-15
+
+
+@pytest.mark.parametrize("plant", [None, "as derived", "mode 1 in its place"])
+def test_what_all_water_of_a_pore_shares_is_not_rounded_away_with_it(plant, monkeypatch):
+    """Eight closed pores of 4,000 molecules, each pore with a mean field of its own and very little spread about it. The error is
+    judged with the pore as the unit: no number of molecules makes it smaller."""
+    rng = np.random.default_rng(5); pores, each, K, T = 8, 4000, 24, 0.05
+    names = list(CHANNEL_NAMES)
+    coeffs = rng.normal(0.0, 1e-3, (pores * each, len(names), K)).astype(np.float32)
+    coeffs[:, :, 0] += np.repeat(rng.uniform(-0.1, 0.1, (pores, len(names))), each, axis=0)
+    if plant is not None:
+        derive = _cx._group_bits
+
+        def planted(bits):
+            bits = np.array(bits)
+            if bits[0] == bank.SHARED_FIELD_BITS:
+                bits[0] = bits[2]
+                bits[1] = bits[2] if plant == "as derived" else bank.SHARED_FIELD_BITS
+            return derive(bits)
+        monkeypatch.setattr(_cx, "_group_bits", planted)
+    ranges = bank.DerivedFieldContainer(floor=1e-2, **KW).ranges(np.abs(coeffs).max(axis=0), names, T)
+    depth = [r["bits"] for r in ranges for _ in range(*r["modes"])]
+    arrays, meta = bank._quantise_susc_path(coeffs, {}, ranges)
+    assert plant is not None or (depth[0] == 16 and max(depth[1:]) < 16)            # the molecules' own modes keep the floor's depth
+    step = np.abs(coeffs[:, :, 0]).max(axis=0) / (2 ** (depth[0] - 1) - 1)
+    assert np.allclose(arrays["susc_path_scale"][:, 0], step, rtol=1e-5)
+    error = (np.rint(coeffs[:, :, 0] / step) * step - coeffs[:, :, 0]).reshape(pores, each, len(names)).mean(axis=1)
+    fine = np.abs(coeffs[:, :, 0]).max(axis=0) / (2 ** 15 - 1)
+    held = (np.abs(error) <= fine / 2 + 4 * fine / np.sqrt(12 * each)).all()
+    assert held is np.bool_(plant is None)
