@@ -66,8 +66,8 @@ _DEFAULT_MAX_GRID_BYTES = 2 * 1024**3
 _LABEL_BYTES = 1024**3
 
 
-def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
-    """Refuse a dense grid whose estimated allocation exceeds the byte limit."""
+def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> str | None:
+    """Return a refusal message for a grid over the byte or cell-index limit."""
     cells = math.prod(dims)
     # Python integer arithmetic keeps products and totals exact even for a refused grid.
     pairs = sum(math.prod(map(int, span)) for span in hi - lo + 1)
@@ -93,7 +93,7 @@ def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
     workspace_bytes = (20 * pairs + 3 * cells) * np.dtype(np.int64).itemsize
     required = table_bytes + workspace_bytes
     if required > max_grid_bytes or cells > np.iinfo(np.int32).max:
-        raise ValueError(
+        return (
             f"mesh_grid_budget_exceeded: {cells:,} cells, {pairs:,} triangle-cell pairs; "
             f"{table_label} {table_bytes:,} bytes and bucketing workspace estimate "
             f"{workspace_bytes:,} bytes ({required:,} bytes total). "
@@ -101,6 +101,7 @@ def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
             "Use shorter triangles to reduce bounding-box overlap, or increase feature_radius "
             "where appropriate to allow larger default grid cells."
         )
+    return None
 
 
 def _smooth_vertex_normals(V, F):
@@ -854,19 +855,19 @@ class Mesh(Geometry):
     R : (3, 3) array-like, optional
         Explicit mesh→lab rotation matrix (mutually exclusive with ``orientation``).
     cell_size : float, optional
-        Acceleration-grid cell size.  Defaults to three 90th-percentile edge lengths,
-        clipped to ``[step, 4 * step]``: a cell holds a few triangles rather than a
-        few hundred, and the collision rule then bounds the sub-step at ``0.9 cell``.
-        The walk's cost per waveform step is independent of the cell (candidates per
-        cell scale as ``(cell / edge)^2``, sub-steps as ``(step / cell)^2``); the
-        gather's device memory scales with the candidates, so the smallest cell that
-        still holds a triangle is the right one. ``quality_report()`` and
-        :meth:`memory_estimate` show the consequence.
+        Acceleration-grid cell size in metres. The initial default is three
+        90th-percentile edge lengths clipped to ``[step, 4 * step]``, with
+        ``step = feature_radius / 6``. If the grid exceeds its budget, the
+        default grows by 25% per attempt, up to ``4 * step`` or the shortest
+        periodic box side, whichever is smaller. An explicit size is used
+        as given. The collision rule bounds the walk's sub-step at
+        ``0.9 * cell_size``, and a larger cell can increase gather memory.
+        ``quality_report()`` records the size, attempts and selection reason.
     max_grid_bytes : int, optional
         Limit in bytes for the dense grid and its estimated bucketing workspace,
         default 2 GiB (2,147,483,648 bytes). For an uncapped table, the estimate
-        uses an upper bound on row width. Setup refuses a grid over this limit
-        before allocating the table or enumerating triangle-cell pairs.
+        checks an upper bound on row width first, then counts exact occupancy
+        if needed and the workspace fits. A refusal lists the attempted sizes.
     """
     replay_parity = True
 
@@ -953,50 +954,68 @@ class Mesh(Geometry):
         # NB: `radius` here is a MESHING parameter, not a pore size -- see
         # `radius_is_mesh_feature` on the class and physics.tolerance_sub_steps.
         step_l = self.radius / 6.0
-        if cell_size is None:
-            # Keep a few triangles per cell and bound the collision sub-step.
-            cell_size = float(np.clip(3.0 * self.edge_p90, step_l, 4.0 * step_l))
-        self.cell_size = float(cell_size)
-        if not math.isfinite(self.cell_size) or self.cell_size <= 0:
+        default_cell = cell_size is None
+        size = float(np.clip(3.0 * self.edge_p90, step_l, 4.0 * step_l) if default_cell else cell_size)
+        if not math.isfinite(size) or size <= 0:
             raise ValueError("Mesh cell_size must be finite and positive")
         if not isinstance(max_grid_bytes, (int, np.integer)) or max_grid_bytes < 1:
             raise ValueError("Mesh max_grid_bytes must be a positive integer")
-        self.margin = self.cell_size
-        self.grid_min = self.vmin - self.margin
-        grid_max = self.vmax + self.margin
-        dims = tuple(max(1, math.ceil(size)) for size in (grid_max - self.grid_min) / self.cell_size)
 
-        # Count periodic copies in the same order as the collision table.
+        # A periodic gather has one layer of images on either side.
+        size_limit = min([4.0 * step_l, *(float(side) for side, p in zip(self.L, self.periodic) if p)])
         tmin, tmax = _e.min(1), _e.max(1)
-        ghosts = []
-        lower, upper = [tmin], [tmax]
         shifts = [(-1, 0, 1) if p else (0,) for p in self.periodic]
-        for combo in itertools.product(*shifts):
-            if combo == (0, 0, 0):
-                continue
-            keep = np.ones(len(F), bool)
-            shift = np.zeros(3)
-            for a, direction in enumerate(combo):
-                if direction == -1:
-                    keep &= tmax[:, a] > self.vmax[a] - self.margin
-                    shift[a] = -self.L[a]
-                elif direction == 1:
-                    keep &= tmin[:, a] < self.vmin[a] + self.margin
-                    shift[a] = self.L[a]
-            if keep.any():
-                ghosts.append((keep, shift))
-                lower.append(tmin[keep] + shift)
-                upper.append(tmax[keep] + shift)
-        # Keep the ranges representable even when a grid has more than int64 cells on an axis.
-        index_dtype = np.int64 if max(dims) < 2**53 else object
-        last_cell = np.asarray(dims, dtype=index_dtype) - 1
-        lo = np.clip(np.floor((np.concatenate(lower) - self.grid_min) / self.cell_size), 0, last_cell)
-        hi = np.clip(np.floor((np.concatenate(upper) - self.grid_min) / self.cell_size), 0, last_cell)
-        if index_dtype is object:
-            lo, hi = np.frompyfunc(int, 1, 1)(lo), np.frompyfunc(int, 1, 1)(hi)
+        sizes_tried = []
+        while True:
+            sizes_tried.append(size)
+            grid_min = self.vmin - size
+            grid_max = self.vmax + size
+            dims = tuple(max(1, math.ceil(axis)) for axis in (grid_max - grid_min) / size)
+
+            # Count periodic copies in the same order as the collision table.
+            ghosts = []
+            lower, upper = [tmin], [tmax]
+            for combo in itertools.product(*shifts):
+                if combo == (0, 0, 0):
+                    continue
+                keep = np.ones(len(F), bool)
+                shift = np.zeros(3)
+                for a, direction in enumerate(combo):
+                    if direction == -1:
+                        keep &= tmax[:, a] > self.vmax[a] - size
+                        shift[a] = -self.L[a]
+                    elif direction == 1:
+                        keep &= tmin[:, a] < self.vmin[a] + size
+                        shift[a] = self.L[a]
+                if keep.any():
+                    ghosts.append((keep, shift))
+                    lower.append(tmin[keep] + shift)
+                    upper.append(tmax[keep] + shift)
+            # Keep the ranges representable even when a grid has more than int64 cells on an axis.
+            index_dtype = np.int64 if max(dims) < 2**53 else object
+            last_cell = np.asarray(dims, dtype=index_dtype) - 1
+            lo = np.clip(np.floor((np.concatenate(lower) - grid_min) / size), 0, last_cell)
+            hi = np.clip(np.floor((np.concatenate(upper) - grid_min) / size), 0, last_cell)
+            if index_dtype is object:
+                lo, hi = np.frompyfunc(int, 1, 1)(lo), np.frompyfunc(int, 1, 1)(hi)
+            else:
+                lo, hi = lo.astype(np.int64), hi.astype(np.int64)
+            refusal = _check_grid_budget(lo, hi, dims, cap, int(max_grid_bytes))
+            if refusal is None:
+                break
+            if not default_cell or size >= size_limit:
+                raise ValueError(f"{refusal} Tried cell sizes (m): {sizes_tried}.")
+            size = min(1.25 * size, size_limit)
+
+        self.cell_size = self.margin = size
+        self.grid_min = grid_min
+        self._grid_cell_sizes_tried = tuple(sizes_tried)
+        if not default_cell:
+            self._grid_cell_size_reason = "explicit"
+        elif len(sizes_tried) == 1:
+            self._grid_cell_size_reason = "initial default fits the grid budget"
         else:
-            lo, hi = lo.astype(np.int64), hi.astype(np.int64)
-        _check_grid_budget(lo, hi, dims, cap, int(max_grid_bytes))
+            self._grid_cell_size_reason = "default enlarged to fit the grid budget"
         self.dims = np.asarray(dims, dtype=int)
 
         self.reject_escape = bool(reject_escape)         # impermeable-leak safety net
@@ -1762,7 +1781,8 @@ class Mesh(Geometry):
         installed) to add watertight / component info.  The key number is
         ``edge_feature_ratio`` = median edge / feature_radius: permeability needs
         it ``<~ 0.05`` to reach the MC noise floor; diffusion and surface
-        relaxivity are fine at much coarser ratios.
+        relaxivity are fine at much coarser ratios. Grid diagnostics include
+        the chosen cell size and attempts in metres, and the selection reason.
         """
         ratio = self.edge_feature_ratio
         perm_ok = ratio <= _PERM_EDGE_RATIO_MAX
@@ -1779,6 +1799,9 @@ class Mesh(Geometry):
             "edge_median": self.edge_median,
             "edge_p90": self.edge_p90,
             "edge_feature_ratio": ratio,
+            "cell_size": self.cell_size,
+            "grid_cell_sizes_tried": self._grid_cell_sizes_tried,
+            "grid_cell_size_reason": self._grid_cell_size_reason,
             "grid_dims": tuple(int(x) for x in self.dims),
             "grid_max_occupancy": int(self.max_occ),
             "grid_overflow": int(self.overflow),
@@ -1808,7 +1831,8 @@ class Mesh(Geometry):
             print(f"  feature_radius        : {self.radius*1e6:.3f} um")
             print(f"  edge median / p90     : {self.edge_median*1e6:.3f} / {self.edge_p90*1e6:.3f} um")
             print(f"  edge/feature ratio    : {ratio:.3f}  (permeability needs <~ {_PERM_EDGE_RATIO_MAX})")
-            print(f"  grid dims / max-occ   : {rep['grid_dims']} / {rep['grid_max_occupancy']}"
+            print(f"  grid cell             : {self.cell_size*1e6:.3f} um ({self._grid_cell_size_reason})\n"
+                  f"  grid dims / max-occ   : {rep['grid_dims']} / {rep['grid_max_occupancy']}"
                   + (f"  OVERFLOW={rep['grid_overflow']}" if self.overflow else ""))
             print(f"  gather per walker     : 27 x {self.C} triangles = "
                   f"{self.gather_bytes_per_walker / 1e6:.2f} MB  "

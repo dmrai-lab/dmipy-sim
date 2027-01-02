@@ -20,9 +20,12 @@ def test_default_cell_holds_a_few_triangles_not_hundreds():
     m = d.Mesh(V, F, feature_radius=1e-6)
     step = 1e-6 / 6
     assert step <= m.cell_size <= 4 * step
-    assert m.cell_size == pytest.approx(float(np.clip(3 * m.edge_p90, step, 4 * step)))
+    assert m.cell_size.hex() == float(np.clip(3 * m.edge_p90, step, 4 * step)).hex()
     assert m.C < 120, f"{m.C} candidates per cell"
     rep = m.quality_report(verbose=False)
+    assert rep["cell_size"] == m.cell_size
+    assert rep["grid_cell_sizes_tried"] == (m.cell_size,)
+    assert rep["grid_cell_size_reason"] == "initial default fits the grid budget"
     assert rep["candidates_per_cell"] == m.C
     assert rep["gather_bytes_per_walker"] == 27 * m.C * 21 * 4
     assert m.memory_estimate(4000) < 2e9
@@ -32,6 +35,28 @@ def test_an_explicit_cell_size_is_honoured():
     V, F = mesh_shapes.icosphere(1e-6, subdivisions=2)
     m = d.Mesh(V, F, feature_radius=1e-6, cell_size=0.5e-6)
     assert m.cell_size == 0.5e-6
+
+
+def test_default_cell_grows_only_until_its_grid_fits():
+    vertices = 1e-6 * np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
+    faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+    # In a long thin box the number of grid rows dominates the byte budget.
+    box = {"voxel_min": 1e-6 * np.array([-12, -12, -1]),
+           "voxel_max": 1e-6 * np.array([12, 12, 999])}
+    mesh = d.Mesh(vertices, faces, **box, max_grid_bytes=500_000)
+    initial = 3 * mesh.edge_p90
+    report = mesh.quality_report(verbose=False)
+    assert report["grid_cell_sizes_tried"] == (initial, 1.25 * initial)
+    assert report["cell_size"] == mesh.cell_size == 1.25 * initial
+    assert report["grid_cell_size_reason"] == "default enlarged to fit the grid budget"
+    with pytest.raises(ValueError, match="mesh_grid_budget_exceeded") as explicit:
+        d.Mesh(vertices, faces, **box, cell_size=initial, max_grid_bytes=500_000)
+    assert f"Tried cell sizes (m): {[initial]}" in str(explicit.value)
+    with pytest.raises(ValueError, match="mesh_grid_budget_exceeded") as exhausted:
+        d.Mesh(vertices, faces, **box, max_grid_bytes=1)
+    limit = 4 * (mesh.radius / 6)
+    attempts = [initial, 1.25 * initial, 1.25 ** 2 * initial, limit]
+    assert f"Tried cell sizes (m): {attempts}" in str(exhausted.value)
 
 
 def test_mesh_grid_budget_refuses_before_bucketing(monkeypatch):
@@ -66,7 +91,7 @@ def test_a_grid_whose_bound_is_too_wide_is_counted_before_it_is_refused():
     tight = d.Mesh(V, F, feature_radius=1e-6, max_grid_bytes=need)
     assert tight.overflow == 0 and (np.asarray(tight._CELL) == table).all()
     with pytest.raises(ValueError, match=rf"dense table {4 * cells * free.C:,} bytes .*max_grid_bytes={need - 1:,}"):
-        d.Mesh(V, F, feature_radius=1e-6, max_grid_bytes=need - 1)
+        d.Mesh(V, F, feature_radius=1e-6, cell_size=free.cell_size, max_grid_bytes=need - 1)
 
 
 def test_starting_points_are_labelled_in_portions_with_the_same_labels(monkeypatch):
