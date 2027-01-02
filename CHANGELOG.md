@@ -5,6 +5,10 @@ the project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased (next major)
 
+- **A triangle mesh no longer runs out of device memory before its first step.** The starting points of a whole walk were labelled at
+  once, each with the triangles of 27 cells (37 GB for 100,000 points beside 100 triangles a cell); they are labelled in portions of at
+  most 1 GB, with the same labels. And a mesh is refused for its grid (`mesh_grid_budget_exceeded`) only by the fullest cell it has: where
+  the quick bound on a cell's triangles passes `max_grid_bytes`, the triangles are counted. The grid itself is unchanged.
 - **A walk whose water would start elsewhere than its substrate states is refused by name (`seeding_pools_unavailable`).** Single
   round pores know one way of starting. A cylinder or sphere with a layer round it started all its water in the core whatever
   `seeding.pools` said, one with water outside it started it inside, and a sheathed cylinder (`MyelinatedCylinder`) started

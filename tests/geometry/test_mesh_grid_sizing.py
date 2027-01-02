@@ -55,3 +55,32 @@ def test_mesh_grid_budget_refuses_before_bucketing(monkeypatch):
                                          r"[1-9][\d,]+ triangle-cell pairs; dense table upper bound"
                                          r".*max_grid_bytes=2,147,483,648"):
         d.Mesh(vertices, faces, cell_size=1e-13)
+
+
+def test_a_grid_whose_bound_is_too_wide_is_counted_before_it_is_refused():
+    """The bound takes every triangle beside the same plane for one cell's; the fullest cell holds far fewer."""
+    V, F = mesh_shapes.icosphere(1e-6, subdivisions=4)
+    free = d.Mesh(V, F, feature_radius=1e-6)
+    table, cells = np.asarray(free._CELL), int(np.prod(free.dims))
+    need = 4 * cells * free.C + 8 * (20 * int((table >= 0).sum()) + 3 * cells)
+    tight = d.Mesh(V, F, feature_radius=1e-6, max_grid_bytes=need)
+    assert tight.overflow == 0 and (np.asarray(tight._CELL) == table).all()
+    with pytest.raises(ValueError, match=rf"dense table {4 * cells * free.C:,} bytes .*max_grid_bytes={need - 1:,}"):
+        d.Mesh(V, F, feature_radius=1e-6, max_grid_bytes=need - 1)
+
+
+def test_starting_points_are_labelled_in_portions_with_the_same_labels(monkeypatch):
+    from dmipy_sim.geometry import mesh
+
+    V, F = mesh_shapes.icosphere(1e-6, subdivisions=3)
+    body = d.Mesh(V, F, feature_radius=1e-6)
+    rng = np.random.default_rng(1)
+    points = rng.normal(size=(2_000, 3))
+    points *= rng.uniform(0.95e-6, 1.05e-6, (2_000, 1)) / np.linalg.norm(points, axis=1, keepdims=True)       # all within reach of a wall
+    whole = np.asarray(body.classify_positions_exact(points))
+    assert 0 < whole.sum() < len(points)
+    asked, batch = [], mesh._label_batch
+    monkeypatch.setattr(mesh, "_label_batch", lambda arrays, pts: asked.append(len(pts)) or batch(arrays, pts))
+    monkeypatch.setattr(mesh, "_LABEL_BYTES", 2 * 300 * body.gather_bytes_per_walker)
+    assert (np.asarray(body.classify_positions_exact(points)) == whole).all()
+    assert asked == [300] * 6 + [200]

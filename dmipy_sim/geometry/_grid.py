@@ -40,6 +40,25 @@ def wrap_periodic(VMIN, L, PER, r):
     return jnp.where(PER > 0, w, r)
 
 
+def cell_pairs(lo, hi, dims):
+    """``(primitive, cell)`` of every pair of a primitive and a cell its index box ``lo``..``hi`` (inclusive) overlaps."""
+    span = hi - lo + 1                                            # (n, 3) cells per axis
+    per = span.prod(1)                                            # cells per primitive
+    prim = np.repeat(np.arange(len(lo)), per)                     # primitive id of each pair
+    # local (ix, iy, iz) within each primitive's box, in the x-major / y / z-minor order of the
+    # loop this replaces, so ids stay ascending within a cell after a stable sort
+    off = np.arange(per.sum()) - np.repeat(np.cumsum(per) - per, per)
+    sp = span[prim]
+    iz = off % sp[:, 2]
+    iy = (off // sp[:, 2]) % sp[:, 1]
+    ix = off // (sp[:, 2] * sp[:, 1])
+    cx = lo[prim, 0] + ix
+    cy = lo[prim, 1] + iy
+    cz = lo[prim, 2] + iz
+    cid = (cx * dims[1] + cy) * dims[2] + cz
+    return prim, cid
+
+
 def bucket_by_bbox(lo, hi, dims, cap=None):
     """Cell table ``(n_cells, C)`` of primitive ids from their cell-index bounding boxes.
 
@@ -55,20 +74,7 @@ def bucket_by_bbox(lo, hi, dims, cap=None):
     if n == 0:
         C = 1 if cap is None else int(cap)
         return np.full((n_cells, C), -1, np.int32), C, 0, 0
-    span = hi - lo + 1                                            # (n, 3) cells per axis
-    per = span.prod(1)                                            # cells per primitive
-    prim = np.repeat(np.arange(n), per)                           # primitive id of each pair
-    # local (ix, iy, iz) within each primitive's box, in the x-major / y / z-minor order of the
-    # loop this replaces, so ids stay ascending within a cell after a stable sort
-    off = np.arange(per.sum()) - np.repeat(np.cumsum(per) - per, per)
-    sp = span[prim]
-    iz = off % sp[:, 2]
-    iy = (off // sp[:, 2]) % sp[:, 1]
-    ix = off // (sp[:, 2] * sp[:, 1])
-    cx = lo[prim, 0] + ix
-    cy = lo[prim, 1] + iy
-    cz = lo[prim, 2] + iz
-    cid = (cx * dims[1] + cy) * dims[2] + cz
+    prim, cid = cell_pairs(lo, hi, dims)
     order = np.argsort(cid, kind="stable")                        # keeps ascending prim per cell
     cid_s = cid[order]
     prim_s = prim[order]
