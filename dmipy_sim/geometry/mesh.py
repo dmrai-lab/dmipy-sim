@@ -46,7 +46,7 @@ import warnings
 from typing import NamedTuple
 
 from dmipy_sim._lazy_jax import jax, jnp, lazy_program
-from ._grid import bucket_by_bbox, NEIGHBOUR_OFFSETS, gather, wrap_periodic
+from ._grid import bucket_by_bbox, cell_pairs, NEIGHBOUR_OFFSETS, gather, wrap_periodic
 from ._boundary import vdot, BounceLoop, wall_hit, specular, transmit_probability, off_wall, wall_push
 import numpy as np
 
@@ -61,6 +61,9 @@ _PERM_EDGE_RATIO_MAX = 0.05
 
 
 _DEFAULT_MAX_GRID_BYTES = 2 * 1024**3
+#: what the gathers of one portion of starting points may take (:meth:`Mesh.classify_positions_exact`); 100,000 points beside 100
+#: triangles a cell took 37 GB at once
+_LABEL_BYTES = 1024**3
 
 
 def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
@@ -77,6 +80,10 @@ def _check_grid_budget(lo, hi, dims, cap, max_grid_bytes: int) -> None:
             for axis in range(3)
         )
         table_label = "dense table upper bound"
+        itemsize, setup = np.dtype(np.int32).itemsize, (20 * pairs + 3 * cells) * np.dtype(np.int64).itemsize
+        if cells * width * itemsize + setup > max_grid_bytes >= setup and cells <= np.iinfo(np.int32).max:
+            # The bound is too wide for a surface with many triangles side by side. The bucketing fits, so count: the widest row is exact.
+            width, table_label = int(np.bincount(cell_pairs(lo, hi, np.asarray(dims))[1]).max()), "dense table"
     else:
         width = max(1, int(cap))
         table_label = "dense table"
@@ -1647,10 +1654,15 @@ class Mesh(Geometry):
         return jnp.where(decides, lab, comp_prev).astype(jnp.int32)
 
     def classify_positions_exact(self, pts):
-        """Initial labels, resolving undecidable points with exact parity (setup-time, host-side)."""
+        """Initial labels, resolving undecidable points with exact parity (setup-time, host-side).
+
+        Every point gathers the triangles of 27 cells, so the points are looked at in portions whose gathers stay under
+        ``_LABEL_BYTES``. A point's label depends on that point alone."""
         pts = np.asarray(pts, float)
         jpts = jnp.asarray(pts, jnp.float32)
-        lab, decides = (np.array(a) for a in _label_batch(self._A, jpts))
+        portion = max(1, _LABEL_BYTES // (2 * self.gather_bytes_per_walker))
+        parts = [[np.array(a) for a in _label_batch(self._A, jpts[i:i + portion])] for i in range(0, max(1, len(pts)), portion)]
+        lab, decides = (np.concatenate(a) for a in zip(*parts))
         undecided = ~decides
         if undecided.any():
             from ..fields.susceptibility_field import mesh_contains
